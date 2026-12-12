@@ -128,9 +128,11 @@ impl Mempool {
             return Err(MempoolError::StalePolicy);
         }
         let mut changes = Vec::new();
+        let mut dirty = Vec::with_capacity(prepared.inserts.len());
         for entry in prepared.inserts {
-            changes.extend(self.commit_insert(entry).changes);
+            changes.extend(self.commit_insert(entry, Some(&mut dirty)).changes);
         }
+        self.flush_relinearize(&dirty);
         changes.extend(self.expire(prepared.expiry_time).changes);
         Ok(self.finish_mutation(changes))
     }

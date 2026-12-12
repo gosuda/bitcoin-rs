@@ -1892,9 +1892,7 @@ fn preserve_incompatible(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            bitcoin_rs_storage::checkpoint::fs::sync_dir(
-                &bitcoin_rs_storage::checkpoint::fs::open_data_dir(parent)?,
-            )?;
+            crate::fs::sync_directory(parent)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             publish_bytes_with_nonce(&backup, bytes, &mut false, || {
@@ -2025,9 +2023,7 @@ fn publish_bytes_with_nonce(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let dir = bitcoin_rs_storage::checkpoint::fs::open_data_dir(parent)?;
-        bitcoin_rs_storage::checkpoint::fs::sync_dir(&dir)?;
-        Ok(())
+        crate::fs::sync_directory(parent)
     })();
     if result.is_err() && temp_present {
         let _ = fs::remove_file(&tmp);

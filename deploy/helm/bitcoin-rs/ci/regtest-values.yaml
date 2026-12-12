@@ -1,0 +1,7 @@
+network: regtest
+rpc:
+  existingSecret: bitcoin-rs-rpc
+persistence:
+  size: 1Gi
+config:
+  dns_seeds_enabled: false

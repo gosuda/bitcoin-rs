@@ -3,6 +3,9 @@
 # Linux-lane fixtures only: native Windows runs provision the pinned Core
 # through scripts/install-bitcoind.sh (it selects the win64 archive).
 set -euo pipefail
+if [[ -n "${PYTHON:-}" && "${PYTHON}" == */* && "${PYTHON}" != /* ]]; then
+  PYTHON="$PWD/${PYTHON}"
+fi
 cd "$(dirname "$0")/.."
 
 mode="${1:-}"
@@ -23,14 +26,17 @@ else
   probe='import sys; sys.exit(sys.version_info < (3, 6))'
   hint='a Python >=3.6 interpreter is required'
 fi
-PYTHON=""
-for candidate in python3.13 python3.12 python3.11 python3.10 python3.9 python3.8 python3.7 python3.6 python3; do
-  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "$probe" 2>/dev/null; then
-    PYTHON="$candidate"
-    break
-  fi
-done
+PYTHON="${PYTHON:-}"
+if [[ -z "$PYTHON" ]]; then
+  for candidate in python3.13 python3.12 python3.11 python3.10 python3.9 python3.8 python3.7 python3.6 python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "$probe" 2>/dev/null; then
+      PYTHON="$candidate"
+      break
+    fi
+  done
+fi
 [[ -n "$PYTHON" ]] || { echo "$hint" >&2; exit 1; }
+"$PYTHON" -c "$probe" 2>/dev/null || { echo "$hint" >&2; exit 1; }
 
 # Exact-match digest gate; stock macOS ships shasum, not sha256sum.
 sha256_check() {
@@ -41,6 +47,19 @@ sha256_check() {
     got="$(shasum -a 256 < "$2" | awk '{print $1}')"
   fi
   [[ "$got" == "$1" ]] || { printf 'sha256 mismatch for %s\n' "$2" >&2; exit 1; }
+}
+
+retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep "${CI_RETRY_DELAY:-2}"
+    fi
+  done
+  return 1
 }
 
 # resolve_reference_identity.py is the single owner of the fixture identity
@@ -70,19 +89,21 @@ else
   binary="$install/bin/apalache-mc"
   export JAVA_HOME="${JAVA_HOME_25_X64:-${JAVA_HOME:?set JAVA_HOME for the formal lane}}"
   [[ -x "$JAVA_HOME/bin/java" ]] || { echo "Java executable missing" >&2; exit 1; }
-  # The formal contract records what java -version actually printed
-  # "Java | ... Java <version>"); a JDK that no longer matches that
-  # observation invalidates the formal lane's tool identity, before PATH
-  # export so nothing downstream runs against the wrong JVM.
-  observed="$("$JAVA_HOME/bin/java" -version 2>&1)" || {
+  register_version="$("$PYTHON" scripts/resolve_reference_identity.py java .)" || exit 1
+  observed="$("$JAVA_HOME/bin/java" -XshowSettings:properties -version 2>&1)" || {
     printf '%s\n' "$observed" >&2
     printf '%s\n' "Java version probe failed" >&2
     exit 1
   }
-  # The banner's label varies by vendor (openjdk, java, Temurin's java);
-  # only the quoted version token is identity.
-  observed_version="$(printf '%s\n' "$observed" | sed -n '1s/^[[:space:]]*[a-z][a-z]*[[:space:]]\+version[[:space:]]\+"\([^"]*\)".*/\1/p')"
-  register_version="$(sed -n 's/^| Java |.*[[:space:]]Java \([0-9.][0-9.]*\)[[:space:]]*|[[:space:]]*$/\1/p' docs/contracts/formal-verification.md)"
+  observed_versions=()
+  while IFS= read -r value; do observed_versions+=("$value"); done < <(
+    printf '%s\n' "$observed" | sed -n 's/^[[:space:]]*java\.runtime\.version[[:space:]]*=[[:space:]]*//p'
+  )
+  [[ "${#observed_versions[@]}" -eq 1 ]] || {
+    printf '%s\n' "Java runtime version property missing or ambiguous" >&2
+    exit 1
+  }
+  observed_version="${observed_versions[0]%-LTS}"
   [[ -n "$observed_version" && -n "$register_version" ]] || {
     printf '%s\n' "Java identity missing: observed '${observed_version:-none}' vs register '${register_version:-none}'" >&2
     exit 1
@@ -100,7 +121,7 @@ else
   fi
 fi
 
-curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --output "$download" "$url"
+retry curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 4 --retry-delay 4 --retry-max-time 600 --max-time 600 --connect-timeout 10 --speed-limit 1024 --speed-time 30 --output "$download" "$url"
 sha256_check "$archive_hash" "$download"
 # Only the named, ignored fixture install is replaced, after archive custody.
 rm -rf -- "$install"

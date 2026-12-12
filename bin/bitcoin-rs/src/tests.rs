@@ -63,6 +63,26 @@ pub(crate) enum TestError {
     AddrParse(#[from] std::net::AddrParseError),
 }
 
+#[test]
+fn deprecated_rpc_requires_the_bip125_name() -> Result<(), TestError> {
+    for (flag, valid, invalid) in [
+        ("--bitcoin-conf", "deprecatedrpc=bip125", "deprecatedrpc=1"),
+        (
+            "--config",
+            "deprecated_rpc='bip125'",
+            "deprecated_rpc='other'",
+        ),
+    ] {
+        let config = load_file(flag, valid, &[], std::iter::empty())?;
+        assert!(config.rpc.allow_bip125_argument);
+        assert!(load_file(flag, invalid, &[], std::iter::empty()).is_err());
+    }
+    let config = resolved(&["bitcoin-rs"], &[("BITCOIN_RS_DEPRECATED_RPC", "bip125")]);
+    assert!(config.rpc.allow_bip125_argument);
+    assert!(super::load(["bitcoin-rs", "--deprecatedrpc=other"], std::iter::empty()).is_err());
+    Ok(())
+}
+
 fn resolved(args: &[&str], vars: &[(&str, &str)]) -> bitcoin_rs_node::NodeConfig {
     super::load(
         args.iter().copied(),
@@ -205,12 +225,29 @@ fn bitcoin_conf_is_overridden_by_cli() {
     let config = load_file(
         "--bitcoin-conf",
         "prune=777\n",
-        &["--prune-target-mb", "100"],
+        &["--prune-target-mb", "600"],
         std::iter::empty(),
     )
     .unwrap_or_else(|error| panic!("valid layered configuration: {error}"));
 
-    assert_eq!(config.storage.prune_target_mb, 100);
+    assert_eq!(config.storage.prune_target_mb, 600);
+}
+
+#[test]
+fn bitcoin_conf_prune_one_enables_manual_pruning_only() {
+    let manual = load_file("--bitcoin-conf", "prune=1\n", &[], std::iter::empty())
+        .unwrap_or_else(|error| panic!("prune=1 must be accepted as manual mode: {error}"));
+    assert_eq!(manual.storage.prune_target_mb, 1);
+    assert_eq!(
+        manual.storage.prune_mode(),
+        bitcoin_rs_node::config::PruneMode::Manual
+    );
+
+    let below_minimum = load_file("--bitcoin-conf", "prune=549\n", &[], std::iter::empty());
+    assert!(
+        below_minimum.is_err(),
+        "prune below 550 MiB must be refused: {below_minimum:?}"
+    );
 }
 
 #[test]
@@ -478,6 +515,57 @@ fn validation_engine_defaults_to_native_and_layers_flag_over_environment() {
 }
 
 #[test]
+#[cfg(feature = "p2mr-pqsig")]
+fn bip360_p2mr_experiment_is_off_by_default_and_read_from_every_layer() {
+    assert!(
+        !resolved(&["bitcoin-rs", "--network", "regtest"], &[])
+            .validation
+            .bip360_p2mr_experiment
+    );
+    let flag = resolved(
+        &[
+            "bitcoin-rs",
+            "--network",
+            "regtest",
+            "--bip360-p2mr-experiment",
+        ],
+        &[],
+    );
+    assert!(flag.validation.bip360_p2mr_experiment);
+    let environment = resolved(
+        &["bitcoin-rs", "--network", "regtest"],
+        &[("BITCOIN_RS_BIP360_P2MR_EXPERIMENT", "true")],
+    );
+    assert!(environment.validation.bip360_p2mr_experiment);
+    let toml = load_file(
+        "--config",
+        "bip360_p2mr_experiment = true\n",
+        &["--network", "regtest"],
+        std::iter::empty(),
+    )
+    .unwrap_or_else(|error| panic!("valid --config configuration: {error}"));
+    assert!(toml.validation.bip360_p2mr_experiment);
+    let mainnet = super::load(
+        ["bitcoin-rs", "--bip360-p2mr-experiment"].map(OsString::from),
+        std::iter::empty(),
+    );
+    assert!(
+        matches!(
+            &mainnet,
+            Err(TestError::Bin(crate::config::BinError::Config(
+                ConfigError::ExperimentProfile(
+                    bitcoin_rs_consensus::verify_block::ExperimentProfileError::Network {
+                        network: "mainnet"
+                    }
+                )
+            )))
+        ),
+        "the default mainnet selection refuses the experiment: {:?}",
+        mainnet.err()
+    );
+}
+
+#[test]
 fn validation_mode_defaults_to_assume_valid_and_layers_flag_over_environment() {
     let config = resolved(&["bitcoin-rs"], &[]);
     assert_eq!(config.validation.mode, ValidationMode::AssumeValid);
@@ -517,7 +605,11 @@ hwm = 5000
     let endpoints = &config.notifications.zmq;
     assert_eq!(endpoints.len(), 2);
     assert_eq!(endpoints[0].endpoint, "tcp://127.0.0.1:28332");
-    assert_eq!(endpoints[0].effective_hwm(), 1_000);
+    assert_eq!(
+        endpoints[0].effective_hwm(),
+        16,
+        "a default rawblock endpoint is capped by the byte budget"
+    );
     assert_eq!(endpoints[1].effective_hwm(), 5_000);
 }
 

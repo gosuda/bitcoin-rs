@@ -59,14 +59,6 @@ impl UnavailableBodies {
             .is_some_and(|answered_at| Self::live(*answered_at, now))
     }
 
-    pub(super) fn refused_hashes(&self, source: PeerSource, now: Instant) -> Vec<Hash256> {
-        self.answered
-            .iter()
-            .filter_map(|((owner, hash), answered_at)| {
-                (*owner == source && Self::live(*answered_at, now)).then_some(*hash)
-            })
-            .collect()
-    }
     pub(super) fn clear(&mut self, source: PeerSource, hash: Hash256) {
         self.answered.remove(&(source, hash));
     }
@@ -93,29 +85,21 @@ fn release_unavailable_body(
     hash: Hash256,
     now: Instant,
 ) -> bool {
-    let SchedulerState {
-        window,
-        owned_body_fetches,
-        body_unavailable,
-        ..
-    } = scheduler;
-    let owns_window_request = window.pending_owner(&hash) == Some(source);
-    let deferred = owned_body_fetches
-        .iter()
-        .position(|(owner, owned)| *owner == source && *owned == hash);
+    let owns_window_request = scheduler.window.pending_owner(&hash) == Some(source);
+    let deferred = scheduler.deferred_body_fetch_index(source, hash);
     if !owns_window_request && deferred.is_none() {
-        if window.contains_pending(&hash) {
-            body_unavailable.note(source, hash, now);
+        if scheduler.window.contains_pending(&hash) {
+            scheduler.body_unavailable.note(source, hash, now);
         }
         return false;
     }
-    if owns_window_request {
-        window.reject_delivery(hash, Some(source), now);
+    if owns_window_request || scheduler.window.hedge_offered(source, &hash) {
+        scheduler.window.reject_delivery(hash, Some(source), now);
     }
     if let Some(index) = deferred {
-        owned_body_fetches.remove(index);
+        scheduler.owned_body_fetches.remove(index);
     }
-    body_unavailable.note(source, hash, now);
+    scheduler.body_unavailable.note(source, hash, now);
     true
 }
 
@@ -130,12 +114,7 @@ impl BlockSync {
         let now = Instant::now();
         let mut released = 0_usize;
         self.peer_table.with_current(source, || {
-            let historical_released = self.release_historical_bodies(source, items, now);
             let mut scheduler = self.scheduler.lock();
-            for hash in historical_released {
-                scheduler.body_unavailable.note(source, hash, now);
-                released += 1;
-            }
             for hash in items.iter().filter_map(not_found_block_hash) {
                 let asked = scheduler.window.pending_owner(&hash) == Some(source)
                     || scheduler
@@ -164,21 +143,32 @@ impl BlockSync {
         released > 0
     }
 
-    fn release_historical_bodies(
-        &self,
-        source: PeerSource,
-        items: &[Inventory],
-        now: Instant,
-    ) -> SmallVec<[Hash256; 8]> {
-        let mut released = SmallVec::new();
-        let mut historical = self.historical.lock();
-        for hash in items.iter().filter_map(not_found_block_hash) {
-            if historical.window.pending_owner(&hash) == Some(source) {
-                historical.window.reject_delivery(hash, Some(source), now);
-                released.push(hash);
+    pub(crate) fn block_dropped_locally(&self, source: PeerSource, item: &Inventory) -> bool {
+        let Some(hash) = not_found_block_hash(item) else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut released = false;
+        self.peer_table.with_current(source, || {
+            let mut scheduler = self.scheduler.lock();
+            let deferred = scheduler.deferred_body_fetch_index(source, hash);
+            if let Some(index) = deferred {
+                scheduler.owned_body_fetches.remove(index);
             }
+            released = scheduler
+                .window
+                .release_locally_dropped_body(source, hash, now)
+                || deferred.is_some();
+        });
+        if released {
+            metrics::counter!("node.sync.body_local_drop_releases").increment(1);
+            log::debug!(
+                "block sync: released request for locally dropped block {hash} from {:?}",
+                source.endpoint
+            );
+            return true;
         }
-        released
+        false
     }
 
     pub(super) fn send_prefix_probes(&self, probe_peers: &[SyncPeer], now: Instant) {
@@ -454,27 +444,35 @@ impl BlockSync {
         let candidates: SmallVec<[PeerSource; 8]> = {
             let scheduler = self.scheduler.lock();
             let window = &scheduler.window;
-            eligible
+            let mut filtered: SmallVec<[PeerSource; 8]> = eligible
                 .into_iter()
                 .filter(|source| {
                     !window.peer_has_expired_pending(*source, now)
                         && !window.peer_in_staller_cooldown(*source, now)
                         && !scheduler.body_unavailable.refuses(*source, front_hash, now)
                 })
-                .collect()
+                .collect();
+            filtered.sort_by_key(|source| window.peer_priority_key(*source, now));
+            filtered
         };
         let mut message = Message::GetData(vec![Inventory::WitnessBlock(
             bitcoin::BlockHash::from_byte_array(*front_hash.as_byte_array()),
         )]);
         for source in candidates {
-            match self.peer_table.send(source, message) {
+            let sent = self.peer_table.send_then(source, message, || {
+                self.scheduler
+                    .lock()
+                    .window
+                    .confirm_cold_front_hedge(owner, source, front_hash);
+            });
+            match sent {
                 Ok(()) => {
                     tracing::info!(
                         owner = ?owner.endpoint,
                         hedge_peer = ?source.endpoint,
                         %front_hash,
                         front_height,
-                        "block sync: hedged cold-start stalled front"
+                        "block sync: hedged stalled front"
                     );
                     return Some(source);
                 }

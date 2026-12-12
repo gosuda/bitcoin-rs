@@ -1,0 +1,52 @@
+{
+  "schema_version": "bip362-census.v1",
+  "network": "regtest",
+  "height": 200,
+  "block_hash": "385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9",
+  "hash_serialized_3": "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a",
+  "draft_revision": "e6550b9fc0383959ad75ec54017d8ceda4a41b08",
+  "reference_vectors_revision": "9e27fc7fecc0cd3fa0240a256e83901297d18f7a",
+  "history": "active-chain block export from genesis",
+  "history_complete": true,
+  "utxo_basis": "replay cross-checked against supplied snapshot",
+  "snapshot": {
+    "format": "core-v2",
+    "hash_serialized_3": "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a",
+    "total": {
+      "outputs": 200,
+      "sats": 872500000000
+    }
+  },
+  "total": {
+    "outputs": 200,
+    "sats": 872500000000
+  },
+  "by_level": {
+    "EXPOSED_AT_REST": {
+      "outputs": 0,
+      "sats": 0
+    },
+    "EXPOSED_ON_SPEND": {
+      "outputs": 200,
+      "sats": 872500000000
+    },
+    "NOT_EXPOSED": {
+      "outputs": 0,
+      "sats": 0
+    },
+    "UNDETERMINED": {
+      "outputs": 0,
+      "sats": 0
+    }
+  },
+  "rows": [
+    {
+      "output_type": "p2wsh",
+      "level": "EXPOSED_ON_SPEND",
+      "source": "none",
+      "p2mr_pre_activation": false,
+      "outputs": 200,
+      "sats": 872500000000
+    }
+  ]
+}

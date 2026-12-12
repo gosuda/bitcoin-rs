@@ -369,10 +369,10 @@ mod tests {
         let mut sub = node.subscribe_chain()?;
         let before = sub.cursor();
         let chain = node.state.chainstate();
-        let transition = chain.begin_transition()?;
-        assert!(node.poll_chain(&mut sub).is_err());
-        assert_eq!(sub.cursor(), before);
-        drop(transition);
+        chain.prune_at_applied_tip(|_| {
+            assert!(node.poll_chain(&mut sub).is_err());
+            assert_eq!(sub.cursor(), before);
+        })?;
         let fence = node.state.mempool_gateway().begin_chain_change()?;
         assert!(node.pin_chain().is_err());
         fence.finish()?;

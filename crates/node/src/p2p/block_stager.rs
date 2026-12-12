@@ -201,14 +201,7 @@ impl BlockStager {
         self.received_bytes_high_water = self.received_bytes_high_water.max(self.received_bytes);
         self.track_received_deadline(now);
 
-        let dropped = if self.is_over_budget() {
-            self.evict_over_budget(next_expected_hash)
-        } else {
-            Vec::new()
-        };
-        if !dropped.is_empty() {
-            self.refresh_next_received_deadline();
-        }
+        let dropped = self.evict_if_over_budget(next_expected_hash);
         self.maybe_compact_received_order();
 
         StagedBlock::Memory { bytes, dropped }
@@ -267,7 +260,12 @@ impl BlockStager {
         drained
     }
 
-    pub(crate) fn restore_many(&mut self, drained: impl IntoIterator<Item = DrainedBlock>) {
+    /// Returns the unprotected bodies evicted to keep the restored set within budget.
+    pub(crate) fn restore_many(
+        &mut self,
+        next_expected_hash: Option<Hash256>,
+        drained: impl IntoIterator<Item = DrainedBlock>,
+    ) -> Vec<Hash256> {
         for drained in drained {
             let gate_pending = drained.gate_pending;
             let decoded_bytes = drained.payload.retained_heap_bytes();
@@ -294,7 +292,9 @@ impl BlockStager {
             self.count_staged(drained.bytes, decoded_bytes);
             self.track_received_deadline(drained.received_at);
         }
+        let dropped = self.evict_if_over_budget(next_expected_hash);
         self.maybe_compact_received_order();
+        dropped
     }
 
     fn take_entry(&mut self, hash: &Hash256) -> Option<DrainedBlock> {
@@ -383,6 +383,18 @@ impl BlockStager {
             Some(*hash) != next_expected_hash && self.received.contains_key(hash)
         })?;
         self.received_order.remove(candidate_index)
+    }
+
+    fn evict_if_over_budget(&mut self, next_expected_hash: Option<Hash256>) -> Vec<Hash256> {
+        let dropped = if self.is_over_budget() {
+            self.evict_over_budget(next_expected_hash)
+        } else {
+            Vec::new()
+        };
+        if !dropped.is_empty() {
+            self.refresh_next_received_deadline();
+        }
+        dropped
     }
 
     fn is_over_budget(&self) -> bool {
@@ -628,7 +640,7 @@ mod tests {
         assert_eq!(stager.next_received_deadline, None);
         let restored_tail = drained.split_off(1);
 
-        stager.restore_many(restored_tail);
+        stager.restore_many(None, restored_tail);
 
         assert_eq!(stager.received_len(), 2);
         assert_eq!(stager.received_order_len(), 2);
@@ -967,6 +979,51 @@ mod tests {
         assert!(stager.contains(&third));
         assert!(stager.contains(&incoming));
     }
+
+    #[test]
+    fn restore_evicts_oldest_unprotected_until_budget_fits() {
+        let block = Network::Regtest.genesis_block();
+        let mut stager = BlockStager::new(default_sync_budget(Network::Regtest));
+        let now = Instant::now();
+        let parked = Hash256::from_le_bytes(&[0x75; 32]);
+        let expected = Hash256::from_le_bytes(&[0x76; 32]);
+        let first = Hash256::from_le_bytes(&[0x77; 32]);
+        let second = Hash256::from_le_bytes(&[0x78; 32]);
+
+        stager.insert(
+            first,
+            None,
+            BlockImage::from_local(block.clone()),
+            None,
+            now,
+        );
+        stager.insert(
+            expected,
+            None,
+            BlockImage::from_local(block.clone()),
+            None,
+            now,
+        );
+        stager.insert(
+            second,
+            None,
+            BlockImage::from_local(block.clone()),
+            None,
+            now,
+        );
+        let drained = stager.drain_expected_prefix(&[first, expected, second]);
+        assert_eq!(drained.len(), 3);
+        stager.budget.max_received_blocks = 2;
+        stager.insert(parked, None, BlockImage::from_local(block), None, now);
+
+        let dropped = stager.restore_many(Some(expected), drained);
+
+        assert_eq!(dropped, vec![parked, first]);
+        assert_eq!(stager.received_len(), 2);
+        assert!(stager.contains(&expected));
+        assert!(stager.contains(&second));
+    }
+
     fn block_with_total_size(target: usize) -> Block {
         let probe = padded_block(target);
         let probe_size = probe.total_size();
@@ -1285,7 +1342,7 @@ mod tests {
         assert!(stager.retained_attributed_bytes() <= budget.max_retained_bytes);
         let drained = stager.drain_expected_prefix(&[expected]);
         assert_eq!(stager.retained_attributed_bytes(), 0);
-        stager.restore_many(drained);
+        stager.restore_many(None, drained);
         assert!(stager.retained_attributed_bytes() <= budget.max_retained_bytes);
     }
 
@@ -1324,14 +1381,14 @@ mod tests {
         let fat_tail = drained.pop().expect("fat tail");
         let clone_bytes = fat_tail.payload().retained_heap_bytes();
         assert_eq!(fat_tail.payload().retained_heap_bytes(), fat_bytes);
-        stager.restore_many([fat_tail]);
+        stager.restore_many(None, [fat_tail]);
         assert_eq!(stager.received_len(), 1);
         assert_eq!(stager.received_bytes(), wire);
         assert_eq!(stager.decoded_bytes(), clone_bytes);
         assert_eq!(stager.retained_attributed_bytes(), clone_bytes + wire);
         assert_eq!(stager.retained_attributed_bytes_high_water(), peak);
 
-        stager.restore_many(drained);
+        stager.restore_many(None, drained);
         assert_eq!(stager.received_len(), 2);
         assert_eq!(stager.received_bytes(), 2 * wire);
         assert_eq!(stager.decoded_bytes(), clone_bytes + lean_bytes);
@@ -1370,7 +1427,7 @@ mod tests {
             fat_bytes + wire
         );
 
-        stager.restore_many(drained);
+        stager.restore_many(None, drained);
 
         let combined = lean_bytes + fat_bytes + 2 * wire;
         assert_eq!(stager.retained_attributed_bytes(), combined);
@@ -1395,7 +1452,7 @@ mod tests {
         stager.insert(hash, None, lean, None, now);
         assert_eq!(stager.decoded_bytes(), lean_bytes);
 
-        stager.restore_many(drained);
+        stager.restore_many(None, drained);
 
         assert_eq!(stager.received_len(), 1);
         assert_eq!(stager.received_bytes(), wire);

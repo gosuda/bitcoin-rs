@@ -43,6 +43,7 @@ pub const COMMANDS: &[&str] = &[
     "getpkgtxns",
     "pkgtxns",
     "staletip",
+    "set324alias",
 ];
 
 pub const CORE_UNTYPED_COMMANDS: &[&str] = &["sendtxrcncl"];

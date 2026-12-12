@@ -5,6 +5,7 @@ use bitcoin::{
     Amount, BlockHash, CompactTarget, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
 };
 use bitcoin_rs_consensus::primitives::BlockImage;
+use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::runtime::{DEFAULT_BATCH_LIMITS, open_derived_index_store_with_scratch};
@@ -14,13 +15,13 @@ use bitcoin_rs_index::segment::{
     append_tail_block, meta_gen_key, seal_tail_generation,
 };
 use bitcoin_rs_index::{IndexCapability, IndexWatermark, IndexWriter};
-use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::pruning::{load_executed_frontier, prune_to_height};
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore, block_undo_key};
+use bitcoin_rs_storage::{ColumnFamily, KvStore, RetentionRegistry, RocksDbStore, block_undo_key};
 use bytes::Bytes;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -63,7 +64,7 @@ fn parse_rebuild_report(output: &Output) -> TestResult<RebuildIndexReport> {
 fn seeded_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
     let scripthash = bitcoin_rs_index::ScriptHash::from_script_bytes(&[0x51, 0x01]);
@@ -119,7 +120,7 @@ fn rebuild_index_resets_derived_rows_and_stamps_the_current_format() -> TestResu
     let output = rebuild(&datadir)?;
     let report = parse_rebuild_report(&output)?;
     assert_eq!(report.engine, "rocksdb");
-    assert_eq!(report.format_version, 10);
+    assert_eq!(report.format_version, 11);
     assert_eq!(family_removed(&report, "script_live"), 3);
     assert_eq!(family_removed(&report, "funding"), 1);
     assert_eq!(family_removed(&report, "tx_confirmed"), 1);
@@ -128,7 +129,7 @@ fn rebuild_index_resets_derived_rows_and_stamps_the_current_format() -> TestResu
     let marker = store
         .get(ColumnFamily::UtxoMeta, &[0x00, b'V'])?
         .expect("format marker row");
-    assert_eq!(marker.as_slice(), &[0x0a, 0x00, 0x00, 0x00]);
+    assert_eq!(marker.as_slice(), &[0x0b, 0x00, 0x00, 0x00]);
     assert_eq!(count_rows(&store, ColumnFamily::ScriptLive)?, 0);
     assert_eq!(count_rows(&store, ColumnFamily::Funding)?, 0);
     assert_eq!(count_rows(&store, ColumnFamily::TxConfirmed)?, 0);
@@ -173,7 +174,7 @@ fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -204,7 +205,7 @@ fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> 
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -221,19 +222,19 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("chainstate"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
     let cs_store = RocksDbStore::open(datadir.join("chainstate"))?;
     drop(cs_store);
 
     let output = rebuild(&datadir)?;
     let report = parse_rebuild_report(&output)?;
     assert_eq!(report.engine, "rocksdb");
-    assert_eq!(report.format_version, 10);
+    assert_eq!(report.format_version, 11);
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     let marker = store
         .get(ColumnFamily::UtxoMeta, &[0x00, b'V'])?
         .expect("format marker row");
-    assert_eq!(marker.as_slice(), &[0x0a, 0x00, 0x00, 0x00]);
+    assert_eq!(marker.as_slice(), &[0x0b, 0x00, 0x00, 0x00]);
     let desc = store
         .get(
             ColumnFamily::IdxMeta,
@@ -249,6 +250,8 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
 }
 
 const BULK_GEN_ID: u64 = 1;
+
+const PRUNE_HEIGHT: u32 = 3;
 
 type CoinLedger = HashMap<([u8; 32], u32), (u64, Vec<u8>, u32, bool)>;
 
@@ -311,21 +314,33 @@ fn spending_tx(prev: ([u8; 32], u32), witness: Witness, outputs: &[(u64, Vec<u8>
     }
 }
 
-fn encode_undo(block_hash: [u8; 32], restores: &[RestoreSpec]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(2);
-    out.extend_from_slice(&block_hash);
-    out.extend_from_slice(&u32::try_from(restores.len()).expect("fits").to_le_bytes());
-    for (txid, vout, value, script, coinbase, height) in restores {
-        out.extend_from_slice(txid);
-        out.extend_from_slice(&vout.to_le_bytes());
-        out.extend_from_slice(&value.to_le_bytes());
-        push_compact_size(&mut out, script.len());
-        out.extend_from_slice(script);
-        out.push(u8::from(*coinbase));
-        out.extend_from_slice(&height.to_le_bytes());
-    }
-    out
+fn encode_undo(
+    block_hash: [u8; 32],
+    restores: &[RestoreSpec],
+    block_inputs: &[bitcoin_rs_consensus::primitives::OutPoint],
+) -> Vec<u8> {
+    use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut};
+    use bitcoin_rs_storage::utxo::contract::{UndoBatch, UtxoAdd, encode_undo_record};
+    let adds = restores
+        .iter()
+        .map(|(txid, vout, value, script, coinbase, height)| {
+            UtxoAdd::new(
+                OutPoint::new(Hash256::from_le_bytes(txid).into(), *vout),
+                TxOut {
+                    value: Amount::from_sat(*value),
+                    script_pubkey: Script::from_bytes(script.clone()),
+                },
+                *coinbase,
+                *height,
+            )
+        })
+        .collect();
+    encode_undo_record(
+        &UndoBatch::from_parts(adds, Vec::new()),
+        Hash256::from_le_bytes(&block_hash),
+        block_inputs,
+    )
+    .expect("fixture undo record encodes")
 }
 
 struct BlockSpec {
@@ -383,6 +398,7 @@ fn assemble_block(spec: BlockSpec, ledger: &mut CoinLedger) -> FixtureBlock {
 
     let mut created: HashMap<([u8; 32], u32), CreatedCoin> = HashMap::new();
     let mut restores: Vec<RestoreSpec> = Vec::new();
+    let block_inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(&image);
     let mut facts_txs = Vec::with_capacity(txs.len());
     for (tx, (start, len)) in txs.iter().zip(spans.iter()) {
         let txid = tx.compute_txid().to_byte_array();
@@ -450,8 +466,8 @@ fn assemble_block(spec: BlockSpec, ledger: &mut CoinLedger) -> FixtureBlock {
         });
     }
 
-    let undo = encode_undo(hash, &restores);
-    let decoded = decode_undo_record(&undo, Hash256::from_le_bytes(&hash))
+    let undo = encode_undo(hash, &restores, &block_inputs);
+    let decoded = decode_undo_record(&undo, Hash256::from_le_bytes(&hash), &block_inputs)
         .expect("fixture undo record decodes");
     assert_eq!(decoded.restores().len(), restores.len());
     assert!(decoded.removes().is_empty());
@@ -571,6 +587,10 @@ fn creating_chain() -> Vec<FixtureBlock> {
 }
 
 fn crossing_chain() -> Vec<FixtureBlock> {
+    crossing_chain_and_ledger().0
+}
+
+fn crossing_chain_and_ledger() -> (Vec<FixtureBlock>, CoinLedger) {
     let mut ledger = CoinLedger::new();
     let mut blocks = Vec::new();
     let mut parent = [0u8; 32];
@@ -643,14 +663,14 @@ fn crossing_chain() -> Vec<FixtureBlock> {
         &mut ledger,
     );
     blocks.push(block);
-    blocks
+    (blocks, ledger)
 }
 
 fn prepare_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("blocks"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     drop(store);
     Ok(datadir)
@@ -677,7 +697,6 @@ fn write_chainstate(
             .map(|block| u64::try_from(block.facts.txs.len()).expect("fits"))
             .sum();
         let head = DurableHead {
-            assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: tip.height,
             tip: Hash256::from_le_bytes(&tip.hash),
@@ -849,6 +868,36 @@ fn rebuild_index_refuses_a_block_without_its_undo_row() -> TestResult {
     Ok(())
 }
 
+// IDX-05
+#[test]
+fn rebuild_index_refuses_a_body_not_bound_to_its_header() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = seeded_datadir(root.path())?;
+    let mut blocks = crossing_chain();
+    let block = &mut blocks[2];
+    let mut body: bitcoin::Block = bitcoin::consensus::deserialize(&block.body)
+        .map_err(|error| TestError::Assertion(format!("fixture block must decode: {error}")))?;
+    body.txdata[1].output[0].value = Amount::from_sat(28_999);
+    block.body = bitcoin::consensus::serialize(&body);
+    let refs = blocks.iter().collect::<Vec<_>>();
+    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
+    write_block_records(&datadir, &refs)?;
+
+    let output = rebuild(&datadir)?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid transaction commitment"),
+        "refusal must identify the invalid commitment: {stderr}"
+    );
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert_eq!(
+        store.get(ColumnFamily::Funding, &[0xAA; 10])?.as_deref(),
+        Some([0x01_u8, 0x02].as_slice())
+    );
+    Ok(())
+}
+
 // PRJ-09
 #[test]
 fn rebuild_index_refuses_a_truncated_block_record() -> TestResult {
@@ -874,35 +923,6 @@ fn rebuild_index_refuses_a_truncated_block_record() -> TestResult {
     assert!(
         stderr.contains("truncated"),
         "refusal must name the truncation: {stderr}"
-    );
-    Ok(())
-}
-
-// PRJ-09
-#[test]
-fn rebuild_index_refuses_a_record_with_bad_magic() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = prepare_datadir(root.path())?;
-    let blocks = creating_chain();
-    let refs = blocks.iter().collect::<Vec<_>>();
-    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
-    write_block_records(&datadir, &refs)?;
-
-    let path = datadir.join("blocks").join("blk00000.dat");
-    let mut bytes = fs::read(&path)?;
-    let second_record = 44 + blocks[0].body.len();
-    bytes[second_record] = b'X';
-    fs::write(&path, bytes)?;
-
-    let output = rebuild(&datadir)?;
-    assert!(
-        !output.status.success(),
-        "a record with bad magic must abort the rebuild"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("magic"),
-        "refusal must name the bad magic: {stderr}"
     );
     Ok(())
 }
@@ -1000,7 +1020,7 @@ fn bulk_owned_row_counts(store: &RocksDbStore) -> TestResult<Vec<u64>> {
     Ok(counts)
 }
 
-// PRJ-05, PRJ-09
+// IDX-05, PRJ-05, PRJ-09
 #[test]
 fn rebuild_index_generation_opens_on_the_node_path_without_writes() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -1055,22 +1075,116 @@ fn rebuild_index_generation_opens_on_the_node_path_without_writes() -> TestResul
     Ok(())
 }
 
-// PRJ-09
-#[test]
-fn pruned_rebuild_withholds_unanchored_compact_filters() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = prepare_datadir(root.path())?;
-    let blocks = creating_chain();
-    let retained = blocks[2..].iter().collect::<Vec<_>>();
+fn prunable_chain() -> TestResult<Vec<FixtureBlock>> {
+    let (mut blocks, mut ledger) = crossing_chain_and_ledger();
+    let replaced = blocks
+        .pop()
+        .ok_or_else(|| TestError::Assertion("the crossing chain is empty".to_owned()))?;
+    let mut below_frontier = vec![
+        (blocks[1].facts.txs[1].txid, 1),
+        (blocks[2].facts.txs[1].txid, 0),
+    ]
+    .into_iter();
+    while let Some(parent) = blocks.last() {
+        let height = parent.height + 1;
+        if height > PRUNE_HEIGHT + CORE_REORG_SAFETY_MARGIN {
+            break;
+        }
+        let mut txs = vec![if height == replaced.height {
+            coinbase_tx(14, &[(50_000, p2pkh_script(0xF4))])
+        } else {
+            coinbase_tx(
+                u8::try_from(height % 256)?,
+                &[(50_000 + u64::from(height), p2wpkh_script(0xA2))],
+            )
+        }];
+        if height >= PRUNE_HEIGHT
+            && let Some(prev) = below_frontier.next()
+        {
+            txs.push(spending_tx(
+                prev,
+                Witness::new(),
+                &[(10_000 + u64::from(height), p2wpkh_script(0xA3))],
+            ));
+        }
+        let block = assemble_block(
+            BlockSpec {
+                height,
+                parent: parent.hash,
+                nonce: height,
+                txs,
+            },
+            &mut ledger,
+        );
+        blocks.push(block);
+    }
+    Ok(blocks)
+}
+
+struct PrunedDatadir {
+    datadir: PathBuf,
+    blocks: Vec<FixtureBlock>,
+    frontier: u32,
+}
+
+fn pruned_datadir(root: &Path) -> TestResult<PrunedDatadir> {
+    let datadir = prepare_datadir(root)?;
+    let blocks = prunable_chain()?;
     let all = blocks.iter().collect::<Vec<_>>();
-    write_chainstate(&datadir, &retained, retained.last().copied(), &all)?;
-    write_block_records(&datadir, &retained)?;
+    write_chainstate(&datadir, &all, all.last().copied(), &all)?;
+    write_block_records(&datadir, &all)?;
+    let tip = blocks.last().expect("fixture has a tip");
+    let chainstate = RocksDbStore::open(datadir.join("chainstate"))?;
+    let block_files = bitcoin_rs_storage::FlatFileBlockStore::open(&datadir)?;
+    prune_to_height(
+        &chainstate,
+        &block_files,
+        &Arc::new(RetentionRegistry::new()),
+        tip.height,
+        tip.height,
+        PRUNE_HEIGHT,
+        |_| Ok(()),
+    )?;
+    let frontier = load_executed_frontier(&chainstate)?
+        .expect("the pruner records its executed frontier")
+        .height();
+    drop((chainstate, block_files));
+    assert!(
+        frontier > 1,
+        "the spend at height 1 must lie below the frontier"
+    );
+    Ok(PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    })
+}
+
+// IDX-05, PRJ-09
+#[test]
+fn pruned_rebuild_starts_at_the_executed_prune_frontier() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    } = pruned_datadir(root.path())?;
+    let tip = blocks.last().expect("fixture has a tip");
+    let archive = fs::read(datadir.join("blocks").join("blk00000.dat"))?;
+    for block in blocks.iter().filter(|block| block.height < frontier) {
+        assert!(
+            archive
+                .windows(block.body.len())
+                .any(|record| record == block.body.as_slice()),
+            "pruned block {} must stay in the archive",
+            block.height
+        );
+    }
 
     parse_rebuild_report(&rebuild(&datadir)?)?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), BULK_GEN_ID)?;
     let (_, marks) = writer.fenced_watermarks()?;
-    let tip = blocks.last().expect("fixture has a tip");
     let expected = Some(IndexWatermark {
         height: tip.height,
         hash: tip.hash,
@@ -1090,23 +1204,129 @@ fn pruned_rebuild_withholds_unanchored_compact_filters() -> TestResult {
 
     let snapshot = writer.snapshot()?;
     assert!(!snapshot.capability_published(IndexCapability::CompactFilters)?);
-    for block in retained {
-        let txid = block.facts.txs[0].txid;
-        let rows = snapshot.transaction_rows(
-            &Txid::from(Hash256::from_le_bytes(&txid)),
-            bitcoin_rs_storage::PrefixScanLimit {
-                max_rows: 100,
-                max_bytes: 1_000_000,
-            },
-        )?;
-        assert!(rows.complete);
-        let heights = rows
-            .rows
-            .iter()
-            .map(|row| row.row.height())
-            .collect::<Vec<_>>();
-        assert_eq!(heights, vec![block.height]);
+    assert_eq!(
+        snapshot.capability_floor(IndexCapability::TxLookup)?,
+        frontier
+    );
+    assert_eq!(
+        snapshot.capability_floor(IndexCapability::ScriptHistory)?,
+        frontier
+    );
+    let limit = bitcoin_rs_storage::PrefixScanLimit {
+        max_rows: 100,
+        max_bytes: 1_000_000,
+    };
+    let mut spends_below_frontier = Vec::new();
+    for block in &blocks {
+        for tx in &block.facts.txs {
+            let rows =
+                snapshot.transaction_rows(&Txid::from(Hash256::from_le_bytes(&tx.txid)), limit)?;
+            assert!(rows.complete);
+            let heights = rows
+                .rows
+                .iter()
+                .map(|row| row.row.height())
+                .collect::<Vec<_>>();
+            let covered = if block.height >= frontier {
+                vec![block.height]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(heights, covered, "rows for block {}", block.height);
+            if block.height < frontier {
+                continue;
+            }
+            for input in tx.inputs.iter().filter(|input| input.height < frontier) {
+                let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&input.txid)), input.vout);
+                let rows = snapshot.spending_rows(&outpoint, limit)?;
+                assert!(rows.complete);
+                let heights = rows
+                    .rows
+                    .iter()
+                    .map(|row| row.row.height())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    heights,
+                    vec![block.height],
+                    "spend rows for a coin from height {}",
+                    input.height
+                );
+                spends_below_frontier.push(block.height);
+            }
+        }
     }
+    assert_eq!(
+        spends_below_frontier,
+        vec![frontier, frontier + 1],
+        "the fixture spends coins from below the frontier in the frontier block and the block above it"
+    );
+    Ok(())
+}
+
+// IDX-05
+#[test]
+fn pruned_rebuild_refuses_a_missing_block_at_the_frontier() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    } = pruned_datadir(root.path())?;
+    let blocks_dir = datadir.join("blocks");
+    fs::remove_dir_all(&blocks_dir)?;
+    fs::create_dir(&blocks_dir)?;
+    let above = blocks
+        .iter()
+        .filter(|block| block.height > frontier)
+        .collect::<Vec<_>>();
+    write_block_records(&datadir, &above)?;
+
+    let output = rebuild(&datadir)?;
+    assert!(
+        !output.status.success(),
+        "a missing canonical block at the frontier must abort the rebuild"
+    );
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert!(
+        bulk_owned_row_counts(&store)?.iter().all(|rows| *rows == 0),
+        "the refused rebuild must publish no index rows"
+    );
+    drop(store);
+
+    let at_frontier = blocks
+        .iter()
+        .find(|block| block.height == frontier)
+        .expect("the frontier lies inside the fixture chain");
+    write_block_records(&datadir, &[at_frontier])?;
+    parse_rebuild_report(&rebuild(&datadir)?)?;
+    Ok(())
+}
+
+// IDX-05
+#[test]
+fn pruned_rebuild_refuses_a_frontier_above_the_durable_head() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let PrunedDatadir {
+        datadir,
+        blocks,
+        frontier,
+    } = pruned_datadir(root.path())?;
+    let below = blocks
+        .iter()
+        .filter(|block| block.height < frontier)
+        .collect::<Vec<_>>();
+    write_chainstate(&datadir, &below, below.last().copied(), &below)?;
+
+    let output = rebuild(&datadir)?;
+    assert!(
+        !output.status.success(),
+        "an executed prune frontier above the durable head must abort the rebuild"
+    );
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert!(
+        bulk_owned_row_counts(&store)?.iter().all(|rows| *rows == 0),
+        "the refused rebuild must publish no index rows"
+    );
     Ok(())
 }
 
@@ -1249,7 +1469,7 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
     drop(store);
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "6\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
     symlink(&victim, datadir.join("txindex"))?;
     let output = rebuild(&datadir)?;
     assert!(
@@ -1286,7 +1506,8 @@ fn rebuild_index_corrupt_source_leaves_existing_index_intact() -> TestResult {
     write_block_records(&datadir, &refs)?;
     let path = datadir.join("blocks").join("blk00000.dat");
     let mut bytes = fs::read(&path)?;
-    let second_record = 44 + blocks[0].body.len();
+    let stored_len = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+    let second_record = 48 + usize::try_from(stored_len)?;
     bytes[second_record] = b'X';
     fs::write(&path, bytes)?;
     let output = rebuild(&datadir)?;

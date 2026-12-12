@@ -5,7 +5,12 @@
 (*                                                                         *)
 (* Models derived-index worker and helper thread phases, joined            *)
 (* cancellation, store acquisition, error/panic diagnostics, startup       *)
-(* timeouts, host teardown deadlines, and checkpoint gating under EMB-01.  *)
+(* timeouts, host teardown deadlines, checkpoint gating, and reclaim      *)
+(* after proven writer exit under EMB-01.                                  *)
+(*                                                                         *)
+(* Scope: one open attempt. Owner/generation arbitration across namespace  *)
+(* reuse is enforced by the Rust NamespaceRegistry claim/release/          *)
+(* reclaim owner checks and its tests, not by this transition model.       *)
 (*                                                                         *)
 (* Design model only: specifies the state machine and invariant safety.    *)
 (* Not an implementation refinement proof or physical durability proof.    *)
@@ -110,6 +115,7 @@ SpawnHelper ==
   /\ ~shutdownRequested
   /\ helperPhase = HelperAbsent
   /\ hostOutcome = HostPending
+  /\ ~poisoned
   /\ workerPhase' = WorkerOpening
   /\ helperPhase' = HelperRunning
   /\ UNCHANGED << shutdownRequested, storeHeld, resultKind,
@@ -269,6 +275,15 @@ PublishCheckpoint ==
   /\ UNCHANGED << workerPhase, helperPhase, shutdownRequested,
                   storeHeld, resultKind, poisoned, hostOutcome >>
 
+\* Reclaim poisoned namespace only after the owner's writer has provably exited and the store dropped
+ReclaimPoisonedNamespace ==
+  /\ poisoned
+  /\ helperPhase \in {HelperExited, HelperJoined}
+  /\ ~storeHeld
+  /\ poisoned' = FALSE
+  /\ UNCHANGED << workerPhase, helperPhase, shutdownRequested, storeHeld,
+                  resultKind, hostOutcome, checkpointPublished >>
+
 Stutter ==
   UNCHANGED vars
 
@@ -293,6 +308,7 @@ Next ==
   \/ HostReportsAbandonment
   \/ HostCleanCompletion
   \/ PublishCheckpoint
+  \/ ReclaimPoisonedNamespace
   \/ Stutter
 
 Safety ==
@@ -308,17 +324,21 @@ Safety ==
   /\ ((workerPhase = WorkerStopped /\ helperPhase = HelperAbsent) => (~storeHeld /\ resultKind = ResultNone))
   \* EMB-01: poisoned, abandoned worker, or failed host can never produce clean outcome or checkpoint
   /\ ((poisoned \/ workerPhase = WorkerAbandoned \/ hostOutcome = HostFailed) => (hostOutcome # HostClean /\ ~checkpointPublished))
-  \* EMB-01: abandoned worker is poisoned
-  /\ (workerPhase = WorkerAbandoned => poisoned)
-  \* EMB-01: failed host is poisoned
-  /\ (hostOutcome = HostFailed => poisoned)
+  \* EMB-01: abandoned worker is poisoned or the writer has provably exited
+  /\ (workerPhase = WorkerAbandoned => (poisoned \/ helperPhase \in {HelperExited, HelperJoined}))
+  \* EMB-01: failed host is poisoned or the writer has provably exited
+  /\ (hostOutcome = HostFailed => (poisoned \/ helperPhase \in {HelperExited, HelperJoined}))
   \* EMB-01: store is never held by an absent helper
   /\ (storeHeld => helperPhase \in {HelperRunning, HelperExited, HelperJoined})
   \* EMB-01: absent helper implies no result posted and no store held
   /\ (helperPhase = HelperAbsent => (~storeHeld /\ resultKind = ResultNone))
 
 ConditionalProgress ==
-  []((poisoned \/ workerPhase = WorkerAbandoned \/ hostOutcome = HostFailed) =>
-     [](poisoned /\ hostOutcome # HostClean /\ ~checkpointPublished))
+  \* EMB-01: host teardown failure and worker abandonment are monotonic
+  /\ []((hostOutcome = HostFailed) => [](hostOutcome = HostFailed))
+  /\ []((workerPhase = WorkerAbandoned) => [](workerPhase = WorkerAbandoned))
+  \* EMB-01: unrecoverable states never yield a clean outcome or checkpoint; poison clears only by reclaim after proven writer exit
+  /\ []((poisoned \/ workerPhase = WorkerAbandoned \/ hostOutcome = HostFailed) =>
+        [](hostOutcome # HostClean /\ ~checkpointPublished))
 
 =============================================================================

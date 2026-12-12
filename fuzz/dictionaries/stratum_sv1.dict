@@ -1,0 +1,21 @@
+# Stratum SV1 JSON-RPC dictionary for libFuzzer
+method_subscribe="mining.subscribe"
+method_authorize="mining.authorize"
+method_configure="mining.configure"
+method_submit="mining.submit"
+method_extranonce_subscribe="mining.extranonce.subscribe"
+method_suggest_difficulty="mining.suggest_difficulty"
+method_set_difficulty="mining.set_difficulty"
+method_notify="mining.notify"
+
+json_open="{\"id\":1,\"method\":\""
+json_params="\",\"params\":["
+json_close="]}"
+json_id="\"id\":"
+json_method="\"method\":"
+json_params_key="\"params\":"
+json_result="\"result\":"
+json_error="\"error\":"
+json_null="null"
+
+agent_token="agent/1.0"

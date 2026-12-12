@@ -354,12 +354,7 @@ pub(crate) fn open_file_read_no_follow(dir: &Dir, name: &str) -> io::Result<File
     dir.open_with(name, &options)
 }
 
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "redox"
-))]
+#[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options
@@ -380,13 +375,7 @@ pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
     dir.open_with(".", &options)?.sync_all()
 }
 
-#[cfg(not(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "redox",
-    windows
-)))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn sync_dir(_dir: &Dir) -> io::Result<()> {
     Ok(())
 }

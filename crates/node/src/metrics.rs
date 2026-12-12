@@ -1,14 +1,21 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitcoin_rs_index::{CapabilityState, DerivedIndexCapabilitySource};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 
+use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
+
 use crate::run::RunError;
+
+const DROP_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sha256Hex(pub [u8; 32]);
@@ -105,6 +112,27 @@ fn hardware_identity() -> String {
 }
 
 impl EvidenceIdentity {
+    #[cfg(feature = "ibd-identity")]
+    #[must_use]
+    pub fn node_features() -> Vec<&'static str> {
+        [
+            (cfg!(feature = "default"), "default"),
+            (cfg!(feature = "ibd-bench"), "ibd-bench"),
+            (cfg!(feature = "ibd-identity"), "ibd-identity"),
+            (cfg!(feature = "kernel"), "kernel"),
+            (cfg!(feature = "mdbx"), "mdbx"),
+            (cfg!(feature = "pool"), "pool"),
+            (cfg!(feature = "pool-sv2"), "pool-sv2"),
+            (cfg!(feature = "silent-payments"), "silent-payments"),
+            (cfg!(feature = "surrealkv"), "surrealkv"),
+            (cfg!(feature = "test-seam"), "test-seam"),
+            (cfg!(feature = "zmq"), "zmq"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, feature)| enabled.then_some(feature))
+        .collect()
+    }
+
     pub fn of_process(config: &crate::config::NodeConfig) -> std::io::Result<Self> {
         let executable = std::env::current_exe()?;
         let binary_sha256 = Sha256Hex::digest(&std::fs::read(&executable)?);
@@ -134,7 +162,10 @@ fn describe_node_metrics() {
         "rpc.esplora.expensive.execution_seconds",
         "admitted Esplora projection duration including failed queries, excluding socket writes"
     );
-    metrics::describe_counter!("node.event_loop.sync_ticks", "block sync ticks");
+    metrics::describe_counter!(
+        "node.event_loop.sync_ticks",
+        "event loop requests for a chain-writer sync tick, coalesced in the bounded writer channel; not completed tick calls"
+    );
     metrics::describe_counter!(
         "node.event_loop.sync_wakes",
         "block sync wakeups from inbound p2p data"
@@ -150,6 +181,10 @@ fn describe_node_metrics() {
     metrics::describe_counter!(
         "node.package_charge_overrun",
         "bytes by which a decoded peer package's measured heap exceeded its planned charge"
+    );
+    metrics::describe_counter!(
+        "node.budget.release_failures",
+        "counts refused budget releases from over-release accounting bugs"
     );
     metrics::describe_histogram!(
         "node.event_loop.tick_seconds",
@@ -217,8 +252,16 @@ fn describe_node_metrics() {
         "configured per-engine cache capacity in bytes"
     );
     metrics::describe_gauge!(
+        bitcoin_rs_chain::quarantine::QUARANTINE_GAUGE,
+        "0 when clear, 1 while a consensus quarantine is set, 2 while it is set in memory only because its record could not be written"
+    );
+    metrics::describe_gauge!(
         TXINDEX_READINESS_GAUGE,
         "txindex capability readiness from the live getcapabilities source; 1 for the active state label, 0 for the others"
+    );
+    metrics::describe_gauge!(
+        NODE_READINESS_GAUGE,
+        "1 when the durable chain, its script attestation, and each required index cover the selected tip; 0 during initial block download or after shutdown begins"
     );
     metrics::describe_histogram!(
         "index.family_planned_write_bytes",
@@ -295,12 +338,20 @@ impl MetricsServer {
         self.local_addr
     }
 
-    pub(crate) fn stop_and_join(&mut self) -> Result<(), RunError> {
+    pub(crate) fn stop_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
         self.cancel.trigger();
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
-                .map_err(|_| RunError::MetricsScrapeThreadPanicked)?;
+            match join_with_deadline(thread, deadline, "metrics scrape") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    return Err(RunError::MetricsScrapeThreadPanicked);
+                }
+                JoinOutcome::TimedOut => {
+                    return Err(RunError::ShutdownJoinTimeout {
+                        worker: "metrics scrape",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -308,7 +359,7 @@ impl MetricsServer {
 
 impl Drop for MetricsServer {
     fn drop(&mut self) {
-        if let Err(error) = self.stop_and_join() {
+        if let Err(error) = self.stop_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET) {
             tracing::warn!(%error, "metrics shutdown failed");
         }
     }
@@ -336,26 +387,183 @@ fn serve_metrics(
     let _guard = cancel.on_cancel(move || {
         let _ = TcpStream::connect(connect_addr);
     });
-    while !cancel.is_triggered() {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if cancel.is_triggered() {
-                    break;
-                }
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                serve_scrape(&mut stream, handle);
+    serve_metrics_accept_loop(handle, cancel, || listener.accept());
+}
+
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+const MAX_SCRAPE_WORKERS: usize = 16;
+
+const SCRAPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+const SCRAPE_CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// accept(2) reports an already-pending failure of the peer connection with these errnos; Linux documents them as retryable, not as listener failures.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const PENDING_NETWORK_ERRNOS: [rustix::io::Errno; 8] = [
+    rustix::io::Errno::PROTO,
+    rustix::io::Errno::NOPROTOOPT,
+    rustix::io::Errno::NETDOWN,
+    rustix::io::Errno::NETUNREACH,
+    rustix::io::Errno::HOSTDOWN,
+    rustix::io::Errno::HOSTUNREACH,
+    rustix::io::Errno::NONET,
+    rustix::io::Errno::OPNOTSUPP,
+];
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const PENDING_NETWORK_ERRNOS: [rustix::io::Errno; 7] = [
+    rustix::io::Errno::PROTO,
+    rustix::io::Errno::NOPROTOOPT,
+    rustix::io::Errno::NETDOWN,
+    rustix::io::Errno::NETUNREACH,
+    rustix::io::Errno::HOSTDOWN,
+    rustix::io::Errno::HOSTUNREACH,
+    rustix::io::Errno::OPNOTSUPP,
+];
+
+fn accept_error_is_transient(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::Interrupted
+        | ErrorKind::WouldBlock
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset => true,
+        _ => {
+            #[cfg(unix)]
+            {
+                let code = error.raw_os_error();
+                code.is_some_and(|code| {
+                    code == rustix::io::Errno::MFILE.raw_os_error()
+                        || code == rustix::io::Errno::NFILE.raw_os_error()
+                        || code == rustix::io::Errno::NOMEM.raw_os_error()
+                        || code == rustix::io::Errno::NOBUFS.raw_os_error()
+                        || PENDING_NETWORK_ERRNOS
+                            .iter()
+                            .any(|errno| errno.raw_os_error() == code)
+                })
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            #[cfg(not(unix))]
+            {
+                false
+            }
         }
     }
 }
 
+fn wait_accept_backoff(cancel: &bitcoin_rs_consensus::latch::LatchReader) -> bool {
+    if cancel.is_triggered() {
+        return false;
+    }
+    crossbeam_channel::select! {
+        recv(crossbeam_channel::after(ACCEPT_ERROR_BACKOFF)) -> _ => true,
+        recv(cancel.closed()) -> _ => false,
+    }
+}
+
+struct ScrapeSlot {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for ScrapeSlot {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
+    for worker in core::mem::take(workers) {
+        if worker.is_finished() {
+            if worker.join().is_err() {
+                log::error!("metrics scrape worker panicked");
+            }
+        } else {
+            workers.push(worker);
+        }
+    }
+}
+
+fn serve_metrics_accept_loop(
+    handle: &PrometheusHandle,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    mut accept: impl FnMut() -> std::io::Result<(TcpStream, SocketAddr)>,
+) {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    while !cancel.is_triggered() {
+        match accept() {
+            Ok((stream, _)) => {
+                if cancel.is_triggered() {
+                    break;
+                }
+                if in_flight.fetch_add(1, Ordering::Relaxed) >= MAX_SCRAPE_WORKERS {
+                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                    log::warn!("metrics scrape shed: scrape worker pool saturated");
+                    continue;
+                }
+                reap_finished_workers(&mut workers);
+                let handle = handle.clone();
+                let worker_in_flight = Arc::clone(&in_flight);
+                let cancel_worker = cancel.clone();
+                let spawned = thread::Builder::new()
+                    .name("bitcoin-rs-metrics-scrape".into())
+                    .spawn(move || {
+                        let _slot = ScrapeSlot {
+                            in_flight: worker_in_flight,
+                        };
+                        serve_scrape_connection(stream, &handle, &cancel_worker);
+                    });
+                match spawned {
+                    Ok(worker) => workers.push(worker),
+                    Err(_) => {
+                        in_flight.fetch_sub(1, Ordering::Relaxed);
+                        log::warn!("metrics scrape worker spawn failed");
+                    }
+                }
+            }
+            Err(error) if accept_error_is_transient(&error) => {
+                log::warn!("metrics accept failed; retrying after backoff: {error}");
+                if !wait_accept_backoff(cancel) {
+                    break;
+                }
+            }
+            Err(error) => {
+                log::error!("metrics accept failed; stopping metrics server: {error}");
+                break;
+            }
+        }
+    }
+
+    for worker in workers {
+        if worker.join().is_err() {
+            log::error!("metrics scrape worker panicked");
+        }
+    }
+}
+
+fn serve_scrape_connection(
+    stream: TcpStream,
+    handle: &PrometheusHandle,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) {
+    let mut stream = stream;
+    if stream.set_nodelay(true).is_err() {
+        log::warn!("metrics scrape could not set nodelay");
+    }
+    if let Err(error) = stream.set_read_timeout(Some(SCRAPE_CANCEL_POLL)) {
+        log::warn!("metrics scrape could not set read timeout: {error}");
+        return;
+    }
+    if let Err(error) = stream.set_write_timeout(Some(SCRAPE_REQUEST_TIMEOUT)) {
+        log::warn!("metrics scrape could not set write timeout: {error}");
+        return;
+    }
+    if await_scrape_request(&mut stream, cancel) {
+        serve_scrape(&mut stream, handle);
+    }
+}
+
 fn serve_scrape(stream: &mut TcpStream, handle: &PrometheusHandle) {
-    let mut buf = [0_u8; 1024];
-    let _ = stream.read(&mut buf);
     let body = handle.render();
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -365,7 +573,38 @@ fn serve_scrape(stream: &mut TcpStream, handle: &PrometheusHandle) {
     let _ = stream.flush();
 }
 
+fn await_scrape_request(
+    stream: &mut TcpStream,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> bool {
+    let deadline = Instant::now() + SCRAPE_REQUEST_TIMEOUT;
+    let mut buf = [0_u8; 1024];
+    loop {
+        if cancel.is_triggered() {
+            return false;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(_) => return true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 pub(crate) const TXINDEX_READINESS_GAUGE: &str = "node.capability.txindex_readiness";
+pub(crate) const NODE_READINESS_GAUGE: &str = "node.ready";
 
 const READINESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -378,15 +617,21 @@ pub(crate) fn publish_txindex_readiness(source: &dyn DerivedIndexCapabilitySourc
     }
 }
 
+pub(crate) fn publish_node_readiness(readiness: &crate::state::Readiness) {
+    metrics::gauge!(NODE_READINESS_GAUGE).set(f64::from(readiness.is_ready()));
+}
+
 pub(crate) fn spawn_readiness_sampler(
     source: Arc<dyn DerivedIndexCapabilitySource>,
+    readiness: crate::state::Readiness,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<JoinHandle<()>, RunError> {
-    spawn_readiness_sampler_polling(source, shutdown, READINESS_SAMPLE_INTERVAL)
+    spawn_readiness_sampler_polling(source, Some(readiness), shutdown, READINESS_SAMPLE_INTERVAL)
 }
 
 fn spawn_readiness_sampler_polling(
     source: Arc<dyn DerivedIndexCapabilitySource>,
+    readiness: Option<crate::state::Readiness>,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     interval: Duration,
 ) -> Result<JoinHandle<()>, RunError> {
@@ -395,10 +640,16 @@ fn spawn_readiness_sampler_polling(
         .spawn(move || {
             while !shutdown.is_triggered() {
                 publish_txindex_readiness(source.as_ref());
+                if let Some(readiness) = &readiness {
+                    publish_node_readiness(readiness);
+                }
                 crossbeam_channel::select! {
                     recv(shutdown.closed()) -> _ => break,
                     recv(crossbeam_channel::after(interval)) -> _ => {}
                 }
+            }
+            if readiness.is_some() {
+                metrics::gauge!(NODE_READINESS_GAUGE).set(0.0);
             }
         })
         .map_err(|error| RunError::SpawnReadinessSampler { error })
@@ -412,9 +663,12 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time;
+    use bitcoin_rs_consensus::primitives::{BlockImage, Network, unix_time_secs};
     use bitcoin_rs_index::{
         CapabilityState, CapabilityStatus, DerivedIndexCapabilitySource, derived_index_status,
     };
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use parking_lot::Mutex;
 
     use super::{
@@ -422,6 +676,10 @@ mod tests {
         TXINDEX_READINESS_GAUGE, publish_txindex_readiness, spawn_readiness_sampler_polling,
         start_metrics,
     };
+
+    use crate::config::ScriptIndexMode;
+    use crate::state::NodeState;
+    use crate::test_support::TestResult;
 
     pub(super) static SERVER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -460,6 +718,12 @@ mod tests {
             match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
                 Ok(mut stream) => {
                     stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap_or_else(|error| panic!("scrape read timeout: {error}"));
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap_or_else(|error| panic!("scrape write timeout: {error}"));
+                    stream
                     .write_all(
                         b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
                     )
@@ -483,6 +747,74 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         panic!("scrape connect failed: {last:?}");
+    }
+
+    // API-39
+    #[test]
+    fn consensus_quarantine_gauge_publishes_the_state_at_metrics_start_and_at_each_change() {
+        use bitcoin_rs_chain::quarantine::{ConsensusQuarantine, QUARANTINE_GAUGE};
+
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let evidence = || bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+            source: "monitor".to_owned(),
+            reason: "reference rejects a local block".to_owned(),
+            block_hash: None,
+            block_height: None,
+            detail: String::new(),
+        };
+        let owner = ConsensusQuarantine::open(
+            directory.path(),
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+        );
+        owner
+            .set(evidence(), 1)
+            .unwrap_or_else(|error| panic!("set before the recorder exists: {error}"));
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let sample_name = QUARANTINE_GAUGE.replace('.', "_");
+        let value = || {
+            handle.render().lines().find_map(|line| {
+                line.strip_prefix(sample_name.as_str())
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+            })
+        };
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(value(), None, "nothing is published before metrics start");
+            owner.reader().publish_gauge();
+            assert_eq!(
+                value(),
+                Some(1.0),
+                "metrics start publishes the standing quarantine"
+            );
+            owner
+                .clear("verified")
+                .unwrap_or_else(|error| panic!("clear: {error}"));
+            assert_eq!(value(), Some(0.0));
+            owner
+                .set(evidence(), 2)
+                .unwrap_or_else(|error| panic!("set: {error}"));
+            assert_eq!(value(), Some(1.0));
+
+            owner
+                .clear("verified again")
+                .unwrap_or_else(|error| panic!("clear: {error}"));
+            assert_eq!(value(), Some(0.0));
+            let staging = directory.path().join("consensus-quarantine.json.tmp");
+            std::fs::create_dir(&staging)
+                .unwrap_or_else(|error| panic!("block the staging path: {error}"));
+            assert!(owner.set(evidence(), 3).is_err());
+            assert_eq!(
+                value(),
+                Some(2.0),
+                "a record held in memory only is told apart from a written one"
+            );
+            std::fs::remove_dir(&staging)
+                .unwrap_or_else(|error| panic!("the fault clears: {error}"));
+            owner.retry_unsaved();
+            assert_eq!(value(), Some(1.0));
+        });
     }
 
     #[test]
@@ -516,7 +848,7 @@ mod tests {
             "retry scrape missing recorded metric: {body}"
         );
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -571,7 +903,7 @@ mod tests {
             }
         }
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -586,7 +918,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("node_metrics_sequential_probe"));
         first
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join first metrics scrape worker: {error}"));
 
         let mut second = MetricsServer::bind(unused_ephemeral(), shutdown, &identity())
@@ -596,7 +928,7 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("node_metrics_sequential_probe"));
         second
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join second metrics scrape worker: {error}"));
     }
 
@@ -617,7 +949,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         server
-            .stop_and_join()
+            .stop_and_join(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
     }
 
@@ -674,6 +1006,13 @@ mod tests {
             .collect()
     }
 
+    fn node_ready_sample(body: &str) -> Option<f64> {
+        body.lines().find_map(|line| {
+            line.strip_prefix("node_ready ")
+                .and_then(|value| value.trim().parse().ok())
+        })
+    }
+
     fn assert_one_active(samples: &[RenderedSample], expected: &str) {
         let active: Vec<_> = samples.iter().filter(|(_, value)| is_one(*value)).collect();
         assert_eq!(
@@ -691,46 +1030,85 @@ mod tests {
     #[test]
     fn published_gauge_flips_its_active_label_with_the_rpc_source() {
         let _guard = SERVER_TEST_LOCK.lock();
-        let shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
-        let mut server = MetricsServer::bind(unused_ephemeral(), shutdown, &identity())
-            .unwrap_or_else(|error| panic!("bind metrics: {error}"));
-
-        publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Ready));
-        let samples = readiness_samples(&scrape_body(server.local_addr()));
-        assert_one_active(&samples, "Ready");
-
-        publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Rebuilding {
-            processed_height: 40,
-            target_height: 101,
-        }));
-        let samples = readiness_samples(&scrape_body(server.local_addr()));
-        assert_one_active(&samples, "Rebuilding");
-        assert!(
-            samples
-                .iter()
-                .all(|(state, value)| state != "Ready" || is_zero(*value)),
-            "the retired Ready label must read 0 after the transition: {samples:?}"
-        );
-
-        publish_txindex_readiness(&FixedSource {
-            enabled: false,
-            state: CapabilityState::Disabled,
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let samples = || readiness_samples(&handle.render());
+        let active = || {
+            samples()
+                .into_iter()
+                .filter(|(_, value)| is_one(*value))
+                .map(|(state, _)| state)
+                .collect::<Vec<_>>()
+        };
+        let value_of = |state: &str| {
+            samples()
+                .into_iter()
+                .find(|(name, _)| name == state)
+                .map(|(_, value)| value)
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let hammer_barrier = Arc::clone(&barrier);
+        let hammer = thread::spawn(move || {
+            for _ in 0..6 {
+                hammer_barrier.wait();
+                for _ in 0..5 {
+                    publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Ready));
+                }
+                hammer_barrier.wait();
+            }
         });
-        let samples = readiness_samples(&scrape_body(server.local_addr()));
-        assert_one_active(&samples, "Disabled");
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..3 {
+                publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Ready));
+                assert_eq!(active(), ["Ready"]);
+                barrier.wait();
+                barrier.wait();
+                assert_eq!(
+                    active(),
+                    ["Ready"],
+                    "a concurrent global publish must not move the local handle"
+                );
 
-        server
-            .stop_and_join()
-            .unwrap_or_else(|error| panic!("join metrics scrape worker: {error}"));
+                publish_txindex_readiness(&FixedSource::enabled(CapabilityState::Rebuilding {
+                    processed_height: 40,
+                    target_height: 101,
+                }));
+                assert_eq!(active(), ["Rebuilding"]);
+                assert!(
+                    value_of("Ready").is_some_and(is_zero),
+                    "the retired Ready label must read 0 after the transition"
+                );
+                barrier.wait();
+                barrier.wait();
+                assert_eq!(
+                    active(),
+                    ["Rebuilding"],
+                    "a concurrent global publish must not move the local handle"
+                );
+            }
+            publish_txindex_readiness(&FixedSource {
+                enabled: false,
+                state: CapabilityState::Disabled,
+            });
+            assert_eq!(active(), ["Disabled"]);
+            assert!(
+                value_of("Ready").is_some_and(is_zero)
+                    && value_of("Rebuilding").is_some_and(is_zero),
+                "retired labels must read 0 after the transition"
+            );
+        });
+        hammer.join().unwrap_or_else(|_| panic!("hammer panicked"));
     }
 
     #[test]
     fn readiness_sampler_stops_promptly_on_cancellation() {
+        let _guard = SERVER_TEST_LOCK.lock();
         let writer = bitcoin_rs_consensus::latch::LatchWriter::new();
         let reader = writer.reader();
         let source = Arc::new(FixedSource::enabled(CapabilityState::Ready));
-        let worker = spawn_readiness_sampler_polling(source, reader, Duration::from_secs(3600))
-            .unwrap_or_else(|error| panic!("spawn readiness sampler: {error}"));
+        let worker =
+            spawn_readiness_sampler_polling(source, None, reader, Duration::from_secs(3600))
+                .unwrap_or_else(|error| panic!("spawn readiness sampler: {error}"));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
             let _ = worker.join();
@@ -746,6 +1124,62 @@ mod tests {
         assert!(handle.join().is_ok(), "thread panicked");
     }
 
+    // SYNC-01
+    #[test]
+    fn readiness_sampler_zeroes_node_ready_when_shutdown_begins() -> TestResult {
+        let _guard = SERVER_TEST_LOCK.lock();
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = directory.path().join("node");
+        config.indexes.txindex = false;
+        config.indexes.blockfilterindex = false;
+        config.indexes.script_index = ScriptIndexMode::Disabled;
+        let state = NodeState::open(config, None)?;
+        let genesis = Network::Regtest.genesis_block();
+        let now = u32::try_from(unix_time_secs())?;
+        let child = mined_regtest_child_at_time(genesis.block_hash(), now, 1)?;
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        state.apply_block(&BlockImage::from_local(child))?;
+        let readiness = state.readiness();
+        assert!(
+            readiness.is_ready(),
+            "the fixture must be ready before it is sampled"
+        );
+
+        let server_shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
+        let mut server = MetricsServer::bind(unused_ephemeral(), server_shutdown, &identity())?;
+        let sampler_shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let source = Arc::new(FixedSource::enabled(CapabilityState::Ready));
+        let sampler = spawn_readiness_sampler_polling(
+            source,
+            Some(readiness),
+            sampler_shutdown.reader(),
+            Duration::from_secs(3600),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let observed = node_ready_sample(&scrape_body(server.local_addr()));
+            if observed.is_some_and(is_one) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the readiness sampler never published node.ready 1 for the ready fixture"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        sampler_shutdown.trigger();
+        assert!(sampler.join().is_ok(), "readiness sampler panicked");
+        let after_shutdown = node_ready_sample(&scrape_body(server.local_addr()));
+        assert!(
+            after_shutdown.is_some_and(is_zero),
+            "node.ready must read 0 once shutdown has begun"
+        );
+        server.stop_and_join(Instant::now() + Duration::from_secs(10))?;
+        Ok(())
+    }
+
     #[test]
     fn metrics_listener_stops_promptly_on_cancellation() {
         let _guard = SERVER_TEST_LOCK.lock();
@@ -755,7 +1189,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("bind metrics: {error}"));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
-            let res = server.stop_and_join();
+            let res = server.stop_and_join(Instant::now() + Duration::from_secs(10));
             let _ = tx.send(res);
         });
         std::thread::sleep(Duration::from_millis(5));
@@ -765,5 +1199,243 @@ mod tests {
         };
         assert!(outcome.is_ok(), "stop_and_join failed: {outcome:?}");
         assert!(handle.join().is_ok(), "thread panicked");
+    }
+
+    #[test]
+    fn accept_recovers_from_transient_errors_then_serves_scrape() {
+        use std::io;
+        let _guard = SERVER_TEST_LOCK.lock();
+        let listener =
+            TcpListener::bind(unused_ephemeral()).unwrap_or_else(|error| panic!("bind: {error}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local addr: {error}"));
+        let accept_listener = listener
+            .try_clone()
+            .unwrap_or_else(|error| panic!("clone listener: {error}"));
+        let mut errors = vec![
+            io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()),
+            io::Error::from(io::ErrorKind::Interrupted),
+        ];
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let reader = cancel.reader();
+        let start = Instant::now();
+        let worker = thread::spawn(move || {
+            super::serve_metrics_accept_loop(&handle, &reader, move || {
+                if errors.is_empty() {
+                    accept_listener.accept()
+                } else {
+                    Err(errors.remove(0))
+                }
+            });
+        });
+        let (status, _) = scrape(addr);
+        assert_eq!(status, 200, "the loop must survive EMFILE and Interrupted");
+        assert!(
+            start.elapsed() >= super::ACCEPT_ERROR_BACKOFF,
+            "transient errors must back off before retrying"
+        );
+        cancel.trigger();
+        let _ = TcpStream::connect(addr);
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("accept loop panicked"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_network_accept_errors_are_transient() {
+        use std::io;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let expected = [
+            rustix::io::Errno::PROTO,
+            rustix::io::Errno::NOPROTOOPT,
+            rustix::io::Errno::NETDOWN,
+            rustix::io::Errno::NETUNREACH,
+            rustix::io::Errno::HOSTDOWN,
+            rustix::io::Errno::HOSTUNREACH,
+            rustix::io::Errno::NONET,
+            rustix::io::Errno::OPNOTSUPP,
+        ];
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        let expected = [
+            rustix::io::Errno::PROTO,
+            rustix::io::Errno::NOPROTOOPT,
+            rustix::io::Errno::NETDOWN,
+            rustix::io::Errno::NETUNREACH,
+            rustix::io::Errno::HOSTDOWN,
+            rustix::io::Errno::HOSTUNREACH,
+            rustix::io::Errno::OPNOTSUPP,
+        ];
+        assert_eq!(super::PENDING_NETWORK_ERRNOS, expected);
+        for errno in expected {
+            let error = io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(
+                super::accept_error_is_transient(&error),
+                "accept errno {errno:?} must not stop the metrics listener"
+            );
+        }
+        let denied = io::Error::from_raw_os_error(rustix::io::Errno::ACCESS.raw_os_error());
+        assert!(
+            !super::accept_error_is_transient(&denied),
+            "a broken listener must still stop the metrics server"
+        );
+    }
+
+    #[test]
+    fn accept_loop_joins_parked_scrape_workers_before_returning() {
+        use std::io;
+        let _guard = SERVER_TEST_LOCK.lock();
+        let listener =
+            TcpListener::bind(unused_ephemeral()).unwrap_or_else(|error| panic!("bind: {error}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local addr: {error}"));
+        let mut client = TcpStream::connect(addr)
+            .unwrap_or_else(|error| panic!("connect parked client: {error}"));
+        let (parked, parked_peer) = listener
+            .accept()
+            .unwrap_or_else(|error| panic!("accept parked connection: {error}"));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let reader = cancel.reader();
+        let mut parked = Some(parked);
+        let worker = thread::spawn(move || {
+            super::serve_metrics_accept_loop(&handle, &reader, move || match parked.take() {
+                Some(connection) => Ok((connection, parked_peer)),
+                None => {
+                    cancel.trigger();
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            });
+        });
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("accept loop panicked"));
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap_or_else(|error| panic!("parked client read timeout: {error}"));
+        let mut response = [0_u8; 32];
+        match client.read(&mut response) {
+            Ok(0) => {}
+            other => {
+                panic!("a parked scrape must be closed once the accept loop returns: {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_scrapes_are_not_serialized_behind_a_silent_connection() {
+        let _guard = SERVER_TEST_LOCK.lock();
+        let listener =
+            TcpListener::bind(unused_ephemeral()).unwrap_or_else(|error| panic!("bind: {error}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("local addr: {error}"));
+        let _silent_client = TcpStream::connect(addr)
+            .unwrap_or_else(|error| panic!("connect silent client: {error}"));
+        let (stuck, stuck_peer) = listener
+            .accept()
+            .unwrap_or_else(|error| panic!("accept silent connection: {error}"));
+        let accept_listener = listener
+            .try_clone()
+            .unwrap_or_else(|error| panic!("clone listener: {error}"));
+        let mut stuck = Some((stuck, stuck_peer));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let reader = cancel.reader();
+        let worker = thread::spawn(move || {
+            super::serve_metrics_accept_loop(&handle, &reader, move || {
+                stuck
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| accept_listener.accept())
+            });
+        });
+        let (tx, rx) = crossbeam_channel::bounded::<(u16, String)>(1);
+        thread::spawn(move || {
+            let outcome = scrape(addr);
+            let _ = tx.send(outcome);
+        });
+        let (status, _) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|_| panic!("a second scrape must not wait out the silent connection"));
+        assert_eq!(status, 200);
+        cancel.trigger();
+        let _ = TcpStream::connect(addr);
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("accept loop panicked"));
+    }
+
+    #[test]
+    fn scrape_slot_releases_the_pool_slot_while_unwinding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let slot_in_flight = Arc::clone(&in_flight);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _slot = super::ScrapeSlot {
+                in_flight: slot_in_flight,
+            };
+            panic!("probe panic while holding a scrape slot");
+        }));
+        assert!(outcome.is_err(), "the probe panic must unwind");
+        assert_eq!(
+            in_flight.load(Ordering::Relaxed),
+            0,
+            "unwinding must drop the slot and release the pool slot"
+        );
+    }
+
+    #[test]
+    fn reap_finished_workers_joins_finished_scrape_workers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let parked_flag = Arc::new(AtomicBool::new(false));
+        let parked_flag_worker = Arc::clone(&parked_flag);
+        let parked_worker = thread::spawn(move || {
+            let _ = release_rx.recv();
+            parked_flag_worker.store(true, Ordering::Relaxed);
+        });
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let returned_worker = thread::spawn(move || {
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("finished worker never signalled done: {error}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !returned_worker.is_finished() {
+            if Instant::now() >= deadline {
+                panic!("returned worker never finished");
+            }
+            thread::yield_now();
+        }
+        let mut workers = vec![parked_worker, returned_worker];
+        super::reap_finished_workers(&mut workers);
+        assert_eq!(workers.len(), 1, "the finished worker must be reaped");
+        assert!(
+            !parked_flag.load(Ordering::Relaxed),
+            "the parked worker must still be parked"
+        );
+        release_tx
+            .send(())
+            .unwrap_or_else(|error| panic!("release parked worker: {error}"));
+        let parked_worker = workers
+            .pop()
+            .unwrap_or_else(|| panic!("the parked worker must remain"));
+        parked_worker
+            .join()
+            .unwrap_or_else(|_| panic!("parked scrape worker panicked"));
+        assert!(
+            parked_flag.load(Ordering::Relaxed),
+            "releasing the parked worker must let it run to completion"
+        );
     }
 }

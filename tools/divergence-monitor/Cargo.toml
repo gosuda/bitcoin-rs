@@ -1,0 +1,31 @@
+[package]
+autotests = false
+name = "bitcoin-rs-divergence-monitor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Out-of-process consensus divergence monitor against reference nodes"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "divergence-monitor"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+log.workspace = true
+sonic-rs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bitcoin-rs-e2e.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"

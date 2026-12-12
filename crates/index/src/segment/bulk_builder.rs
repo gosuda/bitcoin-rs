@@ -14,7 +14,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 #[cfg(test)]
 use bitcoin_rs_storage::budget::UnboundedBudget;
@@ -192,9 +192,10 @@ pub struct StreamingSegmentBuilder {
 fn next_builder_serial() -> u64 {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut live) = LIVE_BUILDER_SERIALS.lock() {
-        live.insert(serial);
-    }
+    LIVE_BUILDER_SERIALS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(serial);
     serial
 }
 
@@ -214,8 +215,8 @@ fn serial_of_run_file(name: &str) -> Option<u64> {
 fn sweep_stale_runs(scratch_dir: &Path) {
     let live = LIVE_BUILDER_SERIALS
         .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let Ok(entries) = std::fs::read_dir(scratch_dir) else {
         return;
     };
@@ -365,11 +366,17 @@ impl StreamingSegmentBuilder {
             let needs_tx_dir = self.capabilities.contains(IndexCapability::TxLookup)
                 || self.capabilities.contains(IndexCapability::ScriptHistory);
             if needs_tx_dir {
-                let tx_key = encode_tx_dir_key(self.gen_id, &tx.txid, block.height);
-                let tx_val = encode_tx_dir_value(&block.hash, ordinal, tx.offset, tx.len);
+                let tx_key = encode_tx_dir_key(self.gen_id, &tx.txid, ordinal);
+                let tx_val = encode_tx_dir_value(block.height, tx.offset, tx.len);
                 self.tx_dir.push_row(tx_key.to_vec(), tx_val.to_vec())?;
                 let rev_key = encode_tx_ordinal_key(self.gen_id, ordinal);
-                let rev_val = encode_tx_ordinal_value(&tx.txid, block.height, tx.offset, tx.len);
+                let rev_val = encode_tx_ordinal_value(&TxOrdinalRow {
+                    txid: tx.txid,
+                    block_hash: block.hash,
+                    height: block.height,
+                    offset: tx.offset,
+                    len: tx.len,
+                });
                 self.tx_dir.push_row(rev_key.to_vec(), rev_val.to_vec())?;
             }
             if self.capabilities.contains(IndexCapability::ScriptHistory) {
@@ -397,13 +404,21 @@ impl StreamingSegmentBuilder {
         ordinal: u32,
         inputs: &[SpentPrevout],
     ) -> Result<(), BulkBuilderError> {
+        let mut written = SpendKeysOfTransaction::new(inputs.len());
         for input in inputs {
             if input.txid == [0u8; 32] && input.vout == u32::MAX {
                 continue;
             }
-            let key = encode_spend_dir_key(self.gen_id, &input.txid, input.vout, height);
-            let value = encode_spend_dir_value(ordinal);
-            self.spend_dir.push_row(key.to_vec(), value.to_vec())?;
+            let key = encode_spend_dir_key(&SpendDirKey {
+                gen_id: self.gen_id,
+                txid_prefix: spend_txid_prefix(&input.txid),
+                vout: input.vout,
+                spending_height: height,
+                spending_ordinal: ordinal,
+            });
+            if written.insert(&key) {
+                self.spend_dir.push_row(key.to_vec(), Vec::new())?;
+            }
             self.push_occurrence(&input.script, ordinal, POSTING_FLAG_SPENDING, input.value)?;
         }
         Ok(())
@@ -601,9 +616,10 @@ impl StreamingSegmentBuilder {
 impl Drop for StreamingSegmentBuilder {
     fn drop(&mut self) {
         self.release_all();
-        if let Ok(mut live) = LIVE_BUILDER_SERIALS.lock() {
-            live.remove(&self.builder_serial);
-        }
+        LIVE_BUILDER_SERIALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.builder_serial);
     }
 }
 
@@ -1294,23 +1310,35 @@ mod tests {
         .build_generation_rows(1, &blocks)?;
         let mut found: Vec<TxDirEntry> = Vec::new();
         for (key, value) in &full.tx_dir {
-            let Some((_, txid, height)) = crate::segment::format::decode_tx_dir_key(key) else {
+            let Some((_, txid_prefix, ordinal)) = crate::segment::format::decode_tx_dir_key(key)
+            else {
                 continue;
             };
-            let Some((block_hash, ordinal, offset, len)) =
-                crate::segment::format::decode_tx_dir_value(value)
+            let Some((height, offset, len)) = crate::segment::format::decode_tx_dir_value(value)
             else {
                 return Err(BulkBuilderError::InvalidBlockSequence);
             };
+            let ordinal_key = crate::segment::format::encode_tx_ordinal_key(1, ordinal);
+            let Some(row) = full
+                .tx_dir
+                .iter()
+                .find(|(key, _)| key.as_slice() == ordinal_key.as_slice())
+                .and_then(|(_, value)| crate::segment::format::decode_tx_ordinal_value(value))
+            else {
+                return Err(BulkBuilderError::InvalidBlockSequence);
+            };
+            assert_eq!(row.txid[..8], txid_prefix);
+            assert_eq!((row.height, row.offset, row.len), (height, offset, len));
             found.push(TxDirEntry {
-                txid,
+                txid: row.txid,
                 height,
-                block_hash,
+                block_hash: row.block_hash,
                 ordinal,
                 offset,
                 len,
             });
         }
+        found.sort_by_key(|entry| entry.ordinal);
         let mut expected: Vec<TxDirEntry> = Vec::new();
         let mut ordinal = 0;
         for block in &blocks {
@@ -1337,6 +1365,70 @@ mod tests {
         .build_generation_rows(1, &blocks)?;
         assert!(gated.tx_dir.is_empty());
         assert_eq!(gated.filters.len(), blocks.len());
+        Ok(())
+    }
+
+    // IDX-02
+    #[test]
+    fn one_transaction_that_spends_two_outpoints_with_one_prefix_has_one_spend_row()
+    -> Result<(), BulkBuilderError> {
+        let first = [0xaa; 32];
+        let mut second = first;
+        second[31] ^= 1;
+        let spend = |txid: [u8; 32]| SpentPrevout {
+            txid,
+            vout: 3,
+            value: 5_000,
+            script: FactsScript::copy_from_slice(&[0x51]),
+            height: 1,
+            coinbase: false,
+        };
+        let blocks = vec![CommittedBlock {
+            height: 2,
+            hash: [2; 32],
+            parent_hash: [1; 32],
+            header: [0; 80],
+            txs: vec![TxFacts {
+                txid: [0xbb; 32],
+                offset: 0,
+                len: 100,
+                inputs: vec![spend(first), spend(second)],
+                outputs: Vec::new(),
+            }],
+        }];
+
+        let scratch = tempfile::tempdir()?;
+        let generation = BulkSegmentBuilder::new(
+            Arc::new(UnboundedBudget),
+            None,
+            scratch.path().to_path_buf(),
+        )
+        .build_generation_rows(1, &blocks)?;
+
+        let rows: Vec<_> = generation
+            .spend_dir
+            .iter()
+            .map(|(key, value)| {
+                (
+                    crate::segment::format::decode_spend_dir_key(key),
+                    value.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(
+                Some(crate::segment::format::SpendDirKey {
+                    gen_id: 1,
+                    txid_prefix: [0xaa; 8],
+                    vout: 3,
+                    spending_height: 2,
+                    spending_ordinal: 0,
+                }),
+                0
+            )],
+            "the two inputs have one key, and a generation holds each key one time"
+        );
         Ok(())
     }
 
@@ -1395,14 +1487,9 @@ mod tests {
         let creations: Vec<u32> = generation
             .tx_dir
             .iter()
-            .filter_map(|(key, value)| {
-                let (_, txid, _height) = crate::segment::format::decode_tx_dir_key(key)?;
-                if txid != dup {
-                    return None;
-                }
-                let (_hash, ordinal, _offset, _len) =
-                    crate::segment::format::decode_tx_dir_value(value)?;
-                Some(ordinal)
+            .filter_map(|(key, _)| {
+                let (_, txid_prefix, ordinal) = crate::segment::format::decode_tx_dir_key(key)?;
+                (txid_prefix == dup[..8]).then_some(ordinal)
             })
             .collect();
         assert_eq!(
@@ -1417,24 +1504,26 @@ mod tests {
             2,
             "each spending height retains the exact outpoint"
         );
+        let spend = |spending_height, spending_ordinal| {
+            Some(crate::segment::format::SpendDirKey {
+                gen_id: 1,
+                txid_prefix: [0xaa; 8],
+                vout: 0,
+                spending_height,
+                spending_ordinal,
+            })
+        };
         assert_eq!(
             crate::segment::format::decode_spend_dir_key(&rows[0].0),
-            Some((1, dup, 0, 2)),
-            "the first spend retains its funding txid and spending height"
-        );
-        assert_eq!(
-            crate::segment::format::decode_spend_dir_value(&rows[0].1),
-            Some(1)
+            spend(2, 1),
+            "the first spend retains its outpoint prefix and spending height"
         );
         assert_eq!(
             crate::segment::format::decode_spend_dir_key(&rows[1].0),
-            Some((1, dup, 0, 4)),
+            spend(4, 3),
             "the later spend retains the same outpoint at a different height"
         );
-        assert_eq!(
-            crate::segment::format::decode_spend_dir_value(&rows[1].1),
-            Some(3)
-        );
+        assert!(rows.iter().all(|(_, value)| value.is_empty()));
         Ok(())
     }
 
@@ -1725,6 +1814,37 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn poisoned_live_registry_keeps_live_run_files() -> Result<(), BulkBuilderError> {
+        let dir = tempfile::tempdir()?;
+        let serial = next_builder_serial();
+        let name = format!("{RUN_FILE_PREFIX}{serial:016x}-txdir-000000");
+        std::fs::write(dir.path().join(&name), b"live")?;
+        let poison = std::thread::spawn(|| {
+            let _guard = LIVE_BUILDER_SERIALS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            panic!("poison sentinel");
+        });
+        let _ = poison.join();
+        assert!(LIVE_BUILDER_SERIALS.is_poisoned());
+        sweep_stale_runs(dir.path());
+        assert!(
+            dir.path().join(&name).is_file(),
+            "a poisoned registry must still protect a live builder file"
+        );
+        let _ = next_builder_serial();
+        assert!(
+            dir.path().join(&name).is_file(),
+            "registering after poison must not sweep a live builder file"
+        );
+        LIVE_BUILDER_SERIALS.clear_poison();
+        if let Ok(mut live) = LIVE_BUILDER_SERIALS.lock() {
+            live.remove(&serial);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1806,7 +1926,8 @@ mod cpu_reserve_tests {
 
     // BUD-05
     #[test]
-    fn single_worker_host_runs_background_scoring_without_a_permit() -> Result<(), CpuTestError> {
+    fn idle_single_worker_host_holds_and_releases_a_background_permit() -> Result<(), CpuTestError>
+    {
         let cpu = Arc::new(CpuShares::new(1, 1));
         let budget = Arc::new(RecordingBudget {
             cpu: Arc::clone(&cpu),
@@ -1819,10 +1940,16 @@ mod cpu_reserve_tests {
             Some(Arc::clone(&cpu)),
             dir.path().to_path_buf(),
         );
-        let rows = builder.build_generation_rows(1, &[sample_block()])?;
+        let block = sample_block();
+        let rows = builder.build_generation_rows(1, std::slice::from_ref(&block))?;
         assert_eq!(cpu.foreground_reserve(), 1);
-        assert_eq!(budget.observed_max.load(Ordering::SeqCst), 0);
-        drop(rows);
+        assert_eq!(budget.observed_min.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.observed_max.load(Ordering::SeqCst), 1);
+        assert_eq!(cpu.background_in_flight(), 0);
+        assert_eq!(
+            rows.coverage,
+            Coverage::new(block.height, block.height, block.hash)
+        );
         Ok(())
     }
 }

@@ -2,40 +2,117 @@ use crate::batch::{BatchOp, BufferedWriteBatch};
 use bytes::Bytes;
 use rust_rocksdb::checkpoint::Checkpoint;
 use rust_rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, Direction, FlushOptions,
-    IngestExternalFileOptions, IteratorMode, Options, PrefixRange, ReadOptions, SstFileWriter,
-    WriteBatch as RocksWriteBatch, WriteOptions,
+    BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    Direction, FlushOptions, IngestExternalFileOptions, IteratorMode, Options, PrefixRange,
+    ReadOptions, SstFileWriter, WriteBatch as RocksWriteBatch, WriteBufferManager, WriteOptions,
 };
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::trait_::WriteDurability;
 use crate::{ColumnFamily, KvSnapshot, KvStore, StorageError, WriteCondition};
 
 const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
-const COINS_BLOCK_SIZE: usize = 64 * 1024;
+const POINT_READ_BLOCK_SIZE: usize = 64 * 1024;
 pub const ROCKSDB_DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const LEGACY_COLUMN_FAMILIES: [&str; 1] = ["coin_records"];
-const BLOOM_BITS_PER_KEY: f64 = 10.0;
+const FILTER_BITS_PER_KEY: f64 = 10.0;
+const BLOOM_BEFORE_LEVEL: i32 = 0;
 const WRITE_BUFFER_SIZE: usize = 128 << 20;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WriteDurability {
-    Default,
-    Deferred,
-    Durable,
+const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
+    match cf {
+        ColumnFamily::Coins => DBCompressionType::Lz4,
+        _ => DBCompressionType::Zstd,
+    }
 }
 
-impl WriteDurability {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Deferred => "deferred",
-            Self::Durable => "durable",
-        }
-    }
+const fn point_read(cf: ColumnFamily) -> bool {
+    matches!(
+        cf,
+        ColumnFamily::Coins
+            | ColumnFamily::ScriptLive
+            | ColumnFamily::IdxMeta
+            | ColumnFamily::TxDir
+            | ColumnFamily::ScriptDict
+            | ColumnFamily::ScriptPost
+            | ColumnFamily::SpendDir
+            | ColumnFamily::ScriptStats
+            | ColumnFamily::Filters
+    )
+}
 
-    const fn syncs(self) -> bool {
-        matches!(self, Self::Durable)
+const fn partitioned(cf: ColumnFamily) -> bool {
+    matches!(
+        cf,
+        ColumnFamily::ScriptLive
+            | ColumnFamily::IdxMeta
+            | ColumnFamily::TxDir
+            | ColumnFamily::ScriptDict
+            | ColumnFamily::ScriptPost
+            | ColumnFamily::SpendDir
+            | ColumnFamily::ScriptStats
+            | ColumnFamily::Filters
+    )
+}
+
+/// The table format of every SST file, from a flush, a compaction, or `ingest_sorted`.
+///
+/// A flush writes a Bloom filter. Each other file gets a Ribbon filter with the false
+/// positive rate of a Bloom filter at `FILTER_BITS_PER_KEY`.
+fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
+    let mut table_options = BlockBasedOptions::default();
+    table_options.set_block_size(if point_read(cf) {
+        POINT_READ_BLOCK_SIZE
+    } else {
+        DEFAULT_BLOCK_SIZE
+    });
+    if partitioned(cf) {
+        table_options.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+        table_options.set_partition_filters(true);
+    }
+    table_options.set_hybrid_ribbon_filter(FILTER_BITS_PER_KEY, BLOOM_BEFORE_LEVEL);
+    table_options.set_block_cache(cache);
+    table_options.set_cache_index_and_filter_blocks(true);
+    table_options
+}
+
+pub struct RocksDbResources {
+    cache: Cache,
+    write_buffers: WriteBufferManager,
+    charge: crate::budget::ChargeHandle,
+    bytes: u64,
+}
+
+impl RocksDbResources {
+    pub fn new(bytes: u64, charge: crate::budget::ChargeHandle) -> Result<Self, StorageError> {
+        let native_bytes = usize::try_from(bytes).map_err(StorageError::backend)?;
+        let write_bytes = native_bytes / 4;
+        if write_bytes == 0 {
+            return Err(StorageError::InvalidOperation(
+                "RocksDB resource allowance is too small",
+            ));
+        }
+        charge.charge(bytes).map_err(StorageError::backend)?;
+        let cache_bytes = native_bytes - write_bytes;
+        metrics::gauge!("storage.cache_capacity_bytes", "backend" => "rocksdb").set(
+            bitcoin_rs_consensus::primitives::u64_to_f64(
+                u64::try_from(cache_bytes).unwrap_or(u64::MAX),
+            ),
+        );
+        Ok(Self {
+            cache: Cache::new_lru_cache(cache_bytes),
+            write_buffers: WriteBufferManager::new_write_buffer_manager(write_bytes, true),
+            charge,
+            bytes,
+        })
+    }
+}
+
+impl Drop for RocksDbResources {
+    fn drop(&mut self) {
+        self.charge.release(self.bytes);
     }
 }
 
@@ -43,6 +120,7 @@ pub struct RocksDbStore {
     db: rust_rocksdb::DB,
     write_lock: parking_lot::Mutex<()>,
     cache: Cache,
+    resources: Option<Arc<RocksDbResources>>,
     #[cfg(any(test, feature = "test-seam"))]
     faults: crate::trait_::PersistFaultSlot,
     /// Last field: drops after the database handle above has closed.
@@ -78,41 +156,52 @@ impl RocksDbStore {
                 u64::try_from(cache_bytes).unwrap_or(u64::MAX),
             ),
         );
+        Self::open_configured(path.as_ref(), Cache::new_lru_cache(cache_bytes), None)
+    }
+
+    pub fn open_shared(
+        path: impl AsRef<Path>,
+        resources: Arc<RocksDbResources>,
+    ) -> Result<Self, StorageError> {
+        Self::open_configured(path.as_ref(), resources.cache.clone(), Some(resources))
+    }
+
+    fn open_configured(
+        path: &Path,
+        cache: Cache,
+        resources: Option<Arc<RocksDbResources>>,
+    ) -> Result<Self, StorageError> {
         let mut db_options = Options::default();
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
         db_options.set_compression_type(DBCompressionType::Lz4);
         db_options.set_atomic_flush(false);
 
-        let cache = Cache::new_lru_cache(cache_bytes);
-        let cf_options_for = |block_size: usize| {
-            let mut table_options = BlockBasedOptions::default();
-            table_options.set_block_size(block_size);
-            table_options.set_block_cache(&cache);
-            table_options.set_bloom_filter(BLOOM_BITS_PER_KEY, false);
-            table_options.set_cache_index_and_filter_blocks(true);
-            let mut cf_options = Options::default();
-            cf_options.set_compression_type(DBCompressionType::Lz4);
-            cf_options.set_write_buffer_size(WRITE_BUFFER_SIZE);
-            cf_options.set_block_based_table_factory(&table_options);
-            cf_options
+        let write_buffer_size = resources.as_ref().map_or(WRITE_BUFFER_SIZE, |resources| {
+            db_options.set_write_buffer_manager(&resources.write_buffers);
+            WRITE_BUFFER_SIZE.min((resources.write_buffers.get_buffer_size() / 4).max(1))
+        });
+        let sst_options_for = |cf: ColumnFamily| {
+            let mut options = Options::default();
+            options.set_compression_type(DBCompressionType::Lz4);
+            options.set_write_buffer_size(write_buffer_size);
+            options.set_block_based_table_factory(&table_options(cf, &cache));
+            options
         };
-        let default_cf_options = cf_options_for(DEFAULT_BLOCK_SIZE);
-        let coins_cf_options = cf_options_for(COINS_BLOCK_SIZE);
 
-        let on_disk = rust_rocksdb::DB::list_cf(&db_options, path.as_ref()).unwrap_or_default();
+        let on_disk = rust_rocksdb::DB::list_cf(&db_options, path).unwrap_or_default();
         let legacy = LEGACY_COLUMN_FAMILIES
             .iter()
             .filter(|name| on_disk.iter().any(|found| found == *name))
-            .map(|name| ColumnFamilyDescriptor::new(*name, default_cf_options.clone()));
+            .map(|name| {
+                ColumnFamilyDescriptor::new(*name, sst_options_for(ColumnFamily::UndoData))
+            });
         let descriptors = ColumnFamily::ALL
             .iter()
             .copied()
             .map(|cf| {
-                let options = match cf {
-                    ColumnFamily::Coins => coins_cf_options.clone(),
-                    _ => default_cf_options.clone(),
-                };
+                let mut options = sst_options_for(cf);
+                options.set_bottommost_compression_type(bottommost_compression(cf));
                 ColumnFamilyDescriptor::new(cf.name(), options)
             })
             .chain(legacy);
@@ -122,6 +211,7 @@ impl RocksDbStore {
             db,
             write_lock: parking_lot::Mutex::new(()),
             cache,
+            resources,
             #[cfg(any(test, feature = "test-seam"))]
             faults: crate::trait_::PersistFaultSlot::default(),
             guard: None,
@@ -165,7 +255,7 @@ impl RocksDbStore {
         count_write(durability.label(), batch.encoded_bytes);
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Apply) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         #[cfg(any(test, feature = "test-seam"))]
         let sync_fault = if durability.syncs() {
@@ -190,7 +280,7 @@ impl RocksDbStore {
         outcome?;
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         Ok(())
     }
@@ -308,7 +398,7 @@ impl KvStore for RocksDbStore {
         metrics::counter!("storage.flushes_total", "backend" => "rocksdb").increment(1);
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Flush) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         self.db.flush_wal(true).map_err(StorageError::backend)
     }
@@ -338,6 +428,11 @@ impl KvStore for RocksDbStore {
         let read_options = ReadOptions::default();
         let is_sorted = keys.windows(2).all(|w| w[0] <= w[1]);
 
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        if cf == ColumnFamily::Coins {
+            metrics::counter!("storage.coins.rocksdb_read_api_calls").increment(1);
+        }
+
         if is_sorted {
             let results =
                 self.db
@@ -354,11 +449,9 @@ impl KvStore for RocksDbStore {
         } else {
             let mut indexed: Vec<(usize, &&[u8])> = keys.iter().enumerate().collect();
             indexed.sort_by_key(|(_, a)| *a);
-            let sorted_keys: Vec<&[u8]> = indexed.iter().map(|(_, k)| **k).collect();
-
             let results = self.db.batched_multi_get_cf_opt(
                 handle,
-                sorted_keys.iter().copied(),
+                indexed.iter().map(|(_, k)| **k),
                 true,
                 &read_options,
             );
@@ -375,6 +468,41 @@ impl KvStore for RocksDbStore {
         }
     }
 
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    fn prefetch_values(
+        &self,
+        cf: ColumnFamily,
+        keys: &[&[u8]],
+        mut remaining: usize,
+    ) -> Vec<Option<Bytes>> {
+        let Ok(handle) = self.cf_handle(cf) else {
+            return Vec::new();
+        };
+        let mut options = ReadOptions::default();
+        options.fill_cache(false);
+        let mut records = Vec::with_capacity(keys.len());
+        let mut read_api_calls = 0;
+        for (index, &key) in keys.iter().enumerate() {
+            read_api_calls = index + 1;
+            let Ok(value) = self.db.get_pinned_cf_opt(handle, key, &options) else {
+                break;
+            };
+            let copied = value
+                .and_then(|value| crate::error::copy_bounded(&value, remaining).ok())
+                .map(Bytes::from);
+            remaining -= copied.as_ref().map_or(0, Bytes::len);
+            records.push(copied);
+            if remaining == 0 {
+                break;
+            }
+        }
+        if cf == ColumnFamily::Coins {
+            metrics::counter!("storage.coins.rocksdb_read_api_calls")
+                .increment(u64::try_from(read_api_calls).unwrap_or(u64::MAX));
+        }
+        records
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,
@@ -389,6 +517,8 @@ impl KvStore for RocksDbStore {
 
         let mut writer_opts = Options::default();
         writer_opts.set_compression_type(DBCompressionType::Lz4);
+        writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
+        writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
 
         let mut sst_paths: Vec<std::path::PathBuf> = Vec::new();
         let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
@@ -510,7 +640,7 @@ impl KvStore for RocksDbStore {
 
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Apply) {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
         #[cfg(any(test, feature = "test-seam"))]
         let sync_fault = self.faults.take_at(crate::trait_::PersistBoundary::Sync);
@@ -528,7 +658,7 @@ impl KvStore for RocksDbStore {
 
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
-            return Err(fault.injected_error());
+            return Err(fault.strike());
         }
 
         Ok(())
@@ -560,6 +690,11 @@ impl KvStore for RocksDbStore {
 
     fn engine_cache_bytes(&self) -> u64 {
         let block_cache = u64::try_from(self.cache.get_usage()).unwrap_or(u64::MAX);
+        if let Some(resources) = &self.resources {
+            return block_cache.saturating_add(
+                u64::try_from(resources.write_buffers.get_usage()).unwrap_or(u64::MAX),
+            );
+        }
         let memtables = self
             .db
             .property_int_value("rocksdb.cur-size-all-mem-tables")
@@ -625,16 +760,111 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             .map_err(StorageError::backend)
     }
 
+    fn get_bounded(
+        &self,
+        cf: ColumnFamily,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        let mut read_options = ReadOptions::default();
+        read_options.set_snapshot(&self.snapshot);
+        self.db
+            .db
+            .get_pinned_cf_opt(self.db.cf_handle(cf)?, key, &read_options)
+            .map_err(StorageError::backend)?
+            .map(|value| crate::error::copy_bounded(value.as_ref(), max_bytes))
+            .transpose()
+    }
+
+    fn get_many_sorted_bounded(
+        &self,
+        cf: ColumnFamily,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, crate::BoundedReadError> {
+        crate::trait_::check_sorted_snapshot_keys(keys)?;
+        let mut read_options = ReadOptions::default();
+        read_options.set_snapshot(&self.snapshot);
+        self.db
+            .db
+            .batched_multi_get_cf_slice_opt(
+                self.db.cf_handle(cf)?,
+                keys.iter().copied(),
+                true,
+                &read_options,
+            )
+            .into_iter()
+            .map(|result| {
+                result
+                    .map_err(StorageError::backend)?
+                    .map(|value| crate::error::copy_bounded(value.as_ref(), max_bytes))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    fn first_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<crate::KvPair>, crate::BoundedReadError> {
+        let mut options = ReadOptions::default();
+        options.set_snapshot(&self.snapshot);
+        let mut rows = self
+            .db
+            .db
+            .raw_iterator_cf_opt(self.db.cf_handle(cf)?, options);
+        rows.seek(core::cmp::max(prefix, start));
+        rows.status().map_err(StorageError::backend)?;
+        rows.key()
+            .zip(rows.value())
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| crate::error::copy_row_bounded(key, value, max_bytes))
+            .transpose()
+    }
+
+    fn last_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<crate::KvPair>, crate::BoundedReadError> {
+        if start < prefix {
+            return Ok(None);
+        }
+        let mut options = ReadOptions::default();
+        options.set_snapshot(&self.snapshot);
+        let mut rows = self
+            .db
+            .db
+            .raw_iterator_cf_opt(self.db.cf_handle(cf)?, options);
+        if let Some(end) = crate::trait_::prefix_successor(prefix)
+            && start >= end.as_slice()
+        {
+            rows.seek_for_prev(&end);
+            if rows.key() == Some(end.as_slice()) {
+                rows.prev();
+            }
+        } else {
+            rows.seek_for_prev(start);
+        }
+        rows.status().map_err(StorageError::backend)?;
+        rows.key()
+            .zip(rows.value())
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| crate::error::copy_row_bounded(key, value, max_bytes))
+            .transpose()
+    }
+
     fn get_many_sorted(
         &self,
         cf: ColumnFamily,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
-        if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(StorageError::InvalidOperation(
-                "snapshot batch keys are not strictly ascending",
-            ));
-        }
+        crate::trait_::check_sorted_snapshot_keys(keys)?;
 
         let mut read_options = ReadOptions::default();
         read_options.set_snapshot(&self.snapshot);
@@ -720,5 +950,259 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             )
             .map(|item| item.map_err(StorageError::backend));
         crate::trait_::collect_bounded_prefix(rows, prefix, limit)
+    }
+}
+
+#[cfg(test)]
+mod bounded_snapshot_tests {
+    use super::{KvStore, RocksDbStore};
+    use crate::{BoundedReadError, ColumnFamily};
+
+    // BUD-01
+    #[test]
+    fn bounded_batch_preserves_snapshot_order_missing_rows_and_width_rejection()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::BlockBodies;
+        store.put(cf, b"a", b"old")?;
+        store.put(cf, b"c", b"width")?;
+        let snapshot = store.snapshot()?;
+        store.put(cf, b"a", b"new")?;
+        store.put(cf, b"b", b"row")?;
+        store.put(cf, b"c", b"fit")?;
+        assert_eq!(
+            snapshot.get_many_sorted_bounded(cf, &[b"a", b"b"], 3),
+            Ok(vec![Some(b"old".to_vec()), None])
+        );
+        assert_eq!(
+            snapshot.get_many_sorted_bounded(cf, &[b"a", b"c"], 3),
+            Err(BoundedReadError::Limit { size: 5, limit: 3 })
+        );
+        assert_eq!(
+            snapshot.get_bounded(cf, b"c", 3),
+            Err(BoundedReadError::Limit { size: 5, limit: 3 })
+        );
+        assert!(
+            snapshot
+                .get_many_sorted_bounded(cf, &[b"c", b"a"], 5)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    // BUD-01
+    #[test]
+    fn bounded_prefix_seek_rejects_oversize_first_row_and_honors_inclusive_cursor()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let disk = RocksDbStore::open(dir.path())?;
+        let memory = crate::memory_kv::MemoryKvStore::default();
+        let cf = ColumnFamily::BlockBodies;
+        let stores: [&dyn KvStore; 2] = [&disk, &memory];
+        for store in stores {
+            for (key, value) in [
+                (b"p:1".as_slice(), b"large".as_slice()),
+                (b"p:2", b"x"),
+                (b"p:2x", b"y"),
+                (b"q:0", b"z"),
+            ] {
+                store.put(cf, key, value)?;
+            }
+            let snapshot = store.snapshot()?;
+            assert_eq!(
+                snapshot.first_prefix_from_bounded(cf, b"p:", b"", 4),
+                Err(BoundedReadError::Limit { size: 8, limit: 4 })
+            );
+            assert_eq!(
+                snapshot.last_prefix_from_bounded(cf, b"p:", b"p:1", 4),
+                Err(BoundedReadError::Limit { size: 8, limit: 4 })
+            );
+            assert_eq!(
+                snapshot.last_prefix_from_bounded(cf, b"p:", b"p:2", 4),
+                Ok(Some((b"p:2".to_vec(), b"x".to_vec())))
+            );
+            assert_eq!(
+                snapshot.first_prefix_from_bounded(cf, b"p:", b"p:2", 4),
+                Ok(Some((b"p:2".to_vec(), b"x".to_vec())))
+            );
+            assert_eq!(
+                snapshot.last_prefix_from_bounded(cf, b"p:", b"z", 5),
+                Ok(Some((b"p:2x".to_vec(), b"y".to_vec())))
+            );
+            assert_eq!(
+                snapshot.last_prefix_from_bounded(cf, b"p:", b"o", 8),
+                Ok(None)
+            );
+            assert_eq!(
+                snapshot.first_prefix_from_bounded(cf, b"p:", b"q:0", 8),
+                Ok(None)
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_rocksdb::{BottommostLevelCompaction, CompactOptions};
+
+    use super::RocksDbStore;
+    use crate::{ColumnFamily, KvStore, StorageError};
+
+    const ROWS: u32 = 4096;
+    const VALUE_LEN: u16 = 1024;
+
+    fn six_bit_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..ROWS)
+            .map(|row| {
+                let value = (0..VALUE_LEN)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        u8::try_from(state >> 58).unwrap_or(u8::MAX)
+                    })
+                    .collect();
+                (row.to_be_bytes().to_vec(), value)
+            })
+            .collect()
+    }
+
+    fn assert_rows_stored_below_seven_eighths(
+        store: &RocksDbStore,
+        rows: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), StorageError> {
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        let logical_bytes: u64 = rows
+            .iter()
+            .map(|(key, value)| u64::try_from(key.len() + value.len()).unwrap_or(u64::MAX))
+            .sum();
+        let stored_bytes = store
+            .db
+            .property_int_value_cf(cf, "rocksdb.total-sst-files-size")
+            .map_err(StorageError::backend)?;
+        assert!(
+            stored_bytes.is_some_and(|stored| stored * 8 < logical_bytes * 7),
+            "{stored_bytes:?} SST bytes hold {logical_bytes} logical bytes"
+        );
+        for (key, value) in rows {
+            assert_eq!(
+                store.get(ColumnFamily::UndoData, key)?.as_ref(),
+                Some(value)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bottommost_level_round_trips_six_bit_rows_below_seven_eighths_of_their_bytes()
+    -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows = six_bit_rows();
+        for (key, value) in &rows {
+            store.put(ColumnFamily::UndoData, key, value)?;
+        }
+
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        store.db.flush_cf(cf).map_err(StorageError::backend)?;
+        let mut compact = CompactOptions::default();
+        compact.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        store
+            .db
+            .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+
+        assert_rows_stored_below_seven_eighths(&store, &rows)
+    }
+
+    #[test]
+    fn ingested_sst_round_trips_six_bit_rows_below_seven_eighths_of_their_bytes()
+    -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows = six_bit_rows();
+
+        let ingested = store.ingest_sorted(
+            ColumnFamily::UndoData,
+            &mut rows.clone().into_iter(),
+            scratch.path(),
+        )?;
+
+        assert_eq!(ingested, u64::from(ROWS));
+        assert_rows_stored_below_seven_eighths(&store, &rows)
+    }
+
+    const FILTER_KEYS: u32 = 200_000;
+
+    fn filter_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..FILTER_KEYS)
+            .map(|row| (row.to_be_bytes().to_vec(), vec![0]))
+            .collect()
+    }
+
+    fn table_property(store: &RocksDbStore, name: &str) -> Result<Option<u64>, StorageError> {
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        let properties = store
+            .db
+            .property_value_cf(cf, "rocksdb.aggregated-table-properties")
+            .map_err(StorageError::backend)?
+            .unwrap_or_default();
+        Ok(properties.split(';').find_map(|field| {
+            let (key, value) = field.trim().split_once('=')?;
+            (key == name).then(|| value.parse().ok())?
+        }))
+    }
+
+    fn assert_filter_below_one_byte_for_each_key(store: &RocksDbStore) -> Result<(), StorageError> {
+        let filter_bytes = table_property(store, "filter block size")?;
+        assert!(
+            filter_bytes.is_some_and(|bytes| bytes > 0 && bytes < u64::from(FILTER_KEYS)),
+            "{filter_bytes:?} filter bytes for {FILTER_KEYS} keys"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_file_filter_is_below_the_ten_bits_of_a_bloom_filter() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        for (key, value) in &filter_rows() {
+            store.put(ColumnFamily::UndoData, key, value)?;
+        }
+
+        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+        store.db.flush_cf(cf).map_err(StorageError::backend)?;
+        let mut compact = CompactOptions::default();
+        compact.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
+        store
+            .db
+            .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+
+        assert_filter_below_one_byte_for_each_key(&store)
+    }
+
+    #[test]
+    fn ingested_sst_has_the_filter_and_the_block_size_of_its_family() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows = filter_rows();
+        let row_bytes: usize = rows
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        assert!(row_bytes < super::DEFAULT_BLOCK_SIZE);
+
+        store.ingest_sorted(
+            ColumnFamily::UndoData,
+            &mut rows.into_iter(),
+            scratch.path(),
+        )?;
+
+        assert_eq!(table_property(&store, "# data blocks")?, Some(1));
+        assert_filter_below_one_byte_for_each_key(&store)
     }
 }

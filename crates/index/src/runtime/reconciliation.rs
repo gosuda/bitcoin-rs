@@ -5,18 +5,17 @@ use super::PendingForward;
 use super::ReconcileAction;
 use super::Worker;
 use super::catch_up::BatchWait;
-use super::rollback::SeedPass;
 use crate::IndexCapabilities;
 use crate::IndexCapability;
 use crate::IndexError;
 use crate::IndexWatermark;
 use crate::IndexWatermarks;
 use crate::IndexWriteFence;
+use crate::index::BuildCredit;
 use crate::reconcile::ReconcileLeg;
 use crate::reconcile::ReconcilePhase;
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::pruning::HistoryLease;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,10 +33,7 @@ impl Worker {
             }
             if quiet_armed {
                 quiet_armed = false;
-                if self
-                    .wait_for_revision_quiet(self.runtime.revision())
-                    .is_none()
-                {
+                if !self.wait_quiet_period() {
                     break;
                 }
             }
@@ -62,6 +58,10 @@ impl Worker {
                 ReconcileAction::Progressed => continue,
                 ReconcileAction::CaughtUp => {
                     if self.runtime.revision() != revision_before {
+                        continue;
+                    }
+                    if self.runtime.capability_outages().tail_undo_gap().is_some() {
+                        quiet_armed = true;
                         continue;
                     }
                     match self.persist_chain_cursor()? {
@@ -109,8 +109,9 @@ impl Worker {
         &self,
         pending: &mut Option<PendingForward>,
     ) -> Result<ReconcileAction, DerivedIndexWorkerError> {
-        self.retry_undo_gap();
-        let action = self.reconcile_pass(pending)?;
+        let (target, fence, watermarks) = self.capture_target_watermarks()?;
+        let undo_retry = self.retry_undo_gap(target.as_deref(), pending.as_ref())?;
+        let action = self.reconcile_pass(target, fence, watermarks, pending)?;
         if !matches!(action, ReconcileAction::CaughtUp) {
             return Ok(action);
         }
@@ -124,32 +125,28 @@ impl Worker {
         {
             return Ok(ReconcileAction::Progressed);
         }
+        if undo_retry.is_break() {
+            return Ok(ReconcileAction::Stalled);
+        }
         self.runtime.publish_phase(ReconcilePhase::FORWARD);
         if self.has_facts_gap() {
             if let Some(gap) = &self.facts_gap {
                 gap.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
+        #[cfg(any(test, feature = "test-seam"))]
+        self.runtime
+            .fixture_index_work(super::FixtureIndexWork::CaughtUp(watermarks));
         Ok(ReconcileAction::CaughtUp)
     }
 
-    fn retry_undo_gap(&self) {
-        let Some((height, hash)) = self.runtime.undo_gap() else {
-            return;
-        };
-        let Some(store) = self.body_store.as_ref() else {
-            return;
-        };
-        if matches!(store.undo_record(height, hash), Ok(Some(_))) {
-            self.runtime.clear_undo_group();
-        }
-    }
-
-    pub(super) fn reconcile_pass(
+    fn reconcile_pass(
         &self,
+        target: Option<Arc<TipSnapshot>>,
+        fence: IndexWriteFence,
+        watermarks: IndexWatermarks,
         pending: &mut Option<PendingForward>,
     ) -> Result<ReconcileAction, DerivedIndexWorkerError> {
-        let (target, fence, watermarks) = self.capture_target_watermarks()?;
         if self.has_facts_gap() {
             self.clear_buffered_facts();
         }
@@ -185,14 +182,8 @@ impl Worker {
         let Some(target) = target else {
             return Ok(ReconcileAction::CaughtUp);
         };
-        let seed_pass = self.dispatch_script_live_seed_pass(&mut fence, &mut watermarks)?;
-        match seed_pass {
-            SeedPass::Progressed => return Ok(ReconcileAction::Progressed),
-            SeedPass::Stall => return Ok(ReconcileAction::Stalled),
-            SeedPass::Idle => {}
-        }
-        let seed_lease = self.take_seed_lease();
-        self.execute_forward_pass(&target, fence, watermarks, pending, seed_lease)
+        self.reset_failed_live_index(&mut fence, &mut watermarks)?;
+        self.execute_forward_pass(&target, fence, watermarks, pending)
     }
 
     pub(super) fn reconcile_pending(
@@ -214,11 +205,8 @@ impl Worker {
         }
         let endpoint = state.endpoint();
         let Some(target) = target else {
-            return if self.commit_pending_and_clear(pending)? {
-                Ok(ReconcileAction::Progressed)
-            } else {
-                Ok(ReconcileAction::Stalled)
-            };
+            *pending = None;
+            return Ok(ReconcileAction::Progressed);
         };
 
         if endpoint.height == target.height && endpoint.hash == target.hash.to_le_bytes() {
@@ -239,7 +227,6 @@ impl Worker {
                     Ok(ReconcileAction::Stalled)
                 };
             }
-            let mut no_seed_lease = None;
             let leg = self.catch_up_to(
                 target,
                 state.fence,
@@ -247,7 +234,6 @@ impl Worker {
                 state.durable,
                 state.capabilities,
                 pending,
-                &mut no_seed_lease,
             )?;
             return Ok(match leg {
                 ForwardLeg::Settled(action) => action,
@@ -255,11 +241,8 @@ impl Worker {
             });
         }
 
-        if self.commit_pending_and_clear(pending)? {
-            Ok(ReconcileAction::Progressed)
-        } else {
-            Ok(ReconcileAction::Stalled)
-        }
+        *pending = None;
+        Ok(ReconcileAction::Progressed)
     }
 
     pub(super) fn capture_target_watermarks(
@@ -274,21 +257,14 @@ impl Worker {
         Ok((target, fence, watermarks))
     }
 
-    pub(super) fn effective_enabled(&self) -> IndexCapabilities {
-        let mut enabled = self.enabled;
-        if self.runtime.tx_lookup_failure.read().is_some() {
-            enabled = enabled.without(IndexCapability::TxLookup);
-        }
-        if self.runtime.compact_filter_failure.read().is_some() {
-            enabled = enabled.without(IndexCapability::CompactFilters);
-        }
-        if self.runtime.script_live_failure.read().is_some() {
-            enabled = enabled.without(IndexCapability::ScriptLive);
-        }
-        if self.runtime.script_history_failure.read().is_some() {
-            enabled = enabled.without(IndexCapability::ScriptHistory);
-        }
-        enabled
+    pub(super) fn forward_enabled(&self) -> IndexCapabilities {
+        let outages = self.runtime.capability_outages();
+        self.enabled
+            .iter()
+            .filter(|&capability| {
+                outages.forward_gap_for(capability).is_none() && !outages.has_own_outage(capability)
+            })
+            .collect()
     }
 
     fn commit_pending_and_clear(
@@ -299,14 +275,9 @@ impl Worker {
             .as_ref()
             .map(|state| state.capabilities)
             .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
-        let endpoint = pending
-            .as_ref()
-            .map(PendingForward::endpoint)
-            .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
         let committed = self.commit_pending(pending)?;
         if committed && capabilities.contains(IndexCapability::ScriptLive) {
             self.runtime.clear_script_live();
-            self.release_seed_lease_if_superseded(Some(endpoint));
         }
         Ok(committed)
     }
@@ -316,7 +287,13 @@ impl Worker {
         watermarks: IndexWatermarks,
         target: Option<&TipSnapshot>,
     ) -> Option<(IndexCapabilities, IndexWatermark)> {
-        let enabled = self.effective_enabled();
+        let enabled: IndexCapabilities = {
+            let outages = self.runtime.capability_outages();
+            self.enabled
+                .iter()
+                .filter(|&capability| !outages.has_own_outage(capability))
+                .collect()
+        };
         let enabled_watermark = |capability: IndexCapability| {
             enabled
                 .contains(capability)
@@ -333,11 +310,7 @@ impl Worker {
             .max_by_key(|watermark| watermark.height)?;
         let selection = IndexCapability::ALL
             .into_iter()
-            .filter(|&capability| {
-                enabled_watermark(capability) == Some(selected)
-                    && !(capability == IndexCapability::ScriptLive
-                        && self.runtime.script_live_failure.read().is_some())
-            })
+            .filter(|&capability| enabled_watermark(capability) == Some(selected))
             .collect();
         Some((selection, selected))
     }
@@ -348,7 +321,7 @@ impl Worker {
         target: &TipSnapshot,
         after_start: Option<u32>,
     ) -> Option<(IndexCapabilities, Option<IndexWatermark>)> {
-        let enabled = self.effective_enabled();
+        let enabled = self.forward_enabled();
         let enabled_watermark = |capability: IndexCapability| {
             enabled
                 .contains(capability)
@@ -469,7 +442,15 @@ impl Worker {
         ControlFlow<ReconcileAction, (IndexWriteFence, IndexWatermarks)>,
         DerivedIndexWorkerError,
     > {
-        match self.rollback_one(fence, watermarks, capabilities, watermark) {
+        let Some(credit) = BuildCredit::acquire(
+            self.build_charge.as_ref(),
+            super::REPLAY_BUILD_CAPACITY_BYTES,
+        ) else {
+            return Ok(ControlFlow::Break(ReconcileAction::Stalled));
+        };
+        let result = self.rollback_one(fence, watermarks, capabilities, watermark);
+        drop(credit);
+        match result {
             Ok(_) => {
                 let (next_fence, next_watermarks) = self
                     .writer
@@ -549,7 +530,6 @@ impl Worker {
         fence: IndexWriteFence,
         watermarks: IndexWatermarks,
         pending: &mut Option<PendingForward>,
-        mut seed_lease: Option<HistoryLease>,
     ) -> Result<ReconcileAction, DerivedIndexWorkerError> {
         let mut after_start = None;
         loop {
@@ -561,23 +541,12 @@ impl Worker {
                 } else {
                     ReconcileAction::CaughtUp
                 };
-                self.park_seed_lease(seed_lease.take());
                 return Ok(action);
             };
-            let leg = self.catch_up_to(
-                target,
-                fence,
-                watermarks,
-                watermark,
-                capabilities,
-                pending,
-                &mut seed_lease,
-            )?;
+            let leg =
+                self.catch_up_to(target, fence, watermarks, watermark, capabilities, pending)?;
             match leg {
                 ForwardLeg::Settled(action) => {
-                    if !matches!(action, ReconcileAction::CaughtUp) {
-                        self.park_seed_lease(seed_lease.take());
-                    }
                     return Ok(action);
                 }
                 ForwardLeg::BodyAbsent => after_start = Some(forward_start(watermark)),

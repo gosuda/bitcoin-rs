@@ -1,43 +1,42 @@
 use super::BlockSync;
+use super::SchedulerState;
 use super::chain::HeaderAdmission;
-use super::chain::SyncChainError;
 use super::peers::is_peer_fault;
 use crate::p2p::block_stager::StagedBlock;
+use crate::p2p::download_window::HedgeBodyRequest;
 use crate::p2p::download_window::INBOUND_BLOCK_STAGE_CHUNK;
 use crate::p2p::download_window::RejectDelivery;
+use crate::p2p::download_window::StagedDelivery;
 use bitcoin_rs_chain::chain::BlockTree;
 use bitcoin_rs_chain::chain::ChainError;
 use bitcoin_rs_chain::chain::NodeId;
 use bitcoin_rs_chain::chain::TipSnapshot;
+use bitcoin_rs_consensus::ConsensusError;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_consensus::primitives::Header;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::inbound::InboundBlock;
 use bitcoin_rs_storage::budget::BudgetReclaimer;
-use smallvec::SmallVec;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use std::vec::Vec;
 
-#[derive(Clone, Copy)]
-enum DeliveryCredit {
-    Duplicate,
-    Delivery(Option<u32>),
+enum DeliveryOutcome {
+    Ignored,
+    Processed,
 }
 
-type StagedDelivery = (Hash256, Option<PeerSource>, StagedBlock);
-type RejectDeliveryItem = (Hash256, Option<PeerSource>);
-type ResolvedStagedDelivery = (Hash256, Option<PeerSource>, StagedBlock, Vec<Option<u32>>);
+struct DeliveryContext<'a> {
+    tree: &'a BlockTree,
+    chain_tip: Option<&'a TipSnapshot>,
+    applied_tip: Option<&'a TipSnapshot>,
+    minimum_chain_work: [u8; 32],
+    next_expected_hash: Option<Hash256>,
+    now: Instant,
+}
 
 const MAX_UNRESOLVED_STAGED_BODIES: usize = 64;
-
-#[derive(Clone, Copy)]
-enum BodyAdmission {
-    Staged,
-    Requested,
-    Unrequested { gate_pending: bool },
-}
 
 impl BlockSync {
     pub(super) fn drain_inbound_blocks(&self) {
@@ -59,6 +58,9 @@ impl BlockSync {
                     self.buffer_received_block_chunk(&mut blocks, next_expected_hash),
                 );
             }
+        }
+        if self.outweighed_branch_target().is_none() {
+            self.scheduler.lock().window.clear_stored_bodies();
         }
         if received == 0 && self.scheduler.lock().stager.received_len() == 0 {
             return;
@@ -124,9 +126,6 @@ impl BlockSync {
             {
                 continue;
             }
-            let Some(inbound) = self.receive_historical(inbound) else {
-                continue;
-            };
             if !*saw_block {
                 *next_expected_hash = self.next_expected_block_hash();
                 *apply_head_check = next_expected_hash
@@ -260,7 +259,7 @@ impl BlockSync {
             return;
         }
         let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
+        let applied_tip = self.chain.connected_tip();
         let minimum_chain_work = self.chain.network().minimum_chain_work();
         let tree = self.chain.block_tree();
         let switch_pending = match (chain_tip.as_deref(), applied_tip.as_deref()) {
@@ -310,365 +309,269 @@ impl BlockSync {
         blocks: &mut Vec<InboundBlock>,
         next_expected_hash: Option<Hash256>,
     ) -> usize {
-        self.prune_blocks_behind_applied_tip(blocks);
-        let admission_plan = self.plan_block_admissions(blocks);
-        let binding_results = self.check_body_bindings(blocks, &admission_plan);
-        let now = Instant::now();
-        let (mut staged_blocks, reject_deliveries) = self.stage_inbound_blocks(
-            blocks,
-            admission_plan,
-            binding_results,
-            next_expected_hash,
-            now,
-        );
-
-        for (_, source, _) in &mut staged_blocks {
-            *source = source.filter(|source| self.peer_table.is_current(*source));
+        let chain_tip = self.chain.chain_tip();
+        let applied_tip = self.chain.connected_tip();
+        let minimum_chain_work = self.chain.network().minimum_chain_work();
+        {
+            let tree = self.chain.block_tree();
+            let scheduler = self.scheduler.lock();
+            let admission_at = Instant::now();
+            blocks.retain(|inbound| {
+                let hash = Hash256::from(inbound.payload().block_hash());
+                if scheduler.window.contains_pending(&hash)
+                    || inbound.source.is_some_and(|source| {
+                        scheduler
+                            .window
+                            .hedge_body_request(source, hash)
+                            .is_some_and(HedgeBodyRequest::is_warm)
+                            || scheduler.deferred_body_fetch_index(source, hash).is_some()
+                    })
+                {
+                    return true;
+                }
+                if is_behind_applied(&tree, hash, applied_tip.as_deref()) {
+                    return scheduler.stager.contains(&hash)
+                        || scheduler.window.has_live_front_hedge(&hash)
+                        || inbound.source.is_some_and(|source| {
+                            scheduler.window.has_completed_request(source, hash)
+                                || scheduler
+                                    .body_unavailable
+                                    .refuses(source, hash, admission_at)
+                        });
+                }
+                scheduler.stager.contains(&hash)
+                    || unrequested_body_admissible(
+                        &tree,
+                        hash,
+                        chain_tip.as_deref(),
+                        applied_tip.as_deref(),
+                        minimum_chain_work,
+                    )
+            });
         }
-
-        let staged_blocks = self.resolve_staged_dropped_heights(staged_blocks);
+        let bindings: Vec<_> = blocks
+            .iter()
+            .map(|inbound| self.chain.check_body_binding(inbound.payload()))
+            .collect();
+        let now = Instant::now();
+        let mut processed = 0;
         let mut retry_count = 0_u64;
-        let staged_count = staged_blocks.len() + reject_deliveries.len();
-        let mut delivery_credits: SmallVec<[(Hash256, PeerSource, DeliveryCredit); 8]> =
-            SmallVec::new();
-
-        self.apply_staged_delivery_credits(
-            staged_blocks,
-            &mut delivery_credits,
-            now,
-            &mut retry_count,
-        );
-        self.deliver_peer_credits(&delivery_credits, now);
-        self.process_reject_deliveries(reject_deliveries, now, &mut retry_count);
-
+        for (inbound, binding) in blocks.drain(..).zip(bindings) {
+            let original_source = inbound.source;
+            let outcome = {
+                let tree = self.chain.block_tree();
+                let chain_tip = self.chain.chain_tip();
+                let applied_tip = self.chain.connected_tip();
+                let context = DeliveryContext {
+                    tree: &tree,
+                    chain_tip: chain_tip.as_deref(),
+                    applied_tip: applied_tip.as_deref(),
+                    minimum_chain_work,
+                    next_expected_hash,
+                    now,
+                };
+                let mut inbound = Some(inbound);
+                let mut outcome = DeliveryOutcome::Ignored;
+                let mut apply = |source| {
+                    if let Some(inbound) = inbound.take() {
+                        outcome = Self::apply_block_delivery(
+                            &mut self.scheduler.lock(),
+                            inbound,
+                            source,
+                            &binding,
+                            &context,
+                            &mut retry_count,
+                        );
+                    }
+                };
+                if !original_source.is_some_and(|source| {
+                    self.peer_table.with_current(source, || apply(Some(source)))
+                }) {
+                    apply(None);
+                }
+                outcome
+            };
+            if matches!(outcome, DeliveryOutcome::Processed) {
+                processed += 1;
+            }
+        }
         if retry_count > 0 {
             metrics::counter!("node.sync.retry_count").increment(retry_count);
         }
-        staged_count
+        processed
     }
 
-    fn prune_blocks_behind_applied_tip(&self, blocks: &mut Vec<InboundBlock>) {
-        if let Some(applied_tip) = self.chain.applied_tip() {
-            let tree = self.chain.block_tree();
-            let indexed_tip = Self::indexed_applied_ancestry_tip(&tree, &applied_tip);
-            blocks.retain(|inbound| {
-                let hash = Hash256::from(inbound.payload().block_hash());
-                let Some(node_id) = tree.lookup(hash) else {
-                    return true;
-                };
-                let Ok(node) = tree.node(node_id) else {
-                    return true;
-                };
-                node.height > applied_tip.height
-                    || indexed_tip.is_none_or(|tip_id| {
-                        tree.node_at_height_from(tip_id, node.height) != Some(node_id)
-                    })
-            });
-        }
-    }
-
-    fn plan_block_admissions(&self, blocks: &mut Vec<InboundBlock>) -> Vec<BodyAdmission> {
-        let chain_tip = self.chain.chain_tip();
-        let applied_tip = self.chain.applied_tip();
-        let minimum_chain_work = self.chain.network().minimum_chain_work();
-        let tree = self.chain.block_tree();
-        let scheduler = self.scheduler.lock();
-        let offered = blocks.len();
-        let mut admission_plan = Vec::with_capacity(offered);
-        blocks.retain(|inbound| {
-            let hash = Hash256::from(inbound.payload().block_hash());
-            if scheduler.stager.contains(&hash) {
-                admission_plan.push(BodyAdmission::Staged);
-                return true;
-            }
-            let requested = scheduler.window.contains_pending(&hash);
-            if !requested
-                && !unrequested_body_admissible(
-                    &tree,
-                    hash,
-                    chain_tip.as_deref(),
-                    applied_tip.as_deref(),
-                    minimum_chain_work,
-                )
-            {
-                return false;
-            }
-            let header_unknown = tree.lookup(hash).is_none();
-            admission_plan.push(if requested {
-                BodyAdmission::Requested
-            } else {
-                BodyAdmission::Unrequested {
-                    gate_pending: header_unknown,
-                }
-            });
-            true
+    fn apply_block_delivery(
+        scheduler: &mut SchedulerState,
+        mut inbound: InboundBlock,
+        source: Option<PeerSource>,
+        binding: &Result<(), ConsensusError>,
+        context: &DeliveryContext<'_>,
+        retry_count: &mut u64,
+    ) -> DeliveryOutcome {
+        let payload = inbound.payload();
+        let hash = Hash256::from(payload.block_hash());
+        let deferred = source.and_then(|source| scheduler.deferred_body_fetch_index(source, hash));
+        let SchedulerState {
+            window,
+            stager,
+            body_unavailable,
+            owned_body_fetches,
+            ..
+        } = scheduler;
+        window.reconcile_warm_hedge_branch(
+            context.chain_tip,
+            context.applied_tip,
+            context.tree,
+            source
+                .filter(|_| binding.is_ok())
+                .map(|source| (source, hash)),
+            context.now,
+        );
+        let pending_owner = window.pending_owner(&hash);
+        let hedge_request = source.and_then(|source| window.hedge_body_request(source, hash));
+        let answer = source.filter(|source| {
+            pending_owner == Some(*source) || hedge_request.is_some() || deferred.is_some()
         });
-        let discarded = offered.saturating_sub(blocks.len());
-        if discarded > 0 {
-            tracing::debug!(
-                discarded,
-                "block sync: discarded unrequested bodies Core would not process"
-            );
-        }
-        admission_plan
-    }
-
-    fn check_body_bindings(
-        &self,
-        blocks: &[InboundBlock],
-        admission_plan: &[BodyAdmission],
-    ) -> Vec<Result<(), SyncChainError>> {
-        blocks
-            .iter()
-            .zip(admission_plan)
-            .map(|(inbound, admission)| {
-                if matches!(admission, BodyAdmission::Staged) {
-                    Ok(())
-                } else {
-                    self.chain.check_body_binding(inbound.payload())
-                }
-            })
-            .collect()
-    }
-
-    fn stage_inbound_blocks(
-        &self,
-        blocks: &mut Vec<InboundBlock>,
-        admission_plan: Vec<BodyAdmission>,
-        binding_results: Vec<Result<(), SyncChainError>>,
-        next_expected_hash: Option<Hash256>,
-        now: Instant,
-    ) -> (Vec<StagedDelivery>, Vec<RejectDeliveryItem>) {
-        let mut staged_blocks = Vec::with_capacity(blocks.len());
-        let mut reject_deliveries = Vec::new();
-        let mut refused_at_budget = 0_usize;
-        let mut refused_at_quota = 0_usize;
-        {
-            let mut scheduler = self.scheduler.lock();
-            let stager = &mut scheduler.stager;
-            for (mut inbound, (admission, binding_result)) in blocks
-                .drain(..)
-                .zip(admission_plan.into_iter().zip(binding_results))
-            {
-                let hash = Hash256::from(inbound.payload().block_hash());
-                let source = inbound.source;
-                let memory_credit = inbound.memory_credit.take();
-                let payload = inbound.into_payload();
-                if matches!(admission, BodyAdmission::Staged) {
-                    staged_blocks.push((hash, source, StagedBlock::AlreadyStaged));
-                    continue;
-                }
-                if let Err(error) = binding_result {
-                    metrics::counter!("node.sync.body_binding_drops").increment(1);
-                    let coinbase_witness_items =
-                        if payload.tx_count() > 0 && payload.tx(0).input_count() > 0 {
-                            payload.tx(0).witness_item_count(0)
-                        } else {
-                            0
-                        };
-                    let coinbase_witness_first_bytes = if coinbase_witness_items > 0 {
-                        payload.tx(0).witness_item(0, 0).len()
-                    } else {
-                        0
-                    };
-                    tracing::warn!(
-                        %hash, %error, ?source,
-                        serialized_bytes = payload.bytes().len(),
-                        transactions = payload.tx_count(),
-                        coinbase_witness_items,
-                        coinbase_witness_first_bytes,
-                        "block sync: body/header binding failed; rejecting delivery"
-                    );
-                    reject_deliveries.push((hash, source));
-                    continue;
-                }
-                if stager.contains(&hash) {
-                    staged_blocks.push((hash, source, StagedBlock::AlreadyStaged));
-                    continue;
-                }
-                if matches!(admission, BodyAdmission::Unrequested { .. })
-                    && stager.count_headroom() == 0
-                {
-                    refused_at_budget = refused_at_budget.saturating_add(1);
-                    continue;
-                }
-                if matches!(admission, BodyAdmission::Unrequested { gate_pending: true })
-                    && stager.gate_pending_count() >= MAX_UNRESOLVED_STAGED_BODIES
-                {
-                    refused_at_quota = refused_at_quota.saturating_add(1);
-                    continue;
-                }
-                let staged = stager.insert_with_credit(
+        let live_hedge = window.has_live_front_hedge(&hash);
+        let warm_request = hedge_request.is_some_and(HedgeBodyRequest::is_warm);
+        let needed = pending_owner.is_some() || deferred.is_some() || (warm_request && live_hedge);
+        let already_staged = stager.contains(&hash);
+        let applied = is_behind_applied(context.tree, hash, context.applied_tip);
+        let tracks_applied_reply = applied
+            && source.is_some_and(|source| {
+                window.has_completed_request(source, hash)
+                    || body_unavailable.refuses(source, hash, context.now)
+            });
+        if !needed
+            && !warm_request
+            && !already_staged
+            && !tracks_applied_reply
+            && (applied
+                || !unrequested_body_admissible(
+                    context.tree,
                     hash,
-                    next_expected_hash,
-                    payload,
+                    context.chain_tip,
+                    context.applied_tip,
+                    context.minimum_chain_work,
+                ))
+        {
+            return DeliveryOutcome::Ignored;
+        }
+        if let Err(error) = binding {
+            if already_staged && answer.is_none() {
+                metrics::counter!("node.sync.duplicate_deliveries").increment(1);
+                return DeliveryOutcome::Processed;
+            }
+            metrics::counter!("node.sync.body_binding_drops").increment(1);
+            let witness_items = if payload.tx_count() > 0 && payload.tx(0).input_count() > 0 {
+                payload.tx(0).witness_item_count(0)
+            } else {
+                0
+            };
+            let witness_first_bytes = if witness_items > 0 {
+                payload.tx(0).witness_item(0, 0).len()
+            } else {
+                0
+            };
+            tracing::warn!(
+                %hash, %error, ?source,
+                serialized_bytes = payload.bytes().len(),
+                transactions = payload.tx_count(),
+                coinbase_witness_items = witness_items,
+                coinbase_witness_first_bytes = witness_first_bytes,
+                "block sync: body/header binding failed; rejecting delivery"
+            );
+            if window.reject_delivery(hash, source, context.now) == RejectDelivery::ReleasedPending
+            {
+                *retry_count = retry_count.saturating_add(1);
+            }
+            return DeliveryOutcome::Processed;
+        }
+        if let Some(index) = deferred {
+            owned_body_fetches.remove(index);
+        }
+        if let Some(source) = answer {
+            window.note_request_answered(source, hash, context.now);
+        }
+        if applied {
+            window.retire_applied_delivery(hash, source, context.now);
+            stager.retire_applied(&hash);
+            if let Some(source) = source {
+                body_unavailable.clear(source, hash);
+            }
+            return DeliveryOutcome::Ignored;
+        }
+        if warm_request && !needed {
+            return DeliveryOutcome::Ignored;
+        }
+
+        let gate_pending = !needed && !already_staged && context.tree.lookup(hash).is_none();
+        let staged = if already_staged {
+            StagedBlock::AlreadyStaged
+        } else {
+            if !needed && stager.count_headroom() == 0 {
+                tracing::debug!("block sync: refused unrequested body at the staging count budget");
+                return DeliveryOutcome::Ignored;
+            }
+            if gate_pending && stager.gate_pending_count() >= MAX_UNRESOLVED_STAGED_BODIES {
+                tracing::debug!("block sync: refused unresolved body at the gate-pending quota");
+                return DeliveryOutcome::Ignored;
+            }
+            let memory_credit = inbound.memory_credit.take();
+            window.stage_delivery(
+                stager,
+                StagedDelivery {
+                    hash,
+                    next_expected_hash: context.next_expected_hash,
+                    payload: inbound.into_payload(),
                     source,
-                    now,
-                    memory_credit,
-                );
-                if matches!(admission, BodyAdmission::Unrequested { gate_pending: true })
-                    && matches!(staged, StagedBlock::Memory { .. })
-                {
+                    now: context.now,
+                    credit: memory_credit,
+                },
+            )
+        };
+        match staged {
+            StagedBlock::AlreadyStaged => {
+                metrics::counter!("node.sync.duplicate_deliveries").increment(1);
+                if let Some(source) = source {
+                    body_unavailable.clear(source, hash);
+                    window.credit_duplicate_delivery(hash, source, context.now);
+                } else if pending_owner.is_some() {
+                    window.release_pending(&hash, context.now);
+                }
+            }
+            StagedBlock::Memory { dropped, .. } => {
+                if gate_pending {
                     stager.set_gate_pending(&hash);
                 }
-                staged_blocks.push((hash, source, staged));
-            }
-        }
-        if refused_at_budget > 0 {
-            tracing::debug!(
-                refused_at_budget,
-                "block sync: refused unrequested bodies at the staging count budget"
-            );
-        }
-        if refused_at_quota > 0 {
-            tracing::debug!(
-                refused_at_quota,
-                "block sync: refused unresolved bodies at the gate-pending quota"
-            );
-        }
-        (staged_blocks, reject_deliveries)
-    }
-
-    fn resolve_staged_dropped_heights(
-        &self,
-        staged_blocks: Vec<StagedDelivery>,
-    ) -> Vec<ResolvedStagedDelivery> {
-        let tree = self.chain.block_tree();
-        staged_blocks
-            .into_iter()
-            .map(|(hash, source_peer, staged)| {
-                let dropped_heights = match &staged {
-                    StagedBlock::Memory { dropped, .. } => dropped
-                        .iter()
-                        .map(|entry| {
-                            tree.lookup(*entry)
-                                .and_then(|node_id| tree.node(node_id).ok())
-                                .map(|node| node.height)
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                (hash, source_peer, staged, dropped_heights)
-            })
-            .collect()
-    }
-
-    fn apply_staged_delivery_credits(
-        &self,
-        staged_blocks: Vec<ResolvedStagedDelivery>,
-        delivery_credits: &mut SmallVec<[(Hash256, PeerSource, DeliveryCredit); 8]>,
-        now: Instant,
-        retry_count: &mut u64,
-    ) {
-        let mut scheduler = self.scheduler.lock();
-        let window = &mut scheduler.window;
-        for (hash, source_peer, staged, dropped_heights) in staged_blocks {
-            match staged {
-                StagedBlock::AlreadyStaged => {
-                    metrics::counter!("node.sync.duplicate_deliveries").increment(1);
-                    if let Some(source_peer) = source_peer {
-                        delivery_credits.push((hash, source_peer, DeliveryCredit::Duplicate));
-                    }
-                }
-                StagedBlock::Memory { bytes, dropped } => {
-                    let pending_height = window.mark_received_from(hash, bytes, None, now);
-                    if let Some(source_peer) = source_peer {
-                        delivery_credits.push((
-                            hash,
-                            source_peer,
-                            DeliveryCredit::Delivery(pending_height),
-                        ));
-                    }
-                    for (dropped_hash, height) in dropped.into_iter().zip(dropped_heights) {
-                        window.requeue_for_retry(&dropped_hash, height, now);
-                        *retry_count = retry_count.saturating_add(1);
-                    }
-                }
-                StagedBlock::DroppedForRetry { hash } => {
-                    window.requeue_for_retry(&hash, None, now);
-                    *retry_count = retry_count.saturating_add(1);
-                    tracing::warn!(%hash, "block sync: received block buffer full; dropping block for retry");
-                }
-            }
-        }
-    }
-
-    fn deliver_peer_credits(
-        &self,
-        delivery_credits: &SmallVec<[(Hash256, PeerSource, DeliveryCredit); 8]>,
-        now: Instant,
-    ) {
-        let mut credit_idx = 0;
-        while credit_idx < delivery_credits.len() {
-            let source_peer = delivery_credits[credit_idx].1;
-            let start = credit_idx;
-            while credit_idx < delivery_credits.len()
-                && delivery_credits[credit_idx].1 == source_peer
-            {
-                credit_idx += 1;
-            }
-            let batch = &delivery_credits[start..credit_idx];
-            self.peer_table.with_current(source_peer, || {
-                let mut scheduler = self.scheduler.lock();
-                for (hash, _, credit) in batch {
-                    scheduler.body_unavailable.clear(source_peer, *hash);
-                    match *credit {
-                        DeliveryCredit::Duplicate => {
-                            scheduler
-                                .window
-                                .credit_duplicate_delivery(*hash, source_peer);
-                        }
-                        DeliveryCredit::Delivery(pending_height) => {
-                            scheduler.window.credit_delivery_from(
-                                *hash,
-                                source_peer,
-                                pending_height,
-                                now,
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    fn process_reject_deliveries(
-        &self,
-        reject_deliveries: Vec<(Hash256, Option<PeerSource>)>,
-        now: Instant,
-        retry_count: &mut u64,
-    ) {
-        for (hash, source) in reject_deliveries {
-            let mut rejected = RejectDelivery::DiscardedUnsolicited;
-            let current = source.is_some_and(|source| {
-                self.peer_table.with_current(source, || {
-                    rejected =
-                        self.scheduler
-                            .lock()
-                            .window
-                            .reject_delivery(hash, Some(source), now);
-                })
-            });
-            if !current {
-                self.scheduler
-                    .lock()
-                    .window
-                    .reject_delivery(hash, None, now);
-            }
-            if rejected == RejectDelivery::ReleasedPending {
-                *retry_count = retry_count.saturating_add(1);
                 if let Some(source) = source {
-                    if self.peer_table.disconnect_source(source) {
-                        self.scheduler
-                            .lock()
-                            .window
-                            .mark_peer_unresponsive(source, now);
-                        tracing::warn!(peer_addr = ?source.endpoint, %hash, "block sync: peer served mutated block body; disconnecting");
-                    }
+                    body_unavailable.clear(source, hash);
+                }
+                for dropped_hash in dropped {
+                    let height = context
+                        .tree
+                        .lookup(dropped_hash)
+                        .and_then(|node_id| context.tree.node(node_id).ok())
+                        .map(|node| node.height);
+                    window.requeue_for_retry(&dropped_hash, height, context.now);
+                    *retry_count = retry_count.saturating_add(1);
                 }
             }
+            StagedBlock::DroppedForRetry { hash } => {
+                let height = context
+                    .tree
+                    .lookup(hash)
+                    .and_then(|node_id| context.tree.node(node_id).ok())
+                    .map(|node| node.height);
+                window.requeue_for_retry(&hash, height, context.now);
+                *retry_count = retry_count.saturating_add(1);
+                tracing::warn!(%hash, "block sync: received block buffer full; dropping block for retry");
+            }
         }
+        DeliveryOutcome::Processed
     }
+
     pub(crate) fn staged_image_reclaimer(
         self: &Arc<Self>,
         budget: &Arc<crate::budget::NodeBudget>,
@@ -685,6 +588,8 @@ impl BlockSync {
         bytes: u64,
         budget: &crate::budget::NodeBudget,
     ) -> u64 {
+        self.epoch_close_wanted
+            .store(true, core::sync::atomic::Ordering::Release);
         let expected = self.next_expected_block_hash();
         let target = usize::try_from(bytes).unwrap_or(usize::MAX);
         let charged =
@@ -707,15 +612,7 @@ impl BlockSync {
                 scheduler.window.requeue_for_retry(hash, height, now);
             }
         }
-        let mut freed = progress.released_bytes;
-        let consumed = freed.max(progress.evicted_bytes);
-        if consumed < bytes {
-            let remaining = usize::try_from(bytes - consumed).unwrap_or(usize::MAX);
-            let mut historical = self.historical.lock();
-            freed =
-                freed.saturating_add(historical.evict_for_reclaim(remaining, now, &tree, charged));
-        }
-        freed
+        progress.released_bytes
     }
 }
 
@@ -731,6 +628,24 @@ impl BudgetReclaimer for StagedImageReclaimer {
         };
         sync.reclaim_staged_for_ingress(bytes, &budget)
     }
+}
+
+fn is_behind_applied(tree: &BlockTree, hash: Hash256, applied_tip: Option<&TipSnapshot>) -> bool {
+    let Some(applied) = applied_tip else {
+        return false;
+    };
+    let Some(node_id) = tree.lookup(hash) else {
+        return false;
+    };
+    let Ok(node) = tree.node(node_id) else {
+        return false;
+    };
+    if node.height > applied.height {
+        return false;
+    }
+    BlockSync::indexed_applied_ancestry_tip(tree, applied)
+        .or_else(|| tree.lookup(applied.hash))
+        .is_some_and(|tip_id| tree.node_at_height_from(tip_id, node.height) == Some(node_id))
 }
 
 /// Whether a body that no connection has in flight may stage: Core's `AcceptBlock`

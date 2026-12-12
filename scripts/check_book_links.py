@@ -13,13 +13,17 @@ parsing; the parser is line-based, so links spanning lines go unchecked.
 Exit code 0 means no problems; exit code 1 prints one
 `path:line: message` line per problem; exit code 2 means the book
 directory is unusable.
+
+Also run the repo doc lints: book pages must not hard-code contract clause counts that differ from docs/contracts/evidence-index.md, the clippy lane paragraph in contribute/build-and-test.md must name only workspace packages and place them in the lane scripts/ci-pr.sh checks them in, and CONTRIBUTING.md must not credit a .github/actions path that no main CI lane references.
 """
 
 import argparse
+import bisect
 import posixpath
 import re
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -44,6 +48,328 @@ CODE_SPAN = re.compile(r"`[^`]+`")
 ATX_CLOSE = re.compile(r"\s+#+\s*$")
 HTML_ID = re.compile(r'\bid="([^"]+)"')
 EMPHASIS_DELIMITER_UNDERSCORE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+EVIDENCE_INDEX_REL = "docs/contracts/evidence-index.md"
+BUILD_AND_TEST_REL = "docs/book/src/contribute/build-and-test.md"
+CONTRIBUTING_REL = "CONTRIBUTING.md"
+GITHUB_CI_REL = ".github/workflows/ci.yml"
+DEPOT_CI_REL = ".depot/workflows/ci.yml"
+CLIPPY_SCRIPT_REL = "scripts/ci-pr.sh"
+EVIDENCE_COUNT = re.compile(r"(\d+)\s+clauses,\s*(\d+)\s+with proof artifacts,\s*(\d+)\s+gaps\.")
+TRIPLE_COUNT = re.compile(r"(\d+)\s+clauses?,\s*(\d+)\s+with\s+(?:tagged\s+)?proof artifacts?,?\s*(?:and\s+)?(\d+)\s+gap")
+LONE_GAP_COUNT = re.compile(r"(\d+)\s+gap clauses?")
+LANE_LABELS = frozenset({"services", "node-runtime"})
+ACTION_PATH = re.compile(r"\.github/actions/[A-Za-z0-9_.\-/]+")
+ACTION_USE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?([^'\"\s#]+)")
+FEATURE_VALUE = re.compile(r"--features\s+([^\s]+)")
+PACKAGE_SELECT = re.compile(r"(?:^|\s)(?:-p|--package)\s+([A-Za-z0-9_.\-]+)")
+PACKAGE_EXCLUDE = re.compile(r"(?:^|\s)--exclude\s+([A-Za-z0-9_.\-]+)")
+BACKTICK_SPAN = re.compile(r"`([^`]+)`")
+
+
+def parse_evidence_counts(text: str) -> tuple[int, int, int] | None:
+    """Read (clauses, proofs, gaps) from generated evidence index text."""
+    match = EVIDENCE_COUNT.search(text)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def prose_paragraphs(visible: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+    """Group visible lines into prose paragraphs; headings stand alone."""
+    paragraphs: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    previous = 0
+    for line_no, line in visible:
+        if HEADING.match(line):
+            if current:
+                paragraphs.append(current)
+                current = []
+            paragraphs.append([(line_no, line)])
+        elif line.strip():
+            if current and line_no != previous + 1:
+                paragraphs.append(current)
+                current = []
+            current.append((line_no, line))
+        else:
+            if current:
+                paragraphs.append(current)
+                current = []
+        previous = line_no
+    if current:
+        paragraphs.append(current)
+    return paragraphs
+
+
+def stale_count_findings(
+    visible: list[tuple[int, str]], expected: tuple[int, int, int]
+) -> list[tuple[int, str]]:
+    """Flag hard-coded clause/proof/gap counts that differ from the index."""
+    findings: list[tuple[int, str]] = []
+    for paragraph in prose_paragraphs(visible):
+        text = "\n".join(line for _, line in paragraph)
+        clean = CODE_SPAN.sub(lambda match: " " * len(match.group(0)), text)
+        starts: list[int] = []
+        offset = 0
+        for _, line in paragraph:
+            starts.append(offset)
+            offset += len(line) + 1
+
+        claimed: list[tuple[int, int]] = []
+        for triple in TRIPLE_COUNT.finditer(clean):
+            claimed.append(triple.span())
+            got = (int(triple.group(1)), int(triple.group(2)), int(triple.group(3)))
+            if got != expected:
+                findings.append(
+                    (
+                        paragraph[bisect.bisect_right(starts, triple.start()) - 1][0],
+                        (
+                            f"stale contract counts {got[0]}/{got[1]}/{got[2]}; "
+                            f"evidence index records {expected[0]}/{expected[1]}/{expected[2]}"
+                        ),
+                    )
+                )
+        for lone in LONE_GAP_COUNT.finditer(clean):
+            if any(start <= lone.start() < stop for start, stop in claimed):
+                continue
+            if int(lone.group(1)) != expected[2]:
+                findings.append(
+                    (
+                        paragraph[bisect.bisect_right(starts, lone.start()) - 1][0],
+                        (
+                            f"stale gap count {lone.group(1)}; "
+                            f"evidence index records {expected[2]} gaps"
+                        ),
+                    )
+                )
+    findings.sort()
+    return findings
+
+
+def shell_func_body(text: str, name: str) -> str:
+    """Return the brace body of a top-level shell function, or empty."""
+    body: list[str] = []
+    inside = False
+    opener = re.compile(r"^" + re.escape(name) + r"\(\)\s*\{")
+    for line in text.splitlines():
+        if not inside:
+            if opener.match(line):
+                inside = True
+        elif line.strip() == "}":
+            return "\n".join(body)
+        else:
+            body.append(line)
+    return ""
+
+
+def workspace_full_names(root: Path) -> frozenset[str] | None:
+    """Return every workspace member package name, or None when unreadable."""
+    try:
+        workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+        names = set()
+        for member in workspace["workspace"]["members"]:
+            doc = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))
+            names.add(doc["package"]["name"])
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        return None
+    return frozenset(names)
+
+
+def clippy_features(*bodies: str) -> frozenset[str]:
+    """Collect bare cargo feature names from --features values in bodies."""
+    features = set()
+    for body in bodies:
+        for match in FEATURE_VALUE.finditer(body):
+            for item in match.group(1).split(","):
+                features.add(item.rsplit("/", 1)[-1])
+    return frozenset(features)
+
+
+def lane_selection(
+    body: str, full_names: frozenset[str]
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return a lane body's (selected, excluded) workspace package names."""
+    excluded = frozenset(
+        match.group(1)
+        for match in PACKAGE_EXCLUDE.finditer(body)
+        if match.group(1) in full_names
+    )
+    selected = {
+        match.group(1)
+        for match in PACKAGE_SELECT.finditer(body)
+        if match.group(1) in full_names
+    }
+    if "--workspace" in body:
+        selected.update(full_names - excluded)
+    return frozenset(selected), excluded
+
+
+def except_spans(block: str) -> list[tuple[int, int]]:
+    """Return spans from each ``except`` to the next ``, with``, sentence end, or ``;``."""
+    spans: list[tuple[int, int]] = []
+    for match in re.finditer(r"\bexcept\b", block):
+        boundary = re.search(
+            r", with|;|[.!?](?=\s|$)"
+            r"|\band\s+the\s+`(services|node-runtime)`\s+lane\b",
+            block[match.end() :],
+        )
+        stop = match.end() + boundary.start() if boundary else len(block)
+        spans.append((match.start(), stop))
+    return spans
+
+
+def find_lane_block(text: str) -> str | None:
+    """Return the build-and-test paragraph that describes the clippy lanes."""
+    for block in re.split(r"\n\s*\n", text):
+        if "split into lanes" in block:
+            return block
+    return None
+
+
+def clippy_lane_findings(
+    block: str,
+    full_names: frozenset[str],
+    features: frozenset[str],
+    services_body: str,
+    node_body: str,
+) -> list[str]:
+    """Check lane prose against workspace packages and the clippy script.
+
+    Names come from parenthetical lists after a lane mention and from
+    backticked spans. Each name belongs to the nearest preceding lane
+    mention, so a name inside the node-runtime list is checked against
+    the node-runtime lane even when one paragraph describes both lanes.
+    Names inside an except list check against the lane excludes; other
+    names check against the lane selection derived from --workspace,
+    -p, and --exclude, so workspace-selected packages pass and excluded
+    packages cannot pose as checked. Every lane in LANE_LABELS must be
+    mentioned, so deleting a lane from the paragraph is a finding.
+    """
+    bodies = {"services": services_body, "node-runtime": node_body}
+    selection = {
+        lane: lane_selection(body, full_names) for lane, body in bodies.items()
+    }
+    spans = except_spans(block)
+    pairs: list[tuple[str, str, int]] = []
+    for group in re.finditer(r"`(services|node-runtime)`\s*\(([^)]*)\)", block):
+        for word in re.split(r"[,;\s]+", group.group(2)):
+            word = word.strip(".,;:!?\"'()`")
+            if word and word not in ("and", "or") and word not in features:
+                pairs.append((word, group.group(1), group.start()))
+    mentions = [
+        (match.start(), match.group(1))
+        for match in re.finditer(r"`(services|node-runtime)`", block)
+    ]
+    for match in BACKTICK_SPAN.finditer(block):
+        token = match.group(1)
+        if token in LANE_LABELS or token in features:
+            continue
+        lane = None
+        for mention_pos, mention_lane in mentions:
+            if mention_pos < match.start():
+                lane = mention_lane
+            else:
+                break
+        if lane is None:
+            for mention_pos, mention_lane in mentions:
+                if mention_pos > match.start():
+                    lane = mention_lane
+                    break
+        if lane is None:
+            continue
+        pairs.append((token, lane, match.start()))
+    findings: list[str] = []
+    seen: set[tuple[str, str, bool]] = set()
+    for token, lane, pos in pairs:
+        excluded = any(start <= pos < stop for start, stop in spans)
+        if (token, lane, excluded) in seen:
+            continue
+        seen.add((token, lane, excluded))
+        full = token if token in full_names else "bitcoin-rs-" + token
+        if full not in full_names:
+            findings.append(
+                f"unknown crate name `{token}` in {lane} lane description; "
+                "use a workspace package name"
+            )
+        elif excluded:
+            if full not in selection[lane][1]:
+                findings.append(
+                    f"`{token}` is listed as excluded under {lane} "
+                    "but scripts/ci-pr.sh does not exclude it there"
+                )
+        elif full not in selection[lane][0]:
+            findings.append(
+                f"`{token}` is listed under {lane} "
+                "but scripts/ci-pr.sh does not check it there"
+            )
+    for lane in sorted(LANE_LABELS):
+        if f"`{lane}`" not in block:
+            findings.append(
+                f"lane `{lane}` defined by scripts/ci-pr.sh "
+                "is not documented in the clippy lane paragraph"
+            )
+    return findings
+
+
+def workflow_action_uses(lane_text: str) -> frozenset[str]:
+    """Return the action paths that a workflow's live `uses:` fields name."""
+    uses: set[str] = set()
+    run_block_indent: int | None = None
+    with_indent: int | None = None
+    for line in lane_text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if run_block_indent is not None:
+            if indent > run_block_indent:
+                continue
+            run_block_indent = None
+        if with_indent is not None:
+            if indent > with_indent:
+                continue
+            with_indent = None
+        candidate = stripped
+        candidate_indent = indent
+        if len(candidate) > 1 and candidate.startswith("-") and candidate[1] in " \t":
+            candidate = candidate[1:].lstrip()
+            candidate_indent = indent + (len(stripped) - len(candidate))
+        if candidate.startswith("run:"):
+            remainder = candidate[len("run:"):].lstrip()
+            if remainder.startswith(("|", ">")):
+                run_block_indent = candidate_indent
+                continue
+        elif candidate.startswith("with:"):
+            remainder = candidate[len("with:"):].lstrip()
+            if not remainder or remainder.startswith("#"):
+                with_indent = candidate_indent
+                continue
+        match = ACTION_USE.match(line)
+        if match:
+            uses.add(match.group(1).removeprefix("./"))
+    return frozenset(uses)
+
+
+def uncredited_action_findings(
+    visible: list[tuple[int, str]], lane_texts: tuple[str, ...]
+) -> list[tuple[int, str]]:
+    """Flag .github/actions paths that no main CI workflow `uses:` field names."""
+    findings: list[tuple[int, str]] = []
+    used = frozenset().union(*(workflow_action_uses(lane) for lane in lane_texts))
+    for line_no, line in visible:
+        for match in ACTION_PATH.finditer(line):
+            action = match.group(0)
+            if action not in used:
+                findings.append((line_no, action))
+    return findings
+
+
+def read_optional_text(path: Path) -> str | None:
+    """Return a file's text, or None when it is unreadable or empty."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    return text if text.strip() else None
 
 
 class BookError(Exception):
@@ -345,8 +671,117 @@ def check(book_label: str) -> list[Finding]:
         check_page_links(book, rel, findings)
         check_hygiene(book, rel, findings)
     check_hygiene(book, "SUMMARY.md", findings)
+    check_repo_doc_lints(book, repo_root(Path(book_label)), findings)
     findings.sort(key=lambda finding: (finding.path, finding.line, finding.message))
     return findings
+
+
+def check_repo_doc_lints(book: Book, root: Path, findings: list[Finding]) -> None:
+    """Run the repo doc lints over the book, lane paragraph, and guide."""
+    try:
+        index_text = (root / EVIDENCE_INDEX_REL).read_text(encoding="utf-8")
+    except OSError:
+        findings.append(
+            Finding(
+                EVIDENCE_INDEX_REL,
+                1,
+                "evidence index is missing or unreadable; "
+                "chapter counts are unverifiable",
+            )
+        )
+    else:
+        expected = parse_evidence_counts(index_text)
+        if expected is None:
+            findings.append(
+                Finding(
+                    EVIDENCE_INDEX_REL,
+                    1,
+                    "evidence index has no clause counts; "
+                    "chapter counts are unverifiable",
+                )
+            )
+        else:
+            for rel in book.chapter_paths():
+                for line_no, message in stale_count_findings(
+                    book.page(rel).visible, expected
+                ):
+                    findings.append(book.report(rel, line_no, message))
+    try:
+        lane_text = (root / BUILD_AND_TEST_REL).read_text(encoding="utf-8")
+        script_text = (root / CLIPPY_SCRIPT_REL).read_text(encoding="utf-8")
+    except OSError:
+        lane_text, script_text = "", ""
+    block = find_lane_block(lane_text)
+    full_names = workspace_full_names(root)
+    services_body = shell_func_body(script_text, "clippy_lane_services")
+    node_body = shell_func_body(script_text, "clippy_lane_node_runtime")
+    if block is not None and full_names and services_body and node_body:
+        lane_line = next(
+            (
+                line_no
+                for line_no, line in visible_lines(lane_text)[1]
+                if "split into lanes" in line
+            ),
+            1,
+        )
+        for message in clippy_lane_findings(
+            block,
+            full_names,
+            clippy_features(services_body, node_body),
+            services_body,
+            node_body,
+        ):
+            findings.append(
+                Finding(f"{book.label}/src/contribute/build-and-test.md", lane_line, message)
+            )
+    else:
+        if block is None:
+            reasons = ["clippy lane paragraph is missing from contribute/build-and-test.md"]
+        else:
+            reasons = []
+        if not full_names:
+            reasons.append("workspace package names are unreadable")
+        if not services_body:
+            reasons.append("clippy_lane_services is missing from scripts/ci-pr.sh")
+        if not node_body:
+            reasons.append("clippy_lane_node_runtime is missing from scripts/ci-pr.sh")
+        for reason in reasons:
+            findings.append(
+                Finding(
+                    f"{book.label}/src/contribute/build-and-test.md",
+                    1,
+                    f"clippy lane drift is unverifiable: {reason}",
+                )
+            )
+    contributing = read_optional_text(root / CONTRIBUTING_REL)
+    github_ci = read_optional_text(root / GITHUB_CI_REL)
+    depot_ci = read_optional_text(root / DEPOT_CI_REL)
+    for rel, text in (
+        (CONTRIBUTING_REL, contributing),
+        (GITHUB_CI_REL, github_ci),
+        (DEPOT_CI_REL, depot_ci),
+    ):
+        if text is None:
+            findings.append(
+                Finding(
+                    rel,
+                    1,
+                    "action credit input is missing, unreadable, or empty; "
+                    "action credits are unverifiable",
+                )
+            )
+    lane_texts = tuple(text for text in (github_ci, depot_ci) if text is not None)
+    if contributing is not None and lane_texts:
+        visible = visible_lines(contributing)[1]
+        for line_no, action in uncredited_action_findings(visible, lane_texts):
+            findings.append(
+                Finding(
+                    CONTRIBUTING_REL,
+                    line_no,
+                    f"{action} is cited in CONTRIBUTING.md "
+                    "but no main CI lane references it",
+                )
+            )
 
 
 def main() -> int:

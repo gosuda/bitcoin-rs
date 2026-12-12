@@ -1,7 +1,5 @@
 use bitcoin_rs_consensus::primitives::Hash256;
 
-use crate::assumeutxo::AssumeUtxoDiskStatus;
-
 pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in bytes {
@@ -13,14 +11,18 @@ pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     }
     !crc
 }
-use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
+use crate::{ColumnFamily, KvSnapshot, KvStore, StorageError, WriteCondition};
 
 pub const DURABLE_HEAD_KEY: &[u8] = b"node:durable-head";
 
+pub const DURABLE_HEAD_UNREADABLE_MESSAGE: &str =
+    "durable head row is unreadable; refusing to treat it as absent";
+
 pub const SCRIPT_ATTESTATION_KEY: &[u8] = b"node:script-attestation";
-pub const SCRIPT_ATTESTATION_SUFFIX_KEY: &[u8] = b"node:script-attestation-suffix";
 
 const SCRIPT_ATTESTATION_ROW_LEN: usize = 9;
+
+const SCRIPT_ATTESTATION_UNREADABLE_MESSAGE: &str = "script attestation row is unreadable";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScriptAttestation {
@@ -58,7 +60,7 @@ impl ScriptAttestation {
 
     pub(crate) fn from_row(row: &[u8], head: &DurableHead) -> Result<Self, StorageError> {
         let corrupt =
-            || StorageError::IncompatibleData("script attestation row is unreadable".to_owned());
+            || StorageError::IncompatibleData(SCRIPT_ATTESTATION_UNREADABLE_MESSAGE.to_owned());
         let row: &[u8; SCRIPT_ATTESTATION_ROW_LEN] = row.try_into().map_err(|_| corrupt())?;
         let commit_id = u64::from_le_bytes(row[..8].try_into().map_err(|_| corrupt())?);
         let level = Self::from_byte(row[8]).ok_or_else(corrupt)?;
@@ -74,7 +76,9 @@ pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 4;
 
 const DURABLE_HEAD_MAGIC: [u8; 4] = *b"BRSD";
 
-const DURABLE_HEAD_PAYLOAD_LEN: usize = 102 + crate::assumeutxo::AssumeUtxoDiskStatus::ENCODED_LEN;
+pub(crate) const CANONICAL_HEAD_PAYLOAD_LEN: usize = 102;
+const DURABLE_HEAD_PAYLOAD_LEN: usize =
+    CANONICAL_HEAD_PAYLOAD_LEN + crate::assumeutxo::AssumeUtxoDiskStatus::ENCODED_LEN;
 
 const DURABLE_HEAD_FRAME_LEN: usize = DURABLE_HEAD_MAGIC.len() + 1 + 4 + DURABLE_HEAD_PAYLOAD_LEN;
 
@@ -86,7 +90,6 @@ pub struct BodyExtent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurableHead {
-    pub assumeutxo: crate::assumeutxo::AssumeUtxoDiskStatus,
     pub commit_id: u64,
     pub height: u32,
     pub tip: Hash256,
@@ -113,7 +116,6 @@ impl DurableHead {
             payload[66..70].copy_from_slice(&height.to_be_bytes());
             payload[70..102].copy_from_slice(hash.as_byte_array());
         }
-        payload[102..].copy_from_slice(&self.assumeutxo.encode());
 
         let mut frame = [0_u8; DURABLE_HEAD_FRAME_LEN];
         frame[..DURABLE_HEAD_MAGIC.len()].copy_from_slice(&DURABLE_HEAD_MAGIC);
@@ -142,12 +144,18 @@ impl DurableHead {
         if crc32c(payload) != checksum {
             return None;
         }
-        parse_payload(payload)
+        if payload[CANONICAL_HEAD_PAYLOAD_LEN..]
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        parse_payload(&payload[..CANONICAL_HEAD_PAYLOAD_LEN])
     }
 }
 
-fn parse_payload(payload: &[u8]) -> Option<DurableHead> {
-    if payload.len() != DURABLE_HEAD_PAYLOAD_LEN {
+pub(crate) fn parse_payload(payload: &[u8]) -> Option<DurableHead> {
+    if payload.len() != CANONICAL_HEAD_PAYLOAD_LEN {
         return None;
     }
     let commit_id = u64::from_be_bytes(payload[0..8].try_into().ok()?);
@@ -175,7 +183,6 @@ fn parse_payload(payload: &[u8]) -> Option<DurableHead> {
         None
     };
     Some(DurableHead {
-        assumeutxo: crate::assumeutxo::AssumeUtxoDiskStatus::decode(&payload[102..])?,
         commit_id,
         height,
         tip,
@@ -197,14 +204,59 @@ pub trait DurableHeadStore: Send + Sync + 'static {
 
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError>;
 
-    /// The weakest level of the commits made above a pending assumeutxo base.
-    /// An absent row, or a row naming another head, reads as `Unattested`.
-    fn load_suffix_attestation(
-        &self,
-        head: &DurableHead,
-    ) -> Result<ScriptAttestation, StorageError>;
-
     fn attest(&self, head: &DurableHead, level: ScriptAttestation) -> Result<(), StorageError>;
+}
+
+pub fn read_snapshot_head(snapshot: &dyn KvSnapshot) -> Result<Option<DurableHead>, StorageError> {
+    let row = snapshot
+        .get_bounded(
+            ColumnFamily::UtxoMeta,
+            DURABLE_HEAD_KEY,
+            DURABLE_HEAD_FRAME_LEN,
+        )
+        .map_err(|error| row_read_error(error, DURABLE_HEAD_UNREADABLE_MESSAGE))?;
+    decode_head_row(row)
+}
+
+pub fn read_snapshot_attestation(
+    snapshot: &dyn KvSnapshot,
+    head: &DurableHead,
+) -> Result<ScriptAttestation, StorageError> {
+    let row = snapshot
+        .get_bounded(
+            ColumnFamily::UtxoMeta,
+            SCRIPT_ATTESTATION_KEY,
+            SCRIPT_ATTESTATION_ROW_LEN,
+        )
+        .map_err(|error| row_read_error(error, SCRIPT_ATTESTATION_UNREADABLE_MESSAGE))?;
+    decode_attestation_row(row, head)
+}
+
+fn row_read_error(error: crate::BoundedReadError, unreadable_message: &str) -> StorageError {
+    match error {
+        crate::BoundedReadError::Limit { .. } => {
+            StorageError::IncompatibleData(unreadable_message.to_owned())
+        }
+        error => StorageError::backend(error.to_string()),
+    }
+}
+
+fn decode_head_row(row: Option<Vec<u8>>) -> Result<Option<DurableHead>, StorageError> {
+    row.map(|bytes| {
+        DurableHead::decode(&bytes).ok_or_else(|| {
+            StorageError::IncompatibleData(DURABLE_HEAD_UNREADABLE_MESSAGE.to_owned())
+        })
+    })
+    .transpose()
+}
+
+fn decode_attestation_row(
+    row: Option<Vec<u8>>,
+    head: &DurableHead,
+) -> Result<ScriptAttestation, StorageError> {
+    row.map_or(Ok(ScriptAttestation::Unattested), |row| {
+        ScriptAttestation::from_row(&row, head)
+    })
 }
 
 pub struct KvDurableHeadStore<S: KvStore> {
@@ -218,7 +270,23 @@ impl<S: KvStore> KvDurableHeadStore<S> {
     }
 
     fn load_bytes(&self) -> Result<Option<Vec<u8>>, StorageError> {
-        self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)
+        self.store
+            .get_bounded(
+                ColumnFamily::UtxoMeta,
+                DURABLE_HEAD_KEY,
+                DURABLE_HEAD_FRAME_LEN,
+            )
+            .map_err(|error| row_read_error(error, DURABLE_HEAD_UNREADABLE_MESSAGE))
+    }
+
+    fn load_attestation_row(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        self.store
+            .get_bounded(
+                ColumnFamily::UtxoMeta,
+                SCRIPT_ATTESTATION_KEY,
+                SCRIPT_ATTESTATION_ROW_LEN,
+            )
+            .map_err(|error| row_read_error(error, SCRIPT_ATTESTATION_UNREADABLE_MESSAGE))
     }
 
     fn write_attestation(
@@ -248,34 +316,11 @@ impl<S: KvStore> KvDurableHeadStore<S> {
 
 impl<S: KvStore> DurableHeadStore for KvDurableHeadStore<S> {
     fn load(&self) -> Result<Option<DurableHead>, StorageError> {
-        self.load_bytes()?
-            .map(|bytes| {
-                DurableHead::decode(&bytes).ok_or_else(|| {
-                    StorageError::IncompatibleData(
-                        "durable head row is unreadable; refusing to treat it as absent".to_owned(),
-                    )
-                })
-            })
-            .transpose()
+        decode_head_row(self.load_bytes()?)
     }
 
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError> {
-        self.store
-            .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_KEY)?
-            .map_or(Ok(ScriptAttestation::Unattested), |row| {
-                ScriptAttestation::from_row(&row, head)
-            })
-    }
-
-    fn load_suffix_attestation(
-        &self,
-        head: &DurableHead,
-    ) -> Result<ScriptAttestation, StorageError> {
-        self.store
-            .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_SUFFIX_KEY)?
-            .map_or(Ok(ScriptAttestation::Unattested), |row| {
-                ScriptAttestation::from_row(&row, head)
-            })
+        decode_attestation_row(self.load_attestation_row()?, head)
     }
 
     fn attest(&self, head: &DurableHead, level: ScriptAttestation) -> Result<(), StorageError> {
@@ -287,7 +332,6 @@ impl<S: KvStore> DurableHeadStore for KvDurableHeadStore<S> {
 pub struct InMemoryDurableHeadStore {
     head: parking_lot::RwLock<Option<DurableHead>>,
     attestation: parking_lot::RwLock<Option<(u64, ScriptAttestation)>>,
-    suffix: parking_lot::RwLock<Option<(u64, ScriptAttestation)>>,
 }
 
 impl InMemoryDurableHeadStore {
@@ -296,7 +340,6 @@ impl InMemoryDurableHeadStore {
         Self {
             head: parking_lot::RwLock::new(None),
             attestation: parking_lot::RwLock::new(None),
-            suffix: parking_lot::RwLock::new(None),
         }
     }
 }
@@ -309,17 +352,6 @@ impl DurableHeadStore for InMemoryDurableHeadStore {
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError> {
         let attestation = *self.attestation.read();
         Ok(match attestation {
-            Some((commit_id, level)) if commit_id == head.commit_id => level,
-            _ => ScriptAttestation::Unattested,
-        })
-    }
-
-    fn load_suffix_attestation(
-        &self,
-        head: &DurableHead,
-    ) -> Result<ScriptAttestation, StorageError> {
-        let suffix = *self.suffix.read();
-        Ok(match suffix {
             Some((commit_id, level)) if commit_id == head.commit_id => level,
             _ => ScriptAttestation::Unattested,
         })
@@ -360,20 +392,6 @@ impl InMemoryDurableHeadStore {
             .attestation
             .map_or(previous, |batch| previous.min(batch));
         *self.attestation.write() = Some((next.commit_id, level));
-        if matches!(next.assumeutxo, AssumeUtxoDiskStatus::Validating { .. }) {
-            let suffix = match expected {
-                Some(current)
-                    if matches!(current.assumeutxo, AssumeUtxoDiskStatus::Validating { .. }) =>
-                {
-                    let previous = self.load_suffix_attestation(current)?;
-                    records
-                        .attestation
-                        .map_or(previous, |batch| previous.min(batch))
-                }
-                _ => ScriptAttestation::Full,
-            };
-            *self.suffix.write() = Some((next.commit_id, suffix));
-        }
         *head = Some(*next);
         Ok(())
     }
@@ -382,10 +400,10 @@ impl InMemoryDurableHeadStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn sample(commit_id: u64) -> DurableHead {
         DurableHead {
-            assumeutxo: crate::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id,
             height: 41,
             tip: Hash256::from_le_bytes(&[0x5A_u8; 32]),
@@ -409,62 +427,6 @@ mod tests {
             ..sample(1)
         };
         assert_eq!(DurableHead::decode(&bare.encode()), Some(bare));
-    }
-
-    #[test]
-    fn snapshot_root_frame_covers_pending_and_terminal_states() {
-        use crate::assumeutxo::{AssumeUtxoDiskStatus, PendingHistoricalBlock};
-        let base_hash = Hash256::from_le_bytes(&[0x31; 32]);
-        let commitment = Hash256::from_le_bytes(&[0x52; 32]);
-        let statuses = [
-            AssumeUtxoDiskStatus::Validating {
-                base_height: 100,
-                base_hash,
-                expected_hash_serialized: commitment,
-                chain_tx_count: 120,
-                historical_height: 41,
-                historical_hash: sample(1).tip,
-                pending: Some(PendingHistoricalBlock {
-                    height: 42,
-                    hash: base_hash,
-                    position: Some(crate::BlockFilePosition {
-                        file_no: 7,
-                        offset: 128,
-                        len: 500,
-                    }),
-                }),
-                checkpoint: Some(crate::assumeutxo::HistoricalCheckpointRef {
-                    checkpoint: crate::checkpoint::CheckpointReference {
-                        generation: 9,
-                        manifest_sha256: [7; 32],
-                    },
-                    height: 40,
-                    hash: base_hash,
-                }),
-            },
-            AssumeUtxoDiskStatus::Finalized {
-                base_height: 100,
-                base_hash,
-                validated_hash_serialized: commitment,
-            },
-            AssumeUtxoDiskStatus::Failed {
-                base_height: 100,
-                base_hash,
-                expected_hash_serialized: commitment,
-                actual_hash_serialized: Hash256::default(),
-            },
-        ];
-        for assumeutxo in statuses {
-            let root = DurableHead {
-                assumeutxo,
-                ..sample(5)
-            };
-            assert_eq!(DurableHead::decode(&root.encode()), Some(root));
-            let mut frame = root.encode();
-            let last = frame.len() - 1;
-            frame[last] ^= 1;
-            assert!(DurableHead::decode(&frame).is_none());
-        }
     }
 
     #[test]
@@ -544,6 +506,218 @@ mod tests {
             ScriptAttestation::Full,
             "the attestation names the head it was checked against"
         );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct CountingStore {
+        inner: crate::MemoryKvStore,
+        unbounded_gets: std::sync::atomic::AtomicUsize,
+    }
+
+    struct CountingSnapshot<'a> {
+        inner: Box<dyn KvSnapshot + 'a>,
+        unbounded_gets: &'a std::sync::atomic::AtomicUsize,
+    }
+
+    impl KvSnapshot for CountingSnapshot<'_> {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.unbounded_gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+            self.inner.get_bounded(cf, key, max_bytes)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<crate::KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: crate::PrefixScanLimit,
+        ) -> Result<crate::PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+    }
+
+    impl KvStore for CountingStore {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.unbounded_gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+            self.inner.get_bounded(cf, key, max_bytes)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<crate::KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: crate::PrefixScanLimit,
+        ) -> Result<crate::PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> crate::BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: crate::BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: crate::BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            let inner = self.inner.snapshot()?;
+            Ok(Box::new(CountingSnapshot {
+                inner,
+                unbounded_gets: &self.unbounded_gets,
+            }))
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<crate::Bytes>>, StorageError> {
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &std::path::Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &std::path::Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: crate::PersistFault) {
+            self.inner.arm_persist_fault(fault)
+        }
+    }
+
+    impl CountingStore {
+        fn unbounded_gets(&self) -> usize {
+            self.unbounded_gets.load(Ordering::SeqCst)
+        }
+    }
+
+    // BUD-01
+    #[test]
+    fn head_and_attestation_rows_are_read_through_their_frame_bounds() -> Result<(), StorageError> {
+        use std::sync::Arc;
+
+        let head = sample(7);
+        let attested = ScriptAttestation::AssumeValid.row(head.commit_id);
+        let store = Arc::new(CountingStore::default());
+        let durable = KvDurableHeadStore::new(Arc::clone(&store));
+        store.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head.encode())?;
+        store.put(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_KEY, &attested)?;
+        assert_eq!(read_snapshot_head(store.snapshot()?.as_ref())?, Some(head));
+        assert_eq!(
+            read_snapshot_attestation(store.snapshot()?.as_ref(), &head)?,
+            ScriptAttestation::AssumeValid
+        );
+        assert_eq!(durable.load()?, Some(head));
+        assert_eq!(
+            durable.load_attestation(&head)?,
+            ScriptAttestation::AssumeValid
+        );
+        assert_eq!(store.unbounded_gets(), 0);
+
+        store.put(
+            ColumnFamily::UtxoMeta,
+            DURABLE_HEAD_KEY,
+            &[0_u8; DURABLE_HEAD_FRAME_LEN + 1],
+        )?;
+        let head_row = read_snapshot_head(store.snapshot()?.as_ref());
+        assert!(
+            matches!(head_row, Err(StorageError::IncompatibleData(_))),
+            "an oversized head row must stay unreadable: {head_row:?}"
+        );
+        let loaded_head = durable.load();
+        assert!(
+            matches!(loaded_head, Err(StorageError::IncompatibleData(_))),
+            "an oversized head row must stay unreadable: {loaded_head:?}"
+        );
+        store.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head.encode())?;
+
+        store.put(
+            ColumnFamily::UtxoMeta,
+            SCRIPT_ATTESTATION_KEY,
+            &[0_u8; SCRIPT_ATTESTATION_ROW_LEN + 1],
+        )?;
+        let attestation_row = read_snapshot_attestation(store.snapshot()?.as_ref(), &head);
+        assert!(
+            matches!(attestation_row, Err(StorageError::IncompatibleData(_))),
+            "an oversized attestation row must stay unreadable: {attestation_row:?}"
+        );
+        let loaded_attestation = durable.load_attestation(&head);
+        assert!(
+            matches!(loaded_attestation, Err(StorageError::IncompatibleData(_))),
+            "an oversized attestation row must stay unreadable: {loaded_attestation:?}"
+        );
+        assert_eq!(store.unbounded_gets(), 0);
         Ok(())
     }
 }

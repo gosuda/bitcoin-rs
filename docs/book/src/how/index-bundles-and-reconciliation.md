@@ -19,7 +19,7 @@ A watermark is 36 bytes: the height little-endian, then the 32-byte block hash (
 
 Compact filter rows live in the segment tail: `encode_filter_key` keys each row by segment generation and height, and `encode_filter_value` stores `block_hash || filter_hash || header || gcs` (`crates/index/src/segment/format.rs`). `build_filter` adds every non-empty output script except `OP_RETURN` and every spent script, and derives the BIP158 hash keys from the first 16 bytes of the block hash (`crates/index/src/segment/tail.rs`). `append_filter` hashes `filter_hash || previous_header` to extend the BIP157 header chain.
 
-The row format is version 10, written under key `[0x00, b'V']` with value `0a 00 00 00` (`INDEX_FORMAT_VERSION_VALUE` in `crates/index/src/types.rs`). `IndexWriter::open` accepts that value only. Any other stored value returns `UnsupportedTxIndexFormatVersion`; rows with no version marker at all return `LegacyCursorlessIndex` (`crates/index/src/index/write.rs`). The runtime treats both as a rebuild request: it logs `recreating incompatible derived index namespace for rebuild at <path>: <error>`, publishes a synced `.txindex.reset` intent, recreates the namespace, and opens a replacement store (`crates/index/src/runtime/startup.rs`, `crates/index/src/runtime/startup/rebuild.rs`). There is no in-place migration.
+The row format is version 11, written under key `[0x00, b'V']` with value `0b 00 00 00` (`INDEX_FORMAT_VERSION_VALUE` in `crates/index/src/types.rs`). `IndexWriter::open` accepts that value only. Any other stored value returns `UnsupportedTxIndexFormatVersion`; rows with no version marker at all return `LegacyCursorlessIndex` (`crates/index/src/index/write.rs`). The runtime treats both as a rebuild request: it logs `recreating incompatible derived index namespace for rebuild at <path>: <error>`, publishes a synced `.txindex.reset` intent, recreates the namespace, and opens a replacement store (`crates/index/src/runtime/startup.rs`, `crates/index/src/runtime/startup/rebuild.rs`). There is no in-place migration.
 
 ## The write path is one conditioned batch
 
@@ -147,14 +147,14 @@ The artifact starts with a 73-byte `BRSIXART` header (`crates/index/src/portable
 
 Each record is `txid[32] || height u32 BE || count u8 || count * 6-byte TxPosition`. Records are sorted by `(txid[..8], height, txid[8..])`, never by raw key (`crates/index/src/portable/artifact.rs`).
 
-Real header from a 20-block regtest export:
+Header from a 20-block regtest export. The capture is from index format 9, so its index format field holds `09 00 00 00`. A format 11 export holds `0b 00 00 00` in that field:
 
 ```text
 00000000: 4252 5349 5841 5254 0101 0000 0009 0000  BRSIXART........
 00000010: 00fa bfb5 da00 0000 14d7 a239 1f09 0131  ...........9...1
 ```
 
-`01` is the family, `01 00 00 00` the artifact version, `0a 00 00 00` the index format, `fa bf b5 da` the regtest magic, and `00 00 00 14` the base height 20.
+`01` is the family, `01 00 00 00` the artifact version, `09 00 00 00` the index format of the capture, `fa bf b5 da` the regtest magic, and `00 00 00 14` the base height 20.
 
 ### What import checks, and in what order
 
@@ -213,7 +213,7 @@ $ ./target/release/bitcoin-rs --network regtest --data-dir $DATA/idx \
  "height":20,"records":21,"bytes":976},"target":"bitcoin_rs_index::runtime::startup"}
 ```
 
-The manifest carries the identity the importer will re-check:
+The manifest carries the identity the importer will re-check. This trace is from index format 9. A format 11 export writes `"format_version": 11`, and its artifact digest differs, because the artifact header holds the index format:
 
 ```json
 {

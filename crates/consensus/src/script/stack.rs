@@ -1,6 +1,5 @@
 use smallvec::SmallVec;
 use thiserror::Error;
-use tinyvec::ArrayVec;
 
 // SCR-02
 #[derive(Clone, Debug)]
@@ -8,12 +7,6 @@ pub(crate) enum ScriptItem<'a> {
     Num(i64),
     Bytes(SmallVec<[u8; 32]>),
     Borrowed(&'a [u8]),
-}
-
-impl<'a> Default for ScriptItem<'a> {
-    fn default() -> Self {
-        Self::Bytes(SmallVec::new())
-    }
 }
 
 impl<'a> PartialEq for ScriptItem<'a> {
@@ -32,26 +25,19 @@ impl<'a> PartialEq for ScriptItem<'a> {
 
 impl<'a> Eq for ScriptItem<'a> {}
 
-pub(crate) const MAX_STACK_DEPTH: usize = 1000;
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Stack<'a> {
-    items: ArrayVec<[ScriptItem<'a>; MAX_STACK_DEPTH]>,
+    items: Vec<ScriptItem<'a>>,
 }
 
 impl<'a> Stack<'a> {
-    pub(crate) const MAX_DEPTH: usize = MAX_STACK_DEPTH;
-
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn push(&mut self, item: ScriptItem<'a>) -> Result<(), StackError> {
-        match self.items.try_push(item) {
-            Some(_) => Err(StackError::Overflow),
-            None => Ok(()),
-        }
+    pub(crate) fn push(&mut self, item: ScriptItem<'a>) {
+        self.items.push(item);
     }
 
     pub(crate) fn pop(&mut self) -> Result<ScriptItem<'a>, StackError> {
@@ -92,9 +78,6 @@ impl<'a> Stack<'a> {
         if depth > self.items.len() {
             return Err(StackError::Underflow);
         }
-        if self.items.is_full() {
-            return Err(StackError::Overflow);
-        }
         let index = self.items.len() - depth;
         self.items.insert(index, item);
         Ok(())
@@ -111,7 +94,8 @@ impl<'a> Stack<'a> {
 
     pub(crate) fn roll(&mut self, depth: usize) -> Result<(), StackError> {
         let item = self.remove_at(depth)?;
-        self.push(item)
+        self.push(item);
+        Ok(())
     }
 
     pub(crate) fn drain(&mut self, count: usize) -> Result<Vec<ScriptItem<'a>>, StackError> {
@@ -139,8 +123,6 @@ impl<'a> Stack<'a> {
 
 #[derive(Debug, Error, PartialEq)]
 pub(crate) enum StackError {
-    #[error("script stack overflow")]
-    Overflow,
     #[error("script stack underflow")]
     Underflow,
 }
@@ -150,24 +132,11 @@ mod tests {
     use super::{ScriptItem, Stack, StackError};
 
     #[test]
-    fn stack_rejects_overflow_and_reports_underflow() {
-        let mut stack = Stack::new();
-        assert_eq!(stack.pop(), Err(StackError::Underflow));
-        for value in 0..Stack::MAX_DEPTH {
-            let num = i64::try_from(value)
-                .unwrap_or_else(|error| panic!("stack test index should fit in i64: {error}"));
-            assert_eq!(stack.push(ScriptItem::Num(num)), Ok(()));
-        }
-        assert_eq!(stack.len(), Stack::MAX_DEPTH);
-        assert_eq!(stack.push(ScriptItem::Num(1)), Err(StackError::Overflow));
-    }
-
-    #[test]
     fn invalid_depths_return_underflow_without_mutating() -> Result<(), StackError> {
-        for len in [0, 1, Stack::MAX_DEPTH] {
+        for len in [0, 1, 3] {
             let mut stack = Stack::new();
             for _ in 0..len {
-                stack.push(ScriptItem::Num(7))?;
+                stack.push(ScriptItem::Num(7));
             }
             let before = stack.clone();
             for depth in [len, len + 1, usize::MAX] {
@@ -184,7 +153,7 @@ mod tests {
     fn valid_depths_preserve_top_relative_order() -> Result<(), StackError> {
         let mut stack = Stack::new();
         for value in [1, 2, 3] {
-            stack.push(ScriptItem::Num(value))?;
+            stack.push(ScriptItem::Num(value));
         }
         assert_eq!(stack.peek_at(0), Ok(&ScriptItem::Num(3)));
         assert_eq!(stack.peek_at(2), Ok(&ScriptItem::Num(1)));

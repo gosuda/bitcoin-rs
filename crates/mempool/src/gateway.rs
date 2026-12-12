@@ -15,7 +15,7 @@ use bitcoin_rs_consensus::{
 use hashbrown::{HashMap, HashSet};
 use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seam"))]
 use std::sync::mpsc;
 
 struct PrevoutMap<'a> {
@@ -95,6 +95,8 @@ pub enum ChainChangeError {
     GenerationMoved,
     #[error("chain change guard belongs to another gateway")]
     ForeignGuard,
+    #[error("chain snapshot is unavailable")]
+    SnapshotUnavailable,
     #[error("mempool delivery queue is full")]
     DeliveryQueueFull,
 }
@@ -290,7 +292,7 @@ impl PreparedAdmission {
                 &chain,
                 height,
                 request.locktime_cutoff,
-                VerifyFlags::STANDARD,
+                VerifyFlags::STANDARD.union(request.next_block_script_flags),
                 self.engine,
                 Some(&signature_cache),
             )
@@ -579,14 +581,14 @@ impl Drop for DrainScope {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seam"))]
 #[derive(Default)]
 struct BeginChainProbes {
     entered: Option<mpsc::Sender<()>>,
     lock_held: Option<BeginLockHold>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seam"))]
 struct BeginLockHold {
     signal: mpsc::Sender<bool>,
     resume: mpsc::Receiver<()>,
@@ -604,7 +606,7 @@ pub struct MempoolGateway {
     chain_generation: AtomicU64,
     engine: ValidationEngine,
     script_cache: Option<Arc<ScriptExecutionCache>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seam"))]
     begin_probes: Mutex<BeginChainProbes>,
 }
 
@@ -647,7 +649,7 @@ impl MempoolGateway {
             chain_generation: AtomicU64::new(0),
             engine,
             script_cache,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seam"))]
             begin_probes: Mutex::new(BeginChainProbes::default()),
         }
     }
@@ -706,10 +708,10 @@ impl MempoolGateway {
     }
 
     pub fn begin_chain_change(self: &Arc<Self>) -> Result<ChainChangeGuard, ChainChangeError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seam"))]
         self.notify_begin_entry();
         let pool_guard = self.pool.write();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seam"))]
         self.hold_at_begin_lock();
         let current = self.chain_generation.load(Ordering::Relaxed);
         if !current.is_multiple_of(2) {
@@ -726,14 +728,14 @@ impl MempoolGateway {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seam"))]
     fn notify_begin_entry(&self) {
         if let Some(entered) = self.begin_probes.lock().entered.as_ref() {
             let _ = entered.send(());
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seam"))]
     fn hold_at_begin_lock(&self) {
         let Some(hold) = self.begin_probes.lock().lock_held.take() else {
             return;
@@ -745,7 +747,7 @@ impl MempoolGateway {
         let _ = hold.resume.recv();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seam"))]
     pub fn install_begin_chain_change_probes(
         &self,
         entered: mpsc::Sender<()>,
@@ -984,8 +986,11 @@ impl MempoolGateway {
         engine: ValidationEngine,
     ) -> PreparedAdmission {
         let policy = pool.policy_snapshot();
-        let standard_result =
-            crate::standardness::is_standard_tx(&request.tx, &policy.standardness);
+        let standard_result = crate::standardness::is_standard_tx(
+            &request.tx,
+            &policy.standardness,
+            request.next_block_script_flags,
+        );
         let already_known = pool.contains_txid(&request.tx.txid());
         let oversize = matches!(
             standard_result,
@@ -1051,6 +1056,7 @@ impl MempoolGateway {
         let fact = crate::standardness::evaluate_one(
             pool,
             &policy.standardness,
+            request.next_block_script_flags,
             &request.tx,
             &prevouts,
             context,
@@ -1193,7 +1199,7 @@ impl MempoolGateway {
         let mut failing = Vec::new();
         for tx in residents {
             let Some(snapshot) = chain.snapshot(&tx) else {
-                continue;
+                return Err(ChainChangeError::SnapshotUnavailable);
             };
             let next_height = snapshot.height.saturating_add(1);
             let fails = {
@@ -1568,9 +1574,10 @@ impl MempoolGateway {
         let hold = error
             == AdmitError::Policy(crate::standardness::AcceptanceRejectReason::MissingInputs)
             && crate::admission::can_hold_orphan(
-                pool,
                 &request.tx,
+                crate::admission::has_unspendable_input(pool, &request.tx),
                 &pool.policy_snapshot().standardness,
+                request.next_block_script_flags,
             );
         let mut lifecycle = self.lifecycle.lock();
         if hold {

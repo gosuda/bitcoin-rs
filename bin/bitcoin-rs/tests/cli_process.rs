@@ -279,6 +279,54 @@ fn base64(input: &[u8]) -> String {
     encoded
 }
 
+#[cfg(feature = "ibd-bench")]
+// IBD-02
+#[test]
+fn benchmark_identity_reports_the_build_checkout_commit() -> Result<(), TestError> {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let expected = if repository.join(".git").exists() {
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repository)
+            .output()?;
+        assert!(
+            head.status.success(),
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&head.stderr)
+        );
+        Some(String::from_utf8(head.stdout)?)
+    } else {
+        None
+    };
+    let root = tempfile::tempdir()?;
+    let mut command = build(
+        root.path(),
+        SocketAddr::from(([127, 0, 0, 1], 18443)),
+        &["--benchmark-identity".into()],
+        &root.path().join("stderr.log"),
+    )?;
+    let output = command
+        .current_dir(root.path())
+        .stdout(Stdio::piped())
+        .output()?;
+    let stderr = std::fs::read_to_string(root.path().join("stderr.log"))?;
+    assert!(
+        output.status.success(),
+        "benchmark identity must exit successfully: {stderr}"
+    );
+    let report: Value = sonic_rs::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "benchmark identity stdout is not valid JSON: {error:?}; stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(
+        report["revision"]["commit"].as_str(),
+        expected.as_deref().map(str::trim)
+    );
+    Ok(())
+}
+
 #[test]
 fn bitcoin_conf_semicolon_credentials_authenticate_end_to_end() -> Result<(), TestError> {
     let root = tempfile::tempdir()?;

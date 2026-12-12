@@ -44,11 +44,13 @@ impl DurableReceipt {
     }
 }
 
-pub(super) fn sync_appended_blocks(handles: &Chainstate) -> Result<(), ApplyError> {
+pub(super) fn sync_appended_blocks(
+    handles: &Chainstate,
+) -> Result<Option<bitcoin_rs_storage::BodyExtent>, ApplyError> {
     let Some(store) = handles.block_body_store.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
-    store.sync().map_err(ApplyError::DurableHeadCommit)
+    store.sync_extent().map_err(ApplyError::DurableHeadCommit)
 }
 
 pub(super) fn stored_body_row(
@@ -71,6 +73,7 @@ pub(super) fn commit_disconnect_head(
     disconnected_hash: Hash256,
     chain_tx_count_after: u64,
     coin_delta: bitcoin_rs_storage::WindowDelta,
+    mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
 ) -> Result<DurableReceipt, ApplyError> {
     let prior = handles
         .durable_head
@@ -90,14 +93,6 @@ pub(super) fn commit_disconnect_head(
         });
     }
     let next = DurableHead {
-        assumeutxo: match head.assumeutxo {
-            crate::AssumeUtxoDiskStatus::Finalized { base_height, .. }
-                if parent_tip.height < base_height =>
-            {
-                crate::AssumeUtxoDiskStatus::Uninitialized
-            }
-            status => status,
-        },
         commit_id: head.commit_id + 1,
         height: parent_tip.height,
         tip: parent_tip.hash,
@@ -107,7 +102,7 @@ pub(super) fn commit_disconnect_head(
     };
     let _receipt = handles
         .commit_authority
-        .commit_disconnect(head, &next, coin_delta)
+        .commit_disconnect(head, &next, coin_delta, mode)
         .map_err(|error| match error {
             bitcoin_rs_storage::CommitError::Storage(s) => ApplyError::DurableHeadCommit(s),
             other => ApplyError::DurableHeadCommit(bitcoin_rs_storage::StorageError::backend(
@@ -537,7 +532,12 @@ fn apply_replayed_gap_block(
     height: u32,
     hash: Hash256,
 ) -> Result<super::ConnectOutcome, ApplyError> {
-    let proven = match load_block_undo(handles.undo_store.as_ref(), height, hash) {
+    let proven = match load_block_undo(
+        handles.undo_store.as_ref(),
+        height,
+        hash,
+        &bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(payload),
+    ) {
         Ok(undo) if restored.is_some() => Some(ProvenApply::AssumeValidSkipped(
             super::prepare::prepare_apply(
                 payload,
@@ -569,6 +569,7 @@ fn apply_replayed_gap_block(
                 BlockProvenance::LocalReplay(replay_token)
             },
             staged: None,
+            proposal: None,
         },
         PublishMode::Replay {
             receipt: DurableReceipt::from_head(head),
@@ -666,6 +667,182 @@ mod tests {
     use crate::test_support::MemoryBodies;
     use crate::{ApplyError, Chainstate};
 
+    mod power_loss {
+        use std::io::ErrorKind;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
+        use bitcoin_rs_storage::block_body::{BlockBodyStore, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::commit::CommitFault;
+        use bitcoin_rs_storage::utxo::UtxoSet;
+        use bitcoin_rs_storage::{
+            AcceptedPrefix, BodyExtent, CommitError, FlatFileBlockStore, MemoryKvStore,
+            StorageError,
+        };
+
+        use crate::chain::regtest_fixture::mined_regtest_child_at;
+        use crate::test_fixtures::{TestError, TestResult, handles_with_store};
+        use crate::{ApplyError, Chainstate};
+
+        fn flat_chain(
+            dir: &Path,
+        ) -> TestResult<(Chainstate, Arc<FlatFileBlockStore>, Arc<MemoryKvStore>)> {
+            let index = Arc::new(MemoryKvStore::new());
+            let files = Arc::new(FlatFileBlockStore::open_with_file_limit_for_test(dir, 320)?);
+            let mut chain =
+                handles_with_store(Network::Regtest, Arc::new(UtxoSet::new()), index.clone());
+            chain.block_body_store = Some(Arc::new(IndexedBlockBodyStore::new(
+                index.clone(),
+                files.clone(),
+            )));
+            Ok((chain, files, index))
+        }
+
+        fn extent_path(dir: &Path, extent: BodyExtent) -> std::path::PathBuf {
+            dir.join("blocks")
+                .join(format!("blk{:05}.dat", extent.file_no))
+        }
+
+        struct CutBeforeHeadBatch;
+
+        impl CommitFault for CutBeforeHeadBatch {
+            fn before_commit(&self, _: &AcceptedPrefix) -> Result<(), CommitError> {
+                Err(CommitError::Storage(StorageError::Io(
+                    ErrorKind::Interrupted.into(),
+                )))
+            }
+        }
+
+        // CMT-02, RCV-03
+        #[test]
+        fn durable_head_never_certifies_bytes_lost_at_a_sync_boundary() -> TestResult {
+            enum Cut {
+                AfterHeadBatch,
+                BeforeSync { completed: usize },
+                BeforeHeadBatch,
+            }
+
+            let genesis = BlockImage::from_local(Network::Regtest.genesis_block());
+            let child = BlockImage::from_local(mined_regtest_child_at(genesis.block_hash(), 1)?);
+            for cut in [
+                Cut::AfterHeadBatch,
+                Cut::BeforeSync { completed: 0 },
+                Cut::BeforeSync { completed: 1 },
+                Cut::BeforeSync { completed: 2 },
+                Cut::BeforeHeadBatch,
+            ] {
+                let dir = tempfile::tempdir()?;
+                let (chain, files, index) = flat_chain(dir.path())?;
+                chain.apply_block(&genesis)?;
+
+                match cut {
+                    Cut::AfterHeadBatch => {
+                        chain.apply_block(&child)?;
+                    }
+                    Cut::BeforeSync { completed } => files.interrupt_after_syncs(completed),
+                    Cut::BeforeHeadBatch => chain.set_commit_fault(Arc::new(CutBeforeHeadBatch)),
+                }
+                if !matches!(cut, Cut::AfterHeadBatch) {
+                    let result = chain.apply_block(&child);
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ApplyError::BlockBodyPersistence(StorageError::Io(ref error))
+                                | ApplyError::DurableHeadCommit(StorageError::Io(ref error)))
+                                if error.kind() == ErrorKind::Interrupted
+                        ),
+                        "the requested cut must interrupt the apply: {result:?}"
+                    );
+                }
+
+                let head = chain
+                    .durable_head
+                    .load()?
+                    .ok_or(TestError::Missing("head"))?;
+                let expected_tip = if matches!(cut, Cut::AfterHeadBatch) {
+                    child.block_hash()
+                } else {
+                    genesis.block_hash()
+                };
+                assert_eq!(head.tip, expected_tip.0);
+                let extent = head.body_extent.ok_or(TestError::Missing("body extent"))?;
+                drop(chain);
+                Arc::try_unwrap(files)
+                    .map_err(|_| TestError::Missing("exclusive block files"))?
+                    .simulate_power_loss(dir.path())?;
+                let durable_bytes = std::fs::metadata(extent_path(dir.path(), extent))?.len();
+                assert!(
+                    extent.offset <= durable_bytes,
+                    "head certifies {}:{} but only {durable_bytes} bytes survived",
+                    extent.file_no,
+                    extent.offset
+                );
+                FlatFileBlockStore::open_with_committed_extent(dir.path(), extent, index.as_ref())?;
+            }
+            Ok(())
+        }
+
+        // RCV-03
+        #[test]
+        fn committed_locators_read_original_bodies_across_rotated_files_after_power_loss()
+        -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let (chain, files, index) = flat_chain(dir.path())?;
+            let genesis = BlockImage::from_local(Network::Regtest.genesis_block());
+            let first = BlockImage::from_local(mined_regtest_child_at(genesis.block_hash(), 1)?);
+            let second = BlockImage::from_local(mined_regtest_child_at(first.block_hash(), 2)?);
+            chain.apply_block(&genesis)?;
+            chain.apply_window(&[&first, &second])?;
+            let head = chain
+                .durable_head
+                .load()?
+                .ok_or(TestError::Missing("head"))?;
+            assert_eq!(head.tip, second.block_hash().0);
+            let extent = head.body_extent.ok_or(TestError::Missing("body extent"))?;
+            let bodies = chain
+                .block_body_store()
+                .ok_or(TestError::Missing("body store"))?;
+            let first_position = bodies
+                .block_position(1, first.block_hash().0)?
+                .ok_or(TestError::Missing("first committed locator"))?;
+            assert!(first_position.file_no < extent.file_no);
+
+            let orphan_hash = Hash256::from_le_bytes(&[0x73; 32]);
+            let orphan = files.append(3, *orphan_hash.as_byte_array(), b"uncommitted body")?;
+            assert_eq!(
+                (orphan.file_no, orphan.offset),
+                (extent.file_no, extent.offset)
+            );
+            drop(chain);
+            Arc::try_unwrap(files)
+                .map_err(|_| TestError::Missing("exclusive block files"))?
+                .simulate_power_loss_with_garbage_tail(dir.path(), b"torn frame")?;
+            let opened = Arc::new(FlatFileBlockStore::open_with_committed_extent(
+                dir.path(),
+                extent,
+                index.as_ref(),
+            )?);
+            let bodies = IndexedBlockBodyStore::new(index, opened.clone());
+            for (height, block) in [(0, genesis), (1, first), (2, second)] {
+                assert_eq!(
+                    bodies
+                        .load_block_body(height, block.block_hash().0)?
+                        .as_deref(),
+                    Some(block.bytes().as_ref()),
+                    "committed locator at height {height} lost its body"
+                );
+            }
+            assert_eq!(opened.load(orphan, 3, *orphan_hash.as_byte_array())?, None);
+            assert_eq!(
+                std::fs::metadata(extent_path(dir.path(), extent))?.len(),
+                extent.offset,
+                "reopen must discard the torn tail"
+            );
+            Ok(())
+        }
+    }
+
     mod revalidation {
         use std::path::Path;
         use std::sync::Arc;
@@ -749,7 +926,10 @@ mod tests {
         ) -> TestResult<(Chainstate, Block, OutPoint, tempfile::TempDir)> {
             let (chain, funding, funding_output, parent) = chain_at_height_100()?;
             let checkpoint_dir = tempfile::tempdir()?;
-            crate::events::initialize_data_dir(checkpoint_dir.path())?;
+            crate::events::initialize_data_dir(
+                checkpoint_dir.path(),
+                bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+            )?;
             write_accepted_checkpoint(checkpoint_dir.path(), &chain)?;
             let (chain, block, funding, checkpoint_dir) = commit_spent_script(
                 chain,
@@ -854,18 +1034,9 @@ mod tests {
             mode: ValidationMode,
             marker: Option<&[u8]>,
         ) -> TestResult<tempfile::TempDir> {
-            let head = chain
-                .durable_head
-                .load()?
-                .ok_or(TestError::Missing("missing durable head"))?;
             let dir = if let Some(dir) = checkpoint_dir {
                 if let Some(marker) = marker {
-                    let baseline = prepare_initial_chainstate(
-                        dir.path(),
-                        Network::Regtest,
-                        Some(&head),
-                        None,
-                    )?;
+                    let baseline = prepare_initial_chainstate(dir.path(), Network::Regtest)?;
                     assert_eq!(baseline.resume_source, ResumeSource::Checkpoint);
                     assert_eq!(baseline.applied_tip.as_ref().map(|t| t.height), Some(100));
                     write_full_revalidation_marker(dir.path(), marker)?;
@@ -873,14 +1044,16 @@ mod tests {
                 dir
             } else {
                 let dir = tempfile::tempdir()?;
-                crate::events::initialize_data_dir(dir.path())?;
+                crate::events::initialize_data_dir(
+                    dir.path(),
+                    bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
+                )?;
                 if let Some(marker) = marker {
                     write_full_revalidation_marker(dir.path(), marker)?;
                 }
                 dir
             };
-            let restored =
-                prepare_initial_state_with_engine(dir.path(), Network::Regtest, Some(&head), None)?;
+            let restored = prepare_initial_state_with_engine(dir.path(), Network::Regtest)?;
             assert_eq!(restored.initial.resume_source, ResumeSource::Cold);
             assert!(restored.initial.applied_tip.is_none());
             install_restored_state(chain, restored, mode)?;
@@ -892,16 +1065,8 @@ mod tests {
             checkpoint_dir: tempfile::TempDir,
             mode: ValidationMode,
         ) -> TestResult<tempfile::TempDir> {
-            let head = chain
-                .durable_head
-                .load()?
-                .ok_or(TestError::Missing("missing durable head"))?;
-            let restored = prepare_initial_state_with_engine(
-                checkpoint_dir.path(),
-                Network::Regtest,
-                Some(&head),
-                None,
-            )?;
+            let restored =
+                prepare_initial_state_with_engine(checkpoint_dir.path(), Network::Regtest)?;
             assert_eq!(restored.initial.resume_source, ResumeSource::Checkpoint);
             let tip = restored
                 .initial
@@ -1134,12 +1299,7 @@ mod tests {
                 false,
             )?;
             assert!(!requires_full_revalidation(checkpoint_dir.path()));
-            let warm = prepare_initial_chainstate(
-                checkpoint_dir.path(),
-                Network::Regtest,
-                Some(&head),
-                None,
-            )?;
+            let warm = prepare_initial_chainstate(checkpoint_dir.path(), Network::Regtest)?;
             assert_eq!(
                 warm.resume_source,
                 ResumeSource::Checkpoint,
@@ -1237,58 +1397,6 @@ mod tests {
             assert!(!requires_full_revalidation(checkpoint_dir.path()));
             Ok(())
         }
-
-        // RCV-02
-        #[test]
-        fn full_start_over_a_validating_assumeutxo_head_names_the_way_out() -> TestResult {
-            let (chain, _block, _funding, checkpoint_dir) =
-                commit_chain_with_checkpoint(OP_PUSHNUM_1)?;
-            let head = chain
-                .durable_head
-                .load()?
-                .ok_or(TestError::Missing("missing durable head"))?;
-            let validating = bitcoin_rs_storage::DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating {
-                    base_height: head.height,
-                    base_hash: head.tip,
-                    expected_hash_serialized:
-                        bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0x52; 32]),
-                    chain_tx_count: head.chain_tx_count,
-                    historical_height: 0,
-                    historical_hash: Network::Regtest.genesis_block_hash(),
-                    pending: None,
-                    checkpoint: None,
-                },
-                ..head
-            };
-            let error = require_full_script_attestation(
-                checkpoint_dir.path(),
-                ValidationMode::Full,
-                Some(&validating),
-                chain.durable_head.as_ref(),
-                false,
-            )
-            .err()
-            .ok_or(TestError::UnexpectedSuccess(
-                "a validating assumeutxo datadir cannot rebuild with full validation",
-            ))?;
-            assert!(
-                matches!(
-                    error,
-                    crate::recovery::RecoveryError::AssumeUtxoValidatingNeedsFullValidation
-                ),
-                "{error}"
-            );
-            assert!(!requires_full_revalidation(checkpoint_dir.path()));
-            require_full_script_attestation(
-                checkpoint_dir.path(),
-                ValidationMode::AssumeValid,
-                Some(&validating),
-                chain.durable_head.as_ref(),
-                false,
-            )?;
-            Ok(())
-        }
     }
 
     #[test]
@@ -1361,7 +1469,6 @@ mod tests {
     ) -> Result<DurableHead, StorageError> {
         let hash = Hash256::from(child.block_hash());
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 7,
             height: 1,
             tip: hash,
@@ -1468,7 +1575,6 @@ mod tests {
             &consensus_bytes(&child),
         )?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 7,
             height: 1,
             tip: Hash256::from(child.block_hash()),
@@ -1631,7 +1737,6 @@ mod tests {
             .load_full()
             .ok_or(TestError::Missing("restored tip missing"))?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 3,
             height: restored.height,
             tip: restored.hash,
@@ -1660,7 +1765,6 @@ mod tests {
             .load_full()
             .ok_or(TestError::Missing("restored tip missing"))?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 4,
             height: restored.height,
             tip: Hash256::from(child.block_hash()),
@@ -1682,7 +1786,7 @@ mod tests {
     #[test]
     fn wide_authenticated_gap_replays_to_durable_head() -> TestResult {
         let (mut handles, first) = restored_chainstate()?;
-        let width = crate::window_limits::DURABLE_HEAD_GROUP_BLOCKS + 1;
+        let width = 65_usize;
         let bodies = Arc::new(MemoryBodies::default());
         let mut tip_hash = Hash256::from(first.block_hash());
         bodies.persist_block_body(1, tip_hash, &consensus_bytes(&first))?;
@@ -1692,7 +1796,6 @@ mod tests {
             bodies.persist_block_body(height, tip_hash, &consensus_bytes(&block))?;
         }
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 5,
             height: u32::try_from(width)?,
             tip: tip_hash,
@@ -1736,7 +1839,6 @@ mod tests {
         bodies.persist_block_body(1, claimed, &consensus_bytes(&child))?;
         handles.block_body_store = Some(bodies);
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 6,
             height: 1,
             tip: claimed,
@@ -1769,7 +1871,6 @@ mod tests {
         bodies.persist_block_body(1, child_hash, &consensus_bytes(&child))?;
         handles.block_body_store = Some(bodies);
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 7,
             height: 1,
             tip: child_hash,
@@ -1800,7 +1901,6 @@ mod tests {
         let bodies = Arc::new(MemoryBodies::default());
         bodies.persist_block_body(1, child_hash, &consensus_bytes(&child))?;
         let head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 9,
             height: 1,
             tip: child_hash,
@@ -1838,13 +1938,6 @@ mod tests {
             head: &DurableHead,
         ) -> Result<bitcoin_rs_storage::ScriptAttestation, StorageError> {
             self.inner.load_attestation(head)
-        }
-
-        fn load_suffix_attestation(
-            &self,
-            head: &DurableHead,
-        ) -> Result<bitcoin_rs_storage::ScriptAttestation, StorageError> {
-            self.inner.load_suffix_attestation(head)
         }
 
         fn attest(
@@ -1941,7 +2034,6 @@ mod tests {
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
 
             let genesis_head = DurableHead {
-                assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
                 commit_id: 1,
                 height: 0,
                 tip: genesis_hash,
@@ -1973,7 +2065,6 @@ mod tests {
                     undo_rows: Vec::new(),
                     body_rows: Vec::new(),
                     attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
                 })
                 .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
             let genesis_tip = seed_genesis(&chain).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
@@ -2101,7 +2192,6 @@ mod tests {
         let genesis_hash = Hash256::from(genesis.block_hash());
         bodies.persist_block_body(0, genesis_hash, &consensus_bytes(&genesis))?;
         let genesis_head = DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: 0,
             tip: genesis_hash,
@@ -2110,6 +2200,7 @@ mod tests {
             undo_extent: None,
         };
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.coins.track_coin_stats((*chain.coin_stats).clone());
         chain
             .commit_authority
             .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
@@ -2118,10 +2209,10 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
             })
             .map_err(|_| TestError::Missing("commit prefix"))?;
         let _ = seed_genesis(&chain)?;
+        chain.coin_stats.finish_block(0, 1);
         let shared_bodies = Arc::clone(&bodies);
         let body_store: Arc<dyn BlockBodyStore> = shared_bodies;
         chain.block_body_store = Some(body_store);
@@ -2154,6 +2245,23 @@ mod tests {
                 "coin set after rewind must equal the set before connect",
             ));
         }
+        let scanned = chain.utxo_reader().with_stable_view(|view| {
+            bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, 0, true)
+        })??;
+        let listener = chain.coin_stats.snapshot();
+        assert_eq!(
+            (
+                listener.utxo_count,
+                listener.total_amount,
+                listener.bogo_size
+            ),
+            (scanned.utxo_count, scanned.total_amount, scanned.bogo_size),
+            "a rewind moves the listener with its coin rows"
+        );
+        assert_eq!(
+            listener.muhash.finalize_hash(),
+            scanned.muhash.finalize_hash()
+        );
         Ok(())
     }
 }

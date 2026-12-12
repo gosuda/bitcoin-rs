@@ -2,6 +2,7 @@ use bitcoin_rs_e2e::differential::{compare_reply, mine_common_chain};
 use bitcoin_rs_e2e::{Kind, ProcessNode, Result, SpawnOptions};
 use sonic_rs::{JsonValueTrait as _, json};
 
+// FLG-01, FLG-02
 #[test]
 fn deployment_info_historical_rpc_rest_and_native_deviations() -> Result<()> {
     let mut core = ProcessNode::spawn_with(
@@ -27,27 +28,28 @@ fn deployment_info_historical_rpc_rest_and_native_deviations() -> Result<()> {
         let native = node.rpc("getdeploymentinfo", &json!([hash]))?;
         assert_eq!(native["hash"], reference["hash"]);
         assert_eq!(native["height"], reference["height"]);
-        assert_eq!(native["deployments"]["bip34"]["height"], 500);
-        assert_eq!(reference["deployments"]["bip34"]["height"], 1);
-        assert_eq!(native["deployments"]["csv"]["active"], height >= 431);
-        assert_eq!(native["deployments"]["bip34"]["active"], height >= 499);
-        assert_eq!(reference["deployments"]["csv"]["active"], true);
+        for name in ["bip34", "bip66", "bip65", "csv", "segwit"] {
+            for field in ["type", "height", "active"] {
+                assert_eq!(
+                    native["deployments"][name][field], reference["deployments"][name][field],
+                    "{name}.{field} at height {height}"
+                );
+            }
+        }
+        for field in ["height", "active"] {
+            assert_eq!(
+                native["deployments"]["taproot"][field], reference["deployments"]["taproot"][field],
+                "taproot.{field} at height {height}"
+            );
+        }
+        assert_eq!(
+            native["script_flags"], reference["script_flags"],
+            "height {height}"
+        );
         assert_eq!(native["deployments"]["taproot"]["type"], "buried");
         assert_eq!(reference["deployments"]["taproot"]["type"], "bip9");
         assert!(native["deployments"].get("testdummy").is_none());
         assert!(reference["deployments"].get("testdummy").is_some());
-        let expected_flags = if height >= 432 {
-            json!([
-                "CHECKSEQUENCEVERIFY",
-                "NULLDUMMY",
-                "P2SH",
-                "TAPROOT",
-                "WITNESS"
-            ])
-        } else {
-            json!(["NULLDUMMY", "P2SH", "TAPROOT", "WITNESS"])
-        };
-        assert_eq!(native["script_flags"], expected_flags);
         for process in [&mut core, &mut node] {
             let rpc = process.rpc("getdeploymentinfo", &json!({"blockhash": hash}))?;
             let text = hash

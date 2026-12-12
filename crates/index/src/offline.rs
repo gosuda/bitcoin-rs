@@ -23,6 +23,35 @@ const INDEX_FAMILIES: [ColumnFamily; 13] = [
 
 const WIPE_SCAN_ROWS: usize = 10_000;
 
+const SNAPSHOT_PROVENANCE_KEY: &[u8] = &[0x00, b'P'];
+
+pub fn record_snapshot_provenance(
+    store: &dyn KvStore,
+    manifest_sha256: &[u8; 32],
+) -> Result<(), IndexError> {
+    let mut batch = store.new_batch();
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        SNAPSHOT_PROVENANCE_KEY,
+        manifest_sha256,
+    );
+    store.write_durable(batch).map_err(IndexError::from)
+}
+
+pub fn snapshot_provenance(store: &dyn KvStore) -> Result<Option<[u8; 32]>, IndexError> {
+    store
+        .get(ColumnFamily::UtxoMeta, SNAPSHOT_PROVENANCE_KEY)?
+        .map(|value| {
+            let bytes: &[u8] = value.as_ref();
+            <[u8; 32]>::try_from(bytes).map_err(|_| {
+                IndexError::Storage(bitcoin_rs_storage::StorageError::IncompatibleData(
+                    "the snapshot provenance row is not 32 bytes".to_owned(),
+                ))
+            })
+        })
+        .transpose()
+}
+
 /// Row counts removed per column family.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexResetReport {

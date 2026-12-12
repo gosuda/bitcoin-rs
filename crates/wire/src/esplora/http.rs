@@ -3,13 +3,6 @@ use bitcoin_rs_mempool::SubmitError;
 use crate::context::TxQueryError;
 use crate::rest::{Response, bad_request, internal_error, not_found, service_unavailable};
 
-pub(super) fn query_limit(query: &str, name: &str) -> Option<usize> {
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == name).then(|| value.parse().ok()).flatten()
-    })
-}
-
 pub(super) fn query_error(e: TxQueryError) -> Response {
     match e {
         TxQueryError::Unavailable(
@@ -40,12 +33,14 @@ pub(super) fn admission_error(error: SubmitError) -> Response {
 
 pub(super) fn dispatch_error(e: crate::RpcError) -> Response {
     match e {
-        crate::RpcError::NotFound(_) => not_found(),
+        crate::RpcError::NotFound(_) | crate::RpcError::ClientNodeNotAdded(_) => not_found(),
         crate::RpcError::InvalidParams(_)
+        | crate::RpcError::Deprecated(_)
         | crate::RpcError::InvalidType(_)
         | crate::RpcError::Deserialization(_)
         | crate::RpcError::TxRejected(_)
-        | crate::RpcError::TxVerifyError(_) => bad_request(e.to_string()),
+        | crate::RpcError::TxVerifyError(_)
+        | crate::RpcError::ClientNodeAlreadyAdded(_) => bad_request(e.to_string()),
         crate::RpcError::Parse(_)
         | crate::RpcError::InvalidRequest(_)
         | crate::RpcError::TopLevelParse(_)

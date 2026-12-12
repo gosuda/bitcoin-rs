@@ -51,6 +51,18 @@ pub enum UtxoError {
     Cancelled,
 }
 
+impl UtxoError {
+    #[cold]
+    pub(crate) fn corrupt() -> Self {
+        Self::CorruptRecord
+    }
+
+    #[cold]
+    pub(crate) fn too_large(len: usize) -> Self {
+        Self::RecordTooLarge { len }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static PARSED_RECORD_INSERTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -379,7 +391,7 @@ impl UtxoReader {
 
     pub fn get_entry(&self, op: &OutPoint) -> Result<Option<UtxoCoin>, UtxoError> {
         let key = crate::CoinKey(op.txid.0.to_le_bytes());
-        let Some(bytes) = self.coin_store.get(&key)? else {
+        let Some(bytes) = self.coin_store.get_committed(&key)? else {
             return Ok(None);
         };
         let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
@@ -396,7 +408,7 @@ impl UtxoReader {
 
     pub fn has_live_outputs_for_txid(&self, txid: &Hash256) -> Result<bool, UtxoError> {
         let key = crate::CoinKey(txid.to_le_bytes());
-        let Some(bytes) = self.coin_store.get(&key)? else {
+        let Some(bytes) = self.coin_store.get_committed(&key)? else {
             return Ok(false);
         };
         let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
@@ -409,7 +421,7 @@ impl UtxoReader {
         output_limit: u32,
     ) -> Result<Option<u32>, UtxoError> {
         let key = crate::CoinKey(txid.to_le_bytes());
-        let Some(bytes) = self.coin_store.get(&key)? else {
+        let Some(bytes) = self.coin_store.get_committed(&key)? else {
             return Ok(None);
         };
         let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;

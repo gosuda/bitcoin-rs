@@ -52,7 +52,7 @@ The project's shared vocabulary is [`CONCEPTS.md`](https://github.com/gosuda/bit
 
 **Rolling minimum fee.** The mempool admission and relay floor. It rises with eviction or replacement trim, decays after a block with an occupancy-scaled half-life, and resets once the decayed rate falls below half the incremental relay fee; this node uses 1,000 sat/kvB and dynamic memory usage.
 
-**Script-flag exceptions (BIP16Exception).** Blocks Core hardcodes to validate under a reduced script-flag set: mainnet heights 170060 and 692261, and testnet3 height 394. The P2SH waivers are reproduced by block hash, and the Taproot case needs no exception because activation is already height-gated.
+**Script-flag exceptions (BIP16Exception).** Blocks Core hardcodes to validate under a reduced script-flag set: mainnet heights 170060 (no flags) and 692261 (P2SH and WITNESS), and testnet3 height 394 (no flags). Every other block validates with P2SH, WITNESS, and TAPROOT at every height. `verify_flags` matches the exceptions by block hash.
 
 **Signet block solution.** The BIP325 signature a signet block carries after a 4-byte header inside its coinbase witness-commitment output. Connect checks it against the default challenge; custom challenges are unsupported.
 

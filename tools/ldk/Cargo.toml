@@ -13,7 +13,7 @@ description = "Experimental public-Node L1 adapter for a pinned LDK consumer"
 bitcoin-rs-node = { path = "../../crates/node", default-features = false }
 bitcoin-rs-consensus = { path = "../../crates/consensus", default-features = false }
 bitcoin = { version = ">=0.32.9, <0.33", default-features = false, features = ["std"] }
-lightning = { version = "=0.2.7", default-features = false, features = ["std"] }
+lightning = { version = "=0.2.9", default-features = false, features = ["std"] }
 lightning-block-sync = { version = "=0.2.0", default-features = false }
 # Pin the executor patch used by the standalone LDK verification graph.
 futures-executor = "=0.3.34"

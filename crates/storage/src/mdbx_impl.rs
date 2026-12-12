@@ -1,12 +1,14 @@
 use crate::batch::{BatchOp, BufferedWriteBatch};
 use crate::trait_::{
     KvIter, KvPair, KvSnapshot, KvStore, PrefixScan, PrefixScanLimit, WriteCondition,
+    collect_bounded_prefix, prefix_successor,
 };
 use crate::{BoundedReadError, ColumnFamily, StorageError};
 use bytes::Bytes;
 use signet_libmdbx::{
     Database, DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode, WriteFlags,
 };
+use std::borrow::Cow;
 use std::path::Path;
 
 pub(crate) const MDBX_MARKER: &str = "mdbx.dat";
@@ -105,62 +107,6 @@ fn apply_batch_op(
         }
     }
     Ok(())
-}
-
-fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut next = prefix.to_vec();
-    while let Some(last) = next.pop() {
-        if last < 0xff {
-            next.push(last + 1);
-            return Some(next);
-        }
-    }
-    None
-}
-
-fn collect_bounded_prefix<K, V>(
-    rows: impl Iterator<Item = Result<(K, V), StorageError>>,
-    prefix: &[u8],
-    limit: PrefixScanLimit,
-) -> Result<PrefixScan, StorageError>
-where
-    K: AsRef<[u8]>,
-    V: Into<Vec<u8>>,
-{
-    let mut out = Vec::new();
-    let mut bytes = 0usize;
-    for item in rows {
-        let (key, value) = item?;
-        let key_ref = key.as_ref();
-        if !key_ref.starts_with(prefix) {
-            break;
-        }
-        let val_vec = value.into();
-        let row_bytes = key_ref.len().saturating_add(val_vec.len());
-        let next_bytes = bytes.saturating_add(row_bytes);
-        if out.len() >= limit.max_rows || (!out.is_empty() && next_bytes > limit.max_bytes) {
-            return Ok(PrefixScan {
-                rows: out,
-                complete: false,
-            });
-        }
-        out.push((key_ref.to_vec(), val_vec));
-        bytes = next_bytes;
-    }
-    Ok(PrefixScan {
-        rows: out,
-        complete: true,
-    })
-}
-
-#[cfg(any(test, feature = "test-seam"))]
-fn fault_injected_error(
-    fault: crate::PersistFault,
-    boundary: crate::trait_::PersistBoundary,
-) -> StorageError {
-    StorageError::Io(std::io::Error::other(format!(
-        "injected persistence fault {fault:?} at the {boundary:?} boundary"
-    )))
 }
 
 pub struct MdbxStore {
@@ -543,10 +489,7 @@ impl KvStore for MdbxStore {
     fn flush(&self) -> Result<(), StorageError> {
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Flush) {
-            return Err(fault_injected_error(
-                fault,
-                crate::trait_::PersistBoundary::Flush,
-            ));
+            return Err(fault.strike());
         }
         self.env.sync(true).map_err(StorageError::backend)?;
         Ok(())
@@ -602,6 +545,77 @@ impl KvSnapshot for MdbxSnapshot<'_> {
         check_key(key)?;
         let db = self.store.db_for_cf(cf)?;
         self.tx.get(db.dbi(), key).map_err(StorageError::backend)
+    }
+
+    fn get_bounded(
+        &self,
+        cf: ColumnFamily,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+        check_key(key)?;
+        let db = self.store.db_for_cf(cf)?;
+        let value: Option<std::borrow::Cow<'_, [u8]>> =
+            self.tx.get(db.dbi(), key).map_err(StorageError::backend)?;
+        value
+            .map(|value| crate::error::copy_bounded(&value, max_bytes))
+            .transpose()
+    }
+
+    fn first_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<KvPair>, BoundedReadError> {
+        let start = core::cmp::max(prefix, start);
+        check_key(start)?;
+        let mut cursor = self
+            .tx
+            .cursor(self.store.db_for_cf(cf)?)
+            .map_err(StorageError::backend)?;
+        cursor
+            .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(start)
+            .map_err(StorageError::backend)?
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| crate::error::copy_row_bounded(&key, &value, max_bytes))
+            .transpose()
+    }
+
+    fn last_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<KvPair>, BoundedReadError> {
+        if start < prefix {
+            return Ok(None);
+        }
+        check_key(start)?;
+        let end = prefix_successor(prefix);
+        let search = end
+            .as_deref()
+            .map_or(start, |end| core::cmp::min(start, end));
+        let mut cursor = self
+            .tx
+            .cursor(self.store.db_for_cf(cf)?)
+            .map_err(StorageError::backend)?;
+        let row = match cursor
+            .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(search)
+            .map_err(StorageError::backend)?
+        {
+            Some((key, value)) if key.as_ref() == start && key.starts_with(prefix) => {
+                return crate::error::copy_row_bounded(&key, &value, max_bytes).map(Some);
+            }
+            Some(_) => cursor.prev::<Cow<'_, [u8]>, Cow<'_, [u8]>>(),
+            None => cursor.last::<Cow<'_, [u8]>, Cow<'_, [u8]>>(),
+        };
+        row.map_err(StorageError::backend)?
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| crate::error::copy_row_bounded(&key, &value, max_bytes))
+            .transpose()
     }
 
     fn get_many_sorted(

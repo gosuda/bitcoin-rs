@@ -50,7 +50,7 @@ fn any_host_outcome() -> HostOutcome {
 
 fn any_action() -> Action {
     let val: u8 = kani::any();
-    kani::assume(val < 21);
+    kani::assume(val < 22);
     match val {
         0 => Action::RequestShutdown,
         1 => Action::PreSpawnStop,
@@ -72,6 +72,7 @@ fn any_action() -> Action {
         17 => Action::HostReportsAbandonment,
         18 => Action::HostCleanCompletion,
         19 => Action::PublishCheckpoint,
+        21 => Action::ReclaimPoisonedNamespace,
         _ => Action::Stutter,
     }
 }
@@ -169,17 +170,92 @@ fn abandoned_or_failed_never_clean_or_checkpoint() {
 
 // EMB-01
 #[kani::proof]
-fn poison_and_failure_are_monotonic() {
+fn failure_and_abandonment_are_monotonic() {
     let state = any_state();
     kani::assume(safety(&state));
     let action = any_action();
     let next = step(&state, action);
-    if state.poisoned {
-        assert!(next.poisoned);
-    }
     if state.host_outcome == HostOutcome::Failed {
         assert_eq!(next.host_outcome, HostOutcome::Failed);
     }
+    if state.worker_phase == WorkerPhase::Abandoned {
+        assert_eq!(next.worker_phase, WorkerPhase::Abandoned);
+    }
+}
+
+// EMB-01
+#[kani::proof]
+fn reclaim_requires_proven_writer_exit() {
+    let state = any_state();
+    kani::assume(safety(&state));
+    let action = any_action();
+    let next = step(&state, action);
+    if state.poisoned && !next.poisoned {
+        assert!(
+            state.helper_phase == HelperPhase::Exited || state.helper_phase == HelperPhase::Joined
+        );
+        assert!(!state.store_held);
+    }
+}
+
+// EMB-01
+#[kani::proof]
+fn claim_blocked_while_writer_may_hold_store() {
+    let state = any_state();
+    kani::assume(safety(&state));
+    kani::assume(state.helper_phase != HelperPhase::Absent || state.store_held || state.poisoned);
+    let next = step(&state, Action::SpawnHelper);
+    assert_eq!(next, state);
+}
+
+// EMB-01
+#[kani::proof]
+fn abandoned_namespace_reclaimed_only_after_helper_exit() {
+    let mut state = State::init();
+    assert!(safety(&state));
+
+    state = step(&state, Action::SpawnHelper);
+    assert!(safety(&state));
+    assert_eq!(state.worker_phase, WorkerPhase::Opening);
+    assert_eq!(state.helper_phase, HelperPhase::Running);
+
+    state = step(&state, Action::NativeStoreAcquire);
+    assert!(safety(&state));
+    assert!(state.store_held);
+
+    state = step(&state, Action::WorkerStartupTimeout);
+    assert!(safety(&state));
+    assert_eq!(state.worker_phase, WorkerPhase::Abandoned);
+    assert!(state.poisoned);
+    assert!(state.store_held);
+
+    let early = step(&state, Action::ReclaimPoisonedNamespace);
+    assert!(safety(&early));
+    assert!(early.poisoned);
+    assert!(early.store_held);
+
+    state = step(&state, Action::HelperExit);
+    assert!(safety(&state));
+    assert_eq!(state.helper_phase, HelperPhase::Exited);
+    assert!(!state.store_held);
+
+    state = step(&state, Action::HostReportsAbandonment);
+    assert!(safety(&state));
+    assert_eq!(state.host_outcome, HostOutcome::Failed);
+    assert!(state.poisoned);
+
+    state = step(&state, Action::ReclaimPoisonedNamespace);
+    assert!(safety(&state));
+    assert!(!state.poisoned);
+    assert_eq!(state.worker_phase, WorkerPhase::Abandoned);
+    assert_eq!(state.host_outcome, HostOutcome::Failed);
+
+    let checkpoint = step(&state, Action::PublishCheckpoint);
+    assert!(safety(&checkpoint));
+    assert!(!checkpoint.checkpoint_published);
+    let clean = step(&state, Action::HostCleanCompletion);
+    assert!(safety(&clean));
+    assert_ne!(clean.host_outcome, HostOutcome::Clean);
 }
 
 // EMB-01

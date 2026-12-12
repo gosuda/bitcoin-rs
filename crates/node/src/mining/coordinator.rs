@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
 
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_chain::chain::current_unix_seconds;
@@ -21,9 +20,9 @@ use bitcoin_rs_mempool::RemovalReason;
 use bitcoin_rs_mempool::SnapshotEntry;
 use bitcoin_rs_wire::mining::{
     AppliedTipSource, AvailableMiningRule, BlockTemplate, Candidate, CandidateContext,
-    ChainContextSource, CoinbaseBudget, GenerateSelection, GenerateTx, LastCandidateInfo,
-    MempoolSnapshotSource, MiningCapability, MiningControlError, MiningInfo, MiningRule,
-    SignetMiningInfo, TemplateId, TemplateMutation, assemble_ordered_candidate,
+    ChainContextSource, CoinbaseBudget, CoinbaseReserve, GenerateSelection, GenerateTx,
+    LastCandidateInfo, MempoolSnapshotSource, MiningCapability, MiningControlError, MiningInfo,
+    MiningRule, SignetMiningInfo, TemplateId, TemplateMutation, assemble_ordered_candidate,
     difficulty_for_bits, finish_candidate,
 };
 use compact_str::CompactString;
@@ -33,13 +32,12 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 const CANDIDATE_CACHE_LIMIT: usize = 8;
-const CANDIDATE_GENERATION_RETRIES: usize = 8;
+pub(super) const CANDIDATE_GENERATION_RETRIES: usize = 8;
 const GENERATION_RACE: &str = "generation key changed during candidate assembly";
-const ASSEMBLY_BUSY: &str = "budgeted candidate assembly is busy";
 const LONG_POLL_SLICE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct GenerationKey {
+pub(super) struct GenerationKey {
     tip_hash: Hash256,
     commit_id: u64,
     mempool_sequence: u64,
@@ -87,8 +85,7 @@ impl CandidateKey {
 
 struct InFlight {
     key: GenerationKey,
-    id: u64,
-    result: Option<Result<Arc<Candidate>, MiningControlError>>,
+    result: OnceLock<Result<Arc<Candidate>, MiningControlError>>,
 }
 
 #[derive(Default)]
@@ -99,10 +96,12 @@ struct CoordinatorState {
     parked_long_poll_waiters: usize,
     #[cfg(any(test, feature = "test-seam"))]
     budgeted_waiters: usize,
+    #[cfg(test)]
+    ordinary_waiters: usize,
     cache: HashMap<CandidateKey, Arc<Candidate>>,
     cache_order: VecDeque<CandidateKey>,
     signalling_rules: Option<(Hash256, u32, Vec<AvailableMiningRule>)>,
-    in_flight: Option<InFlight>,
+    in_flight: Option<Arc<InFlight>>,
     budgeted: Option<u64>,
     next_flight_id: u64,
     last_candidate: Option<LastCandidateInfo>,
@@ -166,6 +165,7 @@ impl CoordinatorState {
 pub struct MiningService {
     network: Network,
     coinbase_script: Vec<u8>,
+    coinbase_reserve: CoinbaseReserve,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     applied_tip: Arc<dyn AppliedTipSource>,
     mempool: Arc<dyn MempoolSnapshotSource>,
@@ -184,6 +184,7 @@ impl MiningService {
         mempool: Arc<dyn MempoolSnapshotSource>,
         chain: Arc<dyn ChainContextSource>,
         coinbase_script: Vec<u8>,
+        coinbase_reserve: CoinbaseReserve,
         shutdown: bitcoin_rs_consensus::latch::LatchReader,
     ) -> Self {
         let seed = mempool.current_revisions().0;
@@ -195,6 +196,7 @@ impl MiningService {
         let shared = Arc::new(PrepShared {
             network,
             coinbase_script: coinbase_script.clone(),
+            coinbase_reserve,
             shutdown: shutdown.clone(),
             mempool: Arc::clone(&mempool),
             chain: Arc::clone(&chain),
@@ -207,6 +209,7 @@ impl MiningService {
             mempool,
             chain,
             coinbase_script,
+            coinbase_reserve,
             shutdown,
             state: Mutex::new(CoordinatorState {
                 seed,
@@ -244,7 +247,7 @@ impl MiningService {
         tip_hash: Hash256,
         timeout: Duration,
     ) -> Option<Arc<Candidate>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = std::time::Instant::now() + timeout;
         let mut mailbox = self.prep.mailbox();
         loop {
             if mailbox.stopped || self.shutdown.is_triggered() {
@@ -260,7 +263,7 @@ impl MiningService {
                 },
                 _ => {}
             }
-            let now = Instant::now();
+            let now = std::time::Instant::now();
             if now >= deadline {
                 return None;
             }
@@ -335,7 +338,7 @@ impl MiningService {
             .map_or_else(|| self.network.genesis_block_hash(), |tip| tip.hash)
     }
 
-    fn live_generation_key(&self) -> GenerationKey {
+    pub(super) fn live_generation_key(&self) -> GenerationKey {
         let (tip_hash, epoch_commit) = self
             .applied_tip
             .applied_epoch()
@@ -382,9 +385,21 @@ impl MiningService {
     fn wait_for_generation_change(
         &self,
         waited: GenerationKey,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<GenerationKey, MiningControlError> {
+        let _cancel_guard = cancel.map(|cancel| {
+            let wake = Arc::clone(&self.wake);
+            cancel.on_cancel(move || {
+                wake.notify_all();
+            })
+        });
         let mut state = self.state.lock();
         loop {
+            if cancel.is_some_and(|cancel| cancel.is_triggered()) {
+                return Err(MiningControlError::Unavailable(CompactString::from(
+                    "request cancelled",
+                )));
+            }
             if self.shutdown.is_triggered() {
                 return Err(MiningControlError::Unavailable(CompactString::from(
                     "node is shutting down",
@@ -411,6 +426,15 @@ impl MiningService {
         long_poll_id: Option<&str>,
         coinbase_budget: Option<CoinbaseBudget>,
     ) -> Result<BlockTemplate, MiningControlError> {
+        self.get_block_template_cancel(long_poll_id, coinbase_budget, None)
+    }
+
+    pub fn get_block_template_cancel(
+        &self,
+        long_poll_id: Option<&str>,
+        coinbase_budget: Option<CoinbaseBudget>,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
+    ) -> Result<BlockTemplate, MiningControlError> {
         let waited = if let Some(long_poll_id) = long_poll_id {
             let waited = parse_long_poll_id(long_poll_id).ok_or_else(|| {
                 MiningControlError::InvalidRequest(CompactString::from("longpollid is malformed"))
@@ -420,7 +444,7 @@ impl MiningService {
                 self.ensure_published(&mut state)
             };
             if live.matches_template(waited) {
-                self.wait_for_generation_change(waited)?;
+                self.wait_for_generation_change(waited, cancel)?;
             }
             Some(waited)
         } else {
@@ -662,109 +686,98 @@ impl MiningService {
             self.discard_preparation(key.tip_hash);
             return Ok(None);
         }
-        let cache_key = CandidateKey::ordinary(key);
-        let mut state = self.state.lock();
-        if let Some(cached) = state.cache_get(&cache_key) {
-            return Ok(Some(cached));
-        }
-        if self.live_generation_key() != key {
-            return Ok(None);
-        }
-        state.cache_insert(cache_key, Arc::clone(&ready.candidate));
-        state.last_candidate = Some(last_candidate_info(&ready.candidate));
-        state.published = Some(key);
-        drop(state);
+        self.validate_candidate_for_key(key, &ready.candidate)?;
         self.discard_preparation(key.tip_hash);
-        self.wake.notify_all();
         Ok(Some(ready.candidate))
     }
 
     fn await_flight(
         &self,
-        key: GenerationKey,
+        flight: &Arc<InFlight>,
         state: &mut parking_lot::MutexGuard<'_, CoordinatorState>,
-    ) -> Result<Option<Arc<Candidate>>, MiningControlError> {
+    ) -> Result<Arc<Candidate>, MiningControlError> {
         loop {
             if self.shutdown.is_triggered() {
                 return Err(MiningControlError::Unavailable(CompactString::from(
                     "node is shutting down",
                 )));
             }
-            let Some(flight) = state.in_flight.as_ref() else {
-                break;
-            };
-            if flight.key != key {
-                break;
+            if let Some(result) = flight.result.get() {
+                return result.clone();
             }
-            if let Some(result) = flight.result.clone() {
-                return result.map(Some);
+            if state
+                .in_flight
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, flight))
+            {
+                return Err(generation_race());
+            }
+            #[cfg(test)]
+            {
+                state.ordinary_waiters += 1;
             }
             let _timed_out = self.wake.wait_for(state, LONG_POLL_SLICE);
+            #[cfg(test)]
+            {
+                state.ordinary_waiters -= 1;
+            }
         }
-        Ok(None)
     }
 
     fn candidate_for_key(&self, key: GenerationKey) -> Result<Arc<Candidate>, MiningControlError> {
         let cache_key = CandidateKey::ordinary(key);
-        {
-            let state = self.state.lock();
-            if let Some(cached) = state.cache_get(&cache_key) {
-                return Ok(cached);
-            }
-        }
-        if let Some(candidate) = self.prepared_candidate_for_key(key)? {
-            return Ok(candidate);
-        }
         let mut state = self.state.lock();
-        if let Some(candidate) = self.await_flight(key, &mut state)? {
-            return Ok(candidate);
+        if self.live_generation_key() != key {
+            return Err(generation_race());
         }
         if let Some(cached) = state.cache_get(&cache_key) {
             return Ok(cached);
         }
+        if let Some(flight) = state.in_flight.as_ref().filter(|flight| flight.key == key) {
+            let flight = Arc::clone(flight);
+            return self.await_flight(&flight, &mut state);
+        }
 
-        state.next_flight_id = state.next_flight_id.wrapping_add(1);
-        let flight_id = state.next_flight_id;
-        state.in_flight = Some(InFlight {
+        let flight = Arc::new(InFlight {
             key,
-            id: flight_id,
-            result: None,
+            result: OnceLock::new(),
         });
+        state.in_flight = Some(Arc::clone(&flight));
+        self.wake.notify_all();
         drop(state);
         let mut flight_guard = InFlightAssemblyGuard {
             service: self,
-            key,
-            id: flight_id,
+            flight: Arc::clone(&flight),
             armed: true,
         };
 
-        let assembled = self.assemble_for_key(cache_key);
+        let assembled = self
+            .prepared_candidate_for_key(key)
+            .and_then(|prepared| prepared.map_or_else(|| self.assemble_for_key(cache_key), Ok));
         let mut state = self.state.lock();
-        let live = self.live_generation_key();
-        let returned = match &assembled {
-            Ok(candidate) => {
-                if live == key {
-                    state.cache_insert(cache_key, Arc::clone(candidate));
-                    state.last_candidate = Some(last_candidate_info(candidate));
+        let returned = if self.shutdown.is_triggered() {
+            Err(MiningControlError::Unavailable(CompactString::from(
+                "node is shutting down",
+            )))
+        } else if self.live_generation_key() != key {
+            Err(generation_race())
+        } else {
+            match assembled {
+                Ok(candidate) => {
+                    state.cache_insert(cache_key, Arc::clone(&candidate));
+                    state.last_candidate = Some(last_candidate_info(&candidate));
                     state.published = Some(key);
-                    Ok(Arc::clone(candidate))
-                } else {
-                    Err(generation_race())
+                    Ok(candidate)
                 }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error.clone()),
         };
-        if let Some(flight) = state.in_flight.as_mut()
-            && flight.key == key
-            && flight.id == flight_id
-        {
-            flight.result = Some(returned.clone());
-        }
+        assert!(flight.result.set(returned.clone()).is_ok());
         self.wake.notify_all();
         if state
             .in_flight
             .as_ref()
-            .is_some_and(|flight| flight.id == flight_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &flight))
         {
             state.in_flight = None;
         }
@@ -772,8 +785,10 @@ impl MiningService {
         returned
     }
 
-    fn assemble_for_key(&self, key: CandidateKey) -> Result<Arc<Candidate>, MiningControlError> {
-        let generation = key.generation;
+    fn context_for_generation(
+        &self,
+        generation: GenerationKey,
+    ) -> Result<CandidateContext, MiningControlError> {
         let epoch = self.applied_tip.applied_epoch().ok_or_else(|| {
             MiningControlError::Unavailable(CompactString::from("applied tip is not available"))
         })?;
@@ -787,7 +802,12 @@ impl MiningService {
         {
             return Err(generation_race());
         }
-        let context = self.candidate_context(&epoch.tip)?;
+        self.candidate_context(&epoch.tip)
+    }
+
+    fn assemble_for_key(&self, key: CandidateKey) -> Result<Arc<Candidate>, MiningControlError> {
+        let generation = key.generation;
+        let context = self.context_for_generation(generation)?;
         let Some(body) = self.mempool.select_template(
             Some((generation.mempool_sequence, generation.fee_delta_sequence)),
             &context,
@@ -804,7 +824,20 @@ impl MiningService {
                 "assembled candidate template id does not match candidate key",
             )));
         }
+        self.validate_candidate_for_key(generation, &candidate)?;
         Ok(Arc::new(candidate))
+    }
+
+    fn validate_candidate_for_key(
+        &self,
+        key: GenerationKey,
+        candidate: &Candidate,
+    ) -> Result<(), MiningControlError> {
+        let validated = self.chain.validate_candidate(candidate);
+        if self.live_generation_key() != key {
+            return Err(generation_race());
+        }
+        validated
     }
 
     fn budgeted_candidate(
@@ -816,7 +849,6 @@ impl MiningService {
             generation,
             budget: Some(budget),
         };
-        let mut deadline = None;
         let flight_id = loop {
             if self.shutdown.is_triggered() {
                 return Err(MiningControlError::Unavailable(CompactString::from(
@@ -836,16 +868,14 @@ impl MiningService {
                 state.budgeted = Some(flight_id);
                 break flight_id;
             }
-            let until = *deadline.get_or_insert_with(|| Instant::now() + LONG_POLL_SLICE);
-            let now = Instant::now();
-            if now >= until {
-                return Err(assembly_busy());
+            if self.live_generation_key() != generation {
+                return Err(generation_race());
             }
             #[cfg(any(test, feature = "test-seam"))]
             {
                 state.budgeted_waiters += 1;
             }
-            let _timed_out = self.wake.wait_for(&mut state, until - now);
+            let _timed_out = self.wake.wait_for(&mut state, LONG_POLL_SLICE);
             #[cfg(any(test, feature = "test-seam"))]
             {
                 state.budgeted_waiters -= 1;
@@ -872,17 +902,24 @@ impl MiningService {
         budget: CoinbaseBudget,
     ) -> Result<Option<Arc<Candidate>>, MiningControlError> {
         let ordinary_key = CandidateKey::ordinary(key.generation);
-        let (exact, ordinary) = {
+        let (exact, ordinary, in_flight) = {
             let state = self.state.lock();
-            (state.cache_get(&key), state.cache_get(&ordinary_key))
+            (
+                state.cache_get(&key),
+                state.cache_get(&ordinary_key),
+                state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|flight| flight.key == key.generation),
+            )
         };
         if exact.is_some() {
             return Ok(exact);
         }
         let ordinary = match ordinary {
             Some(ordinary) => Some(ordinary),
-            None if self.preparation_installable(key.generation.tip_hash) => {
-                self.prepared_candidate_for_key(key.generation)?
+            None if in_flight || self.preparation_installable(key.generation.tip_hash) => {
+                Some(self.candidate_for_key(key.generation)?)
             }
             None => None,
         };
@@ -902,7 +939,7 @@ impl MiningService {
     }
 
     fn candidate_context(&self, tip: &TipSnapshot) -> Result<CandidateContext, MiningControlError> {
-        candidate_context_for(self.network, &self.chain, tip)
+        candidate_context_for(self.network, &self.chain, tip, self.coinbase_reserve)
     }
 
     fn signalling_rules_for(&self, tip: &TipSnapshot, height: u32) -> Vec<AvailableMiningRule> {
@@ -922,38 +959,49 @@ impl MiningService {
         payout: &[u8],
         selection: &GenerateSelection,
     ) -> Result<Candidate, MiningControlError> {
-        let tip = self.applied_tip.applied_tip().ok_or_else(|| {
-            MiningControlError::Unavailable(CompactString::from("applied tip is not available"))
-        })?;
-        let context = self.candidate_context(&tip)?;
         match selection {
             GenerateSelection::Mempool => {
-                let body = self
-                    .mempool
-                    .select_template(None, &context, payout, None)?
-                    .ok_or_else(generation_race)?;
-                finish_candidate(&context, &body, payout)
+                self.assemble_fresh_for_generation(self.live_generation_key(), payout)
             }
             GenerateSelection::Ordered(_) => {
+                let tip = self.applied_tip.applied_tip().ok_or_else(|| {
+                    MiningControlError::Unavailable(CompactString::from(
+                        "applied tip is not available",
+                    ))
+                })?;
+                let context = self.candidate_context(&tip)?;
                 let snapshot = self.mempool.selection_snapshot(selection, &context)?;
                 assemble_ordered_candidate(&context, &snapshot, payout)
+                    .map_err(|error| bitcoin_rs_wire::mining::ordered_assembly_error(&error))
             }
         }
-        .map_err(|error| match selection {
-            GenerateSelection::Ordered(_) => {
-                bitcoin_rs_wire::mining::ordered_assembly_error(&error)
-            }
-            GenerateSelection::Mempool => {
-                MiningControlError::Failed(CompactString::from(error.to_string()))
-            }
-        })
+    }
+
+    pub(super) fn assemble_fresh_for_generation(
+        &self,
+        generation: GenerationKey,
+        payout: &[u8],
+    ) -> Result<Candidate, MiningControlError> {
+        let context = self.context_for_generation(generation)?;
+        let body = self
+            .mempool
+            .select_template(
+                Some((generation.mempool_sequence, generation.fee_delta_sequence)),
+                &context,
+                payout,
+                None,
+            )?
+            .ok_or_else(generation_race)?;
+        let candidate = finish_candidate(&context, &body, payout)
+            .map_err(|error| MiningControlError::Failed(CompactString::from(error.to_string())))?;
+        self.validate_candidate_for_key(generation, &candidate)?;
+        Ok(candidate)
     }
 }
 
 struct InFlightAssemblyGuard<'a> {
     service: &'a MiningService,
-    key: GenerationKey,
-    id: u64,
+    flight: Arc<InFlight>,
     armed: bool,
 }
 
@@ -963,15 +1011,16 @@ impl Drop for InFlightAssemblyGuard<'_> {
             return;
         }
         let mut state = self.service.state.lock();
+        self.flight.result.get_or_init(|| Err(generation_race()));
         if state
             .in_flight
             .as_ref()
-            .is_some_and(|flight| flight.key == self.key && flight.id == self.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
         {
             state.in_flight = None;
-            drop(state);
-            self.service.wake.notify_all();
         }
+        drop(state);
+        self.service.wake.notify_all();
     }
 }
 
@@ -1044,6 +1093,7 @@ struct PrepMailbox {
 struct PrepShared {
     network: Network,
     coinbase_script: Vec<u8>,
+    coinbase_reserve: CoinbaseReserve,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     mempool: Arc<dyn MempoolSnapshotSource>,
     chain: Arc<dyn ChainContextSource>,
@@ -1226,7 +1276,12 @@ fn preparation_loop(shared: &PrepShared) {
         let Some(job) = wait_for_staged_job(shared) else {
             return;
         };
-        let Ok(context) = candidate_context_for(shared.network, &shared.chain, &job.tip) else {
+        let Ok(context) = candidate_context_for(
+            shared.network,
+            &shared.chain,
+            &job.tip,
+            shared.coinbase_reserve,
+        ) else {
             mark_prep_failed(shared, job.tip.hash);
             continue;
         };
@@ -1282,6 +1337,7 @@ fn candidate_context_for(
     network: Network,
     chain: &Arc<dyn ChainContextSource>,
     tip: &TipSnapshot,
+    coinbase_reserve: CoinbaseReserve,
 ) -> Result<CandidateContext, MiningControlError> {
     let current_time = current_unix_seconds().max(1);
     let chain = chain
@@ -1296,6 +1352,7 @@ fn candidate_context_for(
         current_time: current_time.max(chain.min_time),
         locktime_cutoff: chain.locktime_cutoff(current_time.max(chain.min_time)),
         staged_parent_mtp: chain.parent_median_time_past,
+        coinbase_reserve,
         network,
         csv_active: chain.csv_active,
         segwit_active: chain.segwit_active,
@@ -1357,13 +1414,10 @@ pub fn snapshot_for_selection(
     full: Arc<MempoolMiningSnapshot>,
     selection: &GenerateSelection,
     prevouts: &[(OutPoint, TxOut)],
-    segwit_active: bool,
 ) -> Result<Arc<MempoolMiningSnapshot>, MiningControlError> {
     match selection {
         GenerateSelection::Mempool => Ok(full),
-        GenerateSelection::Ordered(items) => {
-            ordered_snapshot(&full, items, prevouts, segwit_active).map(Arc::new)
-        }
+        GenerateSelection::Ordered(items) => ordered_snapshot(&full, items, prevouts).map(Arc::new),
     }
 }
 
@@ -1371,13 +1425,7 @@ fn ordered_snapshot(
     full: &MempoolMiningSnapshot,
     items: &[GenerateTx],
     prevouts: &[(OutPoint, TxOut)],
-    segwit_active: bool,
 ) -> Result<MempoolMiningSnapshot, MiningControlError> {
-    let flags = if segwit_active {
-        VerifyFlags::P2SH.union(VerifyFlags::WITNESS)
-    } else {
-        VerifyFlags::P2SH
-    };
     let prevouts: HashMap<_, _> = prevouts.iter().map(|(key, value)| (*key, value)).collect();
     let mut selected_positions = HashMap::with_capacity(items.len());
     let mut by_txid = HashMap::with_capacity(full.entries.len());
@@ -1424,7 +1472,7 @@ fn ordered_snapshot(
                             .map(|output| (outpoint, output.clone()))
                     })
                     .collect::<Vec<_>>();
-                selected.push(snapshot_entry_from_raw(tx, &resolved, flags));
+                selected.push(snapshot_entry_from_raw(tx, &resolved));
             }
         }
         if let Some(entry) = selected.last() {
@@ -1448,11 +1496,7 @@ fn ordered_snapshot(
     })
 }
 
-fn snapshot_entry_from_raw(
-    tx: &Tx,
-    prevouts: &[(OutPoint, TxOut)],
-    flags: VerifyFlags,
-) -> SnapshotEntry {
+fn snapshot_entry_from_raw(tx: &Tx, prevouts: &[(OutPoint, TxOut)]) -> SnapshotEntry {
     let tx = Arc::new(tx.clone());
     let vsize = u32::try_from(tx.vsize()).unwrap_or(u32::MAX);
     let size = u32::try_from(tx.total_size()).unwrap_or(u32::MAX);
@@ -1463,7 +1507,7 @@ fn snapshot_entry_from_raw(
         bip141_vsize: vsize,
         size,
         weight: tx.weight(),
-        sigop_cost: transaction_sigop_cost(&tx, prevouts, flags),
+        sigop_cost: transaction_sigop_cost(&tx, prevouts, VerifyFlags::STANDARD),
         fee: 0,
         fee_delta: 0,
         time: 0,
@@ -1476,12 +1520,8 @@ fn snapshot_entry_from_raw(
     }
 }
 
-fn generation_race() -> MiningControlError {
+pub(super) fn generation_race() -> MiningControlError {
     MiningControlError::Unavailable(CompactString::from(GENERATION_RACE))
-}
-
-fn assembly_busy() -> MiningControlError {
-    MiningControlError::Unavailable(CompactString::from(ASSEMBLY_BUSY))
 }
 
 #[must_use]
@@ -1616,6 +1656,60 @@ mod tests {
         fn sorted(mut ids: Vec<Txid>) -> Vec<Txid> {
             ids.sort_unstable_by_key(|id| *id.as_bytes());
             ids
+        }
+
+        // API-11
+        #[test]
+        fn ordinary_service_reserves_coinbase_weight_and_sigops() -> TestResult {
+            let mut pool = Mempool::new(MempoolLimits {
+                min_relay_fee_sat_per_kvb: 0,
+                ..MempoolLimits::default()
+            });
+            for label in 1..=5 {
+                let transaction = tx(label);
+                let vsize = u32::try_from(transaction.vsize())?;
+                pool.insert_entry(MempoolEntry::new(
+                    Arc::new(transaction),
+                    vsize,
+                    10_000,
+                    0,
+                    0,
+                    16_000,
+                ))?;
+            }
+            let (_, service) = service_over(pool)?;
+            let candidate = service.get_block_template(None, None)?.candidate;
+            assert_eq!(candidate.transactions.len(), 4);
+            assert!(block_sigops(&candidate) + 400 <= 80_000);
+
+            let mut pool = Mempool::new(MempoolLimits {
+                min_relay_fee_sat_per_kvb: 0,
+                ..MempoolLimits::default()
+            });
+            let mut reference_weight = 0;
+            for label in 1..=50 {
+                let mut transaction = tx(label);
+                transaction.inputs[0].witness = vec![vec![0x42; 79_650]].into();
+                let reference: bitcoin::Transaction = bitcoin::consensus::deserialize(
+                    &bitcoin_rs_consensus::primitives::consensus_bytes(&transaction),
+                )?;
+                reference_weight = reference.weight().to_wu();
+                let vsize = u32::try_from(transaction.vsize())?;
+                pool.insert_entry(MempoolEntry::new(
+                    Arc::new(transaction),
+                    vsize,
+                    100_000,
+                    0,
+                    0,
+                    0,
+                ))?;
+            }
+            let expected = usize::try_from((4_000_000 - 8_000) / reference_weight)?;
+            assert_eq!(expected, 49);
+            let (_, service) = service_over(pool)?;
+            let candidate = service.get_block_template(None, None)?.candidate;
+            assert_eq!(candidate.transactions.len(), expected);
+            Ok(())
         }
 
         #[test]
@@ -2072,26 +2166,38 @@ mod tests {
         }
 
         #[test]
-        fn budgeted_walks_are_serialized_and_a_blocked_caller_gives_up_after_one_slice()
-        -> TestResult {
+        fn distinct_budget_waiter_waits_for_the_slot_then_walks_its_own_budget() -> TestResult {
             let (service, pool, generation, _shutdown) = gated_service();
             pool.hold.store(true, Ordering::SeqCst);
             let holder = spawn_budgeted(&service, generation, BUDGET_A);
             wait_until_held(&pool);
 
-            let started = Instant::now();
-            let blocked = service.budgeted_candidate(generation, BUDGET_B);
+            let waiter = spawn_budgeted(&service, generation, BUDGET_B);
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the distinct-budget waiter never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                matches!(&blocked, Err(error) if error.is_template_generation_race()),
-                "{blocked:?}"
+                !waiter.is_finished(),
+                "the waiter must still be parked behind the held slot"
             );
-            assert!(started.elapsed() < WAKE_PROOF_TIMEOUT);
+            let parked_at = Instant::now();
+            while parked_at.elapsed() < LONG_POLL_SLICE + Duration::from_millis(250) {
+                assert!(
+                    service.budgeted_waiters() <= 1,
+                    "there must be at most one budgeted waiter"
+                );
+                assert!(
+                    !waiter.is_finished(),
+                    "the waiter must stay parked behind the held slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(pool.budgeted_calls(), 1);
-
-            let ordinary = service.candidate_for_key(generation)?;
-            assert_eq!(ordinary.template_id, generation.template_id());
-            assert_eq!(pool.ordinary_calls.load(Ordering::SeqCst), 1);
-            assert!(service.state.lock().budgeted.is_some());
 
             pool.release.store(true, Ordering::SeqCst);
             let held = holder.join().map_err(|_| "the holder panicked")??;
@@ -2104,29 +2210,46 @@ mod tests {
                 }
                 .template_id()
             );
+            let waited = waiter.join().map_err(|_| "the waiter panicked")??;
+            waited.admits(BUDGET_B)?;
+            assert_eq!(pool.budgeted_calls(), 2);
             assert!(service.state.lock().budgeted.is_none());
-
-            let reused = service.budgeted_candidate(generation, BUDGET_B)?;
-            assert_eq!(reused.template_id, generation.template_id());
-            reused.admits(BUDGET_B)?;
-            assert_eq!(pool.budgeted_calls(), 1);
             Ok(())
         }
 
         #[test]
-        fn a_caller_behind_a_held_slot_ends_with_a_retryable_error_not_a_hang() -> TestResult {
+        fn live_candidate_behind_a_held_slot_blocks_until_release_then_serves() -> TestResult {
             let (service, pool, generation, _shutdown) = gated_service();
             pool.hold.store(true, Ordering::SeqCst);
             let holder = spawn_budgeted(&service, generation, BUDGET_A);
             wait_until_held(&pool);
 
-            let started = Instant::now();
-            let outcome = service.live_candidate(Some(BUDGET_B));
+            let waiter_service = Arc::clone(&service);
+            let waiter = std::thread::spawn(move || waiter_service.live_candidate(Some(BUDGET_B)));
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the live candidate never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                matches!(&outcome, Err(error) if error.is_template_generation_race()),
-                "{outcome:?}"
+                !waiter.is_finished(),
+                "the waiter must still be parked behind the held slot"
             );
-            assert!(started.elapsed() >= LONG_POLL_SLICE, "it must have waited");
+            let parked_at = Instant::now();
+            while parked_at.elapsed() < LONG_POLL_SLICE + Duration::from_millis(250) {
+                assert!(
+                    service.budgeted_waiters() <= 1,
+                    "there must be at most one budgeted waiter"
+                );
+                assert!(
+                    !waiter.is_finished(),
+                    "the waiter must stay parked behind the held slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert_eq!(
                 pool.budgeted_calls(),
                 1,
@@ -2135,7 +2258,7 @@ mod tests {
 
             pool.release.store(true, Ordering::SeqCst);
             holder.join().map_err(|_| "the holder panicked")??;
-            let served = service.live_candidate(Some(BUDGET_B))?;
+            let served = waiter.join().map_err(|_| "the waiter panicked")??;
             served.admits(BUDGET_B)?;
             Ok(())
         }
@@ -2182,10 +2305,18 @@ mod tests {
                 mempool_sequence: 6,
                 ..generation
             };
-            let blocked = service.budgeted_candidate(next, BUDGET_A);
+            let waiter = spawn_budgeted(&service, next, BUDGET_A);
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the next-generation waiter never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
             assert!(
-                matches!(&blocked, Err(error) if error.is_template_generation_race()),
-                "{blocked:?}"
+                !waiter.is_finished(),
+                "the next-generation waiter must stay parked while the slot is held"
             );
             assert_eq!(
                 pool.budgeted_calls(),
@@ -2199,6 +2330,9 @@ mod tests {
                 matches!(&stale, Err(error) if error.is_template_generation_race()),
                 "the stale assembly must be refused: {stale:?}"
             );
+            let next_candidate = waiter.join().map_err(|_| "the waiter panicked")??;
+            assert_eq!(next_candidate.mempool_sequence, 6);
+            next_candidate.admits(BUDGET_A)?;
             {
                 let state = service.state.lock();
                 assert!(
@@ -2225,7 +2359,18 @@ mod tests {
             let holder = spawn_budgeted(&service, generation, BUDGET_A);
             wait_until_held(&pool);
             let waiter = spawn_budgeted(&service, generation, BUDGET_B);
-            std::thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.budgeted_waiters() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the waiter never reached the occupied budget slot"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !waiter.is_finished(),
+                "the waiter must still be parked when shutdown lands"
+            );
             shutdown.trigger();
             let outcome = waiter.join().map_err(|_| "the waiter panicked")?;
             assert!(
@@ -2287,6 +2432,10 @@ mod tests {
         }
 
         impl ChainContextSource for Sources {
+            fn validate_candidate(&self, _candidate: &Candidate) -> Result<(), MiningControlError> {
+                Ok(())
+            }
+
             fn resolve_mining_context(
                 &self,
                 tip: &TipSnapshot,
@@ -2369,14 +2518,9 @@ mod tests {
             fn selection_snapshot(
                 &self,
                 selection: &GenerateSelection,
-                context: &CandidateContext,
+                _context: &CandidateContext,
             ) -> Result<Arc<MempoolMiningSnapshot>, MiningControlError> {
-                snapshot_for_selection(
-                    self.pool.lock().mining_snapshot(),
-                    selection,
-                    &[],
-                    context.segwit_active,
-                )
+                snapshot_for_selection(self.pool.lock().mining_snapshot(), selection, &[])
             }
             fn pooled_transaction_count(&self) -> u64 {
                 u64::try_from(self.pool.lock().len()).unwrap_or(u64::MAX)
@@ -2414,6 +2558,7 @@ mod tests {
                 source.clone(),
                 source.clone(),
                 vec![0x51],
+                CoinbaseReserve::default(),
                 LatchReader::fixture_never(),
             ));
             Ok((source, service))
@@ -2504,12 +2649,8 @@ mod tests {
                     .is_none()
             );
             let full = source.pool.lock().mining_snapshot();
-            let ordered = snapshot_for_selection(
-                full.clone(),
-                &GenerateSelection::Ordered(Vec::new()),
-                &[],
-                true,
-            )?;
+            let ordered =
+                snapshot_for_selection(full.clone(), &GenerateSelection::Ordered(Vec::new()), &[])?;
             assert_eq!(
                 (ordered.sequence, ordered.fee_delta_sequence),
                 (full.sequence, full.fee_delta_sequence)
@@ -2744,16 +2885,12 @@ mod tests {
     #[test]
     fn template_generation_race_classification_excludes_other_failures() {
         assert!(generation_race().is_template_generation_race());
-        assert!(assembly_busy().is_template_generation_race());
         for error in [
             MiningControlError::Unavailable("node is shutting down".into()),
             MiningControlError::Unavailable("applied tip is not available".into()),
             MiningControlError::InvalidRequest(GENERATION_RACE.into()),
             MiningControlError::Failed(GENERATION_RACE.into()),
             MiningControlError::Rejected(GENERATION_RACE.into()),
-            MiningControlError::InvalidRequest(ASSEMBLY_BUSY.into()),
-            MiningControlError::Failed(ASSEMBLY_BUSY.into()),
-            MiningControlError::Rejected(ASSEMBLY_BUSY.into()),
         ] {
             assert!(!error.is_template_generation_race(), "{error:?}");
         }
@@ -2937,6 +3074,10 @@ mod tests {
     struct UnresolvedChain;
 
     impl ChainContextSource for UnresolvedChain {
+        fn validate_candidate(&self, _candidate: &Candidate) -> Result<(), MiningControlError> {
+            Ok(())
+        }
+
         fn resolve_mining_context(
             &self,
             _tip: &TipSnapshot,
@@ -2967,6 +3108,10 @@ mod tests {
     struct ResolvedChain;
 
     impl ChainContextSource for ResolvedChain {
+        fn validate_candidate(&self, _candidate: &Candidate) -> Result<(), MiningControlError> {
+            Ok(())
+        }
+
         fn resolve_mining_context(
             &self,
             tip: &TipSnapshot,
@@ -2991,6 +3136,33 @@ mod tests {
 
         fn signalling_rules(&self, _tip: &TipSnapshot, _height: u32) -> Vec<AvailableMiningRule> {
             Vec::new()
+        }
+    }
+
+    struct ValidationChain<F>(F);
+
+    impl<F> ChainContextSource for ValidationChain<F>
+    where
+        F: Fn(&Candidate) -> Result<(), MiningControlError> + Send + Sync,
+    {
+        fn validate_candidate(&self, candidate: &Candidate) -> Result<(), MiningControlError> {
+            (self.0)(candidate)
+        }
+
+        fn resolve_mining_context(
+            &self,
+            tip: &TipSnapshot,
+            candidate_time: u32,
+        ) -> Result<MiningChainContext, ChainError> {
+            ResolvedChain.resolve_mining_context(tip, candidate_time)
+        }
+
+        fn tip_bits(&self, tip: &TipSnapshot) -> Result<CompactTarget, ChainError> {
+            ResolvedChain.tip_bits(tip)
+        }
+
+        fn signalling_rules(&self, tip: &TipSnapshot, height: u32) -> Vec<AvailableMiningRule> {
+            ResolvedChain.signalling_rules(tip, height)
         }
     }
 
@@ -3023,8 +3195,279 @@ mod tests {
             pool,
             chain,
             Vec::new(),
+            CoinbaseReserve::default(),
             shutdown,
         )
+    }
+
+    struct ServiceControl {
+        service: Arc<MiningService>,
+    }
+
+    impl bitcoin_rs_wire::mining::MiningControl for ServiceControl {
+        fn get_block_template(
+            &self,
+            request: bitcoin_rs_wire::mining::BlockTemplateRequest,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockTemplateResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            match request.mode {
+                bitcoin_rs_wire::mining::BlockTemplateMode::Proposal(_) => {
+                    Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                        CompactString::from("proposal unused"),
+                    ))
+                }
+                bitcoin_rs_wire::mining::BlockTemplateMode::Template => self
+                    .service
+                    .get_block_template(request.long_poll_id.as_deref(), request.coinbase_budget)
+                    .map(bitcoin_rs_wire::mining::BlockTemplateResult::Template),
+            }
+        }
+
+        fn get_block_template_cancel(
+            &self,
+            request: bitcoin_rs_wire::mining::BlockTemplateRequest,
+            cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockTemplateResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            match request.mode {
+                bitcoin_rs_wire::mining::BlockTemplateMode::Proposal(_) => {
+                    Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                        CompactString::from("proposal unused"),
+                    ))
+                }
+                bitcoin_rs_wire::mining::BlockTemplateMode::Template => self
+                    .service
+                    .get_block_template_cancel(
+                        request.long_poll_id.as_deref(),
+                        request.coinbase_budget,
+                        Some(cancel),
+                    )
+                    .map(bitcoin_rs_wire::mining::BlockTemplateResult::Template),
+            }
+        }
+
+        fn mining_info(
+            &self,
+        ) -> Result<bitcoin_rs_wire::mining::MiningInfo, bitcoin_rs_wire::mining::MiningControlError>
+        {
+            self.service.mining_info(0.0, Vec::new(), None)
+        }
+
+        fn network_hash_ps(
+            &self,
+            _lookup: i64,
+            _height: i64,
+        ) -> Result<f64, bitcoin_rs_wire::mining::MiningControlError> {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn submit_block(
+            &self,
+            _payload: bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockValidationResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn submit_pool_block(
+            &self,
+            _payload: bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockValidationResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn submit_header(
+            &self,
+            _header: bitcoin_rs_consensus::primitives::Header,
+        ) -> Result<(), bitcoin_rs_wire::mining::MiningControlError> {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
+        fn publish_generation(&self) {
+            self.service.publish_generation();
+        }
+
+        fn publish_fee_delta_generation(&self, fee_delta_sequence: u64) {
+            self.service
+                .publish_fee_delta_generation(fee_delta_sequence);
+        }
+
+        fn generate(
+            &self,
+            _request: bitcoin_rs_wire::mining::GenerateRequest,
+        ) -> Result<
+            Vec<bitcoin_rs_wire::mining::GeneratedBlock>,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+    }
+
+    fn gbt_request(id: u64, params: &str) -> Vec<u8> {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"getblocktemplate","params":[{params}]}}"#
+        );
+        format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWxpY2U6c2VjcmV0\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn read_http_response(stream: &mut std::net::TcpStream) -> std::io::Result<String> {
+        use std::io::{BufRead as _, Read as _};
+        let mut reader = std::io::BufReader::new(&mut *stream);
+        let mut head = String::new();
+        let mut length = 0_usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "missing HTTP head",
+                ));
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "bad length")
+                })?;
+            }
+            let end = line == "\r\n";
+            head.push_str(&line);
+            if end {
+                break;
+            }
+        }
+        let mut body = vec![0_u8; length];
+        reader.read_exact(&mut body)?;
+        head.push_str(&String::from_utf8_lossy(&body));
+        Ok(head)
+    }
+
+    fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool, what: &str) {
+        while !condition() {
+            if Instant::now() >= deadline {
+                panic!("{what}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn disconnect_unparks_long_poll_without_generation_change() {
+        use std::io::Write as _;
+        let tip = Hash256::from_le_bytes(&[0x33; 32]);
+        let pool = Arc::new(StaticPool::new(5, 2));
+        let service = Arc::new(service_with_chain(
+            Some(tip_snapshot(tip)),
+            Arc::clone(&pool),
+            Arc::new(ResolvedChain),
+        ));
+        let control = ServiceControl {
+            service: Arc::clone(&service),
+        };
+        let mut context = bitcoin_rs_wire::context::Context::new();
+        context.chain.chain_network = Network::Regtest;
+        let context = Arc::new(context.with_mining_control(Arc::new(control)));
+        let server = bitcoin_rs_wire::RpcServer::bind(
+            "127.0.0.1:0",
+            Arc::new(bitcoin_rs_wire::Auth::basic("alice", "secret")),
+            Arc::new(bitcoin_rs_wire::Handler::new(Arc::clone(&context))),
+            16,
+            Duration::from_secs(5),
+            true,
+        )
+        .unwrap_or_else(|error| panic!("bind failed: {error}"));
+        let address = server
+            .local_addr()
+            .unwrap_or_else(|_| panic!("no local addr"));
+        let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let stop = shutdown.reader();
+        let server_thread = std::thread::spawn(move || {
+            server.serve_surface_with_shutdown(stop, bitcoin_rs_wire::RpcSurface::Shared)
+        });
+        let mut stream =
+            std::net::TcpStream::connect(address).unwrap_or_else(|_| panic!("connect failed"));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap_or_else(|_| panic!("timeout failed"));
+        stream
+            .write_all(&gbt_request(1, r#"{"rules":["segwit"]}"#))
+            .unwrap_or_else(|_| panic!("write failed"));
+        let first = read_http_response(&mut stream).unwrap_or_else(|_| panic!("read failed"));
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        let key = "\"longpollid\":\"";
+        let start = first
+            .find(key)
+            .unwrap_or_else(|| panic!("no longpollid: {first}"))
+            + key.len();
+        let end = start
+            + first[start..]
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated id"));
+        let longpollid = first[start..end].to_owned();
+        stream
+            .write_all(&gbt_request(
+                2,
+                &format!(r#"{{"rules":["segwit"],"longpollid":"{longpollid}"}}"#),
+            ))
+            .unwrap_or_else(|_| panic!("write failed"));
+        wait_until(
+            Instant::now() + Duration::from_secs(10),
+            || service.parked_long_poll_waiters() == 1,
+            "long poll never parked",
+        );
+        drop(stream);
+        wait_until(
+            Instant::now() + Duration::from_secs(10),
+            || service.parked_long_poll_waiters() == 0,
+            "disconnect never unparked the long poll",
+        );
+        let mut again =
+            std::net::TcpStream::connect(address).unwrap_or_else(|_| panic!("connect failed"));
+        again
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap_or_else(|_| panic!("timeout failed"));
+        again
+            .write_all(&gbt_request(
+                3,
+                &format!(r#"{{"rules":["segwit"],"longpollid":"{longpollid}"}}"#),
+            ))
+            .unwrap_or_else(|_| panic!("write failed"));
+        wait_until(
+            Instant::now() + Duration::from_secs(10),
+            || service.parked_long_poll_waiters() == 1,
+            "stale longpollid did not park; generation changed",
+        );
+        pool.set(6, 2);
+        service.publish_generation();
+        let third = read_http_response(&mut again).unwrap_or_else(|_| panic!("read failed"));
+        assert!(third.starts_with("HTTP/1.1 200"), "{third}");
+        shutdown.trigger();
+        match server_thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("rpc server exited with error: {error}"),
+            Err(_) => panic!("rpc server thread panicked"),
+        }
     }
 
     const WAKE_PROOF_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3365,6 +3808,10 @@ mod tests {
     }
 
     impl ChainContextSource for CountingChain {
+        fn validate_candidate(&self, _candidate: &Candidate) -> Result<(), MiningControlError> {
+            Ok(())
+        }
+
         fn resolve_mining_context(
             &self,
             tip: &TipSnapshot,
@@ -3517,6 +3964,423 @@ mod tests {
             vec![(removed, RemovalReason::BlockInclusion)],
             "the receipt keeps stable identities with exact reasons"
         );
+    }
+
+    // API-11, SYNC-05
+    #[test]
+    fn prepared_candidate_validation_refusal_does_not_fill_cache() -> TestResult {
+        let tip_hash = Hash256::from_le_bytes(&[0x75; 32]);
+        let tip = tip_snapshot(tip_hash);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicBool::new(true));
+        let chain = {
+            let calls = Arc::clone(&calls);
+            let rejected = Arc::clone(&rejected);
+            Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if rejected.load(Ordering::Relaxed) {
+                    Err(MiningControlError::Rejected(CompactString::from(
+                        "prepared candidate is invalid",
+                    )))
+                } else {
+                    Ok(())
+                }
+            }))
+        };
+        let service = service_with_chain(Some(tip.clone()), Arc::new(StaticPool::new(5, 2)), chain);
+        service.stage_tip(
+            &tip,
+            &BlockImage::from_local(Network::Regtest.genesis_block()),
+        );
+        wait_until_ready(&service, tip_hash);
+        let prepared = ready_candidate(&service, tip_hash);
+        service.publish_block_generation(tip_hash, &MutationResult::empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        assert!(matches!(
+            service.get_block_template(None, None),
+            Err(MiningControlError::Rejected(reason))
+                if reason.as_str() == "prepared candidate is invalid"
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        {
+            let state = service.state.lock();
+            assert!(state.cache.is_empty());
+            assert!(state.last_candidate.is_none());
+        }
+
+        rejected.store(false, Ordering::Relaxed);
+        let accepted = service.get_block_template(None, None)?.candidate;
+        assert!(Arc::ptr_eq(&prepared, &accepted));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let cached = service.get_block_template(None, None)?.candidate;
+        assert!(Arc::ptr_eq(&accepted, &cached));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    // API-11, SYNC-03, SYNC-05
+    #[test]
+    fn joined_prepared_requests_share_validation_and_its_refusal() -> TestResult {
+        for (refuse, budget) in [
+            (false, None),
+            (true, None),
+            (
+                false,
+                Some(CoinbaseBudget {
+                    additional_size: 0,
+                    additional_sigops: 0,
+                }),
+            ),
+            (
+                true,
+                Some(CoinbaseBudget {
+                    additional_size: 0,
+                    additional_sigops: 0,
+                }),
+            ),
+        ] {
+            let tip_hash = Hash256::from_le_bytes(&[0x77; 32]);
+            let tip = tip_snapshot(tip_hash);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let rejected = Arc::new(AtomicBool::new(refuse));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let (entered, validation_started) = std::sync::mpsc::channel();
+            let chain = {
+                let calls = Arc::clone(&calls);
+                let rejected = Arc::clone(&rejected);
+                let release = Arc::clone(&release);
+                Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered.send(());
+                    let mut released = release.0.lock();
+                    while !*released {
+                        assert!(
+                            !release
+                                .1
+                                .wait_for(&mut released, WAKE_PROOF_TIMEOUT)
+                                .timed_out(),
+                            "validation was not released"
+                        );
+                    }
+                    if rejected.load(Ordering::SeqCst) {
+                        Err(MiningControlError::Rejected(CompactString::from(
+                            "validation refused",
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }))
+            };
+            let service = Arc::new(service_with_chain(
+                Some(tip.clone()),
+                Arc::new(StaticPool::new(5, 2)),
+                chain,
+            ));
+            service.stage_tip(
+                &tip,
+                &BlockImage::from_local(Network::Regtest.genesis_block()),
+            );
+            wait_until_ready(&service, tip_hash);
+            service.publish_block_generation(tip_hash, &MutationResult::empty());
+            let first = {
+                let service = Arc::clone(&service);
+                std::thread::spawn(move || service.get_block_template(None, None))
+            };
+            validation_started.recv_timeout(WAKE_PROOF_TIMEOUT)?;
+            let joined = {
+                let service = Arc::clone(&service);
+                std::thread::spawn(move || service.get_block_template(None, budget))
+            };
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while calls.load(Ordering::SeqCst) == 1 && service.state.lock().ordinary_waiters == 0 {
+                assert!(Instant::now() < deadline, "the second request did not join");
+                std::thread::yield_now();
+            }
+            *release.0.lock() = true;
+            release.1.notify_all();
+            let first = first.join().map_err(|_| TestError::ThreadPanicked)?;
+            let joined = joined.join().map_err(|_| TestError::ThreadPanicked)?;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(service.state.lock().ordinary_waiters, 0);
+            if refuse {
+                assert!(matches!(first, Err(MiningControlError::Rejected(_))));
+                assert!(matches!(joined, Err(MiningControlError::Rejected(_))));
+                {
+                    let state = service.state.lock();
+                    assert!(state.cache.is_empty());
+                    assert!(state.last_candidate.is_none());
+                    assert!(state.in_flight.is_none());
+                }
+                rejected.store(false, Ordering::SeqCst);
+                service.get_block_template(None, None)?;
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+            } else {
+                assert!(Arc::ptr_eq(&first?.candidate, &joined?.candidate));
+            }
+        }
+        Ok(())
+    }
+
+    // API-11, SYNC-03, SYNC-05
+    #[test]
+    fn interrupted_validation_releases_joiners_without_publishing_failure() -> TestResult {
+        for cancel in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let (entered, validation_started) = std::sync::mpsc::channel();
+            let chain = {
+                let calls = Arc::clone(&calls);
+                let release = Arc::clone(&release);
+                Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = entered.send(());
+                        let mut released = release.0.lock();
+                        while !*released {
+                            assert!(
+                                !release
+                                    .1
+                                    .wait_for(&mut released, WAKE_PROOF_TIMEOUT)
+                                    .timed_out(),
+                                "validation was not released"
+                            );
+                        }
+                        assert!(cancel, "injected validation panic");
+                    }
+                    Ok(())
+                }))
+            };
+            let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
+            let service = Arc::new(service_with_source(
+                Some(tip_snapshot(Hash256::from_le_bytes(&[0x79; 32]))),
+                Arc::new(StaticPool::new(5, 2)),
+                chain,
+                shutdown.reader(),
+            ));
+            let first = {
+                let service = Arc::clone(&service);
+                std::thread::spawn(move || service.get_block_template(None, None))
+            };
+            validation_started.recv_timeout(WAKE_PROOF_TIMEOUT)?;
+            let (completed, result) = std::sync::mpsc::channel();
+            let joined = {
+                let service = Arc::clone(&service);
+                std::thread::spawn(move || {
+                    let _ = completed.send(service.get_block_template(None, None));
+                })
+            };
+            let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+            while service.state.lock().ordinary_waiters == 0 {
+                assert!(Instant::now() < deadline, "the second request did not join");
+                std::thread::yield_now();
+            }
+            if cancel {
+                shutdown.trigger();
+                assert!(matches!(
+                    result.recv_timeout(WAKE_PROOF_TIMEOUT)?,
+                    Err(MiningControlError::Unavailable(_))
+                ));
+            }
+            *release.0.lock() = true;
+            release.1.notify_all();
+            let first = first.join();
+            if cancel {
+                assert!(matches!(first, Ok(Err(MiningControlError::Unavailable(_)))));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let state = service.state.lock();
+                assert!(state.cache.is_empty());
+                assert!(state.last_candidate.is_none());
+            } else {
+                assert!(first.is_err());
+                result.recv_timeout(WAKE_PROOF_TIMEOUT)??;
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+            }
+            joined.join().map_err(|_| TestError::ThreadPanicked)?;
+            assert!(service.state.lock().in_flight.is_none());
+            assert_eq!(service.state.lock().ordinary_waiters, 0);
+        }
+        Ok(())
+    }
+
+    // API-30, SYNC-05
+    #[test]
+    fn fresh_mempool_validation_refuses_changed_membership_or_fee_revision() {
+        for (sequence, fee_revision) in [(6, 2), (5, 3)] {
+            for reject in [false, true] {
+                let pool = Arc::new(StaticPool::new(5, 2));
+                let chain = {
+                    let pool = Arc::clone(&pool);
+                    Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                        pool.set(sequence, fee_revision);
+                        if reject {
+                            Err(MiningControlError::Rejected(CompactString::from(
+                                "obsolete candidate",
+                            )))
+                        } else {
+                            Ok(())
+                        }
+                    }))
+                };
+                let service = service_with_chain(
+                    Some(tip_snapshot(Hash256::from_le_bytes(&[0x78; 32]))),
+                    pool,
+                    chain,
+                );
+                assert!(matches!(
+                    service.assemble_fresh(&[], &GenerateSelection::Mempool),
+                    Err(error) if error.is_template_generation_race()
+                ));
+            }
+        }
+    }
+
+    // API-30, SYNC-05
+    #[test]
+    fn generate_retries_changed_revisions_and_bounds_persistent_churn() -> TestResult {
+        use bitcoin_rs_wire::mining::{GenerateRequest, MiningControl};
+        use std::sync::atomic::AtomicU64;
+
+        for membership in [false, true] {
+            for churn in [false, true] {
+                for reject in [false, true] {
+                    let directory = tempfile::tempdir()?;
+                    let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+                    config.data_dir = directory.path().join("node");
+                    config.p2p.listen.clear();
+                    let state = crate::state::NodeState::open(config, None)?;
+                    let _ = state
+                        .apply_block(&BlockImage::from_local(Network::Regtest.genesis_block()))?;
+                    let tip = state
+                        .chainstate()
+                        .applied_tip_snapshot()
+                        .ok_or(TestError::Missing("applied genesis"))?;
+                    let pool = Arc::new(StaticPool::new(5, 2));
+                    let calls = Arc::new(AtomicU64::new(0));
+                    let chain = {
+                        let pool = Arc::clone(&pool);
+                        let calls = Arc::clone(&calls);
+                        Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                            let call = calls.fetch_add(1, Ordering::SeqCst);
+                            if call == 0 || churn {
+                                let change = call + 1;
+                                let (sequence, fee) = if membership {
+                                    (5 + change, 2)
+                                } else {
+                                    (5, 2 + change)
+                                };
+                                pool.set(sequence, fee);
+                                if reject {
+                                    return Err(MiningControlError::Rejected(CompactString::from(
+                                        "obsolete candidate",
+                                    )));
+                                }
+                            }
+                            Ok(())
+                        }))
+                    };
+                    let mut mining = crate::mining::MiningCoordinator::new(
+                        state.mempool_reader(),
+                        state.chainstate(),
+                        state.block_memory(),
+                        state.stable_read(),
+                        state.chain_followers(),
+                        vec![0x51],
+                        CoinbaseReserve::default(),
+                    );
+                    mining.service = service_with_chain(Some((*tip).clone()), pool, chain);
+                    let result = mining.generate(GenerateRequest {
+                        payout: vec![0x51],
+                        count: 1,
+                        max_tries: if churn {
+                            0
+                        } else {
+                            GenerateRequest::DEFAULT_MAX_TRIES
+                        },
+                        selection: GenerateSelection::Mempool,
+                        submit: false,
+                    });
+                    if churn {
+                        assert!(matches!(
+                            result,
+                            Err(error) if error.is_template_generation_race()
+                        ));
+                        assert_eq!(calls.load(Ordering::SeqCst), 8);
+                    } else {
+                        assert_eq!(result?.len(), 1);
+                        assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    }
+                    assert_eq!(
+                        state
+                            .chainstate()
+                            .applied_tip_snapshot()
+                            .map(|tip| tip.hash),
+                        Some(tip.hash)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // API-11, SYNC-05
+    #[test]
+    fn validation_generation_change_retries_before_propagating_rejection() -> TestResult {
+        for (prepared, budget) in [
+            (false, None),
+            (true, None),
+            (
+                false,
+                Some(CoinbaseBudget {
+                    additional_size: 100,
+                    additional_sigops: 0,
+                }),
+            ),
+        ] {
+            let tip_hash = Hash256::from_le_bytes(&[0x76; 32]);
+            let tip = tip_snapshot(tip_hash);
+            let pool = Arc::new(StaticPool::new(5, 2));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let chain = {
+                let pool = Arc::clone(&pool);
+                let calls = Arc::clone(&calls);
+                Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        pool.set(6, 3);
+                        Err(MiningControlError::Rejected(CompactString::from(
+                            "previous generation is invalid",
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }))
+            };
+            let service = service_with_chain(Some(tip.clone()), pool, chain);
+            if prepared {
+                service.stage_tip(
+                    &tip,
+                    &BlockImage::from_local(Network::Regtest.genesis_block()),
+                );
+                wait_until_ready(&service, tip_hash);
+                service.publish_block_generation(tip_hash, &MutationResult::empty());
+            }
+
+            let candidate = service.get_block_template(None, budget)?.candidate;
+            let expected = TemplateId::with_fee_revision(&tip_hash, 6, 3).qualified(budget);
+            assert_eq!(candidate.template_id, expected);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            {
+                let state = service.state.lock();
+                assert_eq!(state.cache.len(), 1);
+                assert!(state.cache.keys().all(|key| {
+                    key.generation.mempool_sequence == 6 && key.generation.fee_delta_sequence == 3
+                }));
+            }
+
+            let cached = service.get_block_template(None, budget)?.candidate;
+            assert!(Arc::ptr_eq(&candidate, &cached));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        }
+        Ok(())
     }
 
     #[test]
@@ -3687,7 +4551,11 @@ mod tests {
         };
         let waiter_service = Arc::clone(&service);
         let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_parked(&service);
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must still be parked when the pool releases"
+        );
         assert_eq!(
             pool.live_calls.load(Ordering::Relaxed),
             0,
@@ -3736,7 +4604,11 @@ mod tests {
         };
         let waiter_service = Arc::clone(&service);
         let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_parked(&service);
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must still be parked when shutdown lands"
+        );
         shutdown.trigger();
         let outcome = waiter
             .join()
@@ -3764,6 +4636,7 @@ mod tests {
             pool.clone(),
             Arc::new(ResolvedChain),
             Vec::new(),
+            CoinbaseReserve::default(),
             bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
         ));
         service.stage_tip(
@@ -3785,7 +4658,11 @@ mod tests {
         };
         let waiter_service = Arc::clone(&service);
         let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until_parked(&service);
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must still be parked when the pool releases"
+        );
         assert_eq!(
             pool.live_calls.load(Ordering::Relaxed),
             0,
@@ -4031,6 +4908,7 @@ mod tests {
             Arc::new(StaticPool::new(5, 2)),
             chain.clone(),
             Vec::new(),
+            CoinbaseReserve::default(),
             bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
         );
         service.get_block_template(None, None)?;
@@ -4070,6 +4948,7 @@ mod tests {
             pool.clone(),
             Arc::new(ResolvedChain),
             Vec::new(),
+            CoinbaseReserve::default(),
             bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
         );
 

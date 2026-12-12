@@ -36,6 +36,12 @@ pub(crate) enum TestError {
     FromScript(#[from] bitcoin::address::FromScriptError),
     #[error(transparent)]
     Consensus(#[from] bitcoin::consensus::encode::Error),
+    #[error(transparent)]
+    PqSignature(#[from] ml_dsa::signature::Error),
+    #[error(transparent)]
+    TaprootSighash(#[from] bitcoin::sighash::TaprootError),
+    #[error(transparent)]
+    TaprootSigningData(#[from] bitcoin::sighash::SigningDataError<bitcoin::sighash::TaprootError>),
     #[error("missing value: {0}")]
     Missing(&'static str),
     #[cfg(windows)]

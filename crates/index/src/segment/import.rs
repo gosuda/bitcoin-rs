@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::format::{
-    PostingItem, chunk_postings, encode_script_dict_key, encode_script_dict_value,
-    encode_spend_dir_key, encode_spend_dir_value, encode_tx_dir_key, encode_tx_dir_value,
-    encode_tx_ordinal_key, encode_tx_ordinal_value,
+    PostingItem, SPEND_DIR_TXID_PREFIX_LEN, SpendDirKey, TxOrdinalRow, chunk_postings,
+    encode_script_dict_key, encode_script_dict_value, encode_spend_dir_key, encode_tx_dir_key,
+    encode_tx_dir_value, encode_tx_ordinal_key, encode_tx_ordinal_value,
 };
 use super::tail::{self, TailBounds};
 use super::{Coverage, SEAL_NEXT_GEN_KEY, SealedGen, encode_sealed_gen, sealed_gen_key};
@@ -220,41 +220,44 @@ fn funding_height(key: &[u8]) -> Option<u32> {
 
 #[cfg(test)]
 struct Spend {
-    txid: [u8; 32],
+    txid_prefix: [u8; SPEND_DIR_TXID_PREFIX_LEN],
     vout: u32,
     height: u32,
     spender: Identity,
 }
 
 #[cfg(test)]
-fn parse_spend(key: &[u8], value: &[u8]) -> Result<Spend, ScriptHistoryImportError> {
+fn parse_spend(key: &[u8], value: &[u8]) -> Result<Vec<Spend>, ScriptHistoryImportError> {
     if key.len() != SPENDING_RECORD_KEY_LEN {
         return Err(record_error(0, "spending key has the wrong length"));
     }
-    let mut txid = [0_u8; 32];
-    txid.copy_from_slice(&key[..32]);
-    let vout = u32::from_be_bytes([key[32], key[33], key[34], key[35]]);
-    let height = u32::from_be_bytes([key[36], key[37], key[38], key[39]]);
+    let mut txid_prefix = [0_u8; SPEND_DIR_TXID_PREFIX_LEN];
+    txid_prefix.copy_from_slice(&key[..8]);
+    let vout = u32::from_be_bytes([key[8], key[9], key[10], key[11]]);
+    let height = u32::from_be_bytes([key[12], key[13], key[14], key[15]]);
     let positions = TxPositionValue::decode(value)
         .ok_or_else(|| record_error(height, "entries are not positions"))?;
-    let [position] = positions else {
+    if positions.is_empty() {
         return Err(record_error(
             height,
-            "a spent outpoint names exactly one spending transaction",
+            "a spending record names at least one spending transaction",
         ));
-    };
+    }
     if vout > U24_MAX {
         return Err(record_error(
             height,
             "vout exceeds the spend directory range",
         ));
     }
-    Ok(Spend {
-        txid,
-        vout,
-        height,
-        spender: identity_of(height, *position),
-    })
+    Ok(positions
+        .iter()
+        .map(|position| Spend {
+            txid_prefix,
+            vout,
+            height,
+            spender: identity_of(height, *position),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -292,10 +295,10 @@ pub(crate) fn script_history_segment(
         identities: BTreeMap::new(),
     };
     let funded = collect_funded(funding, &mut transactions)?;
-    let spends = spending
-        .iter()
-        .map(|(key, value)| parse_spend(key, value))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut spends = Vec::with_capacity(spending.len());
+    for (key, value) in spending {
+        spends.extend(parse_spend(key, value)?);
+    }
     for spend in &spends {
         transactions
             .name(spend.spender, None)
@@ -370,11 +373,18 @@ fn transaction_rows(
     for (identity, txid) in identities {
         let (height, offset, len) = *identity;
         let ordinal = ordinals[identity];
-        rows.push((
-            encode_tx_ordinal_key(0, ordinal).to_vec(),
-            encode_tx_ordinal_value(&txid.unwrap_or(zero), height, offset, len).to_vec(),
-        ));
         let Some(txid) = txid else {
+            rows.push((
+                encode_tx_ordinal_key(0, ordinal).to_vec(),
+                encode_tx_ordinal_value(&TxOrdinalRow {
+                    txid: zero,
+                    block_hash: zero,
+                    height,
+                    offset,
+                    len,
+                })
+                .to_vec(),
+            ));
             continue;
         };
         let block_hash = usize::try_from(height)
@@ -382,8 +392,19 @@ fn transaction_rows(
             .and_then(|index| block_hashes.get(index))
             .ok_or(ScriptHistoryImportError::MissingHeader { height })?;
         rows.push((
-            encode_tx_dir_key(0, txid, height).to_vec(),
-            encode_tx_dir_value(block_hash, ordinal, offset, len).to_vec(),
+            encode_tx_ordinal_key(0, ordinal).to_vec(),
+            encode_tx_ordinal_value(&TxOrdinalRow {
+                txid: *txid,
+                block_hash: *block_hash,
+                height,
+                offset,
+                len,
+            })
+            .to_vec(),
+        ));
+        rows.push((
+            encode_tx_dir_key(0, txid, ordinal).to_vec(),
+            encode_tx_dir_value(height, offset, len).to_vec(),
         ));
     }
     Ok(rows)
@@ -442,8 +463,15 @@ fn spend_rows(
     for spend in spends {
         let spending = ordinals[&spend.spender];
         rows.push((
-            encode_spend_dir_key(0, &spend.txid, spend.vout, spend.height).to_vec(),
-            encode_spend_dir_value(spending).to_vec(),
+            encode_spend_dir_key(&SpendDirKey {
+                gen_id: 0,
+                txid_prefix: spend.txid_prefix,
+                vout: spend.vout,
+                spending_height: spend.height,
+                spending_ordinal: spending,
+            })
+            .to_vec(),
+            Vec::new(),
         ));
     }
     rows.sort_unstable();
@@ -561,19 +589,19 @@ pub(crate) fn tx_lookup_segment(
     for (ordinal, tx) in (ordinal_base..next_ordinal).zip(occurrences.iter()) {
         let position = tx.position;
         rows.push((
-            encode_tx_dir_key(0, &tx.txid, tx.height).to_vec(),
-            encode_tx_dir_value(
-                &tx.block_hash,
-                ordinal,
-                position.offset(),
-                position.byte_len(),
-            )
-            .to_vec(),
+            encode_tx_dir_key(0, &tx.txid, ordinal).to_vec(),
+            encode_tx_dir_value(tx.height, position.offset(), position.byte_len()).to_vec(),
         ));
         rows.push((
             encode_tx_ordinal_key(0, ordinal).to_vec(),
-            encode_tx_ordinal_value(&tx.txid, tx.height, position.offset(), position.byte_len())
-                .to_vec(),
+            encode_tx_ordinal_value(&TxOrdinalRow {
+                txid: tx.txid,
+                block_hash: tx.block_hash,
+                height: tx.height,
+                offset: position.offset(),
+                len: position.byte_len(),
+            })
+            .to_vec(),
         ));
     }
     Ok(ImportedSegment {

@@ -1,0 +1,721 @@
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use bitcoin_rs_chain::chain::{BlockTree, HeaderValidationMode, accept_headers};
+use bitcoin_rs_consensus::primitives::{
+    AssumeUtxoData, BlockImage, Hash256, Network, OutPoint, Txid,
+};
+use bitcoin_rs_consensus::verify_block::{BlockRuleContext, check_image_body_binding};
+use bitcoin_rs_index::portable::{
+    ManifestArtifactTarget, RESTORE_SPILL_BUDGET_BYTES, SpillBudget, TxLookupArtifactBuilder,
+    TxLookupEntry, attach_script_history_artifact, attach_tx_lookup_artifact,
+};
+use bitcoin_rs_index::types::{ScriptLiveCoin, ScriptLiveRow};
+use bitcoin_rs_index::{IndexWatermark, IndexWriter, live_admission};
+use bitcoin_rs_storage::utxo::contract::{block_image_input_outpoints, decode_undo_record};
+use bitcoin_rs_storage::utxo::core_snapshot::{CoreSnapshotStream, SnapshotError};
+use bitcoin_rs_storage::{CoinKey, CoinStore, RocksDbStore, ScriptAttestation};
+use sha2::Digest as _;
+
+use super::assembly::Assembly;
+use super::chunk::{ChunkReader, assemble_file, chunk_error, drain, precheck};
+use super::error::BootstrapError;
+use super::manifest::{
+    ATTESTATION_ASSUME_VALID, ATTESTATION_FULL, CAP_SCRIPT_HISTORY, CAP_SCRIPT_LIVE, CAP_TX_LOOKUP,
+    CHUNK_BYTES, FORMAT, HEADERS, MAX_CHUNKS, MAX_MANIFEST_BYTES, Manifest, SCRIPT_HISTORY,
+    TX_LOOKUP, UNDO, UTXO, VERSION, hex, parse_display_hash, parse_hex32,
+};
+use super::trust::{MANIFEST_PINS, TrustSource, compiled_pin, trust_root};
+use super::undo_archive::{UndoArchiveHeader, UndoArchiveReader};
+use super::{
+    Phases, StagingGuard, check_destination, header_hash, image_positions, publish_staging,
+    staging_dir, undo_codec_version,
+};
+use crate::rebuild::{BlockArchive, read_record_body, scan_archive};
+
+const COIN_INGEST_BATCH: usize = 65_536;
+const LIVE_STAGE_BATCH: usize = 65_536;
+
+pub(crate) struct ImportRequest<'a> {
+    pub(crate) network: Network,
+    pub(crate) manifest: &'a Path,
+    pub(crate) chunks: &'a Path,
+    pub(crate) blocks: &'a [PathBuf],
+    pub(crate) to: &'a Path,
+    pub(crate) trust: Option<[u8; 32]>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ImportReport {
+    manifest_sha256: String,
+    trust_source: &'static str,
+    exporter_attestation: String,
+    imported_attestation: &'static str,
+    anchor_height: u32,
+    anchor_hash: String,
+    destination: String,
+    indexes: Vec<String>,
+    phases_ms: Vec<(String, u128)>,
+}
+
+struct Verified {
+    manifest: Manifest,
+    digest: [u8; 32],
+    trust: TrustSource,
+    anchor_hash_le: [u8; 32],
+}
+
+pub(crate) fn run_snapshot_import(
+    request: &ImportRequest<'_>,
+) -> Result<ImportReport, BootstrapError> {
+    let mut phases = Phases::default();
+    let clock = Instant::now();
+    let verified = verify_manifest(request)?;
+    let manifest = &verified.manifest;
+    for artifact in &manifest.artifacts {
+        precheck(request.chunks, artifact, manifest.chunk_bytes)?;
+    }
+    let mut inputs = vec![request.chunks.to_path_buf()];
+    inputs.extend(request.blocks.iter().cloned());
+    check_destination(request.to, &inputs)?;
+    phases.record("verify_manifest", clock);
+
+    let (staging, name, parent) = staging_dir(request.to)?;
+    let guard = StagingGuard::new(staging.clone());
+    assemble(request, &verified, &staging, &mut phases)?;
+    let dir = cap_std::fs::Dir::open_ambient_dir(&staging, cap_std::ambient_authority())
+        .map_err(BootstrapError::io(&staging))?;
+    crate::fs_util::publish_current_schema(
+        &dir,
+        bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION,
+    )?;
+    drop(dir);
+    publish_staging(guard, &parent, &name)?;
+    Ok(ImportReport {
+        manifest_sha256: hex(&verified.digest),
+        trust_source: verified.trust.as_str(),
+        exporter_attestation: manifest.provenance.exporter_attestation.clone(),
+        imported_attestation: "unattested",
+        anchor_height: manifest.anchor.height,
+        anchor_hash: manifest.anchor.hash.clone(),
+        destination: request.to.display().to_string(),
+        indexes: manifest
+            .coverage
+            .indexes
+            .iter()
+            .map(|index| index.capability.clone())
+            .collect(),
+        phases_ms: phases.into_inner(),
+    })
+}
+
+fn verify_manifest(request: &ImportRequest<'_>) -> Result<Verified, BootstrapError> {
+    let metadata =
+        fs::symlink_metadata(request.manifest).map_err(BootstrapError::io(request.manifest))?;
+    if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+        return Err(BootstrapError::ManifestTooLarge {
+            max: MAX_MANIFEST_BYTES,
+        });
+    }
+    let bytes = fs::read(request.manifest).map_err(BootstrapError::io(request.manifest))?;
+    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    if let Some(operator) = request.trust.as_ref()
+        && operator != &digest
+    {
+        return Err(BootstrapError::ManifestDigestMismatch {
+            expected: hex(operator),
+            actual: hex(&digest),
+        });
+    }
+    let manifest = Manifest::parse_canonical(&bytes)?;
+    if manifest.network != request.network.identity_name()
+        || manifest.network_magic != hex(&request.network.magic())
+    {
+        return Err(BootstrapError::NetworkMismatch {
+            expected: request.network.identity_name().to_owned(),
+            actual: manifest.network.clone(),
+        });
+    }
+    let anchor_hash_le = parse_display_hash("anchor.hash", &manifest.anchor.hash)?;
+    let pin = compiled_pin(
+        MANIFEST_PINS,
+        request.network,
+        manifest.anchor.height,
+        &anchor_hash_le,
+    );
+    let trust = trust_root(&digest, request.trust.as_ref(), pin.as_ref())?;
+    check_semantics(&manifest, request.network)?;
+    Ok(Verified {
+        manifest,
+        digest,
+        trust,
+        anchor_hash_le,
+    })
+}
+
+fn check_semantics(manifest: &Manifest, network: Network) -> Result<(), BootstrapError> {
+    let field = |field: &'static str, reason: &str| BootstrapError::ManifestField {
+        field,
+        reason: reason.to_owned(),
+    };
+    if manifest.format != FORMAT || manifest.version != VERSION {
+        return Err(field("format", "unsupported format or version"));
+    }
+    if manifest.genesis_hash != network.genesis_block_hash().to_string_be() {
+        return Err(BootstrapError::NetworkMismatch {
+            expected: network.genesis_block_hash().to_string_be(),
+            actual: manifest.genesis_hash.clone(),
+        });
+    }
+    let schema = bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
+    if manifest.storage.schema != schema {
+        return Err(BootstrapError::SchemaMismatch {
+            expected: schema,
+            actual: manifest.storage.schema,
+        });
+    }
+    if manifest.storage.undo_codec != undo_codec_version() {
+        return Err(BootstrapError::UndoCodecMismatch {
+            expected: undo_codec_version(),
+            actual: manifest.storage.undo_codec,
+        });
+    }
+    let index_format = bitcoin_rs_index::index_format_version();
+    if manifest.storage.index_format != index_format {
+        return Err(BootstrapError::IndexFormatMismatch {
+            expected: index_format,
+            actual: manifest.storage.index_format,
+        });
+    }
+    let attestation = manifest.provenance.exporter_attestation.as_str();
+    if attestation != ATTESTATION_FULL && attestation != ATTESTATION_ASSUME_VALID {
+        return Err(BootstrapError::IncompatibleProvenance(
+            attestation.to_owned(),
+        ));
+    }
+    if manifest.chunk_bytes != CHUNK_BYTES {
+        return Err(field("chunk_bytes", "unsupported chunk size"));
+    }
+    if manifest.coverage.undo_floor != 1 {
+        return Err(BootstrapError::UndoCoverage {
+            height: manifest.coverage.undo_floor.min(1),
+        });
+    }
+    let capabilities: Vec<&str> = manifest
+        .coverage
+        .indexes
+        .iter()
+        .map(|index| index.capability.as_str())
+        .collect();
+    let mut expected = vec![HEADERS, UTXO, UNDO];
+    match capabilities.as_slice() {
+        [] => {}
+        [CAP_TX_LOOKUP, CAP_SCRIPT_HISTORY, CAP_SCRIPT_LIVE] => {
+            expected.push(SCRIPT_HISTORY);
+        }
+        _ => {
+            return Err(BootstrapError::CoverageArtifactMismatch(format!(
+                "unsupported index coverage {capabilities:?}"
+            )));
+        }
+    }
+    for index in &manifest.coverage.indexes {
+        if index.floor != 0 {
+            return Err(BootstrapError::UnsupportedFloor {
+                capability: index.capability.clone(),
+                floor: index.floor,
+            });
+        }
+    }
+    let names: Vec<&str> = manifest
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.name.as_str())
+        .collect();
+    if names != expected {
+        return Err(BootstrapError::CoverageArtifactMismatch(format!(
+            "artifacts {names:?} do not match coverage, expected {expected:?}"
+        )));
+    }
+    let chunks: usize = manifest
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.chunks.len())
+        .sum();
+    if chunks > MAX_CHUNKS {
+        return Err(field("artifacts", "more chunks than one release can hold"));
+    }
+    parse_hex32("anchor.chainwork", &manifest.anchor.chainwork)?;
+    parse_display_hash("utxo.hash_serialized_3", &manifest.utxo.hash_serialized_3)?;
+    Ok(())
+}
+
+fn assemble(
+    request: &ImportRequest<'_>,
+    verified: &Verified,
+    staging: &Path,
+    phases: &mut Phases,
+) -> Result<(), BootstrapError> {
+    let manifest = &verified.manifest;
+    let network = request.network;
+    let anchor_height = manifest.anchor.height;
+    let anchor_hash = Hash256::from_le_bytes(&verified.anchor_hash_le);
+    let artifact = |name: &str| {
+        manifest
+            .artifact(name)
+            .ok_or_else(|| BootstrapError::CoverageArtifactMismatch(format!("missing {name}")))
+    };
+
+    let clock = Instant::now();
+    let raw_headers = read_headers(request.chunks, artifact(HEADERS)?, anchor_height)?;
+    let headers = check_headers(&raw_headers, network, manifest, &verified.anchor_hash_le)?;
+    phases.record("headers", clock);
+
+    let clock = Instant::now();
+    let mut assembly = Assembly::open(staging)?;
+    let anchor = AssumeUtxoData {
+        height: anchor_height,
+        block_hash: anchor_hash,
+        hash_serialized: Hash256::from_le_bytes(&parse_display_hash(
+            "utxo.hash_serialized_3",
+            &manifest.utxo.hash_serialized_3,
+        )?),
+        chain_tx_count: manifest.anchor.chain_tx_count,
+    };
+    ingest_utxo(
+        request,
+        artifact(UTXO)?,
+        &anchor,
+        assembly.coins(),
+        manifest,
+    )?;
+    phases.record("utxo", clock);
+
+    let clock = Instant::now();
+    let covered = !manifest.coverage.indexes.is_empty();
+    let scratch = staging.join(".scratch");
+    fs::create_dir(&scratch).map_err(BootstrapError::io(&scratch))?;
+    let mut tx_lookup = covered
+        .then(|| TxLookupArtifactBuilder::new(&scratch))
+        .transpose()?;
+    restore_blocks(
+        request,
+        artifact(UNDO)?,
+        &raw_headers,
+        &mut assembly,
+        tx_lookup.as_mut(),
+        manifest,
+    )?;
+    phases.record("blocks_and_undo", clock);
+
+    let clock = Instant::now();
+    assembly.commit(
+        staging,
+        network,
+        &headers,
+        &anchor,
+        ScriptAttestation::Unattested,
+    )?;
+    phases.record("durable_head_and_checkpoint", clock);
+
+    if let Some(builder) = tx_lookup {
+        let clock = Instant::now();
+        attach_indexes(
+            request,
+            manifest,
+            &verified.digest,
+            &verified.anchor_hash_le,
+            &raw_headers,
+            builder,
+            staging,
+            &scratch,
+            &anchor,
+        )?;
+        phases.record("indexes", clock);
+    }
+    fs::remove_dir_all(&scratch).map_err(BootstrapError::io(&scratch))
+}
+
+fn read_headers(
+    chunks: &Path,
+    artifact: &super::manifest::Artifact,
+    anchor_height: u32,
+) -> Result<Vec<[u8; 80]>, BootstrapError> {
+    let expected = (u64::from(anchor_height) + 1) * 80;
+    if artifact.bytes != expected {
+        return Err(BootstrapError::HeadersLength {
+            expected,
+            actual: artifact.bytes,
+        });
+    }
+    let mut reader = ChunkReader::open(chunks, artifact)?;
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| chunk_error(chunks, error))?;
+    Ok(bytes.as_chunks::<80>().0.to_vec())
+}
+
+fn check_headers(
+    raw: &[[u8; 80]],
+    network: Network,
+    manifest: &Manifest,
+    anchor_hash_le: &[u8; 32],
+) -> Result<Vec<bitcoin_rs_consensus::header_rules::BlockHeader>, BootstrapError> {
+    let mut headers = Vec::with_capacity(raw.len());
+    let mut previous: Option<[u8; 32]> = None;
+    for (height, bytes) in (0_u32..).zip(raw) {
+        let header: bitcoin_rs_consensus::header_rules::BlockHeader =
+            bitcoin_rs_consensus::primitives::deserialize(bytes)
+                .map_err(|_| BootstrapError::HeaderDecode { height })?;
+        if let Some(previous) = previous
+            && bytes[4..36] != previous
+        {
+            return Err(BootstrapError::AnchorMismatch {
+                field: "header linkage",
+                expected: hex(&previous),
+                found: hex(&bytes[4..36]),
+            });
+        }
+        previous = Some(header_hash(bytes));
+        headers.push(header);
+    }
+    let mut tree = BlockTree::new();
+    accept_headers(
+        &mut tree,
+        &headers,
+        network,
+        0,
+        HeaderValidationMode::HistoricalReplay,
+    )
+    .map_err(BootstrapError::Headers)?;
+    let tip = previous.unwrap_or_default();
+    if &tip != anchor_hash_le {
+        return Err(BootstrapError::AnchorMismatch {
+            field: "hash",
+            expected: manifest.anchor.hash.clone(),
+            found: super::manifest::display_hash(&tip),
+        });
+    }
+    let node = tree
+        .node_by_hash(Hash256::from_le_bytes(&tip))
+        .ok_or_else(|| BootstrapError::AnchorMismatch {
+            field: "hash",
+            expected: manifest.anchor.hash.clone(),
+            found: super::manifest::display_hash(&tip),
+        })?;
+    let chainwork = hex(&node.chainwork.to_be_bytes::<32>());
+    if chainwork != manifest.anchor.chainwork {
+        return Err(BootstrapError::AnchorMismatch {
+            field: "chainwork",
+            expected: manifest.anchor.chainwork.clone(),
+            found: chainwork,
+        });
+    }
+    Ok(headers)
+}
+
+fn ingest_utxo(
+    request: &ImportRequest<'_>,
+    artifact: &super::manifest::Artifact,
+    anchor: &AssumeUtxoData,
+    coins: &CoinStore,
+    manifest: &Manifest,
+) -> Result<(), BootstrapError> {
+    let mut reader = ChunkReader::open(request.chunks, artifact)?;
+    let stream = CoreSnapshotStream::open_with_anchor(&mut reader, request.network, anchor)
+        .map_err(|error| utxo_error(request.chunks, error))?;
+    let mut batch: Vec<(CoinKey, bitcoin_rs_storage::Bytes)> =
+        Vec::with_capacity(COIN_INGEST_BATCH);
+    let streamed = stream
+        .stream::<BootstrapError>(|txid, record| {
+            batch.push((
+                CoinKey(txid.to_le_bytes()),
+                bitcoin_rs_storage::Bytes::copy_from_slice(record.bytes()),
+            ));
+            if batch.len() >= COIN_INGEST_BATCH {
+                coins.ingest_sorted(batch.drain(..))?;
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            BootstrapError::Snapshot(snapshot) => utxo_error(request.chunks, snapshot),
+            other => other,
+        })?;
+    coins.ingest_sorted(batch.drain(..))?;
+    drain(&mut reader, request.chunks)?;
+    if streamed.coin_stats.utxo_count != manifest.utxo.coins_count {
+        return Err(BootstrapError::UtxoCommitmentMismatch {
+            field: "coins_count",
+            expected: manifest.utxo.coins_count.to_string(),
+            found: streamed.coin_stats.utxo_count.to_string(),
+        });
+    }
+    let muhash = streamed.coin_stats.muhash.finalize_hash().to_string_be();
+    if muhash != manifest.utxo.muhash {
+        return Err(BootstrapError::UtxoCommitmentMismatch {
+            field: "muhash",
+            expected: manifest.utxo.muhash.clone(),
+            found: muhash,
+        });
+    }
+    Ok(())
+}
+
+fn utxo_error(chunks: &Path, error: SnapshotError) -> BootstrapError {
+    match error {
+        SnapshotError::CommitmentMismatch { expected, actual } => {
+            BootstrapError::UtxoCommitmentMismatch {
+                field: "hash_serialized_3",
+                expected: expected.to_string_be(),
+                found: actual.to_string_be(),
+            }
+        }
+        SnapshotError::Io(io) => chunk_error(chunks, io),
+        other => BootstrapError::Snapshot(other),
+    }
+}
+
+fn find_block<'a>(
+    archives: &'a [BlockArchive],
+    hash: &[u8; 32],
+) -> Option<(&'a BlockArchive, &'a crate::rebuild::RecordRef)> {
+    archives
+        .iter()
+        .find_map(|archive| archive.records.get(hash).map(|record| (archive, record)))
+}
+
+fn restore_blocks(
+    request: &ImportRequest<'_>,
+    undo: &super::manifest::Artifact,
+    raw_headers: &[[u8; 80]],
+    assembly: &mut Assembly,
+    mut tx_lookup: Option<&mut TxLookupArtifactBuilder>,
+    manifest: &Manifest,
+) -> Result<(), BootstrapError> {
+    let archives = request
+        .blocks
+        .iter()
+        .map(|dir| scan_archive(dir).map_err(BootstrapError::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let undo_path = request.chunks.join(UNDO);
+    let mut undo_chunks = ChunkReader::open(request.chunks, undo)?;
+    let mut undo_reader = UndoArchiveReader::open(
+        &mut undo_chunks,
+        &undo_path,
+        UndoArchiveHeader {
+            network_magic: request.network.magic(),
+            schema: manifest.storage.schema,
+            undo_codec: manifest.storage.undo_codec,
+            floor: manifest.coverage.undo_floor,
+            anchor_height: manifest.anchor.height,
+            anchor_hash_le: parse_display_hash("anchor.hash", &manifest.anchor.hash)?,
+        },
+    )?;
+    let mut chain_tx_count = 0_u64;
+    for (height, header) in (0_u32..).zip(raw_headers) {
+        let hash_le = header_hash(header);
+        let hash = Hash256::from_le_bytes(&hash_le);
+        let (archive, record) =
+            find_block(&archives, &hash_le).ok_or(BootstrapError::BlockMissing { height })?;
+        if record.height != height {
+            return Err(BootstrapError::BlockMissing { height });
+        }
+        let body = read_record_body(archive, record)?;
+        let image = BlockImage::from_raw(bitcoin_rs_storage::Bytes::from(body))
+            .map_err(|source| BootstrapError::BlockDecode { height, source })?;
+        chain_tx_count =
+            chain_tx_count.saturating_add(u64::try_from(image.tx_count()).unwrap_or(u64::MAX));
+        if image.header_bytes() != *header {
+            return Err(BootstrapError::BlockMissing { height });
+        }
+        check_image_body_binding(
+            &image,
+            BlockRuleContext {
+                segwit_active: request.network.is_segwit_active(height),
+            },
+        )
+        .map_err(|source| BootstrapError::BlockBinding { height, source })?;
+        if let Some(builder) = tx_lookup.as_deref_mut() {
+            for (txid, position) in image_positions(&image) {
+                builder.push(&TxLookupEntry {
+                    txid,
+                    height,
+                    position,
+                })?;
+            }
+        }
+        let undo = if height >= 1 {
+            let record = undo_reader
+                .next_record()?
+                .ok_or(BootstrapError::UndoCoverage { height })?;
+            if record.hash_le != hash_le {
+                return Err(BootstrapError::UndoCoverage { height });
+            }
+            let block_inputs = block_image_input_outpoints(&image);
+            let restores = decode_undo_record(&record.value, hash, &block_inputs)
+                .map_err(|source| BootstrapError::UndoDecode { height, source })?
+                .restores()
+                .len();
+            let inputs = prior_block_inputs(&image);
+            if restores != inputs {
+                return Err(BootstrapError::UndoBlockMismatch {
+                    height,
+                    restores,
+                    inputs,
+                });
+            }
+            Some(record.value)
+        } else {
+            None
+        };
+        assembly.append_block(height, hash_le, image.bytes(), undo.as_deref())?;
+    }
+    if undo_reader.next_record()?.is_some() {
+        return Err(BootstrapError::UndoArchive("records follow the anchor"));
+    }
+    drain(&mut undo_chunks, request.chunks)?;
+    if chain_tx_count != manifest.anchor.chain_tx_count {
+        return Err(BootstrapError::AnchorMismatch {
+            field: "chain_tx_count",
+            expected: manifest.anchor.chain_tx_count.to_string(),
+            found: chain_tx_count.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Inputs that spend a coin created before this block; undo restores exactly these.
+fn prior_block_inputs(image: &BlockImage) -> usize {
+    let mut created = std::collections::HashSet::with_capacity(image.tx_count());
+    let mut inputs = 0_usize;
+    for index in 0..image.tx_count() {
+        let tx = image.tx(index);
+        if index > 0 {
+            for input in 0..tx.input_count() {
+                if !created.contains(tx.input_outpoint(input).txid.as_bytes()) {
+                    inputs += 1;
+                }
+            }
+        }
+        created.insert(*tx.txid().as_bytes());
+    }
+    inputs
+}
+
+fn attach_indexes(
+    request: &ImportRequest<'_>,
+    manifest: &Manifest,
+    manifest_sha256: &[u8; 32],
+    anchor_hash_le: &[u8; 32],
+    raw_headers: &[[u8; 80]],
+    builder: TxLookupArtifactBuilder,
+    staging: &Path,
+    scratch: &Path,
+    anchor: &AssumeUtxoData,
+) -> Result<(), BootstrapError> {
+    let base = IndexWatermark {
+        height: manifest.anchor.height,
+        hash: *anchor_hash_le,
+    };
+    let derived = scratch.join(TX_LOOKUP);
+    let summary = builder.finish(request.network, base, &derived)?;
+    let store = Arc::new(RocksDbStore::open(staging.join("txindex"))?);
+    let writer = parking_lot::RwLock::new(IndexWriter::open(Arc::clone(&store), 1)?);
+    let budget = SpillBudget::new(RESTORE_SPILL_BUDGET_BYTES);
+    let target =
+        |artifact_path: PathBuf, sha256: [u8; 32], size_bytes: u64| ManifestArtifactTarget {
+            artifact_path,
+            base_height: base.height,
+            base_hash: base.hash,
+            floor: 0,
+            network: request.network,
+            index_format: manifest.storage.index_format,
+            sha256,
+            size_bytes,
+            chain_tx_count: manifest.anchor.chain_tx_count,
+        };
+    let header_rows: Vec<&[u8; 80]> = raw_headers.iter().collect();
+    attach_tx_lookup_artifact(
+        &writer,
+        &target(derived.clone(), summary.sha256, summary.bytes),
+        &header_rows,
+        scratch,
+        &budget,
+    )?;
+    fs::remove_file(&derived).map_err(BootstrapError::io(&derived))?;
+
+    let history = manifest.artifact(SCRIPT_HISTORY).ok_or_else(|| {
+        BootstrapError::CoverageArtifactMismatch("missing ScriptHistory".to_owned())
+    })?;
+    let history_path = scratch.join(SCRIPT_HISTORY);
+    assemble_file(request.chunks, history, &history_path)?;
+    let block_hashes: Vec<[u8; 32]> = raw_headers.iter().map(header_hash).collect();
+    attach_script_history_artifact(
+        &writer,
+        &target(
+            history_path.clone(),
+            parse_hex32("artifacts.sha256", &history.sha256)?,
+            history.bytes,
+        ),
+        &block_hashes,
+        scratch,
+        &budget,
+    )?;
+    fs::remove_file(&history_path).map_err(BootstrapError::io(&history_path))?;
+
+    let writer = writer.into_inner();
+    seed_script_live(request, manifest, anchor, &writer)?;
+    writer.publish_script_live_seed(base)?;
+    drop(writer);
+    bitcoin_rs_index::record_snapshot_provenance(store.as_ref(), manifest_sha256)?;
+    Ok(())
+}
+
+fn seed_script_live(
+    request: &ImportRequest<'_>,
+    manifest: &Manifest,
+    anchor: &AssumeUtxoData,
+    writer: &IndexWriter<RocksDbStore>,
+) -> Result<(), BootstrapError> {
+    let utxo = manifest
+        .artifact(UTXO)
+        .ok_or_else(|| BootstrapError::CoverageArtifactMismatch("missing UTXO".to_owned()))?;
+    let mut reader = ChunkReader::open(request.chunks, utxo)?;
+    let stream = CoreSnapshotStream::open_with_anchor(&mut reader, request.network, anchor)
+        .map_err(|error| utxo_error(request.chunks, error))?;
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(LIVE_STAGE_BATCH);
+    stream
+        .stream::<BootstrapError>(|txid, record| {
+            for output in record.outputs() {
+                let Some(scripthash) = live_admission(output.script_pubkey) else {
+                    continue;
+                };
+                let outpoint = OutPoint {
+                    txid: Txid::from(txid),
+                    vout: output.vout,
+                };
+                let row = ScriptLiveRow::new(scripthash, &outpoint);
+                let value =
+                    ScriptLiveCoin::new(scripthash, output.value, output.height, output.coinbase)
+                        .encode_value()
+                        .map_err(BootstrapError::LiveCoinEncode)?;
+                let mut bytes = row.as_bytes().to_vec();
+                bytes.extend_from_slice(&value);
+                rows.push(bytes);
+            }
+            if rows.len() >= LIVE_STAGE_BATCH {
+                writer.stage_script_live_rows(&mut rows.drain(..))?;
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            BootstrapError::Snapshot(snapshot) => utxo_error(request.chunks, snapshot),
+            other => other,
+        })?;
+    writer.stage_script_live_rows(&mut rows.drain(..))?;
+    drain(&mut reader, request.chunks)
+}

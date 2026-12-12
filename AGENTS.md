@@ -20,3 +20,19 @@
 - Do not use `anyhow` or `Box<dyn Error>` for errors. Define a `thiserror` enum for each failure domain, in libraries, binaries, tests, and tools alike. Keep each variant's source with `#[from]` or `#[source]`.
 - Use the `log` crate for logging. Do not use `tracing` for logging.
 - Write contracts, policies, and other maintainer documents in ASD-STE100. Write operator guides in plain language.
+
+## Performance
+
+Fast code is the default for every change, not a later phase. The hot paths are block, header, and transaction decode, hashing, script and signature validation, UTXO lookup and flush, undo and record codecs, storage I/O, P2P framing, mempool admission, block template assembly, and index ingestion. Every rule in this section is subordinate to consensus behavior: an optimization that can change a validation result, a hash, or durable bytes is a consensus change.
+
+- Decode in one pass and borrow from the input buffer. Use slices, `bytes::Bytes`, `zerocopy`, or `bytemuck` views instead of copies. Compute txid, wtxid, and block hashes over the received byte ranges; do not serialize a decoded value again to hash it.
+- Do not allocate for each item in a loop. Size each allocation once from a count that the input bounds and the consensus limits cap (for example `MAX_BLOCK_WEIGHT`). Reuse per-thread scratch buffers. Use `smallvec` for script stacks, witness items, and other small bounded lists, and `compact_str` for short strings.
+- Compute each per-transaction sighash component (prevouts, sequences, outputs, amounts, script pubkeys) once and share it across all inputs, as BIP 143 and BIP 341 specify. Reuse SHA-256 midstates for fixed prefixes and tagged hashes.
+- Use the SIMD and hardware hash paths that `sha2`, `bitcoin_hashes`, and `secp256k1` select at run time (SHA-NI, AVX2, NEON). Hash merkle levels and other independent inputs in batches. Hand-written `std::arch` code needs runtime feature detection (`is_x86_feature_detected!`, `is_aarch64_feature_detected!`) and a scalar path that the same tests prove equal. Release binaries stay portable: do not set `target-cpu`.
+- Verify scripts and signatures in parallel off the apply thread, in batches sized to the CPU budget. Key every script or signature cache by the exact inputs and flags that determine the result, so that a hit cannot accept different data.
+- Keep the UTXO working set in memory in `hashbrown` maps with fixed-width keys. Use a keyed hasher where peers control the keys. Fetch the prevouts of a block through the owning batch path before connect. Fan out only when measured per-item and dispatch costs justify it under the CONCEPTS.md parallel-granularity rule. Flush in key order as one batch per commit, and do not read a key before a blind write.
+- Use large sequential reads and writes for block and undo data. Group commits and `fsync` once per durable batch, never once per block or per transaction, inside the crash-recovery contract.
+- Pipeline independent stages (download, decode, validate, commit, index) through bounded channels. Keep locks and atomics out of per-transaction loops. Pad per-thread counters to separate cache lines.
+- Choose the most efficient known format, data structure, and algorithm for the measured access pattern: fixed-width binary encodings, contiguous arrays, hot fields split from cold fields, sorted batches, and single-pass processing. O(n log n) is the limit on a hot path unless the contract needs more; write the reason for anything above it.
+- Do not weaken the release profile (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) or replace `mimalloc` without a matched benchmark.
+- Keep a performance change only when a benchmark of the same workload before and after shows a gain beyond noise and all behavior stays identical. Put the median and variance of both runs in the PR. Profile before you optimize, and optimize what the profile names.

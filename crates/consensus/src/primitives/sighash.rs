@@ -436,6 +436,23 @@ impl<'t> SighashCache<'t> {
         leaf_hash_code_separator: Option<(Hash256, u32)>,
         sighash_type: Sighash,
     ) -> Result<Hash256, SighashError> {
+        self.signature_hash_with_key_version(
+            input_index,
+            prevouts,
+            annex,
+            leaf_hash_code_separator.map(|(leaf_hash, position)| (leaf_hash, position, 0)),
+            sighash_type,
+        )
+    }
+
+    pub(crate) fn signature_hash_with_key_version(
+        &self,
+        input_index: usize,
+        prevouts: &[TxOut],
+        annex: Option<&[u8]>,
+        script_path: Option<(Hash256, u32, u8)>,
+        sighash_type: Sighash,
+    ) -> Result<Hash256, SighashError> {
         let annex = annex.map(validate_annex).transpose()?;
         let ty_byte = sighash_type.to_u8();
         let base = ty_byte & 0x03;
@@ -480,7 +497,7 @@ impl<'t> SighashCache<'t> {
         if annex.is_some() {
             spend_type |= 1;
         }
-        if leaf_hash_code_separator.is_some() {
+        if script_path.is_some() {
             spend_type |= 2;
         }
         writer.write_all(&[spend_type]);
@@ -505,9 +522,9 @@ impl<'t> SighashCache<'t> {
             let output_hash = sha256_over(|w| self.tx.encode_output(input_index, w));
             writer.write_all(&output_hash.to_le_bytes());
         }
-        if let Some((leaf_hash, code_separator_position)) = leaf_hash_code_separator {
+        if let Some((leaf_hash, code_separator_position, key_version)) = script_path {
             writer.write_all(leaf_hash.as_byte_array());
-            writer.write_all(&[0x00]);
+            writer.write_all(&[key_version]);
             writer.write_all(&code_separator_position.to_le_bytes());
         }
 
@@ -981,5 +998,59 @@ mod tests {
                 pin(expected)
             );
         }
+    }
+    // SCR-07
+    #[test]
+    fn p2mr_post_quantum_digests_commit_the_draft_key_version() {
+        use bitcoin::hex::FromHex as _;
+        use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/consensus/vectors/p2mr-pq-draft-vectors.json");
+        let text = std::fs::read_to_string(&path).expect("draft vectors");
+        let vectors: sonic_rs::Value = sonic_rs::from_str(&text).expect("draft vectors parse");
+        let hex = |value: &sonic_rs::Value| {
+            Vec::from_hex(value.as_str().expect("hex string")).expect("valid hex")
+        };
+        let mut checked = 0;
+        for case in vectors["vectors"].as_array().expect("vectors").iter() {
+            if case["sighash"].is_null() {
+                continue;
+            }
+            let id = case["id"].as_str().expect("id");
+            let tx: Tx = crate::primitives::deserialize(&hex(&case["tx"])).expect("tx decodes");
+            let prevouts = [crate::primitives::TxOut {
+                value: crate::primitives::Amount::from_sat(
+                    case["spent_amount"].as_u64().expect("spent_amount"),
+                ),
+                script_pubkey: crate::primitives::Script::from_bytes(hex(&case["scriptPubKey"])),
+            }];
+            let leaf = tapleaf_hash(TAPSCRIPT_LEAF_VERSION, &hex(&case["leaf_script"]));
+            let sighash_type = Sighash::from_consensus_u8(
+                u8::try_from(case["hash_type"].as_u64().expect("hash_type")).expect("one byte"),
+            )
+            .expect("defined sighash type");
+            let key_version =
+                u8::try_from(case["key_version"].as_u64().expect("key_version")).expect("one byte");
+            let expected = hex(&case["sighash"]);
+            for candidate in 0..=3_u8 {
+                let digest = SighashCache::new(&tx)
+                    .signature_hash_with_key_version(
+                        0,
+                        &prevouts,
+                        None,
+                        Some((leaf, CODESEPARATOR_POSITION, candidate)),
+                        sighash_type,
+                    )
+                    .expect("digest");
+                assert_eq!(
+                    digest.as_byte_array().as_slice() == expected.as_slice(),
+                    candidate == key_version,
+                    "{id}: key_version {candidate}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "two draft digests per scheme");
     }
 }

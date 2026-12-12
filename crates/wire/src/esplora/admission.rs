@@ -66,3 +66,17 @@ pub(super) fn is_expensive(path: &str) -> bool {
             | ["address" | "scripthash", _, "txs", "chain", _]
     )
 }
+
+pub(super) fn is_backend_expensive_get(path: &str) -> bool {
+    super::backend::classify_get(path).is_some()
+}
+
+pub(crate) fn is_backend_bulk_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/internal/txs"
+            | "/internal/mempool/txs"
+            | "/internal/txs/outspends/by-txid"
+            | "/internal/txs/outspends/by-outpoint"
+    )
+}

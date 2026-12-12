@@ -86,6 +86,12 @@ pub enum OptionParseError {
     },
     #[error("unknown network label: {value}")]
     NetworkLabel { value: String },
+    #[error(
+        "blank public allowlist value clears the configured restriction; unset the variable instead"
+    )]
+    BlankPublicAllowlist,
+    #[error("blank onlynet value clears the configured restriction; unset the variable instead")]
+    BlankOnlynetList,
     #[error("{expected}")]
     PeerNetwork { expected: &'static str },
 }
@@ -161,6 +167,13 @@ fn parse_peer_networks(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, 
         .collect()
 }
 
+fn parse_onlynet_list(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, OptionParseError> {
+    if value.split(',').all(|part| part.trim().is_empty()) {
+        return Err(OptionParseError::BlankOnlynetList);
+    }
+    parse_peer_networks(value)
+}
+
 fn parse_socket_list(value: &str) -> Result<Vec<SocketAddr>, std::net::AddrParseError> {
     value
         .split(',')
@@ -178,6 +191,17 @@ fn parse_connect_list(value: &str) -> Result<Vec<String>, OptionParseError> {
         .split(',')
         .map(|part| parse_connect_endpoint(part.trim()))
         .collect()
+}
+fn parse_string_list(value: &str) -> Result<Vec<String>, OptionParseError> {
+    let entries: Vec<String> = value
+        .split(',')
+        .map(|part| part.trim().to_owned())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Err(OptionParseError::BlankPublicAllowlist);
+    }
+    Ok(entries)
 }
 
 pub fn parse_network_label(
@@ -494,11 +518,6 @@ macro_rules! option_rows {
                     cli[#[arg(skip)]]
                     toml native("notifications")
                 }
-                assumeutxo_manifest: Option<PathBuf> {
-                    cli[#[arg(long = "assumeutxo-manifest")]]
-                    env["BITCOIN_RS_ASSUMEUTXO_MANIFEST", parse_path]
-                    toml native("assumeutxo_manifest")
-                }
             }
             groups {
                 group storage: StorageOverrides {
@@ -605,7 +624,7 @@ macro_rules! option_rows {
                     }
                     onlynet as onlynet: Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
                         cli[#[arg(long = "onlynet", value_delimiter = ',', value_parser = $crate::options::parse_peer_network)]]
-                        env["BITCOIN_RS_ONLYNET", parse_peer_networks]
+                        env["BITCOIN_RS_ONLYNET", parse_onlynet_list]
                         toml each("onlynet", parse_peer_network)
                         conf["onlynet"]
                     }
@@ -625,6 +644,11 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_P2P_PACKAGE_RELAY", parse_bool]
                         toml native("p2p_package_relay")
                     }
+                    bip333_aliases as p2p_bip333_aliases: Option<bool> {
+                        cli[#[arg(long = "p2p-bip333-aliases", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_P2P_BIP333_ALIASES", parse_bool]
+                        toml native("p2p_bip333_aliases")
+                    }
                     stale_tip_relay as p2p_stale_tip_relay: Option<bool> {
                         cli[#[arg(long = "p2p-stale-tip-relay", num_args = 0..=1, default_missing_value = "true")]]
                         env["BITCOIN_RS_P2P_STALE_TIP_RELAY", parse_bool]
@@ -641,6 +665,12 @@ macro_rules! option_rows {
                         cli[#[arg(long = "silent-payments", num_args = 0..=1, default_missing_value = "true")]]
                         env["BITCOIN_RS_SILENT_PAYMENTS", parse_bool]
                         toml native("silent_payments")
+                    }
+                    deprecated_rpc as deprecated_rpc: Option<String> {
+                        cli[#[arg(long = "deprecatedrpc", value_parser = ["bip125"])]]
+                        env["BITCOIN_RS_DEPRECATED_RPC", parse_text]
+                        toml native("deprecated_rpc")
+                        conf["deprecatedrpc"]
                     }
                     compressed_transactions as compressed_transactions: Option<bool> {
                         cli[#[arg(long = "compressed-transactions", num_args = 0..=1, default_missing_value = "true")]]
@@ -666,6 +696,26 @@ macro_rules! option_rows {
                         cli[#[arg(long = "public-max-connections")]]
                         env["BITCOIN_RS_PUBLIC_MAX_CONNECTIONS", str::parse]
                         toml native("public_max_connections")
+                    }
+                    esplora_enabled as esplora_enabled: Option<bool> {
+                        cli[#[arg(long = "esplora-enabled", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_ESPLORA_ENABLED", parse_bool]
+                        toml native("esplora_enabled")
+                    }
+                    esplora_broadcast_enabled as esplora_broadcast_enabled: Option<bool> {
+                        cli[#[arg(long = "esplora-broadcast-enabled", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_ESPLORA_BROADCAST_ENABLED", parse_bool]
+                        toml native("esplora_broadcast_enabled")
+                    }
+                    public_allowed_hosts as public_allowed_hosts: Option<Vec<String>> {
+                        cli[#[arg(long = "public-allowed-hosts", value_delimiter = ',')]]
+                        env["BITCOIN_RS_PUBLIC_ALLOWED_HOSTS", parse_string_list]
+                        toml native("public_allowed_hosts")
+                    }
+                    public_allowed_origins as public_allowed_origins: Option<Vec<String>> {
+                        cli[#[arg(long = "public-allowed-origins", value_delimiter = ',')]]
+                        env["BITCOIN_RS_PUBLIC_ALLOWED_ORIGINS", parse_string_list]
+                        toml native("public_allowed_origins")
                     }
                     esplora_max_queries as esplora_max_queries: Option<usize> {
                         cli[#[arg(long = "esplora-max-queries")]]
@@ -760,8 +810,18 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_VALIDATION_ENGINE", parse_validation_engine]
                         toml text("validation_engine", parse_validation_engine)
                     }
+                    bip360_p2mr_experiment as bip360_p2mr_experiment: Option<bool> {
+                        cli[#[arg(long = "bip360-p2mr-experiment", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_BIP360_P2MR_EXPERIMENT", parse_bool]
+                        toml native("bip360_p2mr_experiment")
+                    }
                 }
                 group mining: MiningOverrides {
+                    reserved_weight as block_reserved_weight: Option<u64> {
+                        cli[#[arg(long = "block-reserved-weight")]]
+                        env["BITCOIN_RS_BLOCK_RESERVED_WEIGHT", str::parse]
+                        toml native("block_reserved_weight")
+                    }
                     payout_address as mining_payout_address: Option<String> {
                         cli[#[arg(long = "mining-payout-address")]]
                         env["BITCOIN_RS_MINING_PAYOUT_ADDRESS", parse_text]

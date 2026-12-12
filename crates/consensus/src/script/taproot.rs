@@ -7,11 +7,10 @@ use sha2::{Digest, Sha256};
 pub(crate) const ANNEX_TAG: u8 = 0x50;
 
 pub(crate) const TAPROOT_CONTROL_BASE_SIZE: usize = 33;
+pub(crate) const P2MR_CONTROL_BASE_SIZE: usize = 1;
 pub(crate) const TAPROOT_CONTROL_NODE_SIZE: usize = 32;
 
 pub(crate) const TAPROOT_CONTROL_MAX_NODE_COUNT: usize = 128;
-pub(crate) const TAPROOT_CONTROL_MAX_SIZE: usize =
-    TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT;
 
 pub(crate) const TAPROOT_LEAF_MASK: u8 = 0xfe;
 pub(crate) const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
@@ -36,9 +35,20 @@ fn compute_tapbranch_hash(prefix: &Sha256, a: &[u8; 32], b: &[u8; 32]) -> [u8; 3
 }
 
 #[must_use]
-pub(crate) fn compute_taproot_merkle_root(control: &[u8], tapleaf_hash: &Hash256) -> Hash256 {
+pub(crate) fn control_size_is_valid(size: usize, base: usize) -> bool {
+    size >= base
+        && size <= base + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_MAX_NODE_COUNT
+        && (size - base).is_multiple_of(TAPROOT_CONTROL_NODE_SIZE)
+}
+
+#[must_use]
+pub(crate) fn compute_script_tree_root(
+    control: &[u8],
+    path_offset: usize,
+    tapleaf_hash: &Hash256,
+) -> Hash256 {
     let mut k = *tapleaf_hash.as_byte_array();
-    let path = control.get(TAPROOT_CONTROL_BASE_SIZE..).unwrap_or(&[]);
+    let path = control.get(path_offset..).unwrap_or(&[]);
     let nodes = path.as_chunks::<TAPROOT_CONTROL_NODE_SIZE>().0;
     if nodes.is_empty() {
         return *tapleaf_hash;
@@ -71,7 +81,7 @@ pub(crate) fn verify_taproot_commitment(
     else {
         return false;
     };
-    let merkle_root = compute_taproot_merkle_root(control, tapleaf_hash);
+    let merkle_root = compute_script_tree_root(control, TAPROOT_CONTROL_BASE_SIZE, tapleaf_hash);
     let mut engine = LazyLock::force(&TAPTWEAK_ENGINE).clone();
     Digest::update(&mut engine, internal.to_byte_array());
     Digest::update(&mut engine, merkle_root.as_byte_array());
@@ -94,7 +104,10 @@ mod tests {
     use secp256k1::{Keypair, Parity, Scalar, SecretKey, XOnlyPublicKey};
     use sha2::{Digest, Sha256};
 
-    use super::{TAPROOT_LEAF_TAPSCRIPT, compute_taproot_merkle_root, verify_taproot_commitment};
+    use super::{
+        P2MR_CONTROL_BASE_SIZE, TAPROOT_CONTROL_BASE_SIZE, TAPROOT_LEAF_TAPSCRIPT,
+        compute_script_tree_root, verify_taproot_commitment,
+    };
 
     fn tagged_hash(tag: &[u8], msg: &[u8]) -> [u8; 32] {
         let tag_hash = Sha256::digest(tag);
@@ -170,7 +183,12 @@ mod tests {
                 &fixture.tapleaf
             ));
             assert_eq!(
-                compute_taproot_merkle_root(&fixture.control, &fixture.tapleaf).as_byte_array(),
+                compute_script_tree_root(
+                    &fixture.control,
+                    TAPROOT_CONTROL_BASE_SIZE,
+                    &fixture.tapleaf
+                )
+                .as_byte_array(),
                 fixture.tapleaf.as_byte_array(),
             );
 
@@ -316,7 +334,7 @@ mod tests {
                 .map_err(|_| TestError::LeafWidth)?;
             let leaf = Hash256::from_le_bytes(&leaf);
             let expected_root = fixture_hex(root);
-            let actual = compute_taproot_merkle_root(&control, &leaf);
+            let actual = compute_script_tree_root(&control, TAPROOT_CONTROL_BASE_SIZE, &leaf);
             assert_eq!(actual.as_byte_array().as_slice(), expected_root);
             let mut engine = std::sync::LazyLock::force(&super::TAPTWEAK_ENGINE).clone();
             Digest::update(&mut engine, &control[1..33]);
@@ -330,6 +348,85 @@ mod tests {
         Ok(())
     }
 
+    struct ScriptTreeRootVector {
+        control: &'static str,
+        leaf: &'static str,
+        root: &'static str,
+    }
+
+    const BIP360_ROOT_VECTORS: [ScriptTreeRootVector; 6] = [
+        ScriptTreeRootVector {
+            control: "c1",
+            leaf: "c525714a7f49c28aedbbba78c005931a81c234b2f6c99a73e4d06082adc8bf2b",
+            root: "c525714a7f49c28aedbbba78c005931a81c234b2f6c99a73e4d06082adc8bf2b",
+        },
+        ScriptTreeRootVector {
+            control: "c1f224a923cd0021ab202ab139cc56802ddb92dcfc172b9212261a539df79a112a",
+            leaf: "8ad69ec7cf41c2a4001fd1f738bf1e505ce2277acdcaa63fe4765192497f47a7",
+            root: "6c2dc106ab816b73f9d07e3cd1ef2c8c1256f519748e0813e4edd2405d277bef",
+        },
+        ScriptTreeRootVector {
+            control: "fb8ad69ec7cf41c2a4001fd1f738bf1e505ce2277acdcaa63fe4765192497f47a7",
+            leaf: "f224a923cd0021ab202ab139cc56802ddb92dcfc172b9212261a539df79a112a",
+            root: "6c2dc106ab816b73f9d07e3cd1ef2c8c1256f519748e0813e4edd2405d277bef",
+        },
+        ScriptTreeRootVector {
+            control: "c1ffe578e9ea769027e4f5a3de40732f75a88a6353a09d767ddeb66accef85e553",
+            leaf: "2645a02e0aac1fe69d69755733a9b7621b694bb5b5cde2bbfc94066ed62b9817",
+            root: "ccbd66c6f7e8fdab47b3a486f59d28262be857f30d4773f2d5ea47f7761ce0e2",
+        },
+        ScriptTreeRootVector {
+            control: concat!(
+                "c19e31407bffa15fefbf5090b149d53959ecdf3f62b1246780238c24501d5ceaf6",
+                "2645a02e0aac1fe69d69755733a9b7621b694bb5b5cde2bbfc94066ed62b9817",
+            ),
+            leaf: "ba982a91d4fc552163cb1c0da03676102d5b7a014304c01f0c77b2b8e888de1c",
+            root: "ccbd66c6f7e8fdab47b3a486f59d28262be857f30d4773f2d5ea47f7761ce0e2",
+        },
+        ScriptTreeRootVector {
+            control: concat!(
+                "c1ba982a91d4fc552163cb1c0da03676102d5b7a014304c01f0c77b2b8e888de1c",
+                "2645a02e0aac1fe69d69755733a9b7621b694bb5b5cde2bbfc94066ed62b9817",
+            ),
+            leaf: "9e31407bffa15fefbf5090b149d53959ecdf3f62b1246780238c24501d5ceaf6",
+            root: "ccbd66c6f7e8fdab47b3a486f59d28262be857f30d4773f2d5ea47f7761ce0e2",
+        },
+    ];
+
+    #[test]
+    fn script_tree_root_folds_the_path_after_either_control_prefix() -> Result<(), TestError> {
+        for ScriptTreeRootVector {
+            control,
+            leaf,
+            root,
+        } in BIP360_ROOT_VECTORS
+        {
+            let p2mr_control = fixture_hex(control);
+            let leaf: [u8; 32] = fixture_hex(leaf)
+                .try_into()
+                .map_err(|_| TestError::LeafWidth)?;
+            let leaf = Hash256::from_le_bytes(&leaf);
+            let root = fixture_hex(root);
+            assert_eq!(
+                compute_script_tree_root(&p2mr_control, P2MR_CONTROL_BASE_SIZE, &leaf)
+                    .as_byte_array()
+                    .as_slice(),
+                root,
+                "P2MR control {control}"
+            );
+            let mut taproot_control = p2mr_control.clone();
+            taproot_control.splice(1..1, [0x5a; 32]);
+            assert_eq!(
+                compute_script_tree_root(&taproot_control, TAPROOT_CONTROL_BASE_SIZE, &leaf)
+                    .as_byte_array()
+                    .as_slice(),
+                root,
+                "Taproot control with the path of {control}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn cached_branch_prefix_matches_direct_hash_at_every_control_depth() {
         let leaf = Hash256::from_le_bytes(&[0x5a; 32]);
@@ -337,7 +434,8 @@ mod tests {
         let mut expected = *leaf.as_byte_array();
         for depth in 0..=super::TAPROOT_CONTROL_MAX_NODE_COUNT {
             assert_eq!(
-                compute_taproot_merkle_root(&control, &leaf).as_byte_array(),
+                compute_script_tree_root(&control, TAPROOT_CONTROL_BASE_SIZE, &leaf)
+                    .as_byte_array(),
                 &expected,
                 "depth={depth}"
             );

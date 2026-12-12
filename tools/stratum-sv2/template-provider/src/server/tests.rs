@@ -430,8 +430,8 @@ fn solve(job: &TemplateState) -> (SubmitSolutionOwned, BlockHash) {
     let solution = SubmitSolutionOwned {
         template_id: job.id,
         version: block.header.version as u32,
-        header_timestamp: block.header.time,
-        header_nonce: block.header.nonce,
+        ntime: block.header.time,
+        nonce: block.header.nonce,
         coinbase_tx: consensus_bytes(&block.txs[0]).try_into().unwrap(),
     };
     (solution, block.block_hash())

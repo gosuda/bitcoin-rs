@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "test-seam"), allow(unreachable_pub))]
 use bitcoin::hashes::{Hash as _, hash160};
 use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId, Signature};
 use bitcoin::secp256k1::{Message, Secp256k1};
@@ -32,13 +33,13 @@ pub(crate) struct CompressOptions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedPrevout {
+pub struct ResolvedPrevout {
     pub txout: TxOut,
     pub confirmed_height: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Limit {
+pub enum Limit {
     Bodies,
     BodyBytes,
     Loads,
@@ -51,7 +52,7 @@ pub(crate) enum Limit {
 /// variants mean "could not prove", and decompress refuses on them
 /// rather than fabricating a prevout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum LookupError {
+pub enum LookupError {
     #[error("prevout context is unavailable")]
     Missing,
     #[error("block body at height {0} is unavailable")]
@@ -71,7 +72,7 @@ pub(crate) enum LookupError {
 /// `flat_output_index` (cumulative outputs before `txid` in `height`,
 /// plus `vout`) and `outpoint_at` must be exact inverses on one block;
 /// the compressed form stores only the flat index.
-pub(crate) trait PrevoutResolver {
+pub trait PrevoutResolver {
     fn prevout(&mut self, outpoint: &OutPoint) -> Result<Option<ResolvedPrevout>, LookupError>;
     fn flat_output_index(
         &mut self,
@@ -88,7 +89,7 @@ pub(crate) trait PrevoutResolver {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum CodecError {
+pub enum CodecError {
     #[error("compressed transaction is truncated")]
     Truncated,
     #[error("compressed transaction is not canonically encoded")]
@@ -1620,8 +1621,8 @@ fn recover_and_build_legacy_witness(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn decompress_transaction(
+#[cfg(any(test, feature = "test-seam"))]
+pub fn decompress_transaction(
     bytes: &[u8],
     resolver: &mut dyn PrevoutResolver,
 ) -> Result<Tx, CodecError> {

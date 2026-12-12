@@ -6,7 +6,8 @@ The dependency column is the normal (non-dev) edge set from `cargo metadata --no
 
 ```text
 4  compose   bitcoin-rs, bitcoin-rs-node, e2e, snapshot,
-             storage-footprint, contract-index, p2pk-scan, storage-convert
+             storage-footprint, contract-index, p2pk-scan, exposure-census,
+             storage-convert, divergence-monitor
 3  surface   bitcoin-rs-wire
 2  services  chain, p2p, mempool, index
 1  storage   bitcoin-rs-storage
@@ -35,7 +36,9 @@ The gate checks two rules on the resolved graph: every edge goes to the same or 
 | [`bitcoin-rs-storage-footprint`](https://github.com/gosuda/bitcoin-rs/tree/main/tools/storage-footprint) | 4 | Offline Linux filesystem allocation snapshot for benchmark evidence | none |
 | [`contract-index`](https://github.com/gosuda/bitcoin-rs/tree/main/tools/contract-index) | 4 | Generates and checks the contract evidence index from clause tags | none |
 | [`bitcoin-rs-p2pk-scan`](https://github.com/gosuda/bitcoin-rs/tree/main/tools/p2pk-scan) | 4 | Read-only listing of unspent pay-to-pubkey outputs from a raw block file | consensus, storage |
+| [`bitcoin-rs-exposure-census`](https://github.com/gosuda/bitcoin-rs/tree/main/tools/exposure-census) | 4 | Offline, anchored UTXO census for the BIP 362 research draft | consensus, storage |
 | [`bitcoin-rs-storage-convert`](https://github.com/gosuda/bitcoin-rs/tree/main/tools/storage-convert) | 4 | Offline migration tool for retired datadirs | storage |
+| [`bitcoin-rs-divergence-monitor`](https://github.com/gosuda/bitcoin-rs/tree/main/tools/divergence-monitor) | 4 | Out-of-process consensus divergence monitor against reference nodes | none |
 Edges that are easy to misread:
 
 - `bitcoin-rs-chain` does not depend on mempool, p2p, index, wire, node, or the binary. It composes consensus and storage capabilities only.

@@ -1,16 +1,18 @@
-use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut};
-use std::collections::HashSet;
 use std::sync::Arc;
 
+use bitcoin_rs_consensus::primitives::Hash256;
 use bytes::Bytes;
-use parking_lot::RwLock;
+use hashbrown::{HashMap, HashSet};
+use parking_lot::{Mutex, MutexGuard, RwLock};
+use rayon::prelude::*;
 
 use crate::batch::BufferedWriteBatch;
+use crate::durable_head::DurableHead;
 use crate::utxo::UtxoError;
-use crate::utxo::record::UtxoRecord;
+use crate::utxo::record::{OneUtxoOut, UtxoRecord};
 use crate::utxo::snapshot::{SerializedUtxoHasher, SnapshotCoin, SnapshotCoinObserver};
-use crate::utxo::stats::CoinStatsListener;
-use crate::utxo::stats::{CoinStats, CoinStatsAccumulator};
+use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
+use crate::utxo::stats::{CoinStats, CoinStatsAccumulator, CoinStatsListener, StatsDelta};
 use crate::{ColumnFamily, KvStore, StorageError};
 
 pub struct CoinCommitment {
@@ -61,6 +63,7 @@ pub use cache::CoinCache;
 
 pub const COIN_KEY_LEN: usize = 32;
 const INGEST_BATCH_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+const STATS_CHANGE_KEYS_PER_READ: usize = 4096;
 
 /// Exclusive upper bound for full-keyspace scans over the `coins` family.
 pub const COIN_KEYSPACE_END: &[u8] = &[0xff_u8; 64];
@@ -102,147 +105,151 @@ impl WindowDelta {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct CoinStatsFeed {
-    ops: Vec<CoinStatsFeedOp>,
+/// Evidence about the prior row when a writer first stages a key.
+///
+/// Only `Absent` lets a later spend remove the dirty row without a delete
+/// (WIN-04). `AbsentForStats` skips the prior-image read but keeps deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorCoin {
+    Absent,
+    AbsentForStats,
+    Present,
 }
 
 #[derive(Clone, Debug)]
-enum CoinStatsFeedOp {
-    Insert {
-        op: OutPoint,
-        txout: TxOut,
-        height: u32,
-        coinbase: bool,
-    },
-    Remove {
-        op: OutPoint,
-        txout: TxOut,
-        height: u32,
-        coinbase: bool,
-    },
+struct DirtyCoin {
+    record: Option<Bytes>,
+    prior: PriorCoin,
 }
 
-impl CoinStatsFeed {
-    fn apply(self, listener: &CoinStatsListener) {
-        listener.apply_utxos(self.ops.iter().map(|op| match op {
-            CoinStatsFeedOp::Insert {
-                op,
-                txout,
-                height,
-                coinbase,
-            } => (true, op, txout, *height, *coinbase),
-            CoinStatsFeedOp::Remove {
-                op,
-                txout,
-                height,
-                coinbase,
-            } => (false, op, txout, *height, *coinbase),
-        }));
-    }
+const DIRTY_ENTRY_BYTES: usize = size_of::<CoinKey>() + size_of::<DirtyCoin>();
+
+#[derive(Default)]
+struct DirtyCoins {
+    entries: HashMap<CoinKey, DirtyCoin>,
+    bytes: usize,
+    #[cfg(debug_assertions)]
+    absent_checks: HashSet<CoinKey>,
 }
 
-fn decode_stats_record(bytes: &Bytes) -> Result<UtxoRecord, StorageError> {
-    UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-        StorageError::IncompatibleData(format!(
-            "coin row for stats feed is not a valid UTXO record: {error:?}"
-        ))
-    })
-}
-
-fn stats_txout(out: crate::utxo::record::OneUtxoOut<'_>) -> TxOut {
-    TxOut {
-        value: Amount::from_sat(out.value),
-        script_pubkey: Script::from_bytes(out.script_pubkey.to_vec()),
-    }
-}
-
-fn push_insert_output(
-    record: &UtxoRecord,
-    out: crate::utxo::record::OneUtxoOut<'_>,
-    ops: &mut Vec<CoinStatsFeedOp>,
-) {
-    ops.push(CoinStatsFeedOp::Insert {
-        op: OutPoint::new(record.txid().into(), out.vout),
-        txout: stats_txout(out),
-        height: out.height,
-        coinbase: out.coinbase,
-    });
-}
-
-fn push_remove_output(
-    record: &UtxoRecord,
-    out: crate::utxo::record::OneUtxoOut<'_>,
-    ops: &mut Vec<CoinStatsFeedOp>,
-) {
-    ops.push(CoinStatsFeedOp::Remove {
-        op: OutPoint::new(record.txid().into(), out.vout),
-        txout: stats_txout(out),
-        height: out.height,
-        coinbase: out.coinbase,
-    });
-}
-
-fn push_changed_record_ops(
-    old: Option<&UtxoRecord>,
-    new: Option<&UtxoRecord>,
-    ops: &mut Vec<CoinStatsFeedOp>,
-) {
-    let (Some(old), Some(new)) = (old, new) else {
-        if let Some(record) = old {
-            for out in record.outputs() {
-                push_remove_output(record, out, ops);
-            }
+impl DirtyCoins {
+    fn stage(&mut self, key: CoinKey, record: Option<Bytes>, prior: PriorCoin) {
+        let existing_prior = self.entries.get(&key).map(|entry| entry.prior);
+        #[cfg(debug_assertions)]
+        if existing_prior.is_none() && prior != PriorCoin::Present {
+            self.absent_checks.insert(key);
         }
-        if let Some(record) = new {
-            for out in record.outputs() {
-                push_insert_output(record, out, ops);
-            }
-        }
-        return;
-    };
-    push_record_difference(old, new, ops);
-}
-
-fn push_record_difference(old: &UtxoRecord, new: &UtxoRecord, ops: &mut Vec<CoinStatsFeedOp>) {
-    if old.txid() != new.txid() {
-        push_changed_record_ops(Some(old), None, ops);
-        push_changed_record_ops(None, Some(new), ops);
-        return;
-    }
-    let mut old_outputs = old.outputs().peekable();
-    let mut new_outputs = new.outputs().peekable();
-    while let (Some(before), Some(after)) = (old_outputs.peek(), new_outputs.peek()) {
-        match before.vout.cmp(&after.vout) {
-            std::cmp::Ordering::Less => {
-                push_remove_output(old, *before, ops);
-                old_outputs.next();
-            }
-            std::cmp::Ordering::Greater => {
-                push_insert_output(new, *after, ops);
-                new_outputs.next();
-            }
-            std::cmp::Ordering::Equal => {
-                if before != after {
-                    push_remove_output(old, *before, ops);
-                    push_insert_output(new, *after, ops);
+        let prior = match (&record, existing_prior) {
+            (None, Some(PriorCoin::Absent)) => {
+                if let Some(removed) = self.entries.remove(&key) {
+                    self.bytes -= entry_bytes(&removed);
                 }
-                old_outputs.next();
-                new_outputs.next();
+                return;
             }
+            (None, None) if prior == PriorCoin::Absent => PriorCoin::AbsentForStats,
+            (_, Some(prior)) => prior,
+            (_, None) => prior,
+        };
+        let entry = DirtyCoin { record, prior };
+        self.bytes += entry_bytes(&entry);
+        if let Some(previous) = self.entries.insert(key, entry) {
+            self.bytes -= entry_bytes(&previous);
         }
     }
-    for out in old_outputs {
-        push_remove_output(old, out, ops);
-    }
-    for out in new_outputs {
-        push_insert_output(new, out, ops);
+
+    fn delta(&self) -> WindowDelta {
+        let mut records: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (*key, entry.record.clone()))
+            .collect();
+        records.sort_unstable_by_key(|(key, _)| *key);
+        WindowDelta { records }
     }
 }
 
+#[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+fn measure_read_group(keys: usize, records: &[Option<Bytes>]) {
+    metrics::counter!("storage.coins.backend_read_groups").increment(1);
+    metrics::counter!("storage.coins.backend_requested_keys")
+        .increment(u64::try_from(keys).unwrap_or(u64::MAX));
+    let bytes = records
+        .iter()
+        .flatten()
+        .map(|record| u64::try_from(record.len()).unwrap_or(u64::MAX))
+        .sum();
+    metrics::counter!("storage.coins.backend_value_bytes").increment(bytes);
+}
+
+fn entry_bytes(entry: &DirtyCoin) -> usize {
+    DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
+}
+
+fn decode_row(txid: Hash256, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+    let Some(bytes) = row else {
+        return Ok(None);
+    };
+    let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
+        StorageError::IncompatibleData(format!("coin row is not a valid UTXO record: {error:?}"))
+    })?;
+    if record.txid() != txid {
+        return Err(StorageError::IncompatibleData(
+            "coin row txid does not match its key".to_owned(),
+        ));
+    }
+    Ok(Some(record))
+}
+
+fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
+    let mut outputs: Vec<OneUtxoOut<'_>> =
+        record.into_iter().flat_map(UtxoRecord::outputs).collect();
+    outputs.sort_unstable_by_key(|out| out.vout);
+    outputs
+}
+
+fn record_stats_change<'a>(
+    stats: &mut StatsDelta,
+    txid: Hash256,
+    before: Option<&'a UtxoRecord>,
+    after: Option<&'a UtxoRecord>,
+) {
+    let (before, after) = (outputs_by_vout(before), outputs_by_vout(after));
+    let kept = |outputs: &[OneUtxoOut<'_>], out: &OneUtxoOut<'_>| {
+        outputs
+            .binary_search_by_key(&out.vout, |other| other.vout)
+            .is_ok_and(|index| outputs[index] == *out)
+    };
+    let coin = |out: &OneUtxoOut<'a>| SnapshotCoin {
+        txid,
+        vout: out.vout,
+        value: out.value,
+        script_pubkey: out.script_pubkey,
+        height: out.height,
+        coinbase: out.coinbase,
+    };
+    for out in &before {
+        if !kept(&after, out) {
+            stats.remove(coin(out));
+        }
+    }
+    for out in &after {
+        if !kept(&before, out) {
+            stats.insert(coin(out));
+        }
+    }
+}
+
+/// The coin view of the apply owner: the engine at the durable head, a
+/// clean resident cache of engine rows, and the dirty records of the open
+/// epoch.
+///
+/// Invariant: a dirty record reaches the engine only in the batch that
+/// commits its epoch head (RCV-03). A dirty row with an absence hint has no
+/// engine row. Committed readers never see a dirty record.
 pub struct CoinStore {
     store: Arc<dyn KvStore>,
     cache: CoinCache,
+    dirty: Mutex<DirtyCoins>,
     coin_stats: RwLock<Option<CoinStatsListener>>,
 }
 
@@ -259,6 +266,7 @@ impl CoinStore {
         Self {
             store,
             cache: CoinCache::with_charge(budget_bytes, charge),
+            dirty: Mutex::new(DirtyCoins::default()),
             coin_stats: RwLock::new(None),
         }
     }
@@ -267,25 +275,143 @@ impl CoinStore {
         *self.coin_stats.write() = Some(listener);
     }
 
-    pub fn plan_stats_feed(&self, delta: &WindowDelta) -> Result<CoinStatsFeed, StorageError> {
-        if self.coin_stats.read().is_none() {
-            return Ok(CoinStatsFeed::default());
+    pub fn append_stats(
+        &self,
+        batch: &mut BufferedWriteBatch,
+        stats: &StatsDelta,
+        head: &DurableHead,
+    ) {
+        if let Some(listener) = self.coin_stats.read().as_ref() {
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                COIN_STATS_KEY,
+                &listener.snapshot().with_delta(stats).row(head.commit_id),
+            );
         }
-        let mut ops = Vec::with_capacity(delta.records.len().saturating_mul(2));
+    }
+
+    pub fn append_stats_at(
+        &self,
+        batch: &mut BufferedWriteBatch,
+        stats: &StatsDelta,
+        head: &DurableHead,
+        height: u32,
+        tx_count: u64,
+    ) {
+        if let Some(listener) = self.coin_stats.read().as_ref() {
+            let mut snapped = listener.snapshot().with_delta(stats);
+            snapped.height = height;
+            snapped.tx_count = tx_count;
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                COIN_STATS_KEY,
+                &snapped.row(head.commit_id),
+            );
+        }
+    }
+
+    pub fn committed_stats(&self, head: &DurableHead) -> Result<Option<CoinStats>, StorageError> {
+        Ok(self
+            .store
+            .get(ColumnFamily::UtxoMeta, COIN_STATS_KEY)?
+            .and_then(|row| CoinStats::from_row(&row, head)))
+    }
+
+    #[must_use]
+    pub fn tracks_coin_stats(&self) -> bool {
+        self.coin_stats.read().is_some()
+    }
+
+    /// Coin statistics change from the committed rows to the final rows of
+    /// `delta`. When a key repeats, its last row counts. The calling thread
+    /// reads the committed rows; the global pool only decodes and hashes them
+    /// (BUD-04).
+    pub fn stats_change(&self, delta: &WindowDelta) -> Result<StatsDelta, StorageError> {
         let mut seen = HashSet::with_capacity(delta.records.len());
-        for (key, record) in delta.records.iter().rev() {
-            if !seen.insert(*key) {
-                continue;
-            }
-            let old = self
-                .get(key)?
-                .as_ref()
-                .map(decode_stats_record)
-                .transpose()?;
-            let new = record.as_ref().map(decode_stats_record).transpose()?;
-            push_changed_record_ops(old.as_ref(), new.as_ref(), &mut ops);
+        let rows: Vec<(CoinKey, Option<Bytes>, bool)> = delta
+            .records
+            .iter()
+            .rev()
+            .filter(|(key, _)| seen.insert(*key))
+            .map(|(key, record)| (*key, record.clone(), false))
+            .collect();
+        self.rows_stats_change(&rows)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn validate_dirty_absence(&self) -> Result<(), StorageError> {
+        let dirty = self.dirty.lock();
+        if dirty.absent_checks.is_empty() {
+            return Ok(());
         }
-        Ok(CoinStatsFeed { ops })
+        let keys: Vec<&[u8]> = dirty
+            .absent_checks
+            .iter()
+            .map(|key| key.as_bytes().as_slice())
+            .collect();
+        let engine = self.store.multi_get(ColumnFamily::Coins, &keys)?;
+        assert!(
+            engine.iter().all(Option::is_none),
+            "an absence hint names a key with a committed coin row"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn dirty_stats_change(&self) -> Result<StatsDelta, StorageError> {
+        let rows: Vec<(CoinKey, Option<Bytes>, bool)> = self
+            .dirty
+            .lock()
+            .entries
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    *key,
+                    entry.record.clone(),
+                    entry.prior != PriorCoin::Present,
+                )
+            })
+            .collect();
+        self.rows_stats_change(&rows)
+    }
+
+    fn rows_stats_change(
+        &self,
+        rows: &[(CoinKey, Option<Bytes>, bool)],
+    ) -> Result<StatsDelta, StorageError> {
+        let mut total = StatsDelta::default();
+        for chunk in rows.chunks(STATS_CHANGE_KEYS_PER_READ) {
+            let known: Vec<CoinKey> = chunk.iter().filter(|row| !row.2).map(|row| row.0).collect();
+            let mut before = self.read_rows(&known, None)?.into_iter();
+            let images: Vec<(&CoinKey, Option<Bytes>, &Option<Bytes>)> = chunk
+                .iter()
+                .map(|(key, record, absent)| {
+                    let before = if *absent {
+                        None
+                    } else {
+                        before.next().flatten()
+                    };
+                    (key, before, record)
+                })
+                .collect();
+            let part = images
+                .par_iter()
+                .try_fold(StatsDelta::default, |mut stats, (key, before, record)| {
+                    let txid = Hash256::from_le_bytes(key.as_bytes());
+                    record_stats_change(
+                        &mut stats,
+                        txid,
+                        decode_row(txid, before.as_ref())?.as_ref(),
+                        decode_row(txid, record.as_ref())?.as_ref(),
+                    );
+                    Ok::<_, StorageError>(stats)
+                })
+                .try_reduce(StatsDelta::default, |mut stats, part| {
+                    stats.combine(&part);
+                    Ok(stats)
+                })?;
+            total.combine(&part);
+        }
+        Ok(total)
     }
 
     /// Point-in-time image of the `coins` keyspace for streaming scans.
@@ -296,7 +422,16 @@ impl CoinStore {
         self.store.snapshot()
     }
 
+    /// Reads the apply owner's view: the dirty record of the open epoch
+    /// first, then the committed state.
     pub fn get(&self, key: &CoinKey) -> Result<Option<Bytes>, StorageError> {
+        if let Some(entry) = self.dirty.lock().entries.get(key) {
+            return Ok(entry.record.clone());
+        }
+        self.get_committed(key)
+    }
+
+    pub fn get_committed(&self, key: &CoinKey) -> Result<Option<Bytes>, StorageError> {
         if let Some(cached) = self.cache.lookup(key) {
             return Ok(Some(cached));
         }
@@ -313,28 +448,47 @@ impl CoinStore {
     }
 
     pub fn multi_get(&self, keys: &[CoinKey]) -> Result<Vec<Option<Bytes>>, StorageError> {
+        self.read_rows(keys, Some(self.dirty.lock()))
+    }
+
+    fn read_rows(
+        &self,
+        keys: &[CoinKey],
+        dirty: Option<MutexGuard<'_, DirtyCoins>>,
+    ) -> Result<Vec<Option<Bytes>>, StorageError> {
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
-        let mut missed_keys: Vec<CoinKey> = Vec::new();
-        let mut missed_positions: Vec<usize> = Vec::new();
-        let mut missed_epochs: Vec<u64> = Vec::new();
+        let mut missed_keys: Vec<&[u8]> = Vec::new();
+        let mut missed: Vec<(usize, u64)> = Vec::new();
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        let mut cache_hits = 0_u64;
         for (position, key) in keys.iter().enumerate() {
+            if let Some(entry) = dirty.as_ref().and_then(|dirty| dirty.entries.get(key)) {
+                results[position].clone_from(&entry.record);
+                continue;
+            }
             match self.cache.lookup(key) {
-                Some(value) => results[position] = Some(value),
+                Some(value) => {
+                    results[position] = Some(value);
+                    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+                    {
+                        cache_hits += 1;
+                    }
+                }
                 None => {
-                    missed_keys.push(*key);
-                    missed_positions.push(position);
-                    missed_epochs.push(self.cache.epoch(key.shard()));
+                    missed_keys.push(key.as_bytes());
+                    missed.push((position, self.cache.epoch(key.shard())));
                 }
             }
         }
+        drop(dirty);
+        #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+        metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
         if !missed_keys.is_empty() {
-            let key_refs: Vec<&[u8]> = missed_keys.iter().map(|key| &key.0[..]).collect();
-            let resolved = self.store.multi_get(ColumnFamily::Coins, &key_refs)?;
-            for ((position, value), expected_epoch) in missed_positions
-                .into_iter()
-                .zip(resolved)
-                .zip(missed_epochs)
-            {
+            let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys);
+            #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+            measure_read_group(missed_keys.len(), resolved.as_deref().unwrap_or_default());
+            let resolved = resolved?;
+            for ((position, expected_epoch), value) in missed.into_iter().zip(resolved) {
                 if let Some(value) = value {
                     self.cache.fill_after_read_guarded(
                         &keys[position],
@@ -346,6 +500,43 @@ impl CoinStore {
             }
         }
         Ok(results)
+    }
+
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    pub fn prefetch_bounded(&self, keys: &[CoinKey], max_bytes: usize) {
+        let mut cache_hits = 0_u64;
+        let misses: Vec<_> = {
+            let dirty = self.dirty.lock();
+            keys.iter()
+                .filter_map(|key| {
+                    if dirty.entries.contains_key(key) {
+                        return None;
+                    }
+                    if self.cache.lookup(key).is_some() {
+                        cache_hits += 1;
+                        return None;
+                    }
+                    Some((key, self.cache.epoch(key.shard())))
+                })
+                .collect()
+        };
+        metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
+        if misses.is_empty() {
+            return;
+        }
+        let raw_keys: Vec<&[u8]> = misses
+            .iter()
+            .map(|(key, _)| key.as_bytes().as_slice())
+            .collect();
+        let records = self
+            .store
+            .prefetch_values(ColumnFamily::Coins, &raw_keys, max_bytes);
+        measure_read_group(misses.len(), &records);
+        for ((key, epoch), value) in misses.into_iter().zip(records) {
+            if let Some(value) = value {
+                self.cache.fill_after_read_guarded(key, value, epoch);
+            }
+        }
     }
 
     /// Emits the window's final coin images into `batch` so they commit in the
@@ -369,17 +560,48 @@ impl CoinStore {
         Ok(())
     }
 
-    /// Installs the delta into the resident cache and replays its coin
-    /// mutations into the tracked listener. The caller passes a delta whose
-    /// batch already returned success plus the feed planned before that
-    /// write; a failed or ambiguous batch must not reach this method.
-    pub fn install_committed(&self, delta: &WindowDelta, feed: CoinStatsFeed) {
-        if let Some(listener) = self.coin_stats.read().as_ref() {
-            feed.apply(listener);
+    /// Installs the delta into the resident cache and adds the statistics
+    /// change to the tracked listener. The caller passes a delta whose batch already
+    /// returned success; a failed or ambiguous batch must not reach this method.
+    pub fn install_committed(&self, delta: &WindowDelta, stats: Option<&StatsDelta>) {
+        if let (Some(stats), Some(listener)) = (stats, self.coin_stats.read().as_ref()) {
+            listener.apply_delta(stats);
         }
         for (key, record) in &delta.records {
             self.cache.install(key, record.clone());
         }
+    }
+
+    /// Merges one change into the dirty records of the open epoch, by the
+    /// rules of the epoch reference model (`coins_model`).
+    pub fn stage(&self, key: CoinKey, record: Option<Bytes>, prior: PriorCoin) {
+        self.dirty.lock().stage(key, record, prior);
+    }
+
+    #[must_use]
+    pub fn dirty_bytes(&self) -> usize {
+        self.dirty.lock().bytes
+    }
+
+    #[must_use]
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty.lock().entries.is_empty()
+    }
+
+    /// One final row for each dirty key, sorted by key.
+    pub(crate) fn dirty_delta(&self) -> WindowDelta {
+        self.dirty.lock().delta()
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn dirty_rows(&self) -> WindowDelta {
+        self.dirty_delta()
+    }
+
+    /// Drops the dirty records. The engine and the clean cache keep the
+    /// state at the durable head.
+    pub fn discard_dirty(&self) {
+        *self.dirty.lock() = DirtyCoins::default();
     }
 
     pub fn note_bytes(&self, shard: u8, bytes: usize) {
@@ -501,6 +723,83 @@ mod commitment_tests {
         );
         coins.ingest_chunk(&delta).expect("ingest");
         coins
+    }
+
+    // WIN-03
+    #[cfg(debug_assertions)]
+    #[test]
+    fn stats_feed_refuses_an_absent_hint_for_an_engine_coin() {
+        let record =
+            UtxoRecord::from_owned_outputs(Hash256::from_le_bytes(&[9_u8; 32]), &[output(0)])
+                .expect("record");
+        let key = CoinKey(record.txid().to_le_bytes());
+        for cancel_before_commit in [false, true] {
+            let coins = Arc::new(engine_with(&record));
+            let authority =
+                crate::CommitAuthority::new(Arc::clone(coins.store()), Arc::clone(&coins));
+            assert!(!coins.tracks_coin_stats());
+            if cancel_before_commit {
+                coins.stage(
+                    key,
+                    Some(Bytes::copy_from_slice(record.bytes())),
+                    PriorCoin::Absent,
+                );
+                coins.stage(key, None, PriorCoin::Present);
+                assert!(!coins.has_dirty());
+            } else {
+                coins.stage(key, None, PriorCoin::AbsentForStats);
+            }
+            let prefix = crate::AcceptedPrefix {
+                expected_head: None,
+                next_head: DurableHead {
+                    commit_id: 1,
+                    height: 5,
+                    tip: Hash256::default(),
+                    chain_tx_count: 1,
+                    body_extent: None,
+                    undo_extent: None,
+                },
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            };
+
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                authority.commit_prefix(prefix.clone())
+            }));
+            assert!(refused.is_err());
+            assert_eq!(
+                coins
+                    .store()
+                    .get(ColumnFamily::Coins, key.as_bytes())
+                    .expect("committed coin read")
+                    .as_deref(),
+                Some(record.bytes())
+            );
+            assert!(
+                coins
+                    .store()
+                    .get(
+                        ColumnFamily::UtxoMeta,
+                        crate::durable_head::DURABLE_HEAD_KEY
+                    )
+                    .expect("durable head read")
+                    .is_none()
+            );
+            coins.discard_dirty();
+            coins.stage(key, None, PriorCoin::Present);
+            let receipt = authority
+                .commit_prefix(prefix)
+                .expect("valid epoch commits");
+            assert_eq!((receipt.commit_id(), receipt.height()), (1, 5));
+            assert!(
+                coins
+                    .store()
+                    .get(ColumnFamily::Coins, key.as_bytes())
+                    .expect("committed coin read")
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -626,5 +925,222 @@ mod commitment_tests {
             coin_store.commitment(10, None),
             Err(UtxoError::CorruptRecord)
         ));
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "test fixtures panic on setup failure")]
+mod stats_change_tests {
+    use super::*;
+    use crate::utxo::record::OwnedUtxoOut;
+    use crate::{
+        KvIter, KvSnapshot, MemoryKvStore, PersistFault, PrefixScan, PrefixScanLimit,
+        WriteCondition,
+    };
+    use std::path::Path;
+    use std::thread::ThreadId;
+
+    struct ReadThreads {
+        inner: MemoryKvStore,
+        coin_reads: Mutex<Vec<ThreadId>>,
+    }
+
+    impl ReadThreads {
+        fn note(&self, cf: ColumnFamily) {
+            if cf == ColumnFamily::Coins {
+                self.coin_reads.lock().push(std::thread::current().id());
+            }
+        }
+    }
+
+    impl KvStore for ReadThreads {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.note(cf);
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<Bytes>>, StorageError> {
+            self.note(cf);
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    fn row(seed: u8, amount: u64) -> (CoinKey, Bytes) {
+        let txid = Hash256::from_le_bytes(&[seed; 32]);
+        let record = UtxoRecord::from_owned_outputs(
+            txid,
+            &[OwnedUtxoOut::new(0, amount, vec![0x51, seed], false, 9)],
+        )
+        .expect("record");
+        (
+            CoinKey(txid.to_le_bytes()),
+            Bytes::copy_from_slice(record.bytes()),
+        )
+    }
+
+    // BUD-04
+    #[test]
+    fn committed_reads_of_the_stats_change_run_on_the_calling_thread() {
+        let store = Arc::new(ReadThreads {
+            inner: MemoryKvStore::new(),
+            coin_reads: Mutex::new(Vec::new()),
+        });
+        let committed: Vec<(CoinKey, Bytes)> = (1..=64).map(|seed| row(seed, 1_000)).collect();
+        for (key, bytes) in &committed {
+            store
+                .put(ColumnFamily::Coins, key.as_bytes(), bytes)
+                .expect("engine row");
+        }
+        let engine: Arc<dyn KvStore> = Arc::<ReadThreads>::clone(&store);
+        let coins = CoinStore::open(engine, 1 << 20);
+        let delta = WindowDelta {
+            records: committed
+                .iter()
+                .take(32)
+                .map(|(key, _)| (*key, Some(row(key.0[0], 2_000).1)))
+                .collect(),
+        };
+        let caller = std::thread::current().id();
+        let all_on_caller = || {
+            let reads = store.coin_reads.lock();
+            !reads.is_empty() && reads.iter().all(|thread| *thread == caller)
+        };
+        coins.stats_change(&delta).expect("batch change");
+        assert!(
+            all_on_caller(),
+            "every committed read of a batch change runs on the calling thread"
+        );
+        store.coin_reads.lock().clear();
+        let (fresh_key, fresh_row) = row(200, 5);
+        coins.stage(fresh_key, Some(fresh_row), PriorCoin::Absent);
+        for (key, _) in committed.iter().skip(32) {
+            coins.stage(*key, None, PriorCoin::Present);
+        }
+        coins.dirty_stats_change().expect("epoch change");
+        assert!(
+            all_on_caller(),
+            "every committed read of an epoch change runs on the calling thread"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "prevout-prefetch", feature = "test-seam"))]
+mod prefetch_tests {
+    use super::{CoinKey, CoinStore, ColumnFamily, KvStore, PriorCoin, StorageError};
+    use crate::MemoryKvStore;
+    use std::sync::Arc;
+
+    #[test]
+    fn dirty_tombstone_does_not_displace_a_clean_prefetch_hint() -> Result<(), StorageError> {
+        let db = Arc::new(MemoryKvStore::new());
+        let keys = [CoinKey([1; 32]), CoinKey([2; 32])];
+        db.put(ColumnFamily::Coins, keys[0].as_bytes(), b"stale")?;
+        db.put(ColumnFamily::Coins, keys[1].as_bytes(), b"clean")?;
+        let coins = CoinStore::open(db, 1 << 20);
+        coins.stage(keys[0], None, PriorCoin::Present);
+        coins.prefetch_bounded(&keys, b"clean".len());
+        assert!(coins.get(&keys[0])?.is_none());
+        assert_eq!(
+            coins.cache().lookup(&keys[1]).as_deref(),
+            Some(b"clean".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_prefetch_retains_earlier_hints_and_defers_the_large_value_to_demand()
+    -> Result<(), StorageError> {
+        let directory = tempfile::tempdir()?;
+        let db = Arc::new(crate::rocksdb_impl::RocksDbStore::open(directory.path())?);
+        let keys = [CoinKey([1; 32]), CoinKey([2; 32])];
+        let oversized = vec![0xab; 128 * 1024];
+        db.put(ColumnFamily::Coins, keys[0].as_bytes(), b"small")?;
+        db.put(ColumnFamily::Coins, keys[1].as_bytes(), &oversized)?;
+        let coins = CoinStore::open(db, 1024 * 1024);
+        coins.prefetch_bounded(&keys, 64);
+        assert_eq!(
+            coins.cache().lookup(&keys[0]).as_deref(),
+            Some(b"small".as_slice())
+        );
+        assert!(coins.cache().lookup(&keys[1]).is_none());
+        assert_eq!(coins.get(&keys[1])?.as_deref(), Some(oversized.as_slice()));
+        Ok(())
     }
 }

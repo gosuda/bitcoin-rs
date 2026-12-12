@@ -137,6 +137,10 @@ pub enum MiningControlError {
     Failed(CompactString),
     #[error("{0}")]
     Rejected(CompactString),
+    #[error(
+        "consensus quarantine is set; this node produces no block template, generated block, or pool block until an operator clears it"
+    )]
+    Quarantined,
 }
 
 pub const GENERATION_RACE: &str = "generation key changed during candidate assembly";
@@ -190,11 +194,22 @@ pub trait MiningControl: Send + Sync {
         request: BlockTemplateRequest,
     ) -> Result<BlockTemplateResult, MiningControlError>;
 
+    fn get_block_template_cancel(
+        &self,
+        request: BlockTemplateRequest,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<BlockTemplateResult, MiningControlError>;
+
     fn mining_info(&self) -> Result<MiningInfo, MiningControlError>;
 
     fn network_hash_ps(&self, lookup: i64, height: i64) -> Result<f64, MiningControlError>;
 
     fn submit_block(
+        &self,
+        payload: BlockImage,
+    ) -> Result<BlockValidationResult, MiningControlError>;
+
+    fn submit_pool_block(
         &self,
         payload: BlockImage,
     ) -> Result<BlockValidationResult, MiningControlError>;
@@ -323,6 +338,14 @@ impl MiningControl for FakeMiningControl {
         }
     }
 
+    fn get_block_template_cancel(
+        &self,
+        request: BlockTemplateRequest,
+        _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<BlockTemplateResult, MiningControlError> {
+        self.get_block_template(request)
+    }
+
     fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
         self.info_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(error) = self.armed_failure() {
@@ -348,6 +371,13 @@ impl MiningControl for FakeMiningControl {
             return Err(error);
         }
         Ok(self.submit.lock().clone())
+    }
+
+    fn submit_pool_block(
+        &self,
+        payload: BlockImage,
+    ) -> Result<BlockValidationResult, MiningControlError> {
+        self.submit_block(payload)
     }
 
     fn submit_header(&self, _header: Header) -> Result<(), MiningControlError> {

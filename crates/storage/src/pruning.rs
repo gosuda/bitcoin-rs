@@ -6,11 +6,19 @@ mod block_pruner;
 mod lease;
 
 pub use crate::undo::block_undo_key;
+pub(crate) use block_pruner::{BLOCK_BODY_PREFIX_BYTES, decode_block_body_locator};
 pub use block_pruner::{BLOCK_DATA_CF, block_body_key};
+
 pub use lease::{
     HistoryAccess, HistoryLease, HistoryUnavailable, MandatoryRetention, PruneReservation,
     RetentionBudget, RetentionError, RetentionLease, RetentionRegistry,
 };
+
+#[must_use]
+pub fn block_body_row_len(row: &[u8]) -> Option<u64> {
+    crate::BlockFilePosition::decode(row).map(|position| u64::from(position.len))
+}
+
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -65,7 +73,7 @@ fn load_u32_metadata<S: crate::KvStore + ?Sized>(
     Ok(Some(u32::from_be_bytes(encoded)))
 }
 
-fn load_prune_batch<S: crate::KvStore>(store: &S) -> Result<Option<u64>, StorageError> {
+fn load_prune_batch<S: crate::KvStore + ?Sized>(store: &S) -> Result<Option<u64>, StorageError> {
     let Some(bytes) = store.get(crate::ColumnFamily::UtxoMeta, PRUNE_BATCH_METADATA_KEY)? else {
         return Ok(None);
     };
@@ -117,7 +125,7 @@ impl ExecutedFrontier {
         if self.0 >= other.0 { self } else { other }
     }
 
-    pub fn reconstruct<S: crate::KvStore>(store: &S) -> Result<Self, StorageError> {
+    pub fn reconstruct(store: &dyn crate::KvStore) -> Result<Self, StorageError> {
         if let Some(frontier) = load_executed_frontier(store)? {
             return Ok(frontier);
         }
@@ -136,6 +144,7 @@ pub struct StagedPrune {
     pub undo: PruneOutcome,
     pub file_numbers: Vec<u32>,
     pub pruned_below: u32,
+    pub reclaim_error: Option<String>,
 }
 
 pub fn prune_to_height<S: crate::KvStore>(
@@ -164,12 +173,15 @@ pub fn prune_to_height<S: crate::KvStore>(
     let reservation = retention.reserve(policy_line);
 
     let mut batch = store.new_batch();
-    let staged = stage_block_and_undo_prune(store, &mut batch, block_files, policy, &reservation)?;
+    let mut staged =
+        stage_block_and_undo_prune(store, &mut batch, block_files, policy, &reservation)?;
     before_commit(staged.pruned_below)?;
+    let stored_pruneheight =
+        load_pruneheight(store)?.map_or(pruneheight, |persisted| persisted.max(pruneheight));
     batch.put(
         crate::ColumnFamily::UtxoMeta,
         PRUNEHEIGHT_METADATA_KEY,
-        &pruneheight.to_be_bytes(),
+        &stored_pruneheight.to_be_bytes(),
     );
     let executed =
         ExecutedFrontier::reconstruct(store)?.advance(ExecutedFrontier::new(staged.pruned_below));
@@ -192,11 +204,15 @@ pub fn prune_to_height<S: crate::KvStore>(
         ) {
             (Ok(Some(persisted)), Ok(Some(persisted_height)), Ok(Some(persisted_receipt)))
                 if persisted.get() >= executed.get()
-                    && persisted_height == pruneheight
+                    && persisted_height == stored_pruneheight
                     && persisted_receipt == receipt =>
             {
                 reservation.commit(persisted.get());
-                reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)?;
+                if let Err(error) =
+                    reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)
+                {
+                    staged.reclaim_error = Some(error.to_string());
+                }
                 Ok(staged)
             }
             (Ok(_), Ok(_), Ok(_)) => Err(error.into()),
@@ -207,7 +223,9 @@ pub fn prune_to_height<S: crate::KvStore>(
         };
     }
     reservation.commit(executed.get());
-    reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)?;
+    if let Err(error) = reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers) {
+        staged.reclaim_error = Some(error.to_string());
+    }
     Ok(staged)
 }
 
@@ -243,6 +261,7 @@ pub fn stage_block_and_undo_prune<S: crate::KvStore>(
         undo,
         file_numbers,
         pruned_below,
+        reclaim_error: None,
     })
 }
 
@@ -253,21 +272,68 @@ pub fn reclaim_staged_flat_block_files<S: crate::KvStore>(
 ) -> Result<(), PruneError> {
     let mut batch = store.new_batch();
     let mut removed_metadata = false;
+    let mut first_error = None;
     for &file_no in file_numbers {
         if file_no == block_files.current_file_number() {
             continue;
         }
-        let _ = block_files.delete_file_if_not_current(file_no)?;
-        batch.delete(
-            block_pruner::BLOCK_DATA_CF,
-            &crate::block_file_max_height_key(file_no),
-        );
-        removed_metadata = true;
+        match block_files.delete_file_if_not_current(file_no) {
+            Ok(_) => {
+                batch.delete(
+                    block_pruner::BLOCK_DATA_CF,
+                    &crate::block_file_max_height_key(file_no),
+                );
+                removed_metadata = true;
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
     }
     if removed_metadata {
         store.write(batch)?;
     }
+    if let Some(error) = first_error {
+        return Err(error.into());
+    }
     Ok(())
+}
+
+pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+) -> Result<(), PruneError> {
+    let frontier = ExecutedFrontier::reconstruct(store)?;
+    if frontier.height() == 0 {
+        return Ok(());
+    }
+    let prefix_len = block_pruner::BLOCK_FILE_PREFIX_BYTES.len();
+    let current_file_number = block_files.current_file_number();
+    let mut file_numbers = Vec::new();
+    for row in store.iter_prefix(
+        block_pruner::BLOCK_DATA_CF,
+        block_pruner::BLOCK_FILE_PREFIX_BYTES,
+    )? {
+        let (key, value) = row?;
+        if key.len() != prefix_len + 4 {
+            continue;
+        }
+        if !crate::decode_block_file_max_height(&value)
+            .is_some_and(|max_height| max_height < frontier.height())
+        {
+            continue;
+        }
+        let mut file_number_encoded = [0_u8; size_of::<u32>()];
+        file_number_encoded.copy_from_slice(&key[prefix_len..]);
+        let file_number = u32::from_be_bytes(file_number_encoded);
+        if file_number == current_file_number {
+            continue;
+        }
+        file_numbers.push(file_number);
+    }
+    reclaim_staged_flat_block_files(store, block_files, &file_numbers)
 }
 
 #[derive(Copy, Clone, Debug, Default)]

@@ -6,7 +6,8 @@ impl BlockSync {
         let chain = self.observe_chain_frontier();
         let frontier = self.observe_frontier(chain, now);
         let plan = frontier.plan();
-        let (applied_height, header_height) = frontier.heights();
+        let (connected_height, header_height) = frontier.heights();
+        let applied_height = self.chain.durable_height();
         let live_peers = frontier.usable_peers.len();
         let in_ibd = self.in_initial_block_download();
         let gap = header_height.saturating_sub(applied_height);
@@ -14,33 +15,18 @@ impl BlockSync {
         if let Some(reason) = plan.no_progress
             && reason != crate::p2p::sync::NoProgressReason::AtTip
         {
-            tracing::warn!(
-                applied_height,
-                header_height,
-                gap,
-                peers = live_peers,
-                ibd = in_ibd,
-                %reason,
-                "sync progress: frontier cannot advance"
+            log::warn!(
+                "sync progress: frontier cannot advance: applied_height={applied_height} connected_height={connected_height} header_height={header_height} gap={gap} peers={live_peers} ibd={in_ibd} reason={reason}"
             );
             return;
         }
         if in_ibd {
-            tracing::info!(
-                applied_height,
-                header_height,
-                gap,
-                peers = live_peers,
-                ibd = true,
-                "sync progress"
+            log::info!(
+                "sync progress: applied_height={applied_height} connected_height={connected_height} header_height={header_height} gap={gap} peers={live_peers} ibd=true"
             );
         } else {
-            tracing::info!(
-                applied_height,
-                header_height,
-                peers = live_peers,
-                ibd = false,
-                "sync progress"
+            log::info!(
+                "sync progress: applied_height={applied_height} connected_height={connected_height} header_height={header_height} peers={live_peers} ibd=false"
             );
         }
     }

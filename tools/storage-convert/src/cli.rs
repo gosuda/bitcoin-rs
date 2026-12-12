@@ -47,6 +47,107 @@ pub(crate) enum Command {
         #[arg(long = "budget-mb", value_name = "MIB", default_value_t = 64)]
         budget_mb: u64,
     },
+    /// Export a trusted state snapshot of a stopped datadir at its durable head.
+    SnapshotExport {
+        /// Stopped RocksDB source datadir. The export holds its lock and writes no rows, block
+        /// files or checkpoints to it.
+        #[arg(long = "datadir", value_name = "DIR")]
+        datadir: PathBuf,
+
+        /// Network of the source datadir: mainnet, testnet (or testnet3), testnet4, signet or
+        /// regtest.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// New output directory for manifest.json and chunks/.
+        #[arg(long = "out", value_name = "DIR")]
+        out: PathBuf,
+
+        /// Export only headers, UTXO and undo; no index artifacts.
+        #[arg(long = "utxo-only")]
+        utxo_only: bool,
+    },
+    /// Verify a trusted state snapshot and assemble a new datadir from it.
+    SnapshotImport {
+        /// Network that the snapshot must be for: mainnet, testnet (or testnet3), testnet4,
+        /// signet or regtest.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// The snapshot manifest.json.
+        #[arg(long = "manifest", value_name = "FILE")]
+        manifest: PathBuf,
+
+        /// Directory that holds the artifact chunks.
+        #[arg(long = "chunks", value_name = "DIR")]
+        chunks: PathBuf,
+
+        /// A bitcoin-rs blocks/ directory with the bodies from genesis to the anchor; repeatable.
+        #[arg(long = "blocks", value_name = "DIR", required = true)]
+        blocks: Vec<PathBuf>,
+
+        /// New destination datadir. It must not exist.
+        #[arg(long = "to", value_name = "DIR")]
+        to: PathBuf,
+
+        /// SHA-256 of manifest.json from a channel that the operator trusts.
+        #[arg(long = "trust-manifest-sha256", value_name = "HEX")]
+        trust_manifest_sha256: Option<String>,
+    },
+    /// Validate blocks from genesis to a SwiftSync manifest tip with its hint and undo chunks,
+    /// then assemble a new fully validated datadir at that tip.
+    SwiftsyncImport {
+        /// Network of the blocks: mainnet or regtest.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// The SwiftSync manifest.bin.
+        #[arg(long = "manifest", value_name = "FILE")]
+        manifest: PathBuf,
+
+        /// Directory that holds the SwiftSync chunks.
+        #[arg(long = "chunks", value_name = "DIR")]
+        chunks: PathBuf,
+
+        /// A Core-framed block file (an unobfuscated blk*.dat or a block archive); repeatable.
+        #[arg(long = "blocks", value_name = "FILE", required = true)]
+        blocks: Vec<PathBuf>,
+
+        /// New destination datadir. It must not exist.
+        #[arg(long = "to", value_name = "DIR")]
+        to: PathBuf,
+
+        /// SHA-256 of manifest.bin from a channel that the operator trusts.
+        #[arg(long = "trust-manifest-sha256", value_name = "HEX")]
+        trust_manifest_sha256: Option<String>,
+    },
+    /// Write SwiftSync hint and undo chunks and their manifest for the chain from genesis to a
+    /// tip.
+    SwiftsyncExport {
+        /// Network of the blocks: mainnet or regtest.
+        #[arg(long = "network", value_name = "NAME")]
+        network: String,
+
+        /// A Core-framed block file (an unobfuscated blk*.dat or a block archive); repeatable.
+        #[arg(long = "blocks", value_name = "FILE", required = true)]
+        blocks: Vec<PathBuf>,
+
+        /// Hash of the tip block.
+        #[arg(long = "tip", value_name = "HASH")]
+        tip: String,
+
+        /// Height of the tip block.
+        #[arg(long = "height", value_name = "HEIGHT")]
+        height: u32,
+
+        /// Blocks in each chunk.
+        #[arg(long = "chunk-blocks", value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+        chunk_blocks: u32,
+
+        /// New output directory for manifest.bin and the chunks.
+        #[arg(long = "out", value_name = "DIR")]
+        out: PathBuf,
+    },
 }
 
 impl CliArgs {
@@ -131,5 +232,35 @@ impl CliArgs {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn export_args(chunk_blocks: &'static str) -> Vec<&'static str> {
+        vec![
+            "bitcoin-rs-storage-convert",
+            "swiftsync-export",
+            "--network",
+            "regtest",
+            "--blocks",
+            "blocks.dat",
+            "--tip",
+            "00",
+            "--height",
+            "1",
+            "--chunk-blocks",
+            chunk_blocks,
+            "--out",
+            "out",
+        ]
+    }
+
+    #[test]
+    fn swiftsync_export_refuses_zero_chunk_blocks() {
+        assert!(CliArgs::try_parse_from(export_args("0")).is_err());
+        assert!(CliArgs::try_parse_from(export_args("1")).is_ok());
     }
 }

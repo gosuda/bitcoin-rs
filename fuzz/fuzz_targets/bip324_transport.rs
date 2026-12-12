@@ -14,6 +14,7 @@ use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
 const V1_VERSION_COMMAND: &[u8; 12] = b"version\0\0\0\0\0";
+const PROBE_LIMIT: usize = 16_384;
 
 #[derive(Default)]
 struct Inbox {
@@ -241,4 +242,24 @@ fuzz_target!(|data: &[u8]| {
         checking_reader.read_contents(&mut Cursor::new(sealed)),
         Ok(Some(opened)) if opened.as_ref() == b"arbitrary-key round trip"
     ));
+
+    let probe = data.get(..data.len().min(PROBE_LIMIT)).unwrap_or(&[]);
+    for mut unauthenticated in [
+        Handshake::initiator(magic, &mut rng),
+        Handshake::responder(magic, &mut rng),
+    ] {
+        let mut cursor = Cursor::new(probe);
+        for _ in 0..1024 {
+            match unauthenticated.advance(&mut cursor) {
+                Ok(Step::Send) => {
+                    unauthenticated.take_outbound();
+                }
+                Ok(Step::Established(_)) => break,
+                Ok(Step::Yield) => {}
+                Ok(Step::V1(_)) => break,
+                Err(error) if is_poll_timeout(&error) => break,
+                Err(_) => break,
+            }
+        }
+    }
 });

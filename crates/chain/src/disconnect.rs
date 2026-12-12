@@ -32,15 +32,6 @@ pub(super) fn plan_disconnect(
         });
     }
 
-    if let crate::assumeutxo::ChainstateRole::AssumedActive { base_height, .. } = handles.role() {
-        if height <= base_height {
-            return Err(ApplyError::DisconnectBelowSnapshotBase {
-                height,
-                base_height,
-            });
-        }
-    }
-
     let head = handles
         .durable_head
         .load()
@@ -56,7 +47,7 @@ pub(super) fn plan_disconnect(
     bitcoin_rs_consensus::verify_merkle_root_with_txids(block, &txids)
         .map_err(|_| ApplyError::DisconnectBodyMismatch { hash: block_hash })?;
 
-    let (parent_tip, parent_prev_hash) = {
+    let parent_tip = {
         let tree = handles.block_tree.read();
         let node = tree.node(applied.tip_id)?;
         let parent_id = node.parent.ok_or(ApplyError::DisconnectNotTip {
@@ -64,20 +55,16 @@ pub(super) fn plan_disconnect(
             tip: applied.hash,
         })?;
         let parent = tree.node(parent_id)?;
-        let parent_prev_hash = match parent.parent {
-            Some(grandparent_id) => tree.node(grandparent_id)?.hash,
-            None => Hash256::default(),
-        };
-        (
-            TipSnapshot {
-                tip_id: parent_id,
-                height: parent.height,
-                chainwork: parent.chainwork,
-                hash: parent.hash,
-                chain_tx_count: ChainTxCount::UNKNOWN,
-            },
-            parent_prev_hash,
-        )
+        if let Some(grandparent_id) = parent.parent {
+            tree.node(grandparent_id)?;
+        }
+        TipSnapshot {
+            tip_id: parent_id,
+            height: parent.height,
+            chainwork: parent.chainwork,
+            hash: parent.hash,
+            chain_tx_count: ChainTxCount::UNKNOWN,
+        }
     };
 
     let undo = load_block_undo_for_block(
@@ -111,7 +98,6 @@ pub(super) fn plan_disconnect(
 
     Ok(DisconnectPlan {
         parent_tip,
-        parent_prev_hash,
         undo,
         height,
         tx_count_delta,
@@ -121,11 +107,11 @@ pub(super) fn plan_disconnect(
 pub(super) fn disconnect_block_admitted(
     handles: &Chainstate,
     block: &Block,
+    mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
 ) -> core::result::Result<DisconnectOutcome, crate::DisconnectError> {
     let block_hash = block.block_hash().0;
     let DisconnectPlan {
         parent_tip,
-        parent_prev_hash: _,
         undo,
         height,
         tx_count_delta,
@@ -157,10 +143,6 @@ pub(super) fn disconnect_block_admitted(
         .coin_stats
         .check_rewind(height, tx_count_delta)
         .map_err(|source| fatal(ApplyError::CoinStatsRewind(source)))?;
-    handles
-        .coin_stats
-        .rewind_block(height, parent_tip.height, tx_count_delta)
-        .map_err(|source| fatal(ApplyError::CoinStatsRewind(source)))?;
 
     let receipt = commit_disconnect_head(
         handles,
@@ -168,8 +150,13 @@ pub(super) fn disconnect_block_admitted(
         block_hash,
         parent_tip.chain_tx_count.to_wire(),
         coin_delta,
+        mode,
     )
     .map_err(fatal)?;
+    handles
+        .coin_stats
+        .rewind_block(height, parent_tip.height, tx_count_delta)
+        .map_err(|source| fatal(ApplyError::CoinStatsRewind(source)))?;
     let parent_tip = receipt.certify(parent_tip);
     handles
         .block_tree

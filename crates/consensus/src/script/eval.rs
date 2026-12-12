@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 
 use crate::script::checker::{SigVersion, TxSignatureChecker};
 use crate::script::interpreter::{ScriptErrCode, ScriptError, VerifyFlags};
+use crate::script::pq::{PqCheck, PqLeaf, PqScheme, Verifiers};
 use crate::script::stack::{ScriptItem, Stack};
 use crate::script::{Instruction, instructions, minimal_push, opcode, push_data};
 
@@ -18,7 +19,7 @@ pub const MAX_SCRIPT_SIZE: usize = 10_000;
 pub(crate) const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
 pub(crate) const MAX_OPS_PER_SCRIPT: usize = 201;
 pub(crate) const MAX_PUBKEYS_PER_MULTISIG: usize = 20;
-pub(crate) const MAX_STACK_SIZE: usize = Stack::MAX_DEPTH;
+pub(crate) const MAX_STACK_SIZE: usize = 1_000;
 pub(crate) const VALIDATION_WEIGHT_PER_SIGOP_PASSED: i64 = 50;
 pub(crate) const VALIDATION_WEIGHT_OFFSET: i64 = 50;
 
@@ -156,7 +157,18 @@ fn item_bytes<'a>(item: &'a ScriptItem<'_>) -> Cow<'a, [u8]> {
     }
 }
 
-pub(crate) fn tapscript_op_success(script: &[u8], flags: VerifyFlags) -> Result<bool, ScriptError> {
+pub(crate) enum TapscriptLeaf {
+    OpSuccess,
+    Execute(PqLeaf),
+}
+
+// SCR-07
+pub(crate) fn scan_tapscript(
+    script: &[u8],
+    flags: VerifyFlags,
+    pq_opcodes: bool,
+) -> Result<TapscriptLeaf, ScriptError> {
+    let mut pq_leaf = false;
     for parsed in instructions(script) {
         let op = match parsed {
             Ok(Instruction::Op(op)) => op,
@@ -167,16 +179,39 @@ pub(crate) fn tapscript_op_success(script: &[u8], flags: VerifyFlags) -> Result<
                 });
             }
         };
+        if pq_opcodes && PqScheme::decode(op).is_some() {
+            pq_leaf = true;
+            continue;
+        }
         if is_op_success(op) {
             if flags.contains(VerifyFlags::DISCOURAGE_OP_SUCCESS) {
                 return Err(ScriptError::Invalid {
                     code: ScriptErrCode::DiscourageOpSuccess,
                 });
             }
-            return Ok(true);
+            return Ok(TapscriptLeaf::OpSuccess);
         }
     }
-    Ok(false)
+    if pq_leaf {
+        PqLeaf::enabled().map(TapscriptLeaf::Execute)
+    } else {
+        Ok(TapscriptLeaf::Execute(PqLeaf::Disabled))
+    }
+}
+
+#[must_use]
+pub fn p2mr_pq_signature_opcodes(script: &[u8], flags: VerifyFlags) -> usize {
+    if !matches!(
+        scan_tapscript(script, flags, flags.contains(VerifyFlags::P2MR_PQSIG)),
+        Ok(TapscriptLeaf::Execute(PqLeaf::Enabled(_)))
+    ) {
+        return 0;
+    }
+    instructions(script)
+        .filter(
+            |parsed| matches!(parsed, Ok(Instruction::Op(op)) if PqScheme::decode(*op).is_some()),
+        )
+        .count()
 }
 
 pub(crate) fn eval_script<'a>(
@@ -187,6 +222,7 @@ pub(crate) fn eval_script<'a>(
     sigversion: SigVersion,
     validation_weight_left: &mut Option<i64>,
     tapleaf_hash: Option<&Hash256>,
+    pq_leaf: PqLeaf,
 ) -> Result<(), ScriptError> {
     if (sigversion == SigVersion::Base || sigversion == SigVersion::WitnessV0)
         && script.len() > MAX_SCRIPT_SIZE
@@ -222,12 +258,27 @@ pub(crate) fn eval_script<'a>(
                 let opcode_byte = *script.get(instruction_start).ok_or(ScriptError::Invalid {
                     code: ScriptErrCode::BadOpcode,
                 })?;
-                handle_push_bytes(data, opcode_byte, conditions.all_true(), flags, stack)?;
+                handle_push_bytes(
+                    data,
+                    opcode_byte,
+                    conditions.all_true(),
+                    flags,
+                    stack,
+                    pq_leaf.max_element_size(),
+                )?;
             }
             Instruction::Op(opcode_byte) => {
                 check_opcode_rules(opcode_byte, sigversion, flags, &mut op_count)?;
 
                 let f_exec = conditions.all_true();
+                if f_exec
+                    && matches!(pq_leaf, PqLeaf::Enabled(_))
+                    && copies_or_hashes_large_element(opcode_byte, stack, require_minimal)
+                {
+                    return Err(ScriptError::Invalid {
+                        code: ScriptErrCode::PqLargeElement,
+                    });
+                }
                 if f_exec || (OP_IF..=OP_ENDIF).contains(&opcode_byte) {
                     dispatch(
                         opcode_byte,
@@ -246,6 +297,7 @@ pub(crate) fn eval_script<'a>(
                         instruction_start,
                         tapleaf_hash,
                         script,
+                        pq_leaf,
                     )?;
                 }
             }
@@ -270,8 +322,9 @@ fn handle_push_bytes(
     conditions_true: bool,
     flags: VerifyFlags,
     stack: &mut Stack<'_>,
+    max_element_size: usize,
 ) -> Result<(), ScriptError> {
-    if data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+    if data.len() > max_element_size {
         return Err(ScriptError::Invalid {
             code: ScriptErrCode::PushSize,
         });
@@ -282,7 +335,7 @@ fn handle_push_bytes(
                 code: ScriptErrCode::MinimalData,
             });
         }
-        push_bytes(stack, data)?;
+        push_bytes(stack, data);
     }
     Ok(())
 }
@@ -319,12 +372,8 @@ fn check_opcode_rules(
     Ok(())
 }
 
-fn push_bytes(stack: &mut Stack<'_>, data: &[u8]) -> Result<(), ScriptError> {
-    stack
-        .push(ScriptItem::Bytes(SmallVec::from_slice(data)))
-        .map_err(|_| ScriptError::Invalid {
-            code: ScriptErrCode::StackSize,
-        })
+fn push_bytes(stack: &mut Stack<'_>, data: &[u8]) {
+    stack.push(ScriptItem::Bytes(SmallVec::from_slice(data)));
 }
 
 fn check_stack_depth(stack: &Stack<'_>, altstack: &Stack<'_>) -> Result<(), ScriptError> {
@@ -385,13 +434,29 @@ fn dispatch<'a>(
     instruction_start: usize,
     tapleaf_hash: Option<&Hash256>,
     script: &[u8],
+    pq_leaf: PqLeaf,
 ) -> Result<(), ScriptError> {
     if op == OP_1NEGATE {
-        push_bytes(stack, &script_num_serialize(-1))?;
+        push_bytes(stack, &script_num_serialize(-1));
         return Ok(());
     }
+    if let PqLeaf::Enabled(verifiers) = pq_leaf
+        && let Some((scheme, check)) = PqScheme::decode(op)
+    {
+        return eval_pq_check(
+            verifiers,
+            scheme,
+            check,
+            stack,
+            require_minimal,
+            checker,
+            validation_weight_left,
+            code_separator.opcode_pos,
+            tapleaf_hash,
+        );
+    }
     if let Some(value) = crate::script::opcode::decode_pushnum(op) {
-        push_bytes(stack, &script_num_serialize(i64::from(value)))?;
+        push_bytes(stack, &script_num_serialize(i64::from(value)));
         return Ok(());
     }
 
@@ -439,7 +504,7 @@ fn dispatch<'a>(
         OP_IF | OP_NOTIF => {
             let value = if f_exec {
                 let top = stack.pop().map_err(|_| invalid_stack())?;
-                let bytes = item_bytes(&top).into_owned();
+                let bytes = item_bytes(&top);
                 if sigversion == SigVersion::Tapscript {
                     if bytes.len() > 1 || (bytes.len() == 1 && bytes[0] != 1) {
                         return Err(ScriptError::Invalid {
@@ -480,11 +545,8 @@ fn dispatch<'a>(
         }
         OP_VERIFY => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
-            let bytes = item_bytes(&top).into_owned();
-            if !cast_to_bool(&bytes) {
-                stack.push(top).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+            if !cast_to_bool(&item_bytes(&top)) {
+                stack.push(top);
                 return Err(ScriptError::Invalid {
                     code: ScriptErrCode::Verify,
                 });
@@ -497,15 +559,13 @@ fn dispatch<'a>(
         }
         OP_TOALTSTACK => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
-            altstack.push(top).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::InvalidAltstackOperation,
-            })?;
+            altstack.push(top);
         }
         OP_FROMALTSTACK => {
             let top = altstack.pop().map_err(|_| ScriptError::Invalid {
                 code: ScriptErrCode::InvalidAltstackOperation,
             })?;
-            push_bytes(stack, &item_bytes(&top))?;
+            push_bytes(stack, &item_bytes(&top));
         }
         OP_2DROP => {
             stack.pop().map_err(|_| invalid_stack())?;
@@ -514,36 +574,22 @@ fn dispatch<'a>(
         OP_2DUP => {
             let second = stack.peek_at(1).map_err(|_| invalid_stack())?.clone();
             let first = stack.peek().map_err(|_| invalid_stack())?.clone();
-            stack.push(second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(first).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(second);
+            stack.push(first);
         }
         OP_3DUP => {
             let third = stack.peek_at(2).map_err(|_| invalid_stack())?.clone();
             let second = stack.peek_at(1).map_err(|_| invalid_stack())?.clone();
             let first = stack.peek().map_err(|_| invalid_stack())?.clone();
-            stack.push(third).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(first).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(third);
+            stack.push(second);
+            stack.push(first);
         }
         OP_2OVER => {
             let pair_first = stack.peek_at(3).map_err(|_| invalid_stack())?.clone();
             let pair_second = stack.peek_at(2).map_err(|_| invalid_stack())?.clone();
-            stack.push(pair_first).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(pair_second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(pair_first);
+            stack.push(pair_second);
         }
         OP_2ROT => {
             let mut top_six = stack.drain(6).map_err(|_| invalid_stack())?.into_iter();
@@ -554,16 +600,10 @@ fn dispatch<'a>(
                 .next()
                 .unwrap_or_else(|| unreachable!("drain(6) yields six items"));
             for item in top_six {
-                stack.push(item).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(item);
             }
-            stack.push(x1).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
-            stack.push(x2).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(x1);
+            stack.push(x2);
         }
         OP_2SWAP => {
             stack.swap_at(3, 1).map_err(|_| invalid_stack())?;
@@ -571,12 +611,9 @@ fn dispatch<'a>(
         }
         OP_IFDUP => {
             let top = stack.peek().map_err(|_| invalid_stack())?;
-            let bytes = item_bytes(top).into_owned();
-            if cast_to_bool(&bytes) {
+            if cast_to_bool(&item_bytes(top)) {
                 let copy = top.clone();
-                stack.push(copy).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(copy);
             }
         }
         OP_DEPTH => {
@@ -585,31 +622,28 @@ fn dispatch<'a>(
                     code: ScriptErrCode::StackSize,
                 }
             })?);
-            push_bytes(stack, &depth)?;
+            push_bytes(stack, &depth);
         }
         OP_DROP => {
             stack.pop().map_err(|_| invalid_stack())?;
         }
         OP_DUP => {
             let top = stack.peek().map_err(|_| invalid_stack())?.clone();
-            stack.push(top).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(top);
         }
         OP_NIP => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
             stack.remove_at(0).map_err(|_| invalid_stack())?;
-            stack.push(top).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(top);
         }
         OP_OVER => {
             let second = stack.peek_at(1).map_err(|_| invalid_stack())?.clone();
-            stack.push(second).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(second);
         }
         OP_PICK | OP_ROLL => {
+            if stack.len() < 2 {
+                return Err(invalid_stack());
+            }
             let n_item = stack.pop().map_err(|_| invalid_stack())?;
             let n = script_num(&item_bytes(&n_item), require_minimal, 4)?;
             let depth = if n < 0 {
@@ -622,18 +656,14 @@ fn dispatch<'a>(
             }
             if op == OP_PICK {
                 let item = stack.peek_at(depth).map_err(|_| invalid_stack())?.clone();
-                stack.push(item).map_err(|_| ScriptError::Invalid {
-                    code: ScriptErrCode::StackSize,
-                })?;
+                stack.push(item);
             } else {
                 stack.roll(depth).map_err(|_| invalid_stack())?;
             }
         }
         OP_ROT => {
             let x1 = stack.remove_at(2).map_err(|_| invalid_stack())?;
-            stack.push(x1).map_err(|_| ScriptError::Invalid {
-                code: ScriptErrCode::StackSize,
-            })?;
+            stack.push(x1);
         }
         OP_SWAP => {
             stack.swap_at(0, 1).map_err(|_| invalid_stack())?;
@@ -650,13 +680,13 @@ fn dispatch<'a>(
                         code: ScriptErrCode::PushSize,
                     }
                 })?);
-            push_bytes(stack, &size)?;
+            push_bytes(stack, &size);
         }
         OP_EQUAL | OP_EQUALVERIFY => {
             let second = stack.pop().map_err(|_| invalid_stack())?;
             let first = stack.pop().map_err(|_| invalid_stack())?;
             let equal = item_bytes(&first) == item_bytes(&second);
-            push_bytes(stack, if equal { &[1] } else { &[] })?;
+            push_bytes(stack, if equal { &[1] } else { &[] });
             if op == OP_EQUALVERIFY {
                 if equal {
                     stack.pop().map_err(|_| invalid_stack())?;
@@ -681,7 +711,7 @@ fn dispatch<'a>(
             .ok_or(ScriptError::Invalid {
                 code: ScriptErrCode::ScriptNum,
             })?;
-            push_bytes(stack, &script_num_serialize(result))?;
+            push_bytes(stack, &script_num_serialize(result));
         }
         OP_ADD
         | OP_SUB
@@ -717,11 +747,10 @@ fn dispatch<'a>(
             .ok_or(ScriptError::Invalid {
                 code: ScriptErrCode::ScriptNum,
             })?;
-            push_bytes(stack, &script_num_serialize(result))?;
+            push_bytes(stack, &script_num_serialize(result));
             if op == OP_NUMEQUALVERIFY {
                 let top = stack.peek().map_err(|_| invalid_stack())?;
-                let bytes = item_bytes(top).into_owned();
-                if cast_to_bool(&bytes) {
+                if cast_to_bool(&item_bytes(top)) {
                     stack.pop().map_err(|_| invalid_stack())?;
                 } else {
                     return Err(ScriptError::Invalid {
@@ -738,13 +767,12 @@ fn dispatch<'a>(
             let min = script_num(&item_bytes(&second), require_minimal, 4)?;
             let max = script_num(&item_bytes(&third), require_minimal, 4)?;
             let within = min <= x && x < max;
-            push_bytes(stack, if within { &[1] } else { &[] })?;
+            push_bytes(stack, if within { &[1] } else { &[] });
         }
         OP_RIPEMD160 | OP_SHA1 | OP_SHA256 | OP_HASH160 | OP_HASH256 => {
             let top = stack.pop().map_err(|_| invalid_stack())?;
-            let bytes = item_bytes(&top).into_owned();
-            let digest = hash_bytes(op, &bytes);
-            push_bytes(stack, &digest)?;
+            let digest = hash_bytes(op, &item_bytes(&top));
+            push_bytes(stack, &digest);
         }
         OP_CODESEPARATOR => {
             code_separator.opcode_pos = opcode_pos;
@@ -764,7 +792,7 @@ fn dispatch<'a>(
                 validation_weight_left,
                 tapleaf_hash,
             )?;
-            push_bytes(stack, if success { &[1] } else { &[] })?;
+            push_bytes(stack, if success { &[1] } else { &[] });
             if op == OP_CHECKSIGVERIFY {
                 if success {
                     stack.pop().map_err(|_| invalid_stack())?;
@@ -801,7 +829,7 @@ fn dispatch<'a>(
                 .ok_or(ScriptError::Invalid {
                     code: ScriptErrCode::ScriptNum,
                 })?;
-            push_bytes(stack, &script_num_serialize(result))?;
+            push_bytes(stack, &script_num_serialize(result));
         }
         OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
             if sigversion == SigVersion::Tapscript {
@@ -830,6 +858,91 @@ fn dispatch<'a>(
     Ok(())
 }
 
+fn copies_or_hashes_large_element(op: u8, stack: &Stack<'_>, require_minimal: bool) -> bool {
+    let large = |depth: usize| {
+        stack
+            .peek_at(depth)
+            .is_ok_and(|item| item_bytes(item).len() > MAX_SCRIPT_ELEMENT_SIZE)
+    };
+    match op {
+        OP_DUP | OP_IFDUP | OP_TUCK | OP_RIPEMD160 | OP_SHA1 | OP_SHA256 | OP_HASH160
+        | OP_HASH256 => large(0),
+        OP_2DUP => large(0) || large(1),
+        OP_3DUP => large(0) || large(1) || large(2),
+        OP_OVER => large(1),
+        OP_2OVER => large(2) || large(3),
+        OP_PICK => stack
+            .peek()
+            .ok()
+            .and_then(|top| script_num(&item_bytes(top), require_minimal, 4).ok())
+            .and_then(|depth| usize::try_from(depth).ok())
+            .is_some_and(|depth| depth + 1 < stack.len() && large(depth + 1)),
+        _ => false,
+    }
+}
+
+// SCR-07
+fn eval_pq_check(
+    verifiers: Verifiers,
+    scheme: PqScheme,
+    check: PqCheck,
+    stack: &mut Stack<'_>,
+    require_minimal: bool,
+    checker: &TxSignatureChecker<'_>,
+    validation_weight_left: &mut Option<i64>,
+    codesep_pos: u32,
+    tapleaf_hash: Option<&Hash256>,
+) -> Result<(), ScriptError> {
+    let pubkey = stack.pop().map_err(|_| invalid_stack())?;
+    let num = if check == PqCheck::Add {
+        Some(stack.pop().map_err(|_| invalid_stack())?)
+    } else {
+        None
+    };
+    let sig = stack.pop().map_err(|_| invalid_stack())?;
+    let value = num
+        .map(|num| script_num(&item_bytes(&num), require_minimal, 4))
+        .transpose()?;
+    let sig = item_bytes(&sig);
+    let pubkey = item_bytes(&pubkey);
+    let success = !sig.is_empty();
+    if success && let Some(left) = validation_weight_left.as_mut() {
+        *left -= scheme.validation_weight();
+        if *left < 0 {
+            return Err(ScriptError::Invalid {
+                code: ScriptErrCode::TapscriptValidationWeight,
+            });
+        }
+    }
+    if pubkey.len() != scheme.pubkey_len() {
+        return Err(ScriptError::Invalid {
+            code: ScriptErrCode::PqPubkeySize,
+        });
+    }
+    if success {
+        checker.check_pq_signature(verifiers, scheme, &sig, &pubkey, tapleaf_hash, codesep_pos)?;
+    }
+    match (check, value) {
+        (PqCheck::Verify, _) if !success => Err(ScriptError::Invalid {
+            code: ScriptErrCode::CheckSigVerify,
+        }),
+        (PqCheck::Verify, _) => Ok(()),
+        (_, Some(value)) => {
+            let sum = value
+                .checked_add(i64::from(success))
+                .ok_or(ScriptError::Invalid {
+                    code: ScriptErrCode::ScriptNum,
+                })?;
+            push_bytes(stack, &script_num_serialize(sum));
+            Ok(())
+        }
+        (_, None) => {
+            push_bytes(stack, if success { &[1] } else { &[] });
+            Ok(())
+        }
+    }
+}
+
 fn invalid_stack() -> ScriptError {
     ScriptError::Invalid {
         code: ScriptErrCode::InvalidStackOperation,
@@ -852,18 +965,18 @@ fn hash_bytes(op: u8, data: &[u8]) -> SmallVec<[u8; 32]> {
     }
 }
 
-fn script_code(byte_offset: Option<usize>, script: &[u8]) -> Vec<u8> {
+fn script_code(byte_offset: Option<usize>, script: &[u8]) -> &[u8] {
     match byte_offset {
-        None => script.to_vec(),
-        Some(start) => script.get(start..).unwrap_or_default().to_vec(),
+        None => script,
+        Some(start) => script.get(start..).unwrap_or_default(),
     }
 }
 
-pub(crate) fn remove_all(haystack: &[u8], needle: &[u8]) -> (Vec<u8>, usize) {
+pub(crate) fn remove_all(haystack: &[u8], needle: &[u8]) -> (Option<Vec<u8>>, usize) {
     if needle.is_empty() {
-        return (haystack.to_vec(), 0);
+        return (None, 0);
     }
-    let mut out = Vec::with_capacity(haystack.len());
+    let mut cleaned: Option<Vec<u8>> = None;
     let mut removed = 0_usize;
     let mut iter = instructions(haystack);
     let mut start = 0_usize;
@@ -875,12 +988,17 @@ pub(crate) fn remove_all(haystack: &[u8], needle: &[u8]) -> (Vec<u8>, usize) {
         };
         if haystack[start..end] == *needle {
             removed += 1;
-        } else {
+            if cleaned.is_none() {
+                let mut out = Vec::with_capacity(haystack.len());
+                out.extend_from_slice(&haystack[..start]);
+                cleaned = Some(out);
+            }
+        } else if let Some(out) = cleaned.as_mut() {
             out.extend_from_slice(&haystack[start..end]);
         }
         start = end;
     }
-    (out, removed)
+    (cleaned, removed)
 }
 
 fn eval_checksig(
@@ -896,11 +1014,13 @@ fn eval_checksig(
 ) -> Result<bool, ScriptError> {
     match sigversion {
         SigVersion::Base | SigVersion::WitnessV0 => {
-            let mut code = script_code(code_separator.byte_offset, script);
+            let mut code = Cow::Borrowed(script_code(code_separator.byte_offset, script));
             if sigversion == SigVersion::Base {
                 let needle = push_data(sig);
                 let (cleaned, found) = remove_all(&code, &needle);
-                code = cleaned;
+                if let Some(cleaned) = cleaned {
+                    code = Cow::Owned(cleaned);
+                }
                 if found > 0 && flags.contains(VerifyFlags::CONST_SCRIPTCODE) {
                     return Err(ScriptError::Invalid {
                         code: ScriptErrCode::SigFindAndDelete,
@@ -1009,16 +1129,17 @@ fn check_multisig<'a>(
         return Err(invalid_stack());
     }
 
-    let mut code = script_code(code_separator.byte_offset, script);
+    let mut code = Cow::Borrowed(script_code(code_separator.byte_offset, script));
     if sigversion == SigVersion::Base {
         for index in 0..sigs {
             let sig_item = stack
                 .peek_at(keys + 2 + index)
                 .map_err(|_| invalid_stack())?;
-            let sig = item_bytes(sig_item).into_owned();
-            let needle = push_data(&sig);
+            let needle = push_data(&item_bytes(sig_item));
             let (cleaned, found) = remove_all(&code, &needle);
-            code = cleaned;
+            if let Some(cleaned) = cleaned {
+                code = Cow::Owned(cleaned);
+            }
             if found > 0 && flags.contains(VerifyFlags::CONST_SCRIPTCODE) {
                 return Err(ScriptError::Invalid {
                     code: ScriptErrCode::SigFindAndDelete,
@@ -1035,8 +1156,8 @@ fn check_multisig<'a>(
     while success && sigs_left > 0 {
         let sig_item = stack.peek_at(sig_depth).map_err(|_| invalid_stack())?;
         let key_item = stack.peek_at(key_depth).map_err(|_| invalid_stack())?;
-        let sig = item_bytes(sig_item).into_owned();
-        let pubkey = item_bytes(key_item).into_owned();
+        let sig = item_bytes(sig_item);
+        let pubkey = item_bytes(key_item);
         let ok = checker.check_ecdsa_signature(&sig, &pubkey, &code, sigversion, flags)?;
         if ok {
             sig_depth += 1;
@@ -1075,7 +1196,7 @@ fn check_multisig<'a>(
     }
     stack.pop().map_err(|_| invalid_stack())?;
 
-    push_bytes(stack, if success { &[1] } else { &[] })?;
+    push_bytes(stack, if success { &[1] } else { &[] });
     if verify_only {
         if success {
             stack.pop().map_err(|_| invalid_stack())?;
@@ -1275,11 +1396,116 @@ mod consensus_tests {
                 SigVersion::Base,
                 &mut weight,
                 None,
+                crate::script::pq::PqLeaf::Disabled,
             );
             assert!(
                 result.is_err(),
                 "malformed script must fail with typed error, not panic"
             );
+        }
+    }
+
+    // SCR-07, POL-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn p2mr_pq_signature_opcode_count_is_a_static_upper_bound() {
+        use crate::script::opcode::{OP_0, OP_ENDIF, OP_IF, OP_PUSHNUM_1};
+        use crate::script::p2mr_pq_signature_opcodes;
+        const P2MR: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+        const PROFILE: VerifyFlags = P2MR.union(VerifyFlags::P2MR_PQSIG);
+        let draft_opcodes = [0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8];
+        for op in draft_opcodes {
+            assert_eq!(p2mr_pq_signature_opcodes(&[op], PROFILE), 1, "{op:#04x}");
+            assert_eq!(p2mr_pq_signature_opcodes(&[op], P2MR), 0, "{op:#04x}");
+        }
+        assert_eq!(p2mr_pq_signature_opcodes(&draft_opcodes, PROFILE), 9);
+        for (label, script, expected) in [
+            ("signature opcode byte inside a push", &[0x01, 0xd0][..], 0),
+            (
+                "one opcode after a push of its byte",
+                &[0x01, 0xd0, 0xd1],
+                1,
+            ),
+            (
+                "signature opcode in a branch that does not run",
+                &[OP_0, OP_IF, 0xd0, OP_ENDIF, OP_PUSHNUM_1],
+                1,
+            ),
+            ("OP_SUCCESS in the leaf", &[0xd0, 0x50], 0),
+            ("truncated push", &[0xd0, 0x02, 0xd1], 0),
+        ] {
+            assert_eq!(
+                p2mr_pq_signature_opcodes(script, PROFILE),
+                expected,
+                "{label}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod remove_all_tests {
+    use super::{OP_CODESEPARATOR, remove_all};
+    use crate::script::{instructions, push_data};
+    use proptest::prelude::*;
+
+    fn remove_all_reference(haystack: &[u8], needle: &[u8]) -> (Vec<u8>, usize) {
+        if needle.is_empty() {
+            return (haystack.to_vec(), 0);
+        }
+        let mut cleaned = Vec::with_capacity(haystack.len());
+        let mut removed = 0_usize;
+        let mut iter = instructions(haystack);
+        let mut start = 0_usize;
+        while let Some(item) = iter.next() {
+            let end = if item.is_err() {
+                haystack.len()
+            } else {
+                haystack.len() - iter.remaining.len()
+            };
+            if haystack[start..end] == *needle {
+                removed += 1;
+            } else {
+                cleaned.extend_from_slice(&haystack[start..end]);
+            }
+            start = end;
+        }
+        (cleaned, removed)
+    }
+
+    proptest! {
+        #[test]
+        fn remove_all_matches_reference_on_random_scripts(
+            parts in prop::collection::vec(
+                (any::<bool>(), prop::collection::vec(any::<u8>(), 0..40)),
+                0..12,
+            ),
+            pick in any::<prop::sample::Index>(),
+            use_codesep in any::<bool>(),
+        ) {
+            let mut script = Vec::new();
+            for (is_push, bytes) in &parts {
+                if *is_push {
+                    script.extend(push_data(bytes));
+                } else {
+                    script.extend(bytes);
+                }
+            }
+            let needle = if use_codesep {
+                vec![OP_CODESEPARATOR]
+            } else if parts.is_empty() {
+                vec![]
+            } else {
+                push_data(&parts[pick.index(parts.len())].1)
+            };
+            let (expected, expected_removed) = remove_all_reference(&script, &needle);
+            let (cleaned, removed) = remove_all(&script, &needle);
+            prop_assert_eq!(removed, expected_removed);
+            prop_assert_eq!(
+                cleaned.as_deref().unwrap_or(&script),
+                expected.as_slice()
+            );
+            prop_assert_eq!(cleaned.is_some(), removed > 0);
         }
     }
 }

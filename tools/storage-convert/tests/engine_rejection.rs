@@ -2,7 +2,7 @@ use std::fs;
 use tempfile::tempdir;
 
 use bitcoin_rs_storage::ColumnFamily;
-use redb::{Database, MultimapTableDefinition, ReadableDatabase, TableDefinition};
+use redb::{Database, MultimapTableDefinition, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::support::error::{TestError, TestResult};
 use super::support::harness::{recursive_dir_digest, run_converter};

@@ -13,15 +13,15 @@ runs:
     - name: mold linker
       shell: bash
       run: command -v mold >/dev/null || { sudo apt-get update && sudo apt-get install -y mold; }
-    - name: cargo-nextest 0.9.151
+    - name: cargo-nextest 0.9.152
       shell: bash
       run: |
-        if ! cargo nextest --version 2>/dev/null | grep -q 'cargo-nextest 0.9.151'; then
+        if ! cargo nextest --version 2>/dev/null | grep -q 'cargo-nextest 0.9.152'; then
           tmp="$(mktemp -d)"
           curl -sSfL \
-            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" \
             -o "$tmp/nextest.tar.gz"
-          echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $tmp/nextest.tar.gz" \
+          echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $tmp/nextest.tar.gz" \
             | sha256sum --check
           tar xzf "$tmp/nextest.tar.gz" -C "$tmp"
           mkdir -p "$HOME/.cargo/bin"

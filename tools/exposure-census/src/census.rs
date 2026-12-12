@@ -1,0 +1,345 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, Read};
+use std::path::{Path, PathBuf};
+
+use bitcoin_rs_consensus::primitives::{BlockHash, BlockImage, Network, OutPoint, hex};
+use bitcoin_rs_consensus::{
+    BlockRuleContext, ConsensusError, MAX_BLOCK_SERIALIZED_SIZE, UtxoCoin, check_image_body_binding,
+};
+use bitcoin_rs_storage::utxo::UtxoError;
+use bitcoin_rs_storage::utxo::contract::{
+    BlockChangeError, BlockChangeInputs, BlockSpendsError, CoinEntryError, SpentOutputLookup,
+    block_spent_outputs, build_block_changes, populate_block_changes, resolve_coin_entries,
+};
+use bitcoin_rs_storage::utxo::core_snapshot::SnapshotError;
+use bitcoin_rs_storage::utxo::record::UtxoRecord;
+use bitcoin_rs_storage::{CoinStore, ColumnFamily, KvStore, StorageError};
+use hashbrown::{HashMap, HashSet};
+use serde::Serialize;
+use thiserror::Error;
+
+use crate::classify::{Classification, Level, classify_output};
+use crate::evidence::Disclosures;
+
+pub(crate) const SCHEMA_VERSION: &str = "bip362-census.v1";
+pub(crate) const DRAFT_REV: &str = "e6550b9fc0383959ad75ec54017d8ceda4a41b08";
+pub(crate) const VECTOR_REV: &str = "9e27fc7fecc0cd3fa0240a256e83901297d18f7a";
+pub(crate) const PUBLISHED_HEIGHT: u32 = 975_019;
+pub(crate) const PUBLISHED_HASH: &str =
+    "0000000000000000000158c9898f947463d71d98c97f1dad1639e25114a1dae6";
+
+#[derive(Debug, Error)]
+pub(crate) enum Error {
+    #[error("cannot open {path}: {source}")]
+    Open {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Coins(#[from] UtxoError),
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    Prevout(#[from] CoinEntryError),
+    #[error(transparent)]
+    Changes(#[from] BlockChangeError),
+    #[error(transparent)]
+    Spends(#[from] BlockSpendsError),
+    #[error(transparent)]
+    Body(#[from] ConsensusError),
+    #[error(transparent)]
+    Decode(#[from] bitcoin_rs_consensus::primitives::DecodeError),
+    #[error(transparent)]
+    Hex(#[from] hex::HexError),
+    #[error(transparent)]
+    Json(#[from] sonic_rs::Error),
+    #[error("at block height {height}: {source}")]
+    Block {
+        height: u32,
+        #[source]
+        source: Box<Error>,
+    },
+    #[error("{0}")]
+    Input(String),
+    #[error("UTXO count or satoshi amount overflow")]
+    Overflow,
+}
+
+pub(crate) fn open_input(path: &Path) -> Result<File, Error> {
+    File::open(path).map_err(|source| Error::Open {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Anchor {
+    pub network: Network,
+    pub height: u32,
+    pub hash: BlockHash,
+}
+
+impl Anchor {
+    pub(crate) fn published(self) -> bool {
+        self.network == Network::Mainnet
+            && self.height == PUBLISHED_HEIGHT
+            && self.hash.to_string() == PUBLISHED_HASH
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Totals {
+    pub outputs: u64,
+    pub sats: u64,
+}
+
+impl Totals {
+    pub(crate) fn add(&mut self, sats: u64) -> Result<(), Error> {
+        self.merge(Self { outputs: 1, sats })
+    }
+    fn merge(&mut self, other: Self) -> Result<(), Error> {
+        self.outputs = self
+            .outputs
+            .checked_add(other.outputs)
+            .ok_or(Error::Overflow)?;
+        self.sats = self.sats.checked_add(other.sats).ok_or(Error::Overflow)?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Row {
+    #[serde(flatten)]
+    pub class: Classification,
+    #[serde(flatten)]
+    pub totals: Totals,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Breakdown {
+    pub total: Totals,
+    by_level: BTreeMap<Level, Totals>,
+    rows: Vec<Row>,
+}
+
+#[derive(Default)]
+pub(crate) struct Census {
+    rows: BTreeMap<Classification, Totals>,
+}
+
+impl Census {
+    pub(crate) fn observe(
+        &mut self,
+        script: &[u8],
+        sats: u64,
+        complete: bool,
+        db: &dyn KvStore,
+    ) -> Result<(), Error> {
+        let class = classify_output(script, complete, false, |s| {
+            db.get(ColumnFamily::IdxMeta, s).map(|v| v.is_some())
+        })?;
+        self.rows.entry(class).or_default().add(sats)
+    }
+    pub(crate) fn finish(self) -> Result<Breakdown, Error> {
+        let mut total = Totals::default();
+        let mut by_level: BTreeMap<_, _> =
+            Level::ALL.map(|level| (level, Totals::default())).into();
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for (class, totals) in self.rows {
+            total.merge(totals)?;
+            by_level.entry(class.level).or_default().merge(totals)?;
+            rows.push(Row { class, totals });
+        }
+        Ok(Breakdown {
+            total,
+            by_level,
+            rows,
+        })
+    }
+}
+
+pub(crate) struct MatchWriter<'a> {
+    store: &'a dyn KvStore,
+    pending: HashSet<Vec<u8>>,
+}
+
+impl<'a> MatchWriter<'a> {
+    pub(crate) fn new(store: &'a dyn KvStore) -> Self {
+        Self {
+            store,
+            pending: HashSet::new(),
+        }
+    }
+    pub(crate) fn add(&mut self, disclosures: &Disclosures) -> Result<(), Error> {
+        disclosures.visit_matches(|script| {
+            if !self.pending.contains(script) {
+                self.pending.insert(script.to_vec());
+            }
+            if self.pending.len() >= 8192 {
+                self.flush()?;
+            }
+            Ok(())
+        })
+    }
+    pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        if !self.pending.is_empty() {
+            let mut batch = self.store.new_batch();
+            for script in self.pending.drain() {
+                batch.put(ColumnFamily::IdxMeta, &script, &[]);
+            }
+            self.store.write_deferred(batch)?;
+        }
+        Ok(())
+    }
+}
+
+struct Prevouts(HashMap<OutPoint, UtxoCoin>);
+
+impl SpentOutputLookup for Prevouts {
+    fn entry(&self, outpoint: &OutPoint) -> Option<&UtxoCoin> {
+        self.0.get(outpoint)
+    }
+}
+
+fn replay_block(
+    text: &str,
+    coins: &CoinStore,
+    writer: &mut MatchWriter<'_>,
+    height: u32,
+    previous: BlockHash,
+    anchor: Anchor,
+) -> Result<BlockHash, Error> {
+    let image = BlockImage::from_raw(hex::hex_decode(text)?.into())?;
+    let hash = image.block_hash();
+    if image.header().prev_blockhash != previous
+        || (height == 0 && hash.0 != anchor.network.genesis_block_hash())
+    {
+        return Err(Error::Input(format!(
+            "unexpected genesis or parent for {hash}"
+        )));
+    }
+    if height == anchor.height && hash != anchor.hash {
+        return Err(Error::Input(format!(
+            "expected anchor {}, got {hash}",
+            anchor.hash
+        )));
+    }
+    check_image_body_binding(
+        &image,
+        BlockRuleContext {
+            segwit_active: anchor.network.is_segwit_active(height),
+        },
+    )?;
+    let block = image.materialize();
+    let txids: Vec<_> = image.identities().iter().map(|id| id.txid()).collect();
+    let mut earlier = HashSet::new();
+    let mut same_block = HashSet::new();
+    let mut external = Vec::new();
+    for (tx, txid) in block.txs.iter().zip(&txids) {
+        if !tx.is_coinbase() {
+            for input in &tx.inputs {
+                let prev = input.previous_output;
+                if earlier.contains(&prev.txid) {
+                    same_block.insert(prev);
+                } else {
+                    external.push(prev);
+                }
+            }
+        }
+        earlier.insert(*txid);
+    }
+    let resolved = Prevouts(
+        resolve_coin_entries(coins, &external)?
+            .into_iter()
+            .flatten()
+            .map(|c| (c.outpoint, c))
+            .collect(),
+    );
+    let (changes, undo, _) = build_block_changes(
+        &BlockChangeInputs {
+            block: &image,
+            height,
+            txids: &txids,
+            same_block_spent: Some(&same_block),
+            add_capacity: 0,
+            remove_capacity: external.len(),
+            max_script_size: bitcoin_rs_consensus::script::MAX_SCRIPT_SIZE,
+        },
+        &resolved,
+    )?;
+    let spent = block_spent_outputs(&block, height, &undo)?;
+    let mut evidence = Disclosures::default();
+    for (tx, prevouts) in block.txs.iter().zip(&spent) {
+        for output in &tx.outputs {
+            evidence.output(&output.script_pubkey);
+        }
+        if tx.is_coinbase() {
+            evidence.input(&tx.inputs[0], None);
+        } else {
+            for (input, coin) in tx.inputs.iter().zip(prevouts) {
+                let script = coin.txout.script_pubkey.as_bytes();
+                evidence.confirmed_spend(script);
+                evidence.input(input, Some(script));
+            }
+        }
+    }
+    writer.add(&evidence)?;
+    populate_block_changes(coins, &changes)?;
+    Ok(hash)
+}
+
+pub(crate) fn replay(
+    mut reader: impl BufRead,
+    anchor: Anchor,
+    coins: &CoinStore,
+    writer: &mut MatchWriter<'_>,
+) -> Result<(), Error> {
+    let mut line = String::new();
+    let mut previous = BlockHash::default();
+    let max_hex = MAX_BLOCK_SERIALIZED_SIZE * 2;
+    for height in 0..=anchor.height {
+        line.clear();
+        let read = reader.by_ref().take(max_hex + 2).read_line(&mut line)?;
+        let text = line.strip_suffix('\n').unwrap_or(&line);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        if read == 0
+            || text.is_empty()
+            || u64::try_from(text.len()).map_err(|_| Error::Overflow)? > max_hex
+        {
+            return Err(Error::Input(format!(
+                "missing, empty or oversized raw block at height {height}"
+            )));
+        }
+        previous =
+            replay_block(text, coins, writer, height, previous, anchor).map_err(|source| {
+                Error::Block {
+                    height,
+                    source: Box::new(source),
+                }
+            })?;
+    }
+    if !reader.fill_buf()?.is_empty() {
+        return Err(Error::Input(
+            "archive continues past the requested anchor".into(),
+        ));
+    }
+    writer.flush()
+}
+
+pub(crate) fn visit_replayed(
+    coins: &CoinStore,
+    mut visit: impl FnMut(&UtxoRecord) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let snapshot = coins.scan_snapshot()?;
+    for row in snapshot.iter_prefix(ColumnFamily::Coins, &[])? {
+        let (_, bytes) = row?;
+        visit(&UtxoRecord::from_encoded(bytes.into_boxed_slice())?)?;
+    }
+    Ok(())
+}

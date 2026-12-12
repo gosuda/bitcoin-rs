@@ -1,0 +1,33 @@
+[package]
+autotests = false
+name = "bitcoin-rs-exposure-census"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Offline, anchored UTXO census for the BIP 362 research draft"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "exposure-census"
+path = "src/main.rs"
+
+[dependencies]
+bitcoin-rs-consensus.workspace = true
+bitcoin-rs-storage.workspace = true
+bitcoin_hashes.workspace = true
+clap.workspace = true
+hashbrown.workspace = true
+secp256k1.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sonic-rs.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"

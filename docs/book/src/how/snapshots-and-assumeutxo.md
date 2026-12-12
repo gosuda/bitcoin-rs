@@ -1,68 +1,10 @@
-# Snapshots and assumeutxo
+# UTXO snapshot export and offline block replay
 
-Assumeutxo lets a node start from a UTXO snapshot instead of scanning every block. The node activates immediately on a snapshot whose bytes match a commitment compiled into the binary, serves the chain from it, and revalidates history in the background from genesis. Trust comes from the compiled commitment, never from the file: a snapshot whose base is not pinned is refused even if every byte decodes cleanly.
+The node runs one canonical chainstate. Bootstrap by ordinary initial block download, or replay a pinned block archive offline. UTXO snapshot export does not admit a snapshot to the node.
 
-This chapter covers the Bitcoin Core-format reader, the activation flow, the two chainstate roles, and the offline import path. The normative rules live in [`ARCH-07b`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/architecture.md). Checkpoint publication and the restore order are covered in [Checkpoints and recovery](checkpoints-and-recovery.md).
+## Export a Core-format UTXO snapshot
 
-## Reading a Core-format snapshot
-
-`crates/storage/src/utxo/core_snapshot.rs` reads Bitcoin Core's `dumptxoutset` output (magic `utxo\xff`, version 2, 51-byte header). The entry points:
-
-- `read_metadata` reads only the fixed header: version, network magic, base block hash, coin count. It reports facts and claims nothing.
-- `read_and_verify` decodes all records and checks the commitment.
-- `read_verified` additionally recomputes CoinStats from the decoded coins and returns a `VerifiedCoreSnapshot`, the type the activation path requires.
-
-`authenticate` (`core_snapshot.rs:255`) runs these checks, in order:
-
-1. File size stays under `max_file_bytes` (32 GiB default, `SnapshotLimits`).
-2. Magic is `utxo\xff` and version is 2; otherwise `InvalidMagic` or `UnsupportedVersion { version }`.
-3. Network magic matches the node's network.
-4. The base block hash must match a compiled anchor: `network.assume_utxo_for_hash(...)` returns `None` for anything else and the read fails with `snapshot base {base_hash} is not pinned for {network}`.
-5. Per-record structural checks: canonical CompactSize encoding, Core VARINT field bounds, no empty transaction groups, groups in Core byte order, unique increasing vouts per txid (`DuplicateOutpoint { vout }`), coin height at or below the base height, compressed amounts in range, scripts at most 10,000 bytes, and uncompressed P2PK scripts must carry valid curve points.
-6. Aggregate budget checks: at most 250,000,000 coins, at most 1,000,000 coins per txid, aggregate script bytes and total bytes within limits (`LimitExceeded { resource, actual, limit }`).
-7. No trailing bytes.
-8. The Core `hash_serialized` commitment, computed over the staged record stream, must equal the pinned anchor's `hash_serialized`; otherwise `CommitmentMismatch { expected, actual }`.
-
-Step 8 is the load-bearing check: steps 1 through 7 bound resource use and reject structural garbage, but only the commitment binds the bytes to the pinned UTXO set. The pins live in `AssumeUtxoData` entries in `crates/consensus/src/primitives/network.rs`: mainnet ships heights 840,000 through 965,000; regtest ships height 110 and height 200 (block `385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9`, commitment `17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a`, 201 chain transactions). Testnet3 and Signet ship no pins, so snapshot loading is unavailable there.
-
-## Activation
-
-The RPC path is `loadtxoutset` (`crates/wire/src/handlers/chain.rs`), which routes through `crates/node/src/snapshot.rs:473`: `read_verified`, then `AssumeUtxoManager::activate_verified_snapshot` (`crates/chain/src/assumeutxo.rs:561`). The sequence:
-
-1. The manager refuses unless disk status is `Uninitialized` (`require_unactivated`) and no full-revalidation marker exists (`AssumeUtxoError::AlreadyActive`, `FullRevalidationRequired`).
-2. `install_snapshot` (`crates/chain/src/lib.rs:590`) takes admission and the chain-transition lock and checks the tip is settled: the durable head and the applied tip must name the same `(hash, height, tx count)`. A mismatch fails closed and returns `SnapshotTipNotSettled`; this is the "validating head refusal" in reverse, refusing activation while a head transition is unsettled.
-3. The snapshot base must carry more accumulated chainwork than the current tip (`ActivationBehindTip`).
-4. The installed coins are scanned; the scan must reproduce the pinned `hash_serialized`, or activation fails before anything is published. The snapshot-base checkpoint is then published (see below).
-5. The durable head commits a row carrying `AssumeUtxoDiskStatus::Validating` and attestation `AssumeValid`, which makes the checkpoint live. The manager creates the `Historical` counterpart chainstate at genesis and the node continues.
-
-The node now serves the chain from the snapshot while the historical chainstate revalidates from genesis. The RPC `getchainstates` projects this lifecycle: it reports the active and historical chainstates, their roles, heights, and validation progress as one coherent view (`crates/wire/src/registry.rs`, `API-33`). When history reaches the base height, the reconstructed `hash_serialized` and cumulative tx count must match the pinned metadata; the manager then marks the disk status `Finalized`, attests the durable head `Full`, and the active role decays from `AssumedActive` to `Ordinary` (`assumeutxo.rs:802-850`). On any historical failure the node marks itself `Failed` and refuses subsequent startups rather than serving an unverified base: `trusted_anchor` maps `Failed` to `SnapshotAnchorError::PreviouslyFailed` (`crates/chain/src/assumeutxo_snapshot.rs`).
-
-## The snapshot-base checkpoint
-
-Activation publishes a checkpoint at the snapshot base before the durable head commits the base. The checkpoint holds the engine coin image, the header tree up to the base, and the coin statistics scanned from the installed coins. Activation refuses before publishing if that scan does not reproduce the pinned `hash_serialized`. The checkpoint `CURRENT` file is written last, so a crash before it leaves no checkpoint the head names.
-
-At boot the node resumes from that checkpoint. A base without its checkpoint refuses to open. The retired `assumeutxo/` coin and header archive is not written, read, or copied; datadirs that still hold it convert with `bitcoin-rs-storage-convert` (`4 -> 6`), which verifies the archive before publishing the checkpoint.
-
-Readers of the checkpoint open files with `O_NOFOLLOW` on Unix and require a regular file.
-
-
-## What "attest" means
-
-The durable head row carries one `ScriptAttestation` byte (`crates/storage/src/durable_head.rs:14`): `Unattested` (0), `AssumeValid` (1), or `Full` (2). It records how far script validation of the certified chain has actually gone. Snapshot activation commits `AssumeValid`: the coins are bound to the pinned commitment, but the scripts that spent into them have not run. Full attestation lands only after real validation: either the historical chainstate finishes and matches the pin, or a cold replay of the committed gap over a restored chain completes (`crates/chain/src/durable.rs:679`).
-
-The byte matters at startup. `require_full_script_attestation` (`crates/chain/src/recovery.rs:97`) loads it when the operator asks for full validation:
-
-- attestation is `Full`: continue normally.
-- attestation is below `Full` and the head names a still-`Validating` assumeutxo state: refuse with `full validation cannot revalidate an assumeutxo datadir that is still validating its historical suffix; restart with --validation-mode assume-valid or resync`. Rebuilding scripts under an unsettled snapshot would race the background validation; pinned by `crates/chain/src/durable.rs`.
-- attestation is below `Full` otherwise: write the full-revalidation marker and cold-rebuild the chain with full validation (see [Checkpoints and recovery](checkpoints-and-recovery.md)).
-
-Under assume-valid mode the node keeps running and only logs `the stored assume-valid chain is not fully script-validated; blocks the fast path skipped stay unverified`.
-
-## Background chainstate roles
-
-`ChainstateRole` (`crates/chain/src/assumeutxo.rs:57`) is `Ordinary`, `AssumedActive { base_height, base_hash }`, or `Historical { base_height, base_hash }`. Per `ARCH-07b`, exactly one chainstate is the active authority at all times: it alone drives mempool admission, mining templates, RPC and ZMQ chain effects, indexer updates, and pruning. The `Historical` chainstate validates with the same consensus connect path, holds its own coins and undo stores, and writes no live tip. Its validated body locators are archived as it advances, so a later restart resumes history from the archive plus a suffix instead of re-reading bodies.
-
-Historical progress checkpoints reuse the checkpoint format in a separate namespace, `assumeutxo-historical-checkpoints` (see the recovery contract's `RCV` clauses and [`HISTORICAL_CHECKPOINT_ROOT`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/storage/src/checkpoint.rs)). By default the manager publishes one every 1024 historical blocks (`DEFAULT_HISTORICAL_CHECKPOINT_INTERVAL`, `crates/chain/src/assumeutxo.rs:94`), records the accepted generation, height, and hash in the durable head, and retains earlier generations until the head accepts the replacement. Startup then restores the historical checkpoint before replaying only its certified suffix, so a datadir mid-validation resumes instead of starting history from genesis again. A reorg on the assumed-active chain cannot disconnect blocks at or below the snapshot base: the historical validation owns that prefix, and the refusal is `ApplyError::DisconnectBelowSnapshotBase`.
+The dumptxoutset RPC writes a Core-compatible version 2 snapshot at the canonical tip. It reports the base hash, height, number of coins, transaction count, and UTXO commitment. This is an export of the current UTXO set, not an export of indexes or historical block bodies. The node does not expose loadtxoutset. The getchainstates RPC reports only the canonical chainstate.
 
 ## Offline import
 
@@ -76,48 +18,99 @@ Certification (`verify_and_certify`, `offline_import.rs:969`) runs after the las
 
 The pinned corpus this flow expects is a release-custody artifact owned by the reference-set campaign (`docs/contracts/reference-set.md`, `REF-*` clauses) and is not present on this machine. This chapter describes the flow from source and from `crates/node/src/offline_import.rs`; the end-to-end run was not exercised here.
 
-## Worked traces
+## Trusted state snapshot (export and import)
 
-Two runs, both on regtest with the binary at HEAD (`$DATA` is the throwaway data directory):
+A trusted state snapshot lets you start a node with a full UTXO set and, if the snapshot includes them, full indexes without replaying history. You trust whoever made the snapshot. Initial block download stays the way to check everything yourself.
 
-Dump a snapshot at height 200. `dumptxoutset` writes Core v2 framing and reports the commitment:
+The tool is `bitcoin-rs-storage-convert`. The node itself has no trusted-state snapshot import code and no snapshot download code. You assemble a new data directory offline, then start the node on it as usual.
 
-```json
-{"result":{"base_hash":"2de233db507cff01ad4032dec758cf4a70822b71a414fb342dfb98215a721773",
- "base_height":200,"coins_written":200,"nchaintx":201,
- "txoutset_hash":"1a507b2352f9e78004c43670146b7daaa070c3c5364bf57058a586c50bc3d10d"}}
+### What a snapshot holds
+
+| File | Content |
+|---|---|
+| `manifest.json` | Network, anchor block, storage versions, exporter validation level, UTXO commitments, index coverage and the SHA-256 of every chunk. |
+| `chunks/headers.dat.NNNN` | Block headers from genesis to the anchor. |
+| `chunks/utxo.dat.NNNN` | The UTXO set at the anchor in the Core `dumptxoutset` format. |
+| `chunks/undo.dat.NNNN` | The undo data for every block, so the node can reorganize below the anchor. |
+| `chunks/scripthistory-v1.dat.NNNN` | The script history index, if the snapshot includes indexes. |
+
+Each chunk is at most 1 GiB. When the snapshot includes indexes, the import builds the transaction index from the block bodies. Block bodies are not in the snapshot. You get them separately: copy the `blocks/` directory of another bitcoin-rs node of the same storage version, or download the block files that a checkpoint publisher shares.
+
+### Export
+
+Stop the node cleanly first. A clean stop publishes a checkpoint at the tip. If you want indexes in the snapshot, run the node with `--txindex=true --scriptindex=full` until both indexes reach the tip, then stop it. `getindexinfo` reports only the transaction index. The script indexes are at the tip when the `/api/scripthash/{hash}` and `/api/scripthash/{hash}/utxo` routes answer 200 instead of 503. If an index is behind the tip, the export refuses with `index_not_at_anchor`, and you can start the node again and wait.
+
+```sh
+bitcoin-rs-storage-convert snapshot-export \
+  --datadir /srv/node --network regtest --out /srv/snapshot
 ```
 
-Loading it fails because the freshly mined base is not a compiled pin:
+`--network` takes `mainnet`, `testnet` (or `testnet3`), `testnet4`, `signet` or `regtest`. Add `--utxo-only` to leave out the indexes. The export refuses a running node, a node that is not at a clean checkpoint, a pruned node, a data directory that does not use RocksDB, a data directory with a `RULE_PROFILE` marker, or an imported chain state that has not passed full revalidation. If you export indexes, the tool also refuses an index that is behind the tip or came from a trusted snapshot. See First start. It prints a JSON report that includes `manifest_sha256`. Publish that value through a channel your users trust, separately from the files.
 
-```json
-{"error":{"code":-22,"message":"invalid Core snapshot: snapshot base
- 2de233db...721773 is not pinned for Regtest"}}
+### Import
+
+```sh
+bitcoin-rs-storage-convert snapshot-import --network regtest \
+  --manifest /srv/snapshot/manifest.json --chunks /srv/snapshot/chunks \
+  --blocks /srv/blocks --to /srv/new-node \
+  --trust-manifest-sha256 <value from the trusted channel>
 ```
 
-That refusal is the pin check doing its job: regtest pins describe one deterministic chain (heights 110 and 200), not whatever a local miner produced. The dump side is unrestricted: `dumptxoutset` writes whatever the applied tip holds, to an fsynced temporary sibling that is renamed into place without replacement; any existing destination (including named pipes) is refused atomically so an export never overwrites existing data. The successful full read of a genuine Core-produced regtest-200 snapshot, including the commitment and a 200-coin CoinStats reconstruction, is covered by `crates/storage/src/utxo/core_snapshot.rs::genuine_core_dump_matches_compiled_anchor_and_full_state` (fixture `testdata/storage/fixtures/core-v2/core200.dat`, 14,439 bytes). That test ran at HEAD for this chapter.
+- `--to` must not exist. The tool builds the data directory in a hidden folder next to it and renames it into place only when everything passed.
+- The tool checks the manifest digest against your `--trust-manifest-sha256` value. This release has no built-in digests, so the flag is required. Do not compute the value from the files you downloaded; that checks nothing.
+- The tool then checks every chunk, the header chain, the UTXO commitments, every block body against its header, every undo record against its block, and the transaction count of the blocks against the manifest. When the snapshot includes index coverage, it builds and attaches the transaction index from the restored blocks; a UTXO-only snapshot attaches no indexes. Any failure stops the import and removes the hidden folder. The JSON error line names the failed check.
+- If the tool is killed, delete any `.<name>.staging-*` folder next to `--to` and run it again.
 
-## Failure modes
+### First start
 
-| Condition | Refusal | Error text |
-| --- | --- | --- |
-| Base not a compiled pin | load | `snapshot base {hash} is not pinned for {network}` |
-| Commitment differs from pin | load | `snapshot commitment {actual} does not match pinned {expected}` |
-| Wrong network magic | load | `snapshot network magic {actual:02x?} does not match {expected:02x?}` |
-| Duplicate vout in a txid | load | `snapshot repeats output index {vout}` |
-| Coin or script budgets exceeded | load | `snapshot {resource} budget exceeded: {actual} > {limit}` |
-| Trailing bytes after last coin | load | `snapshot has trailing bytes` |
-| Snapshot already active, or marker present | activation | `AssumeUtxoError::AlreadyActive`, `FullRevalidationRequired` |
-| Durable head and applied tip disagree | activation, fail closed | `snapshot activation requires matching tip ...` |
-| Base at or below current chainwork | activation | `snapshot base does not have more accumulated work than the applied tip` |
-| Full validation requested while historical suffix unfinished | startup | `full validation cannot revalidate an assumeutxo datadir that is still validating its historical suffix ...` |
-| Historical validation failed previously | startup | snapshot status `Failed` refuses the anchor |
+Start the node on the new directory with the same index options that the snapshot covers. It opens the imported checkpoint with no replay and catches up from peers.
 
-## Where the invariants are proven
+The imported state is marked "not script-validated". In the default `assume-valid` mode the node logs a warning about this at each start. That is expected and correct.
 
-- `ARCH-07b` owns the roles and the single-active-authority invariant; the pin, commitment, and attestation rules above implement it.
-- Snapshot reader: `crates/storage/src/utxo/core_snapshot.rs`, including `forged_collision_families_never_enter_the_utxo_hash_table` (a collision family staged in the stream cannot enter the UTXO hash table), `all_limits_are_enforced_including_aggregate_scripts_and_header_bytes`, and `structure_and_record_semantics_fail_closed`.
-- Activation and attestation: `crates/chain/src/assumeutxo.rs` (unsettled-tip refusal pinned by `snapshot_refuses_work_comparison_when_durable_and_applied_tips_differ`) and `crates/chain/src/durable.rs`.
-- Contract and proof counts live in [`docs/contracts/evidence-index.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md).
+If you start with `--validation-mode full`, the node replays and checks every block from genesis with the block bodies you supplied. That turns the chain state into fully validated state, but not the index rows that came from the snapshot. After a full revalidation, run `bitcoin-rs-storage-convert rebuild-index --datadir <dir>` while the node is stopped, then start the node once so that it rebuilds the live script index.
 
-Differences from Bitcoin Core worth knowing: Core 31.1 accepts a snapshot whose per-txid coin groups contain repeated txids in ways this reader rejects as `TransactionOrder`, and Core derives the chain tip from the stream while bitcoin-rs derives it from the pinned anchor; recorded side by side in `docs/contracts/architecture.md` (API-33 evidence). Core also lets the background validation window reassign freely, while bitcoin-rs refuses disconnects below the snapshot base outright.
+The imported index keeps a mark with the manifest SHA-256. While the mark is there, `snapshot-export` refuses to export the indexes; `--utxo-only` works once the chain state is fully validated. `rebuild-index` removes the mark.
+
+### Limits
+
+- Pruned imports are not supported yet. The import needs every block body from genesis.
+- The import writes RocksDB, and the export reads RocksDB only. Use the ordinary converter to move between engines.
+- A reorganization that disconnects the snapshot block makes the node build the transaction and script indexes again from genesis.
+- A snapshot is bound to one storage version and one index format. A newer tool refuses an older snapshot.
+- The import verifies integrity against the manifest you trust. It does not prove that the UTXO set or the indexes are correct.
+
+The clauses are `RCV-17`, `RCV-18`, `RCV-19` and `IDX-13`.
+
+## SwiftSync import
+
+A SwiftSync import checks every block from genesis to a known tip, scripts included, and writes a new data directory at that tip. Unlike a trusted snapshot, the result is fully validated: the node marks it `Full`. The help files only make the check fast. A wrong help file makes a valid chain fail; it cannot make an invalid chain pass.
+
+You need two inputs:
+
+- The block bodies from genesis to the tip, in Core block-file framing: Bitcoin Core `blk*.dat` files written with `-blocksxor=0`, or one block archive in the same framing.
+- A SwiftSync release: `manifest.bin` and `chunk-NNNNN.bin` files. For each block, a chunk holds one bit per output (still unspent at the tip or not) and the coins that the block spends.
+
+```sh
+bitcoin-rs-storage-convert swiftsync-import --network mainnet \
+  --manifest /srv/swiftsync/manifest.bin --chunks /srv/swiftsync \
+  --blocks /srv/archive/blocks.dat --to /srv/new-node
+```
+
+- `--network` takes `mainnet` or `regtest`.
+- `--blocks` can be given more than once.
+- `--to` must not exist. The tool builds the data directory in a hidden folder next to it and renames it into place only when everything passed.
+- The tool has a built-in digest for the mainnet release at height 150,000. For another release, add `--trust-manifest-sha256` with a value from a channel you trust. On mainnet the tool refuses such a value when the header chain to the tip has less work than the network minimum.
+- The tool first checks every chunk against the manifest. If some chunks are missing or changed, it names all of them in one error, for example `chunks [1, 3]`. Download those chunks again and run the tool again.
+- If the tool is killed, delete any `.<name>.staging-*` folder next to `--to` and run it again. The tool starts again from the first chunk.
+
+Start the node on the new directory. It opens the imported checkpoint and catches up from peers above the tip.
+
+`bitcoin-rs-storage-convert swiftsync-export --network regtest --blocks <file> --tip <hash> --height <height> --chunk-blocks <count> --out <dir>` writes a release for the chain in the block files and prints the manifest SHA-256.
+
+Limits:
+
+- Only full-mode releases exist. There is no assumevalid mode that skips scripts.
+- The tool holds all block files and chunks in memory. The mainnet range at height 150,000 holds about 1.8 GiB of inputs, and total process memory runs higher. Provision memory above that number.
+- The tool does not read obfuscated Bitcoin Core block files.
+
+The clauses are `RCV-20` and `RCV-21`.

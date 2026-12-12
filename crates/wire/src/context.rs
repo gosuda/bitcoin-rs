@@ -5,6 +5,7 @@ use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader, TipSnapshot, softfork_
 use bitcoin_rs_consensus::latch::LatchReader;
 #[cfg(any(test, feature = "test-seam"))]
 use bitcoin_rs_consensus::latch::LatchWriter;
+use bitcoin_rs_consensus::verify_block::RuleProfile;
 #[cfg(any(test, feature = "test-seam"))]
 use bitcoin_rs_mempool::BodyInterest;
 use bitcoin_rs_mempool::{AdmissionChain, ChainAdmissionSnapshot, MempoolGateway, PrevoutMeta};
@@ -113,12 +114,16 @@ pub struct SyncProgress {
     pub size_on_disk: u64,
     pub pruned: bool,
     pub prune_height: Option<u32>,
+    pub automatic_pruning: Option<bool>,
+    pub prune_target_size: Option<u64>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PruneStatus {
     pub pruned: bool,
     pub pruneheight: Option<u32>,
+    pub automatic_pruning: Option<bool>,
+    pub prune_target_size: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -142,19 +147,14 @@ impl PruneServiceError {
 pub trait PruneService: Send + Sync {
     fn prune_to_height(&self, requested_height: u32) -> Result<PruneResult, PruneServiceError>;
 
+    fn prune_to_target(&self) -> Result<Option<PruneResult>, PruneServiceError> {
+        Ok(None)
+    }
+
     fn status(&self) -> PruneStatus;
 }
 
 pub trait ChainControl: Send + Sync {
-    fn load_txoutset(
-        &self,
-        _path: &std::path::Path,
-    ) -> Result<SnapshotImport, SnapshotControlError> {
-        Err(SnapshotControlError::Unavailable(
-            "snapshot import is not attached to this chain control".to_owned(),
-        ))
-    }
-
     /// A relative `path` resolves below the node data directory.
     ///
     /// The file is created only if nothing exists at `path`; an existing entry is
@@ -178,6 +178,27 @@ pub trait ChainControl: Send + Sync {
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<(), ChainControlError>;
 
+    fn reconsider_block(
+        &self,
+        _hash: bitcoin_rs_consensus::primitives::Hash256,
+    ) -> Result<(), ChainControlError> {
+        Err(ChainControlError::Unavailable)
+    }
+
+    fn set_consensus_quarantine(
+        &self,
+        _evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        Err(ChainControlError::Unavailable)
+    }
+
+    fn clear_consensus_quarantine(
+        &self,
+        _reason: &str,
+    ) -> Result<bitcoin_rs_chain::quarantine::QuarantineTransition, ChainControlError> {
+        Err(ChainControlError::Unavailable)
+    }
+
     /// `check_level` is Core's `0..=4` level and `nblocks` counts back from the applied
     /// tip, zero meaning the whole chain.
     ///
@@ -192,14 +213,6 @@ pub trait ChainControl: Send + Sync {
         nblocks: u32,
         cancellation: &LatchReader,
     ) -> Result<bool, ChainControlError>;
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct SnapshotImport {
-    pub coins_loaded: u64,
-    pub tip_hash: String,
-    pub base_height: u32,
-    pub path: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -224,8 +237,6 @@ pub struct ChainstateInfo {
     pub bestblockhash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verificationprogress: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot_blockhash: Option<String>,
     pub validated: bool,
 }
 
@@ -233,8 +244,6 @@ pub struct ChainstateInfo {
 pub enum SnapshotControlError {
     #[error("{0}")]
     File(String),
-    #[error("{0}")]
-    Invalid(String),
     #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
@@ -255,6 +264,8 @@ pub enum ChainControlError {
     Interrupted,
     #[error("chainstate is unavailable for verification")]
     Unavailable,
+    #[error("{0}")]
+    InvalidRequest(String),
 }
 
 pub use bitcoin_rs_index::{
@@ -264,6 +275,7 @@ pub use bitcoin_rs_index::{
 
 pub struct ContextHandles {
     pub silent_payments: bool,
+    pub allow_bip125_argument: bool,
     pub compressed_transactions: bool,
     pub shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
     pub chain: ChainHandles,
@@ -282,11 +294,13 @@ pub struct ChainHandles {
     pub active_tip_wait: Option<Arc<dyn bitcoin_rs_chain::chain::ActiveTipWait>>,
     pub progress: bitcoin_rs_chain::chain::ChainProgressReader,
     pub closed_for_recovery: LatchReader,
+    pub consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantineReader,
     pub blocks: BlockLogReader,
     pub utxo: bitcoin_rs_storage::utxo::UtxoReader,
     pub coin_stats: Arc<bitcoin_rs_storage::utxo::stats::CoinStatsListener>,
     pub block_tree: BlockTreeReader,
     pub chain_network: Network,
+    pub chain_rule_profile: RuleProfile,
     pub chain_transition: bitcoin_rs_chain::chain::StableRead,
     pub block_body_source: Option<Arc<dyn BlockBodySource>>,
     pub block_undo_source: Option<Arc<dyn bitcoin_rs_storage::utxo::contract::BlockUndoSource>>,
@@ -300,6 +314,7 @@ pub struct ChainAdmissionView {
     applied_tip: TipReader,
     block_tree: BlockTreeReader,
     network: Network,
+    rule_profile: RuleProfile,
 }
 
 impl ChainAdmissionView {
@@ -309,12 +324,14 @@ impl ChainAdmissionView {
         applied_tip: TipReader,
         block_tree: BlockTreeReader,
         network: Network,
+        rule_profile: RuleProfile,
     ) -> Self {
         Self {
             utxo,
             applied_tip,
             block_tree,
             network,
+            rule_profile,
         }
     }
 }
@@ -338,6 +355,7 @@ impl AdmissionChain for ChainAdmissionView {
             });
             bitcoin_rs_consensus::verify_block::verify_flags(
                 self.network,
+                self.rule_profile,
                 height + 1,
                 Hash256::default(),
                 state,
@@ -375,16 +393,6 @@ impl AdmissionChain for ChainAdmissionView {
             );
             prevouts.push((input.previous_output, coin.txout));
         }
-        let confirmed = match self
-            .utxo
-            .has_live_outputs_for_txid(&Hash256::from(tx.txid()))
-        {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                tracing::error!(%error, "admission snapshot unavailable: coin read failed");
-                return None;
-            }
-        };
         Some(ChainAdmissionSnapshot {
             prevouts,
             prevout_meta,
@@ -392,8 +400,17 @@ impl AdmissionChain for ChainAdmissionView {
             locktime_cutoff,
             csv_active,
             next_block_script_flags,
-            confirmed,
         })
+    }
+
+    fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+        match self.utxo.has_live_outputs_for_txid(&Hash256::from(txid)) {
+            Ok(confirmed) => Some(confirmed),
+            Err(error) => {
+                log::error!("admission confirmation unavailable: coin read failed: {error}");
+                None
+            }
+        }
     }
 }
 
@@ -443,6 +460,7 @@ pub struct MiningHandles {
 pub struct Context {
     #[cfg(feature = "silent-payments")]
     pub(crate) silent_payments: Option<Mutex<()>>,
+    pub(crate) allow_bip125_argument: bool,
     pub(crate) compressed_transactions: bool,
     pub(crate) shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
     pub chain: ChainHandles,
@@ -558,11 +576,16 @@ impl ChainHandles {
             active_tip_wait: None,
             progress,
             closed_for_recovery: LatchWriter::new().reader(),
+            consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                Network::Mainnet,
+            )
+            .reader(),
             blocks: BlockLogReader::fixture_empty(),
             utxo,
             coin_stats: Arc::new(coin_stats_listener),
             block_tree,
             chain_network: Network::Mainnet,
+            chain_rule_profile: RuleProfile::BITCOIN,
             chain_transition,
             block_body_source: None,
             block_undo_source: None,
@@ -612,6 +635,7 @@ impl Default for ContextHandles {
     fn default() -> Self {
         Self {
             silent_payments: false,
+            allow_bip125_argument: false,
             compressed_transactions: false,
             shutdown_request: None,
             chain: ChainHandles::default(),
@@ -669,6 +693,7 @@ impl Context {
     pub fn from_handles(handles: ContextHandles) -> Self {
         let ContextHandles {
             silent_payments,
+            allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
             chain,
@@ -685,6 +710,7 @@ impl Context {
         Self {
             #[cfg(feature = "silent-payments")]
             silent_payments: silent_payments.then(|| Mutex::new(())),
+            allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
             chain,
@@ -1116,6 +1142,15 @@ impl ChainHandles {
     }
 
     #[must_use]
+    pub(crate) fn block_unavailable_reason(&self) -> &'static str {
+        if self.prune_status().pruned {
+            "Block not available (pruned data)"
+        } else {
+            "Block not available (not fully downloaded)"
+        }
+    }
+
+    #[must_use]
     pub fn sync_progress(&self) -> SyncProgress {
         let applied = self.applied_view();
         self.sync_progress_at(&applied)
@@ -1151,6 +1186,8 @@ impl ChainHandles {
                 .unwrap_or_else(|| self.blocks.read().size_on_disk()),
             pruned: prune_status.pruned,
             prune_height: prune_status.pruneheight,
+            automatic_pruning: prune_status.automatic_pruning,
+            prune_target_size: prune_status.prune_target_size,
         }
     }
 
@@ -1171,6 +1208,7 @@ impl ChainHandles {
             self.applied_tip.clone(),
             self.block_tree.clone(),
             self.chain_network,
+            self.chain_rule_profile,
         )
     }
 
@@ -1268,13 +1306,14 @@ impl ChainHandles {
         record_at_height(&self.blocks.read(), height).cloned()
     }
 
-    #[must_use]
-    pub fn block_body_bytes(&self, record: &BlockRecord) -> Option<Vec<u8>> {
-        self.block_body_source
-            .as_ref()?
-            .block_body(record.height, record.hash)
-            .ok()
-            .flatten()
+    pub fn block_body_bytes(
+        &self,
+        record: &BlockRecord,
+    ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+        match self.block_body_source.as_ref() {
+            Some(source) => source.block_body(record.height, record.hash),
+            None => Ok(None),
+        }
     }
 
     #[must_use]
@@ -1282,9 +1321,13 @@ impl ChainHandles {
         self.block_body_source.as_ref()?.disk_usage()
     }
 
-    #[must_use]
-    pub(crate) fn block_body_hex(&self, record: &BlockRecord) -> Option<String> {
-        Some(self.block_body_bytes(record)?.to_lower_hex_string())
+    pub(crate) fn block_body_hex(
+        &self,
+        record: &BlockRecord,
+    ) -> Result<Option<String>, BlockBodyReadError> {
+        Ok(self
+            .block_body_bytes(record)?
+            .map(|bytes| bytes.to_lower_hex_string()))
     }
 
     #[must_use]
@@ -1460,9 +1503,10 @@ mod tests {
     #[test]
     fn applied_view_does_not_wait_for_transition() -> Result<(), crate::test_error::TestError> {
         use std::sync::mpsc;
-        use std::time::Duration;
 
-        let barrier = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let barrier = domain.stable_read();
+        let authority = domain.authority();
         let ctx = Arc::new(Context::new().with_chain_transition(barrier.clone()));
         ctx.chain.applied_tip.store(Some(Arc::new(TipSnapshot {
             tip_id: bitcoin_rs_chain::chain::NodeId::new(0),
@@ -1478,10 +1522,23 @@ mod tests {
         let join = std::thread::spawn(move || {
             let _sent = tx.send(worker.chain.applied_view().height());
         });
-        let height = rx
-            .recv_timeout(Duration::from_secs(1))
-            .map_err(|_| "capture blocked behind the transition barrier")?;
-        assert_eq!(height, 5, "the capture must see the published tip");
+        loop {
+            match rx.try_recv() {
+                Ok(height) => {
+                    assert_eq!(height, 5, "the capture must see the published tip");
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("capture worker exited without publishing a height")
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            assert!(
+                !authority.contended(),
+                "capture blocked behind the transition barrier"
+            );
+            std::thread::yield_now();
+        }
         join.join().map_err(|_| "capture worker panicked")?;
         drop(transition);
         Ok(())
@@ -2142,9 +2199,14 @@ mod tests {
                 chain_control: None,
                 block_tree: BlockTreeReader::new(Arc::clone(&block_tree)),
                 chain_network: Network::Mainnet,
+                chain_rule_profile: RuleProfile::BITCOIN,
                 block_body_source: None,
                 block_undo_source: None,
                 closed_for_recovery: LatchWriter::new().reader(),
+                consensus_quarantine: bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+                    Network::Mainnet,
+                )
+                .reader(),
                 rollback_warnings: None,
             },
             mempool: MempoolHandles {
@@ -2229,13 +2291,43 @@ mod tests {
             ctx.chain.applied_tip.clone(),
             ctx.chain.block_tree.clone(),
             Network::Regtest,
+            RuleProfile::BITCOIN,
         );
         assert!(view.snapshot(&tx).is_none());
         Ok(())
     }
 
     #[test]
-    fn admission_snapshot_withholds_unreadable_submitted_transaction()
+    fn next_block_script_flags_carry_p2mr_and_its_signatures_only_under_the_bip360_p2mr_profile() {
+        let tx = Network::Regtest.genesis_block().txs[0].clone();
+        let ctx = Context::new();
+        let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
+            panic!("regtest accepts the P2MR experiment");
+        };
+        let flags = |profile| {
+            ChainAdmissionView::new(
+                ctx.chain.utxo.clone(),
+                ctx.chain.applied_tip.clone(),
+                ctx.chain.block_tree.clone(),
+                Network::Regtest,
+                profile,
+            )
+            .snapshot(&tx)
+            .map(|snapshot| snapshot.next_block_script_flags)
+        };
+        let bitcoin = flags(RuleProfile::BITCOIN);
+        let p2mr = bitcoin_rs_consensus::script::VerifyFlags::P2MR;
+        let pqsig = bitcoin_rs_consensus::script::VerifyFlags::P2MR_PQSIG;
+        assert!(bitcoin.is_some_and(|flags| !flags.contains(p2mr) && !flags.contains(pqsig)));
+        assert_eq!(
+            flags(experiment),
+            bitcoin.map(|flags| flags.union(p2mr).union(pqsig))
+        );
+    }
+
+    // MPL-04
+    #[test]
+    fn unreadable_confirmation_row_is_reported_without_withholding_the_snapshot()
     -> Result<(), crate::test_error::TestError> {
         let mut tx = Network::Regtest.genesis_block().txs[0].clone();
         tx.inputs[0].previous_output = OutPoint::new(Txid(Hash256::from_le_bytes(&[0xd5; 32])), 7);
@@ -2248,8 +2340,10 @@ mod tests {
             ctx.chain.applied_tip.clone(),
             ctx.chain.block_tree.clone(),
             Network::Regtest,
+            RuleProfile::BITCOIN,
         );
-        assert!(view.snapshot(&tx).is_none());
+        assert!(view.snapshot(&tx).is_some());
+        assert_eq!(view.is_confirmed(tx.txid()), None);
         Ok(())
     }
 
@@ -2380,13 +2474,7 @@ mod admission_chain_tests {
             0,
         ));
         ctx.populate_fixture_coins(&changes)?;
-        assert!(
-            !ctx.chain
-                .admission_chain()
-                .snapshot(&tx)
-                .ok_or("snapshot")?
-                .confirmed
-        );
+        assert_eq!(ctx.chain.admission_chain().is_confirmed(txid), Some(false));
         let result = ctx.mempool.gateway.submit_transaction(
             Arc::new(tx),
             AdmissionOrigin::Peer(PeerToken {
@@ -2416,12 +2504,9 @@ mod admission_chain_tests {
         let mut changes = BlockChanges::default();
         changes.add(UtxoAdd::new(output, tx.outputs[0].clone(), false, 0));
         ctx.populate_fixture_coins(&changes)?;
-        assert!(
-            ctx.chain
-                .admission_chain()
-                .snapshot(&tx)
-                .ok_or("snapshot")?
-                .confirmed
+        assert_eq!(
+            ctx.chain.admission_chain().is_confirmed(tx.txid()),
+            Some(true)
         );
         Ok(())
     }
@@ -2464,8 +2549,9 @@ mod admission_chain_tests {
         assert_eq!(snapshot.prevouts.len(), 1);
         assert_eq!(snapshot.prevouts[0].0, outpoint);
         assert_eq!(snapshot.prevouts[0].1.value, 10_000);
-        assert!(
-            !snapshot.confirmed,
+        assert_eq!(
+            ctx.chain.admission_chain().is_confirmed(tx.txid()),
+            Some(false),
             "an input UTXO is not evidence that the spending transaction is confirmed"
         );
         Ok(())
@@ -2479,9 +2565,6 @@ mod admission_chain_tests {
         let mut ctx = Context::new();
 
         ctx.chain.utxo = crate::test_coins::utxo_reader_with_undecodable_coin(&unreadable)?;
-        assert!(ctx.chain.admission_chain().snapshot(&tx).is_none());
-
-        ctx.chain.utxo = crate::test_coins::utxo_reader_with_undecodable_coin(&tx.txid().0)?;
         assert!(ctx.chain.admission_chain().snapshot(&tx).is_none());
         Ok(())
     }

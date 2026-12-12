@@ -23,6 +23,8 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 readonly REPO_ROOT
 # shellcheck source=scripts/fuzz-policy.sh
 source "$(dirname "$0")/fuzz-policy.sh"
+NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash "$(dirname "$0")/ci-setup.sh" nightly-pin)}"
+readonly NIGHTLY_TOOLCHAIN
 readonly QA_ASSETS_URL="https://github.com/rust-bitcoin/qa-assets.git"
 readonly FOOTPRINT_ASSUME_MB=2048  # worst-case shallow-clone footprint
 readonly RESERVE_MB=1024           # free-space reserve on top of the footprint
@@ -30,9 +32,9 @@ readonly RESERVE_MB=1024           # free-space reserve on top of the footprint
 # cargo env hygiene for this repo: fuzzing needs nightly
 # for -Zsanitizer, and an explicit host triple because cargo-fuzz 0.13
 # defaults to the musl target.
-HOST_TRIPLE="$(rustc +nightly -vV | sed -n 's/^host: //p')"
+HOST_TRIPLE="$(rustc +"${NIGHTLY_TOOLCHAIN}" -vV | sed -n 's/^host: //p')"
 readonly HOST_TRIPLE
-CARGO_ENV=(env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR RUSTUP_TOOLCHAIN=nightly)
+CARGO_ENV=(env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR RUSTUP_TOOLCHAIN="${NIGHTLY_TOOLCHAIN}")
 
 log() { printf '[import-qa-assets] %s\n' "$*"; }
 

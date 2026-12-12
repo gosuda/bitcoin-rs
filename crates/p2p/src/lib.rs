@@ -5,6 +5,7 @@
 pub mod addrman;
 #[cfg(not(feature = "fuzzing"))]
 pub(crate) mod addrman;
+pub mod aliases;
 #[cfg(feature = "fuzzing")]
 pub mod bip324;
 #[cfg(not(feature = "fuzzing"))]
@@ -17,6 +18,7 @@ pub mod dispatch;
 pub mod endpoint;
 pub mod eviction;
 pub mod feature;
+mod fs;
 pub mod fsm;
 pub mod handshake;
 pub mod inbound;
@@ -347,8 +349,8 @@ pub use peer::{
 pub use peer_info::{PeerInfo, PeerRole, service_flag_names};
 pub use peer_table::{PeerSession, PeerTable};
 pub use service::{
-    BannedReader, OutboundDial, P2pControlError, P2pJoinError, P2pService, P2pServiceConfig,
-    P2pServiceError,
+    AddedNodeRecord, BannedReader, JoinOutcome, OutboundDial, P2pControlError, P2pJoinError,
+    P2pService, P2pServiceConfig, P2pServiceError, join_with_deadline,
 };
 pub use subnet::{BannedSubnet, IpSubnet, SubnetParseError};
 pub use transport::{TransportFailure, TransportProtocol};

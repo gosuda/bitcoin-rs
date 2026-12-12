@@ -52,6 +52,7 @@ pub enum SessionEnd {
     TooManyRejects,
     PoolRefused,
     PoolFault(&'static str),
+    ConsensusQuarantine,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +107,8 @@ fn require(ok: bool, field: &'static str, reason: &'static str) -> Result<(), Co
     }
 }
 
+const CONNECTION_STACK_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub max_connections: usize,
@@ -132,7 +135,7 @@ impl ServerConfig {
         Self {
             max_connections: 1024,
             max_connections_per_ip: 64,
-            max_frame_bytes: 64 * 1024,
+            max_frame_bytes: super::DEFAULT_MAX_FRAME_BYTES,
             max_notify_bytes: 1024 * 1024,
             poll_interval: Duration::from_millis(100),
             handshake_timeout: Duration::from_secs(30),
@@ -144,7 +147,7 @@ impl ServerConfig {
             max_consecutive_violations: 16,
             max_consecutive_share_rejects: 512,
             retarget_grace: Duration::from_secs(10),
-            thread_stack_bytes: 512 * 1024,
+            thread_stack_bytes: CONNECTION_STACK_BYTES,
             difficulty,
         }
     }
@@ -230,9 +233,9 @@ impl ServerConfig {
             "must be at most one hour",
         )?;
         require(
-            self.thread_stack_bytes >= 256 * 1024,
+            self.thread_stack_bytes >= CONNECTION_STACK_BYTES,
             "thread_stack_bytes",
-            "must be at least 256 KiB",
+            "must be at least 2 MiB",
         )
     }
 }
@@ -909,6 +912,9 @@ impl SessionState {
             self.difficulty_pending = false;
         }
         let latest = self.shared.pool.latest();
+        if latest.quarantined {
+            return Flow::Close(SessionEnd::ConsensusQuarantine);
+        }
         if latest.seq > self.seq
             && let Some(job) = latest.job
         {
@@ -1130,10 +1136,13 @@ fn admit(shared: &Arc<Shared>, stream: TcpStream, peer: &SocketAddr, ordinal: u6
         });
     match spawned {
         Ok(handle) => locked(&shared.children).push(handle),
-        Err(_) => shared.emit(&ServerEvent::Refused {
-            peer: peer_value,
-            reason: RefusalReason::SpawnFailed,
-        }),
+        Err(_) => {
+            metrics::counter!("pool.sv1.connection_spawn_failures_total").increment(1);
+            shared.emit(&ServerEvent::Refused {
+                peer: peer_value,
+                reason: RefusalReason::SpawnFailed,
+            });
+        }
     }
 }
 
@@ -1228,6 +1237,18 @@ impl Server {
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let listener = TcpListener::bind(addr)?;
+        Self::bind_with_limiter_on_listener(listener, config, deps, limiter)
+    }
+
+    pub fn bind_with_limiter_on_listener(
+        listener: TcpListener,
+        config: ServerConfig,
+        deps: ServerDeps,
+        limiter: Arc<ConnectionLimiter>,
+    ) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         listener.set_nonblocking(false)?;
         let local_addr = listener.local_addr()?;
         let cancel = LatchWriter::new();
@@ -1364,11 +1385,22 @@ impl Server {
     pub fn cancel_token(&self) -> LatchReader {
         self.cancel.reader()
     }
+
+    pub fn abandon(&mut self) {
+        self.cancel.trigger();
+        let _accept = self.accept.take();
+        self.pending.clear();
+        let _ = take_children(&self.shared);
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if self.accept.is_some() || !self.pending.is_empty() {
+            let _ = self.stop();
+        } else {
+            self.cancel.trigger();
+        }
     }
 }
 

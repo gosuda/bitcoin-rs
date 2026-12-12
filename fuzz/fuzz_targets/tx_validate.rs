@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use bitcoin::consensus::encode::{deserialize, serialize};
 use bitcoin::hashes::{Hash as _, sha256};
-use bitcoin_rs_consensus::{
-    UtxoView, ValidationEngine, verify_transaction, verify_transaction_non_script,
-};
-use bitcoin_rs_mempool::{StandardnessPolicy, is_standard_tx};
 use bitcoin_rs_consensus::primitives::{
     Amount, Hash256, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness,
     deserialize as native_deserialize,
 };
 use bitcoin_rs_consensus::script::VerifyFlags;
+use bitcoin_rs_consensus::{
+    UtxoView, ValidationEngine, verify_transaction, verify_transaction_non_script,
+};
+use bitcoin_rs_mempool::{StandardnessPolicy, is_standard_spend, is_standard_tx};
 use libfuzzer_sys::fuzz_target;
 
 const HEIGHT: u32 = 800_001;
@@ -68,6 +68,21 @@ fn witness_aware_prevout(input: &TxIn) -> TxOut {
     }
 }
 
+fn p2mr_prevouts(tx: &Tx) -> Vec<(OutPoint, TxOut)> {
+    tx.inputs
+        .iter()
+        .map(|input| {
+            let seed = input.witness.last().unwrap_or_default();
+            let script_pubkey = [vec![0x52, 0x20], cycled(seed, 32)].concat();
+            let output = TxOut {
+                value: Amount::from_sat(50_000_000),
+                script_pubkey: Script::from_bytes(script_pubkey),
+            };
+            (input.previous_output, output)
+        })
+        .collect()
+}
+
 fn resolve_prevouts(tx: &Tx) -> Vec<(OutPoint, TxOut)> {
     tx.inputs
         .iter()
@@ -113,13 +128,31 @@ fn validate_native(tx: Tx) {
         format!("{v2:?}"),
         "verify_transaction determinism"
     );
-    let s1 = is_standard_tx(&tx, &StandardnessPolicy::default());
-    let s2 = is_standard_tx(&tx, &StandardnessPolicy::default());
-    assert_eq!(
-        format!("{s1:?}"),
-        format!("{s2:?}"),
-        "is_standard_tx determinism"
-    );
+    let p2mr_rules = VerifyFlags::STANDARD
+        .union(VerifyFlags::P2MR)
+        .union(VerifyFlags::P2MR_PQSIG);
+    for flags in [VerifyFlags::STANDARD, p2mr_rules] {
+        let s1 = is_standard_tx(&tx, &StandardnessPolicy::default(), flags);
+        let s2 = is_standard_tx(&tx, &StandardnessPolicy::default(), flags);
+        assert_eq!(
+            format!("{s1:?}"),
+            format!("{s2:?}"),
+            "is_standard_tx determinism"
+        );
+    }
+    let p2mr_prevouts = p2mr_prevouts(&tx);
+    for (prevouts, rules, label) in [
+        (&prevouts, VerifyFlags::STANDARD, "standard prevouts"),
+        (&p2mr_prevouts, p2mr_rules, "p2mr prevouts"),
+    ] {
+        let p1 = is_standard_spend(&tx, prevouts, rules);
+        let p2 = is_standard_spend(&tx, prevouts, rules);
+        assert_eq!(
+            format!("{p1:?}"),
+            format!("{p2:?}"),
+            "is_standard_spend determinism: {label}"
+        );
+    }
 }
 
 fn validate_tx(data: &[u8]) {
@@ -130,8 +163,7 @@ fn validate_tx(data: &[u8]) {
         };
         let consensus = bitcoin_rs_consensus::primitives::consensus_bytes(&tx);
         assert_eq!(
-            consensus,
-            encoded,
+            consensus, encoded,
             "native decode must re-encode to the rust-bitcoin serialization"
         );
         let re_decoded = native_deserialize::<Tx>(&consensus)
@@ -161,8 +193,7 @@ fn validate_tx(data: &[u8]) {
         lock_time: LockTime::ZERO,
     };
     let consensus = bitcoin_rs_consensus::primitives::consensus_bytes(&tx);
-    let re_decoded = native_deserialize::<Tx>(&consensus)
-        .expect("synthetic tx deserialize");
+    let re_decoded = native_deserialize::<Tx>(&consensus).expect("synthetic tx deserialize");
     assert_eq!(re_decoded, tx, "round-trip synthetic tx equality");
     validate_native(tx);
 }

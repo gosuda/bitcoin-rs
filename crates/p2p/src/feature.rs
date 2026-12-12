@@ -14,6 +14,8 @@ pub const MAX_DATA_LEN: usize = 512;
 
 pub(crate) const BIP332_ID: &[u8] = b"BIP332";
 
+pub(crate) const BIP333_ID: &[u8] = b"BIP333";
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeatureId(Vec<u8>);
 
@@ -82,8 +84,16 @@ impl FeatureAnnouncement {
         )
     }
 
+    pub(crate) fn bip333() -> Self {
+        Self::new(
+            FeatureId::from_raw_unchecked(BIP333_ID.to_vec()),
+            Vec::new(),
+        )
+    }
+
     pub(crate) fn is_supported(&self) -> bool {
-        self.id.as_bytes() == BIP332_ID && matches!(self.data.as_slice(), [0 | 1])
+        (self.id.as_bytes() == BIP333_ID && self.data.len() <= MAX_DATA_LEN)
+            || (self.id.as_bytes() == BIP332_ID && matches!(self.data.as_slice(), [0 | 1]))
     }
 }
 

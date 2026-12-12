@@ -72,6 +72,7 @@ pub(crate) fn step<S>(peer: &mut Peer<S>, message: &Message) -> Result<(), PeerE
         | Message::PkgTxns(_)
         | Message::PkgTxnsPayload(_)
         | Message::StaleTip(_)
+        | Message::Set324Alias(_)
         | Message::Unknown { .. } => require_ready(peer.state),
     }
 }
@@ -132,6 +133,9 @@ fn receive_feature<S>(
         return Err(PeerError::Misbehavior(
             "feature received from a peer below the feature protocol version",
         ));
+    }
+    if announcement.id.as_bytes() == crate::feature::BIP333_ID && !peer.bip333_offer {
+        return Ok(());
     }
     if announcement.is_supported() {
         peer.remote_features
@@ -397,7 +401,6 @@ mod tests {
         step(&mut peer, &feature_message(b"BIP332", &[1]))?;
         step(&mut peer, &feature_message(b"BIP332", &[0]))?;
         step(&mut peer, &feature_message(b"BIP332", &[]))?;
-
         assert_eq!(peer.remote_feature(b"BIP332"), Some([1].as_slice()));
         assert_eq!(peer.remote_features.len(), 1);
         Ok(())

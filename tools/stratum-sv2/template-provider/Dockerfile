@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1.7
 # Build with repository root as context: the adapter embeds path dependencies.
-FROM rust:1.99-bookworm AS build
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/cargo-target \
+    --mount=type=cache,target=/cargo-target,id=sv2-template-provider-cargo-target-75d26c23c24c \
     CARGO_TARGET_DIR=/cargo-target cargo build --release --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml \
     && cp /cargo-target/release/bitcoin-rs-sv2-template-provider /template-provider
 

@@ -10,7 +10,7 @@ mod auth {
     use crate::support::TestError;
     use bitcoin_rs_wire::auth::constant_time_eq;
     use bitcoin_rs_wire::context::Context;
-    use bitcoin_rs_wire::{Auth, Handler, RpcServer, RpcSurface};
+    use bitcoin_rs_wire::{Auth, Handler, PublicPolicy, RpcServer, RpcSurface};
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
     type TestResult<T = ()> = Result<T, TestError>;
@@ -469,6 +469,7 @@ mod auth {
             max_connections: 8,
             idle_timeout: Duration::from_secs(2),
             rest_enabled: false,
+            public_policy: PublicPolicy::default(),
         };
         let shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
         thread::spawn(move || {
@@ -493,6 +494,7 @@ mod auth {
             max_connections: 8,
             idle_timeout: Duration::from_secs(2),
             rest_enabled,
+            public_policy: PublicPolicy::default(),
         };
         let shutdown = bitcoin_rs_consensus::latch::LatchReader::fixture_never();
         thread::spawn(move || {
@@ -735,7 +737,7 @@ mod core_compat {
         let sequenced: corepc_types::v31::GetRawMempoolSequence =
             typed(&handler.dispatch("getrawmempool", &json!([false, true]))?)?;
         assert_eq!(sequenced.txids, Vec::<String>::new());
-        assert_eq!(sequenced.mempool_sequence, 0);
+        assert_eq!(sequenced.mempool_sequence, 1);
 
         let verbose: corepc_types::v31::GetRawMempoolVerbose =
             typed(&handler.dispatch("getrawmempool", &json!([true]))?)?;
@@ -907,6 +909,14 @@ mod core_compat {
             ))
         }
 
+        fn get_block_template_cancel(
+            &self,
+            request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            self.get_block_template(request)
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Ok(mining_fixture::canned_info())
         }
@@ -916,6 +926,13 @@ mod core_compat {
             _payload: BlockImage,
         ) -> Result<BlockValidationResult, MiningControlError> {
             Ok(BlockValidationResult::Accepted)
+        }
+
+        fn submit_pool_block(
+            &self,
+            payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            self.submit_block(payload)
         }
 
         fn submit_header(
@@ -1062,6 +1079,14 @@ mod core_compat {
                 Err(MiningControlError::Unavailable("not wired".into()))
             }
 
+            fn get_block_template_cancel(
+                &self,
+                request: BlockTemplateRequest,
+                _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+            ) -> Result<BlockTemplateResult, MiningControlError> {
+                self.get_block_template(request)
+            }
+
             fn submit_block(
                 &self,
                 payload: BlockImage,
@@ -1079,6 +1104,13 @@ mod core_compat {
                 _header: bitcoin_rs_consensus::primitives::Header,
             ) -> Result<(), MiningControlError> {
                 Err(MiningControlError::Unavailable("not wired".into()))
+            }
+
+            fn submit_pool_block(
+                &self,
+                payload: BlockImage,
+            ) -> Result<BlockValidationResult, MiningControlError> {
+                self.submit_block(payload)
             }
 
             fn publish_generation(&self) {}
@@ -2104,6 +2136,238 @@ mod handler_smoke {
     }
 
     #[test]
+    fn named_tx_inspection_params_match_positional_forms() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let txid = "00".repeat(32);
+        let assert_same = |method: &str, positional: sonic_rs::Value, named: sonic_rs::Value| {
+            let positional = handler.dispatch(method, &positional);
+            let named = handler.dispatch(method, &named);
+            match (named, positional) {
+                (Ok(named), Ok(positional)) => assert_eq!(
+                    named, positional,
+                    "{method}: named and positional forms disagree"
+                ),
+                (Err(named), Err(positional)) => assert_eq!(
+                    named.code(),
+                    positional.code(),
+                    "{method}: named and positional errors disagree"
+                ),
+                (named, positional) => panic!(
+                    "{method}: named and positional forms disagree: {named:?} vs {positional:?}"
+                ),
+            }
+        };
+        assert_same(
+            "getrawtransaction",
+            json!([txid.clone()]),
+            json!({"txid": txid.clone()}),
+        );
+        assert_same(
+            "gettxoutproof",
+            json!([[txid.clone()]]),
+            json!({"txids": [txid.clone()]}),
+        );
+        assert_same(
+            "gettxoutproof",
+            json!([[txid.clone()], null]),
+            json!({"txids": [txid.clone()], "blockhash": null}),
+        );
+        assert_same("verifytxoutproof", json!(["00"]), json!({"proof": "00"}));
+        Ok(())
+    }
+
+    #[test]
+    fn excess_and_wrong_typed_params_are_rejected() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let assert_err = |method: &str, params: sonic_rs::Value, code: i64| match handler
+            .dispatch(method, &params)
+        {
+            Err(err) => assert_eq!(
+                err.code(),
+                code,
+                "{method} {params:?} must fail with {code}"
+            ),
+            Ok(value) => panic!("{method} {params:?} unexpectedly succeeded: {value}"),
+        };
+        assert_err("getmemoryinfo", json!([123]), -3);
+        assert_err("getmemoryinfo", json!(["stats", "x"]), -1);
+        assert_err("getblockhash", json!([0, 1]), -1);
+        let genesis = Network::Mainnet.genesis_block_hash().to_string();
+        assert_err("getblock", json!([genesis.clone(), 1, "x"]), -1);
+        let txid = "00".repeat(32);
+        assert_err("getrawtransaction", json!([txid.clone(), 0, null, "x"]), -1);
+        assert_err("estimaterawfee", json!([2, 3]), -8);
+        assert_err("estimaterawfee", json!([2, 0.95, 1]), -1);
+        handler.dispatch("getmemoryinfo", &json!([]))?;
+        handler.dispatch("getmemoryinfo", &json!(["stats"]))?;
+        handler.dispatch("getblockhash", &json!([0]))?;
+        handler.dispatch("estimaterawfee", &json!([2]))?;
+        handler.dispatch("estimaterawfee", &json!([2, 0.95]))?;
+        {
+            let pool = ctx.mempool.gateway.pool();
+            let mut guard = pool.write();
+            let first = Arc::new(Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[1_u8; 32])), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: vec![0x51].into(),
+                }],
+                lock_time: LockTime::ZERO,
+            });
+            let second = Arc::new(Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[2_u8; 32])), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(1_001),
+                    script_pubkey: vec![0x51].into(),
+                }],
+                lock_time: LockTime::ZERO,
+            });
+            guard
+                .insert_entry(MempoolEntry::new(Arc::clone(&first), 100, 10_000, 1, 7, 0))
+                .expect("seeded entries must be admissible");
+            guard
+                .insert_entry(MempoolEntry::new(Arc::clone(&second), 100, 10_000, 1, 7, 0))
+                .expect("seeded entries must be admissible");
+            let _ = guard.remove_for_block(
+                &bitcoin_rs_mempool::TransitionFacts::from_txs(&[first.as_ref(), second.as_ref()]),
+                8,
+                1,
+            );
+        }
+        let named = handler.dispatch(
+            "estimaterawfee",
+            &json!({"conf_target": 2, "threshold": 0.9}),
+        )?;
+        let positional = handler.dispatch("estimaterawfee", &json!([2, 0.9]))?;
+        assert_eq!(named, positional);
+        assert_ne!(named, json!({}));
+        assert_err(
+            "estimaterawfee",
+            json!({"conf_target": 2, "threshold": 3}),
+            -8,
+        );
+        assert_err("getblock", json!([genesis, 1]), -5);
+        assert_err("getrawtransaction", json!([txid.clone(), 0, null]), -5);
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid.clone(), "verbosity": 2}),
+            -5,
+        );
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid.clone(), "verbose": 1}),
+            -5,
+        );
+        assert_err(
+            "getrawtransaction",
+            json!({"txid": txid, "verbose": 1, "verbosity": 1}),
+            -8,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn getaddednodeinfo_projects_connected_sessions() -> Result<(), TestError> {
+        let ctx = Context::new();
+        let addr: SocketAddr = "127.0.0.1:8333".parse()?;
+        let info = bitcoin_rs_p2p::PeerInfo {
+            wtxid_relay: false,
+            relay_transactions: true,
+            compact_block_relay: false,
+            send_headers: false,
+            endpoint: Some(bitcoin_rs_p2p::PeerEndpoint::Ip(addr)),
+            network: bitcoin_rs_p2p::PeerEndpoint::Ip(addr).net(),
+            addr: addr.into(),
+            version: 70_016,
+            services: 0,
+            user_agent: "/test/".to_owned(),
+            start_height: 0,
+            best_known_height: 0,
+            conn_time: 0,
+            inbound: false,
+            addr_bind: bitcoin_rs_p2p::TransportRemote::new(addr),
+            time_offset: 0,
+            counters: Arc::new(bitcoin_rs_p2p::PeerCounters::default()),
+            transport: bitcoin_rs_p2p::TransportProtocol::V1,
+        };
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let lease = bitcoin_rs_p2p::PeerLease::new(tx);
+        ctx.network
+            .peer_table
+            .register(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), lease.clone());
+        ctx.network
+            .peer_table
+            .publish_info(bitcoin_rs_p2p::PeerEndpoint::Ip(addr), &lease, info);
+        let ctx = Arc::new(ctx);
+        let handler = Handler::new(Arc::clone(&ctx));
+        handler.dispatch("addnode", &json!(["127.0.0.1:8333", "add"]))?;
+        let result = handler.dispatch("getaddednodeinfo", &json!([]))?;
+        let entries = result
+            .as_array()
+            .ok_or("getaddednodeinfo must answer an array")?;
+        assert_eq!(entries.len(), 1, "one added node: {result}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("addednode").and_then(JsonValueTrait::as_str),
+            Some("127.0.0.1:8333")
+        );
+        assert_eq!(
+            entry.get("connected").and_then(JsonValueTrait::as_bool),
+            Some(true)
+        );
+        let addresses = entry
+            .get("addresses")
+            .and_then(|value| value.as_array())
+            .ok_or("connected entries carry addresses")?;
+        assert_eq!(addresses.len(), 1, "one live session: {entry}");
+        assert_eq!(
+            addresses[0].get("address").and_then(JsonValueTrait::as_str),
+            Some("127.0.0.1:8333")
+        );
+        assert_eq!(
+            addresses[0]
+                .get("connected")
+                .and_then(JsonValueTrait::as_str),
+            Some("outbound")
+        );
+        let filtered = handler.dispatch("getaddednodeinfo", &json!(["127.0.0.1:8333"]))?;
+        assert_eq!(
+            filtered
+                .as_array()
+                .ok_or("filtered answer must be an array")?
+                .len(),
+            1
+        );
+        let named = handler.dispatch("getaddednodeinfo", &json!({"node": "127.0.0.1:8333"}))?;
+        assert_eq!(
+            named
+                .as_array()
+                .ok_or("named answer must be an array")?
+                .len(),
+            1
+        );
+        match handler.dispatch("getaddednodeinfo", &json!(["127.0.0.2:8333"])) {
+            Err(err) => assert_eq!(err.code(), -24),
+            Ok(value) => panic!("unknown added node must error, got {value}"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn getblockchaininfo_reports_the_apply_halt_fact() -> Result<(), TestError> {
         let mut ctx = Context::new();
         let closed = bitcoin_rs_consensus::latch::LatchWriter::new();
@@ -2143,6 +2407,14 @@ mod handler_smoke {
 
     impl ChainControl for RecordingChainControl {
         fn invalidate_block(&self, _hash: Hash256) -> Result<(), ChainControlError> {
+            self.called.store(true, Ordering::SeqCst);
+            match &self.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn reconsider_block(&self, _hash: Hash256) -> Result<(), ChainControlError> {
             self.called.store(true, Ordering::SeqCst);
             match &self.error {
                 Some(error) => Err(error.clone()),
@@ -2220,6 +2492,63 @@ mod handler_smoke {
             )
             .expect_err("unknown block should map to an error");
         assert_eq!(err.code(), RpcError::CORE_NOT_FOUND);
+    }
+
+    #[test]
+    fn reconsiderblock_rejects_trailing_positional_parameters() {
+        let called = Arc::new(AtomicBool::new(false));
+        let control = RecordingChainControl {
+            called: Arc::clone(&called),
+            error: None,
+            verify_error: None,
+        };
+        let mut ctx = Context::new().with_chain_control(Arc::new(control));
+        ctx.chain.chain_network = Network::Regtest;
+        let handler = Handler::new(Arc::new(ctx));
+        let result = handler.dispatch(
+            "reconsiderblock",
+            &json!([
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "extra"
+            ]),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(value) => panic!("trailing parameter must be rejected, got {value:?}"),
+        };
+        assert_eq!(err.code(), -1);
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "trailing parameters must fail before invoking chain control"
+        );
+    }
+
+    #[test]
+    fn reconsiderblock_preserves_chain_control_failure_message() {
+        let called = Arc::new(AtomicBool::new(false));
+        let control = RecordingChainControl {
+            called: Arc::clone(&called),
+            error: Some(ChainControlError::Failed(
+                "reorg body read failed".to_owned(),
+            )),
+            verify_error: None,
+        };
+        let mut ctx = Context::new().with_chain_control(Arc::new(control));
+        ctx.chain.chain_network = Network::Regtest;
+        let handler = Handler::new(Arc::new(ctx));
+        let result = handler.dispatch(
+            "reconsiderblock",
+            &json!(["0000000000000000000000000000000000000000000000000000000000000000"]),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(value) => panic!("failed reconsideration must return an error, got {value:?}"),
+        };
+        assert_eq!(err.code(), RpcError::INTERNAL_ERROR);
+        assert!(
+            err.to_string().contains("reorg body read failed"),
+            "failure cause must not be replaced by a generic fallback: {err}"
+        );
     }
 
     #[test]
@@ -2420,11 +2749,20 @@ mod handler_smoke {
 
         let txindex = handler.dispatch("getindexinfo", &json!(["txindex"]))?;
         assert!(txindex.get("txindex").is_some(), "txindex must be present");
-        let all = handler.dispatch("getindexinfo", &json!([]))?;
-        assert!(
-            all.get("txindex").is_some(),
-            "no-param request includes txindex"
-        );
+        match handler.dispatch("getindexinfo", &json!([])) {
+            Err(RpcError::Internal(message)) if message.starts_with("Block filter index") => {}
+            Err(err) => panic!("a failing filter index must surface, got {err:?}"),
+            Ok(value) => panic!("a failing filter index must fail the unfiltered request: {value}"),
+        }
+        match handler.dispatch("getindexinfo", &json!(["basic block filter index"])) {
+            Err(RpcError::Internal(message)) if message.starts_with("Block filter index") => {}
+            Err(err) => {
+                panic!("filter errors must propagate for the named filter index, got {err:?}")
+            }
+            Ok(value) => {
+                panic!("filter errors must propagate for the named filter index: {value}")
+            }
+        }
         let unknown = handler.dispatch("getindexinfo", &json!(["unknown"]))?;
         assert!(
             unknown.get("txindex").is_none(),
@@ -4829,6 +5167,7 @@ mod policy_contract {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         let change = gateway.begin_chain_change()?;
         let committed = gateway.reconsider_disconnected(
@@ -6357,8 +6696,35 @@ mod transaction_methods {
     }
 
     #[test]
+    fn createrawtransaction_locktime_keeps_default_inputs_nonfinal() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+
+        let inputs = json!([{
+            "txid": "0000000000000000000000000000000000000000000000000000000000000001",
+            "vout": 0
+        }]);
+        let outputs = json!({
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT": 0.001
+        });
+
+        let result = handler.dispatch("createrawtransaction", &json!([inputs, outputs, 500]))?;
+        let hex = result
+            .as_str()
+            .ok_or("createrawtransaction should return a hex string")?;
+        let bytes = hex_decode(hex)?;
+        let tx: Tx = deserialize(&bytes)?;
+        assert_eq!(tx.lock_time.to_consensus(), 500);
+        assert_eq!(tx.inputs[0].sequence, Sequence::from_consensus(0xFFFF_FFFE));
+        Ok(())
+    }
+
+    #[test]
     fn createrawtransaction_creates_op_return_data_output() -> Result<(), TestError> {
-        let mut ctx = Context::new();
+        let mut ctx = Context::from_handles(bitcoin_rs_wire::context::ContextHandles {
+            allow_bip125_argument: true,
+            ..Default::default()
+        });
         ctx.chain.chain_network = bitcoin_rs_consensus::primitives::Network::Regtest;
         let handler = Handler::new(Arc::new(ctx));
 
@@ -6372,7 +6738,7 @@ mod transaction_methods {
 
         let result = handler.dispatch(
             "createrawtransaction",
-            &json!([inputs, outputs, 0_u64, true]),
+            &json!({"inputs": inputs, "outputs": outputs, "replaceable": true}),
         )?;
 
         let hex = result
@@ -7368,6 +7734,9 @@ mod mining_coinbase_template {
     }
 
     impl bitcoin_rs_mempool::AdmissionChain for ReorgCoins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<bitcoin_rs_mempool::ChainAdmissionSnapshot> {
             Some(bitcoin_rs_mempool::ChainAdmissionSnapshot {
                 prevouts: tx
@@ -8216,6 +8585,9 @@ mod mining_overhaul_resource_bounds {
 
     struct Chain(Vec<(OutPoint, TxOut)>);
     impl AdmissionChain for Chain {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.0.clone(),
@@ -9465,6 +9837,7 @@ mod mining_pool_jobs {
             current_time: 1_700_000_600,
             locktime_cutoff: 1_700_000_000,
             staged_parent_mtp: 1_700_000_000,
+            coinbase_reserve: bitcoin_rs_wire::mining::CoinbaseReserve::EXACT,
             network: Network::Regtest,
             csv_active: true,
             segwit_active: true,
@@ -9519,6 +9892,9 @@ mod mining_pool_jobs {
     struct Coins(HashMap<OutPoint, TxOut>);
 
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             let prevouts = tx
                 .inputs
@@ -9535,7 +9911,6 @@ mod mining_pool_jobs {
                 locktime_cutoff: 0,
                 csv_active: false,
                 next_block_script_flags: VerifyFlags::STANDARD,
-                confirmed: false,
                 ..ChainAdmissionSnapshot::default()
             })
         }
@@ -10599,6 +10974,14 @@ mod mining_pool_jobs {
             }
         }
 
+        fn get_block_template_cancel(
+            &self,
+            request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            self.get_block_template(request)
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Err(unused())
         }
@@ -10613,6 +10996,13 @@ mod mining_pool_jobs {
         ) -> Result<BlockValidationResult, MiningControlError> {
             lock(&self.submitted).push(payload);
             lock(&self.verdict).clone()
+        }
+
+        fn submit_pool_block(
+            &self,
+            payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            self.submit_block(payload)
         }
 
         fn submit_header(&self, _header: Header) -> Result<(), MiningControlError> {
@@ -11062,6 +11452,64 @@ mod mining_pool_sv1 {
                 .unwrap_or_else(|error| panic!("test operation failed: {error}"));
             assert_eq!(n, 0, "expected connection to be closed");
         }
+    }
+
+    // POOL-05, POOL-10
+    #[test]
+    fn a_consensus_quarantine_refusal_retires_the_job_and_closes_sv1_sessions() {
+        let prev = Hash256::from_le_bytes(&[0x33; 32]);
+        let candidate = Arc::new(sample_candidate(
+            prev,
+            CompactTarget::from_consensus(0x207f_ffff),
+            2,
+        ));
+        let fake_control = Arc::new(FakeMiningControl::default());
+        let pool = build_pool(fake_control.clone(), Arc::new(TestLedger::default()));
+        pool.install(candidate, Vec::new())
+            .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let accounts = Arc::new(
+            StaticAccountResolver::new()
+                .with_account("alice", "secret123")
+                .unwrap_or_else(|error| panic!("test operation failed: {error:?}")),
+        );
+        let diff_policy = DifficultyPolicy::new("0.0000000001", "0.00000000001", "1000")
+            .unwrap_or_else(|error| panic!("test operation failed: {error:?}"));
+        let server = Server::bind(
+            "127.0.0.1:0",
+            ServerConfig::new(diff_policy),
+            ServerDeps {
+                pool: pool.clone(),
+                accounts,
+                observer: None,
+            },
+        )
+        .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let mut client = TestClient::connect(server.local_addr());
+        client.send("{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"miner/1.0.0\"]}\n");
+        assert!(client.read_line().contains("\"id\":1"));
+        client.send(
+            "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"alice.worker1\",\"secret123\"]}\n",
+        );
+        assert_eq!(
+            client.read_line(),
+            "{\"id\":2,\"result\":true,\"error\":null}\n"
+        );
+        assert!(client.read_line().contains("mining.set_difficulty"));
+        assert!(client.read_line().contains("mining.notify"));
+
+        *fake_control.fail.lock() = Some(MiningControlError::Quarantined);
+        assert!(matches!(
+            pool.refresh(None, Vec::new()),
+            Err(crate::mining::pool::RefreshError::Template(
+                MiningControlError::Quarantined
+            ))
+        ));
+        assert!(
+            pool.current_job().is_none(),
+            "the refused refresh retires the active job at once"
+        );
+        client.expect_eof();
+        server.shutdown();
     }
 
     #[test]
@@ -11689,6 +12137,21 @@ mod mining_pool_sv1 {
             assert_eq!(report.sessions_panicked, 0);
             drop(first);
         }
+    }
+
+    // POOL-03
+    #[test]
+    fn connection_stack_default_and_minimum_are_two_mib() {
+        let policy = DifficultyPolicy::new("10.0", "1.0", "100.0")
+            .unwrap_or_else(|error| panic!("test operation failed: {error:?}"));
+        let mut config = ServerConfig::new(policy);
+        assert_eq!(config.thread_stack_bytes, 2 * 1024 * 1024);
+        assert_eq!(config.validate(), Ok(()));
+        config.thread_stack_bytes -= 1;
+        assert_eq!(
+            config.validate().map_err(|error| error.field),
+            Err("thread_stack_bytes")
+        );
     }
 
     const ROLLED: [u8; 4] = [0, 0, 0, 1];
@@ -12840,6 +13303,7 @@ mod mining_pool_sv2 {
             current_time: 1_700_000_600,
             locktime_cutoff: 1_700_000_000,
             staged_parent_mtp: 1_700_000_000,
+            coinbase_reserve: bitcoin_rs_wire::mining::CoinbaseReserve::EXACT,
             network: Network::Regtest,
             csv_active: true,
             segwit_active: true,
@@ -12894,6 +13358,9 @@ mod mining_pool_sv2 {
     struct Coins(HashMap<OutPoint, TxOut>);
 
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             let prevouts = tx
                 .inputs
@@ -12910,7 +13377,6 @@ mod mining_pool_sv2 {
                 locktime_cutoff: 0,
                 csv_active: false,
                 next_block_script_flags: VerifyFlags::STANDARD,
-                confirmed: false,
                 ..ChainAdmissionSnapshot::default()
             })
         }
@@ -15132,6 +15598,14 @@ mod mining_pool_sv2 {
             Err(unused_backend())
         }
 
+        fn get_block_template_cancel(
+            &self,
+            request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            self.get_block_template(request)
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Err(unused_backend())
         }
@@ -15145,6 +15619,13 @@ mod mining_pool_sv2 {
             _payload: BlockImage,
         ) -> Result<BlockValidationResult, MiningControlError> {
             Ok(BlockValidationResult::Rejected(STALE_PARENT_REASON.into()))
+        }
+
+        fn submit_pool_block(
+            &self,
+            payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            self.submit_block(payload)
         }
 
         fn submit_header(&self, _header: Header) -> Result<(), MiningControlError> {
@@ -15511,7 +15992,6 @@ mod mining_raw_sigops {
         script_sig: Vec<u8>,
         witness: Vec<Vec<u8>>,
         active_cost: u32,
-        inactive_cost: u32,
     }
 
     #[test]
@@ -15521,20 +16001,15 @@ mod mining_raw_sigops {
             let tx = raw_tx(&case);
             let prevout = previous_output(&case);
             assert_eq!(oracle_cost(&tx, &prevout)?, case.active_cost);
+            let expected = case.active_cost;
+            let selection = GenerateSelection::Ordered(vec![GenerateTx::Raw(tx.clone())]);
+            let snapshot = snapshot_for_selection(
+                pool.mining_snapshot(),
+                &selection,
+                &[(tx.inputs[0].previous_output, prevout.clone())],
+            )?;
+            assert_eq!(snapshot.entries[0].sigop_cost, expected);
             for segwit_active in [false, true] {
-                let expected = if segwit_active {
-                    case.active_cost
-                } else {
-                    case.inactive_cost
-                };
-                let selection = GenerateSelection::Ordered(vec![GenerateTx::Raw(tx.clone())]);
-                let snapshot = snapshot_for_selection(
-                    pool.mining_snapshot(),
-                    &selection,
-                    &[(tx.inputs[0].previous_output, prevout.clone())],
-                    segwit_active,
-                )?;
-                assert_eq!(snapshot.entries[0].sigop_cost, expected);
                 let mut context = CandidateContext {
                     segwit_active,
                     max_sigops: u64::from(expected) + 4,
@@ -15578,8 +16053,7 @@ mod mining_raw_sigops {
                     parent_selection,
                     GenerateTx::Raw(child.clone()),
                 ]);
-                let snapshot =
-                    snapshot_for_selection(pool.mining_snapshot(), &selection, &[], true)?;
+                let snapshot = snapshot_for_selection(pool.mining_snapshot(), &selection, &[])?;
                 assert_eq!(snapshot.entries[1].sigop_cost, case.active_cost);
             }
             for items in [
@@ -15590,7 +16064,6 @@ mod mining_raw_sigops {
                     pool.mining_snapshot(),
                     &GenerateSelection::Ordered(items),
                     &[],
-                    true,
                 )?;
                 assert_eq!(snapshot.entries[0].sigop_cost, 4);
             }
@@ -15608,7 +16081,6 @@ mod mining_raw_sigops {
                 script_sig: vec![],
                 witness: vec![],
                 active_cost: 4,
-                inactive_cost: 4,
             },
             RawCase {
                 previous_script: bitcoin::ScriptBuf::from_bytes(redeem.clone())
@@ -15617,21 +16089,18 @@ mod mining_raw_sigops {
                 script_sig: push_data(&redeem),
                 witness: vec![],
                 active_cost: 8,
-                inactive_cost: 8,
             },
             RawCase {
                 previous_script: witness_program.clone().into_bytes(),
                 script_sig: vec![],
                 witness: vec![vec![], witness_script.clone()],
                 active_cost: 5,
-                inactive_cost: 4,
             },
             RawCase {
                 previous_script: witness_program.to_p2sh().into_bytes(),
                 script_sig: push_data(witness_program.as_bytes()),
                 witness: vec![vec![], witness_script],
                 active_cost: 5,
-                inactive_cost: 4,
             },
         ]
     }
@@ -17407,7 +17876,11 @@ mod support {
             }
         }
 
-        const CHAININFO_EXTENSION_KEYS: [&str; 2] = ["is_closed_for_recovery", "is_apply_halted"];
+        const CHAININFO_EXTENSION_KEYS: [&str; 3] = [
+            "is_closed_for_recovery",
+            "is_apply_halted",
+            "is_consensus_quarantined",
+        ];
 
         pub(crate) fn typed_getblockchain_info(
             body: &[u8],
@@ -19535,6 +20008,7 @@ mod support {
                     current_time: 2,
                     locktime_cutoff: 1,
                     staged_parent_mtp: 1,
+                    coinbase_reserve: bitcoin_rs_wire::mining::CoinbaseReserve::EXACT,
                     network: Network::Regtest,
                     csv_active: true,
                     segwit_active: true,

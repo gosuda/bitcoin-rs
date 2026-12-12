@@ -1,0 +1,93 @@
+network: ""
+
+image:
+  repository: ghcr.io/gosuda/bitcoin-rs
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+ports:
+  p2p: 0
+  rpc: 0
+
+config:
+  validation_engine: kernel
+extraConfigToml: ""
+extraArgs: []
+extraEnv: []
+
+rpc:
+  existingSecret: ""
+  userKey: user
+  passwordKey: password
+
+persistence:
+  size: ""
+  storageClassName: ""
+  annotations: {}
+
+service:
+  p2p:
+    type: ClusterIP
+    annotations: {}
+  rpc:
+    annotations: {}
+
+metrics:
+  enabled: false
+  port: 9332
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+publicApi:
+  enabled: false
+  port: 8080
+  allowedHosts: []
+  allowedOrigins: []
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+networkPolicy:
+  enabled: true
+  metricsFrom: []
+
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+terminationGracePeriodSeconds: 300
+resources: {}
+
+readinessProbe:
+  periodSeconds: 15
+  timeoutSeconds: 10
+  failureThreshold: 3
+livenessProbe: {}
+startupProbe: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

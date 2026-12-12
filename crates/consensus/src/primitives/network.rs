@@ -15,78 +15,12 @@ pub struct HeadersSyncParams {
     pub redownload_buffer_size: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IndexArtifactCapability {
-    TxLookup,
-    ScriptHistory,
-    ScriptLive,
-    CompactFilters,
-}
-
-impl IndexArtifactCapability {
-    pub const ALL: [Self; 4] = [
-        Self::TxLookup,
-        Self::ScriptHistory,
-        Self::ScriptLive,
-        Self::CompactFilters,
-    ];
-
-    #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::TxLookup => 0,
-            Self::ScriptHistory => 1,
-            Self::ScriptLive => 2,
-            Self::CompactFilters => 3,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_index(index: usize) -> Option<Self> {
-        match index {
-            0 => Some(Self::TxLookup),
-            1 => Some(Self::ScriptHistory),
-            2 => Some(Self::ScriptLive),
-            3 => Some(Self::CompactFilters),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::TxLookup => "txindex",
-            Self::ScriptHistory => "script_history",
-            Self::ScriptLive => "script_live",
-            Self::CompactFilters => "basic block filter index",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexArtifactCommitment {
-    pub capability: IndexArtifactCapability,
-    pub sha256: [u8; 32],
-    pub size_bytes: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AssumeUtxoData {
     pub height: u32,
     pub block_hash: Hash256,
     pub hash_serialized: Hash256,
     pub chain_tx_count: u64,
-    pub index_commitments: [Option<IndexArtifactCommitment>; 4],
-}
-
-impl AssumeUtxoData {
-    #[must_use]
-    pub const fn index_commitment(
-        &self,
-        capability: IndexArtifactCapability,
-    ) -> Option<&IndexArtifactCommitment> {
-        self.index_commitments[capability.index()].as_ref()
-    }
 }
 
 const MAINNET_MINIMUM_CHAIN_WORK: [u8; 32] =
@@ -100,16 +34,6 @@ const TESTNET4_MINIMUM_CHAIN_WORK: [u8; 32] =
 
 const SIGNET_MINIMUM_CHAIN_WORK: [u8; 32] =
     decode_compiled_hex("00000000000000000000000000000000000000000000000000000b463ea0a4b8");
-
-const BIP16_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
-    0x22, 0x9c, 0x4f, 0xac, 0x88, 0xba, 0xb1, 0x94, 0xeb, 0x08, 0xf1, 0xa5, 0x28, 0xcc, 0x30, 0x8d,
-    0xed, 0x23, 0x97, 0xf4, 0xf4, 0xeb, 0x6e, 0x75, 0xdc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-]);
-
-const BIP16_EXCEPTION_TESTNET3: Hash256 = Hash256::from_le_bytes(&[
-    0x05, 0xb1, 0x32, 0xa4, 0xf7, 0x4a, 0x87, 0x99, 0xa5, 0x7a, 0x42, 0x02, 0xd0, 0xee, 0xb0, 0x96,
-    0x12, 0xcc, 0x08, 0xd2, 0x95, 0x40, 0x1f, 0x00, 0x7c, 0x45, 0x30, 0xdd, 0x00, 0x00, 0x00, 0x00,
-]);
 
 const MAINNET_ASSUME_VALID_HEIGHT: u32 = 938_343;
 
@@ -166,8 +90,7 @@ impl Network {
         match self {
             Self::Mainnet => 227_931,
             Self::Testnet3 => 21_111,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 500,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -203,8 +126,7 @@ impl Network {
         match self {
             Self::Mainnet => 388_381,
             Self::Testnet3 => 581_885,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 1_351,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -218,8 +140,7 @@ impl Network {
         match self {
             Self::Mainnet => 363_725,
             Self::Testnet3 => 330_776,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 1_251,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -233,8 +154,7 @@ impl Network {
         match self {
             Self::Mainnet => 419_328,
             Self::Testnet3 => 770_112,
-            Self::Testnet4 | Self::Signet => 1,
-            Self::Regtest => 432,
+            Self::Testnet4 | Self::Signet | Self::Regtest => 1,
         }
     }
 
@@ -263,15 +183,6 @@ impl Network {
             Self::Mainnet => 709_632,
             Self::Testnet3 => 2_011_968,
             Self::Testnet4 | Self::Signet | Self::Regtest => 0,
-        }
-    }
-
-    #[must_use]
-    pub fn is_bip16_p2sh_exception(self, block_hash: Hash256) -> bool {
-        match self {
-            Self::Mainnet => block_hash == BIP16_EXCEPTION_MAINNET,
-            Self::Testnet3 => block_hash == BIP16_EXCEPTION_TESTNET3,
-            _ => false,
         }
     }
 
@@ -601,7 +512,6 @@ const MAINNET_ASSUME_UTXO: [AssumeUtxoData; 5] = [
             "a2a5521b1b5ab65f67818e5e8eccabb7171a517f9e2382208f77687310768f96",
         ),
         chain_tx_count: 991_032_194,
-        index_commitments: [None; 4],
     },
     AssumeUtxoData {
         height: 880_000,
@@ -612,7 +522,6 @@ const MAINNET_ASSUME_UTXO: [AssumeUtxoData; 5] = [
             "dbd190983eaf433ef7c15f78a278ae42c00ef52e0fd2a54953782175fbadcea9",
         ),
         chain_tx_count: 1_145_604_538,
-        index_commitments: [None; 4],
     },
     AssumeUtxoData {
         height: 910_000,
@@ -623,7 +532,6 @@ const MAINNET_ASSUME_UTXO: [AssumeUtxoData; 5] = [
             "4daf8a17b4902498c5787966a2b51c613acdab5df5db73f196fa59a4da2f1568",
         ),
         chain_tx_count: 1_226_586_151,
-        index_commitments: [None; 4],
     },
     AssumeUtxoData {
         height: 935_000,
@@ -634,7 +542,6 @@ const MAINNET_ASSUME_UTXO: [AssumeUtxoData; 5] = [
             "e4b90ef9eae834f56c4b64d2d50143cee10ad87994c614d7d04125e2a6025050",
         ),
         chain_tx_count: 1_305_397_408,
-        index_commitments: [None; 4],
     },
     AssumeUtxoData {
         height: 965_000,
@@ -645,7 +552,6 @@ const MAINNET_ASSUME_UTXO: [AssumeUtxoData; 5] = [
             "4a8d794337118c0c615b574f817c7306c687584a537184b8d233df42bf477ec2",
         ),
         chain_tx_count: 1_429_611_231,
-        index_commitments: [None; 4],
     },
 ];
 
@@ -658,7 +564,6 @@ const TESTNET4_ASSUME_UTXO: [AssumeUtxoData; 1] = [AssumeUtxoData {
         "784fb5e98241de66fdd429f4392155c9e7db5c017148e66e8fdbc95746f8b9b5",
     ),
     chain_tx_count: 11_347_043,
-    index_commitments: [None; 4],
 }];
 
 const REGTEST_ASSUME_UTXO: [AssumeUtxoData; 2] = [
@@ -671,7 +576,6 @@ const REGTEST_ASSUME_UTXO: [AssumeUtxoData; 2] = [
             "86e9a1205b418b16dde3a18a78c730e30137e28466bda5dbf6b33ab8fc05447c",
         ),
         chain_tx_count: 111,
-        index_commitments: [None; 4],
     },
     AssumeUtxoData {
         height: 200,
@@ -682,7 +586,6 @@ const REGTEST_ASSUME_UTXO: [AssumeUtxoData; 2] = [
             "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a",
         ),
         chain_tx_count: 201,
-        index_commitments: [None; 4],
     },
 ];
 
@@ -698,37 +601,6 @@ mod tests {
         Network::Signet,
         Network::Regtest,
     ];
-
-    #[test]
-    fn bip16_p2sh_exceptions_are_isolated_to_their_core_networks()
-    -> Result<(), crate::primitives::HashError> {
-        for (owner, hex) in [
-            (
-                Network::Mainnet,
-                "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22",
-            ),
-            (
-                Network::Testnet3,
-                "00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105",
-            ),
-        ] {
-            let exception = Hash256::from_str_be(hex)?;
-            for network in NETWORKS {
-                assert_eq!(
-                    network.is_bip16_p2sh_exception(exception),
-                    network == owner,
-                    "{network:?}: {hex}"
-                );
-                for ordinary in [network.genesis_block_hash(), Hash256::default()] {
-                    assert!(
-                        !network.is_bip16_p2sh_exception(ordinary),
-                        "{network:?}: {ordinary}"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
 
     #[test]
     fn mainnet_constants_match_core_chainparams() -> Result<(), crate::primitives::HashError> {
@@ -792,8 +664,8 @@ mod tests {
     fn bip34_activation_metadata_matches_network_defaults() {
         assert!(!Network::Mainnet.is_bip34_active(227_930));
         assert!(Network::Mainnet.is_bip34_active(227_931));
-        assert!(!Network::Regtest.is_bip34_active(499));
-        assert!(Network::Regtest.is_bip34_active(500));
+        assert!(!Network::Regtest.is_bip34_active(0));
+        assert!(Network::Regtest.is_bip34_active(1));
         assert!(!Network::Testnet3.is_bip34_active(21_110));
         assert!(Network::Testnet3.is_bip34_active(21_111));
         assert_eq!(
@@ -811,6 +683,7 @@ mod tests {
         assert_eq!(Network::Regtest.bip34_activation_hash(), None);
     }
 
+    // FLG-02
     #[test]
     fn softfork_activations_match_core_chainparams() {
         type Activation = fn(Network, u32) -> bool;
@@ -818,14 +691,14 @@ mod tests {
             (
                 "BIP65",
                 Network::is_bip65_active,
-                [388_381, 581_885, 1, 1, 1_351],
+                [388_381, 581_885, 1, 1, 1],
             ),
             (
                 "BIP66",
                 Network::is_bip66_active,
-                [363_725, 330_776, 1, 1, 1_251],
+                [363_725, 330_776, 1, 1, 1],
             ),
-            ("CSV", Network::is_csv_active, [419_328, 770_112, 1, 1, 432]),
+            ("CSV", Network::is_csv_active, [419_328, 770_112, 1, 1, 1]),
             (
                 "Segwit",
                 Network::is_segwit_active,

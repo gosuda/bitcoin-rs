@@ -299,7 +299,6 @@ impl<'a> BodyReader<'a> {
                     height,
                     reason: "the transaction count does not fit u64".to_owned(),
                 })?;
-            self.counts.insert((height, hash), count);
             return Ok(Some(count));
         }
         let count = self
@@ -358,7 +357,9 @@ impl<'a> BodyReader<'a> {
                 spans,
             });
             while self.bodies.len() > BODY_CACHE_BLOCKS {
-                self.bodies.pop_back();
+                if let Some(evicted) = self.bodies.pop_back() {
+                    self.counts.remove(&(evicted.height, evicted.hash));
+                }
             }
         }
         Ok(self.bodies.front())
@@ -561,6 +562,72 @@ mod tests {
                 Located::Mismatch
             ),
             "bytes that merely decode inside a script must not resolve"
+        );
+        Ok(())
+    }
+
+    struct ManyBodies {
+        bodies: HashMap<u32, Vec<u8>>,
+    }
+
+    impl BlockBodySource for ManyBodies {
+        fn block_body(
+            &self,
+            height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+            Ok(self.bodies.get(&height).cloned())
+        }
+    }
+
+    #[test]
+    fn body_cache_eviction_drops_counts_with_bodies() -> TestResult {
+        use bitcoin::consensus::encode::serialize;
+        let mut bodies = HashMap::new();
+        let mut positions = Vec::new();
+        for i in 0..BODY_CACHE_BLOCKS + 8 {
+            let height = u32::try_from(i)?;
+            let seed = u8::try_from(i)?;
+            let coinbase = unique_tx(seed);
+            let block = bitcoin::Block {
+                header: bitcoin::block::Header {
+                    version: bitcoin::block::Version::ONE,
+                    prev_blockhash: bitcoin::BlockHash::from_byte_array([0_u8; 32]),
+                    merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+                    time: height,
+                    bits: bitcoin::pow::CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: height,
+                },
+                txdata: vec![coinbase],
+            };
+            let body = serialize(&block);
+            let parsed = ParsedBlock::parse_exact(&body)?;
+            let span = parsed.transactions()[0].span();
+            let hash = Hash256::from_le_bytes(&[seed; 32]);
+            bodies.insert(height, body);
+            positions.push((height, hash, TxPosition::new(span.start(), span.len())));
+        }
+        let source = ManyBodies { bodies };
+        let mut reader = BodyReader::new(&source);
+        for (height, hash, position) in &positions {
+            match reader.transaction(*height, *hash, *position)? {
+                Located::Found(_) => {}
+                Located::BodyMissing => panic!("fixture body must be available"),
+                Located::Mismatch => panic!("exact top-level span must resolve"),
+            }
+            assert_eq!(reader.block_tx_count(*height, *hash)?, Some(1));
+            assert!(
+                reader.counts.len() <= BODY_CACHE_BLOCKS,
+                "counts must mirror the bounded body cache, got {}",
+                reader.counts.len()
+            );
+        }
+        assert_eq!(reader.counts.len(), BODY_CACHE_BLOCKS);
+        let (height, hash, _) = positions[0];
+        assert_eq!(
+            reader.block_tx_count(height, hash)?,
+            Some(1),
+            "an evicted count must reload"
         );
         Ok(())
     }

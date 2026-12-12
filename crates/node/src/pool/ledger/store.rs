@@ -234,6 +234,11 @@ impl Ledger {
         &self.config
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_write(&self) -> Result<WriteTransaction<'_>, LedgerError> {
+        self.db.begin_write()
+    }
+
     pub fn allocate_run_epoch(&self) -> Result<u32, LedgerError> {
         let txn = self.db.begin_write()?;
         let epoch = {

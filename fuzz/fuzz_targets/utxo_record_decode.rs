@@ -1,9 +1,9 @@
 #![no_main]
 
-use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::utxo::contract::{decode_undo_record, encode_undo_record};
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use libfuzzer_sys::fuzz_target;
+
+mod undo_roundtrip;
 
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() {
@@ -12,15 +12,6 @@ fuzz_target!(|data: &[u8]| {
 
     let selector = data[0] % 2;
     let payload = &data[1..];
-
-    let hash = payload
-        .get(1..33)
-        .or_else(|| payload.get(..32))
-        .map_or_else(Hash256::default, |bytes| {
-            let mut h = [0_u8; 32];
-            h.copy_from_slice(bytes);
-            Hash256::from_le_bytes(&h)
-        });
 
     match selector {
         0 => {
@@ -81,14 +72,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        _ => {
-            if let Ok(batch) = decode_undo_record(payload, hash) {
-                let encoded = encode_undo_record(&batch, hash);
-                match decode_undo_record(&encoded, hash) {
-                    Ok(roundtripped) => assert_eq!(roundtripped, batch),
-                    Err(err) => panic!("re-encoded undo record failed to decode: {err:?}"),
-                }
-            }
-        }
+        _ => undo_roundtrip::check_undo_roundtrip(payload),
     }
 });

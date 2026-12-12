@@ -14,7 +14,7 @@ Every line has the same shape: `timestamp`, `level`, `fields`, and `target`. The
 
 `debug` output includes backend detail, for example an `Opening LSM-tree at ...` line with target `lsm_tree::tree`.
 
-Two recurring lines are worth knowing. `sync progress` appears every 60 seconds and reports applied and header heights separately. `bitcoin-rs node booting` prints the fully resolved `NodeConfig`, which is the check described in [Configuration](configuration.md).
+Two recurring lines are worth knowing. `sync progress` appears every 60 seconds and reports applied and header heights separately as `name=value` pairs inside `fields.message`. `bitcoin-rs node booting` prints the fully resolved `NodeConfig`, which is the check described in [Configuration](configuration.md).
 
 Logs go to stderr, not stdout. Redirecting only stdout leaves you with an empty file.
 
@@ -55,7 +55,7 @@ Enabling metrics also starts a readiness sampler that publishes the txindex capa
 
 `metrics::` carries a small, stable set of operator signals: rates, totals, backlog gauges, and latency distributions. Names and semantics are an API. No per-event payload, block hash, txid, peer identity, or other high-cardinality value becomes a label ([`OBS-01`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)).
 
-`tracing::` carries diagnostics. Field names and levels may change without notice ([`OBS-02`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)).
+Use the `log` crate for new development and debugging diagnostics. Existing `tracing::` events and spans also carry diagnostics. Field names, event names, and levels may change without notice ([`OBS-02`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)).
 
 USDT probes carry detailed per-event payloads such as block hashes, txids, and message bytes ([`OBS-03`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/observability.md)). The probe ABI is owned by [tracing](https://github.com/gosuda/bitcoin-rs/blob/main/docs/tracing.md).
 
@@ -80,4 +80,4 @@ This chapter does not run the watchdog; it needs a live stalled process and GDB 
 
 ## Next
 
-Use the public surfaces: [RPC](../use/rpc.md).
+Run the node in containers: [Docker Compose](docker-compose.md).

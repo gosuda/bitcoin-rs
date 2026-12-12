@@ -1,0 +1,18 @@
+# Starting point for mainnet. The volume size and the resources are not
+# measured. Read docs/book/src/run/kubernetes.md before you use them.
+network: mainnet
+rpc:
+  existingSecret: bitcoin-rs-rpc
+persistence:
+  size: 1500Gi
+config:
+  dbcache_mb: 4096
+service:
+  p2p:
+    type: LoadBalancer
+resources:
+  requests:
+    cpu: "4"
+    memory: 8Gi
+  limits:
+    memory: 12Gi

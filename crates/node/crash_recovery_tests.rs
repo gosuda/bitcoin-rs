@@ -3,9 +3,10 @@ use bitcoin_rs_node::test_support::TestError;
 type Result<T, E = TestError> = core::result::Result<T, E>;
 
 use bitcoin_rs_chain::chain::regtest_fixture;
+use bitcoin_rs_chain::mutation::ConnectFailure;
 use bitcoin_rs_node::{Network, NodeConfig, NodeOpenError, state::NodeState};
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, StorageBackend};
+use bitcoin_rs_storage::{ColumnFamily, KvStore, PersistFault, StorageBackend};
 
 use bitcoin_rs_consensus::primitives::{
     Amount, Block, BlockHash, CompactTarget, Hash256, Header, LockTime, OutPoint, Script, Sequence,
@@ -22,6 +23,7 @@ const CHILD_ENV: &str = "BITCOIN_RS_CRASH_TEST_CHILD";
 const DATA_DIR_ENV: &str = "BITCOIN_RS_CRASH_TEST_DATADIR";
 const SCENARIO_ENV: &str = "BITCOIN_RS_CRASH_TEST_SCENARIO";
 const CRASH_TEST_BACKEND_ENV: &str = "BITCOIN_RS_CRASH_TEST_BACKEND";
+const PRE_READY_DELAY_ENV: &str = "BITCOIN_RS_CRASH_TEST_PRE_READY_DELAY_MS";
 
 #[test]
 fn sigkill_restarts_at_the_engine_commit_frontier() -> Result<()> {
@@ -265,6 +267,18 @@ fn crash_recovery_subprocess_worker() -> Result<()> {
     );
     let scenario =
         std::env::var(SCENARIO_ENV).map_err(|error| TestError::message(error.to_string()))?;
+    eprintln!("crash worker {scenario} started");
+    if let Some(delay) = std::env::var_os(PRE_READY_DELAY_ENV) {
+        let delay = delay
+            .into_string()
+            .map_err(|_| TestError::message("invalid pre-ready delay"))?;
+        let delay = delay
+            .parse::<u64>()
+            .map_err(|_| TestError::message("invalid pre-ready delay"))?;
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
     let config = if scenario == "prune" {
         prune_test_config(data_dir.clone())
     } else {
@@ -341,6 +355,9 @@ fn crash_recovery_subprocess_worker() -> Result<()> {
         "window-commit" => {
             run_window_commit_worker(&state, &data_dir)?;
         }
+        "epoch-open" | "epoch-before-batch" | "epoch-after-batch" | "epoch-inside-batch" => {
+            run_epoch_worker(&state, &data_dir, &scenario)?;
+        }
         other => {
             return Err(TestError::message(format!(
                 "unknown crash scenario {other}"
@@ -368,7 +385,7 @@ fn run_sigkill_scenario(scenario: &str) -> Result<()> {
         drop(base);
     }
 
-    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(15))?;
+    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
 
     let resumed = NodeState::open(config, None)?;
     let block1 = mined_regtest_child_at(genesis.block_hash(), 1)?;
@@ -381,33 +398,29 @@ fn run_sigkill_scenario(scenario: &str) -> Result<()> {
     assert_eq!(tip.hash, expected_hash, "scenario {scenario}");
     Ok(())
 }
-fn spawn_and_kill_worker(scenario: &str, data_dir: &Path, ready_after: Duration) -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let mut child = Command::new(executable)
-        .args([
-            "--ignored",
-            "--exact",
-            "crash_recovery_subprocess_worker",
-            "--nocapture",
-        ])
-        .env(CHILD_ENV, "1")
-        .env(DATA_DIR_ENV, data_dir)
-        .env(SCENARIO_ENV, scenario)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+fn spawn_and_kill_worker(
+    scenario: &str,
+    data_dir: &Path,
+    ready_after: Duration,
+    pre_ready_delay: Option<Duration>,
+) -> Result<()> {
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, pre_ready_delay)?;
+    await_worker_ready(&mut child, &stderr_path, data_dir, scenario, ready_after)?;
+    kill_and_require_signal(&mut child, scenario)
+}
 
+fn await_worker_ready(
+    child: &mut std::process::Child,
+    stderr_path: &Path,
+    data_dir: &Path,
+    scenario: &str,
+    ready_after: Duration,
+) -> Result<()> {
     let ready = data_dir.join("crash-test-ready");
     let deadline = Instant::now() + ready_after;
     while !ready.exists() {
         if let Some(status) = child.try_wait()? {
-            let stderr = child
-                .stderr
-                .take()
-                .map(read_stderr)
-                .transpose()?
-                .unwrap_or_default();
+            let stderr = worker_stderr(stderr_path);
             return Err(TestError::message(format!(
                 "crash worker {scenario} died before ready: {status}: {stderr}"
             )));
@@ -415,12 +428,47 @@ fn spawn_and_kill_worker(scenario: &str, data_dir: &Path, ready_after: Duration)
         if Instant::now() > deadline {
             child.kill()?;
             let _ = child.wait();
-            return Err(TestError::message(format!(
-                "crash worker for {scenario} did not become ready"
-            )));
+            return Err(TestError::WorkerReadinessTimeout {
+                scenario: scenario.to_owned(),
+                stderr: worker_stderr(stderr_path),
+            });
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    Ok(())
+}
+
+fn await_worker_started(
+    child: &mut std::process::Child,
+    stderr_path: &Path,
+    scenario: &str,
+    start_budget: Duration,
+) -> Result<()> {
+    let marker = format!("crash worker {scenario} started");
+    let deadline = Instant::now() + start_budget;
+    loop {
+        if worker_stderr(stderr_path).contains(&marker) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            let stderr = worker_stderr(stderr_path);
+            return Err(TestError::message(format!(
+                "crash worker {scenario} died before starting: {status}: {stderr}"
+            )));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            let _ = child.wait();
+            let stderr = worker_stderr(stderr_path);
+            return Err(TestError::message(format!(
+                "crash worker for {scenario} did not start: {stderr}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn kill_and_require_signal(child: &mut std::process::Child, scenario: &str) -> Result<()> {
     child.kill()?;
     let status = child.wait()?;
     if status.success() {
@@ -447,21 +495,20 @@ fn run_marker_scenario(scenario: &str) -> Result<(tempfile::TempDir, NodeConfig,
     base.publish_checkpoint()?;
     drop(base);
 
-    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(30))?;
+    spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
 
     let resumed = NodeState::open(config.clone(), None)?;
     Ok((temp, config, resumed))
 }
 
-fn read_stderr(mut stderr: std::process::ChildStderr) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let mut output = String::new();
-    stderr.read_to_string(&mut output)?;
-    Ok(output)
-}
-fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let mut child = Command::new(executable)
+fn spawn_worker(
+    scenario: &str,
+    data_dir: &Path,
+    pre_ready_delay: Option<Duration>,
+) -> Result<(std::process::Child, PathBuf)> {
+    let stderr_path = data_dir.with_extension("stderr");
+    let mut child = Command::new(std::env::current_exe()?);
+    child
         .args([
             "--ignored",
             "--exact",
@@ -473,38 +520,62 @@ fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> 
         .env(SCENARIO_ENV, scenario)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(std::fs::File::create(&stderr_path)?);
+    if let Some(delay) = pre_ready_delay {
+        child.env(PRE_READY_DELAY_ENV, delay.as_millis().to_string());
+    }
+    Ok((child.spawn()?, stderr_path))
+}
 
-    let ready = data_dir.join("crash-test-ready");
-    let deadline = Instant::now() + budget;
-    while !ready.is_file() {
-        if let Some(status) = child.try_wait()? {
-            let stderr = child.stderr.take().map_or_else(String::new, |stderr| {
-                read_stderr(stderr).unwrap_or_default()
-            });
-            return Err(TestError::message(format!(
-                "crash worker for {scenario} exited early ({status}): {stderr}"
-            )));
-        }
-        if Instant::now() >= deadline {
+fn worker_stderr(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, None)?;
+    await_worker_ready(&mut child, &stderr_path, data_dir, scenario, budget)?;
+    kill_and_require_signal(&mut child, scenario)
+}
+#[test]
+fn readiness_timeout_reports_worker_stderr() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("timeout-probe-node");
+    let (mut child, stderr_path) = spawn_worker("apply", &data_dir, Some(Duration::from_secs(60)))?;
+    await_worker_started(&mut child, &stderr_path, "apply", Duration::from_secs(60))?;
+    let error = match await_worker_ready(
+        &mut child,
+        &stderr_path,
+        &data_dir,
+        "apply",
+        Duration::from_millis(300),
+    ) {
+        Ok(()) => {
             child.kill()?;
             let _ = child.wait();
-            return Err(TestError::message(format!(
-                "crash worker for {scenario} did not become ready"
-            )));
+            return Err(TestError::message(
+                "a delayed child must miss the short readiness bound",
+            ));
         }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    child.kill()?;
-    let status = child.wait()?;
-    if status.success() {
-        return Err(TestError::message(format!(
-            "crash worker for {scenario} exited successfully instead of being killed"
-        )));
-    }
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    let TestError::WorkerReadinessTimeout { scenario, stderr } = error else {
+        panic!("the short bound must surface a readiness timeout: {error:?}")
+    };
+    assert_eq!(
+        scenario, "apply",
+        "the timeout must name the scenario that missed its bound"
+    );
+    assert!(
+        message.contains("did not become ready") && message.contains("crash worker apply started"),
+        "the timeout Display must carry the worker stderr: {message}"
+    );
+    assert!(
+        stderr.contains("crash worker apply started"),
+        "the timeout must carry the worker stderr: {stderr}"
+    );
     Ok(())
 }
+
 fn crash_test_backend(
     default: bitcoin_rs_storage::StorageBackend,
 ) -> bitcoin_rs_storage::StorageBackend {
@@ -522,6 +593,9 @@ fn crash_test_backend(
         "BITCOIN_RS_CRASH_TEST_BACKEND {value:?} is not compiled into this test binary"
     );
     backend
+}
+fn selected_backend_is_rocksdb() -> bool {
+    crash_test_backend(StorageBackend::RocksDb) == StorageBackend::RocksDb
 }
 fn corrupt_durable_head_row(chainstate_dir: &Path, backend: StorageBackend) -> Result<()> {
     fn flip_payload_bit<S: KvStore>(store: &S) -> Result<()> {
@@ -600,7 +674,7 @@ fn mined_regtest_child_at(prev_blockhash: BlockHash, height: u32) -> Result<Bloc
         lock_time: LockTime::ZERO,
         inputs: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: Script::from_bytes(coinbase_height_push(height)?),
+            script_sig: Script::from_bytes(coinbase_height_push(height)),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
@@ -611,7 +685,7 @@ fn mined_regtest_child_at(prev_blockhash: BlockHash, height: u32) -> Result<Bloc
     };
     let mut block = Block {
         header: Header {
-            version: 1,
+            version: 4,
             prev_blockhash,
             merkle_root: Hash256::default(),
             time: Network::Regtest.genesis_block().header.time + height,
@@ -627,17 +701,10 @@ fn mined_regtest_child_at(prev_blockhash: BlockHash, height: u32) -> Result<Bloc
     Ok(block)
 }
 
-fn coinbase_height_push(height: u32) -> Result<Vec<u8>> {
-    let mut bytes = height.to_le_bytes().to_vec();
-    while bytes.len() > 1 && bytes.last() == Some(&0) {
-        bytes.pop();
-    }
-    if bytes.last().is_some_and(|last| last & 0x80 != 0) {
-        bytes.push(0);
-    }
-    let mut push = vec![u8::try_from(bytes.len())?];
-    push.extend(bytes);
-    Ok(push)
+fn coinbase_height_push(height: u32) -> Vec<u8> {
+    let mut push = regtest_fixture::script_num_push(i64::from(height));
+    push.push(0x00);
+    push
 }
 
 const WINDOW_OUTPUT_SAT: u64 = 1;
@@ -751,72 +818,712 @@ fn run_window_commit_worker(state: &NodeState, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn coin_records(
-    state: &NodeState,
-    txids: &[bitcoin_rs_consensus::primitives::Txid],
-) -> Result<Vec<Option<Vec<u8>>>> {
-    let coins = state.coins();
-    txids
-        .iter()
-        .map(|txid| {
-            let key = bitcoin_rs_storage::CoinKey(txid.0.to_le_bytes());
-            let record = coins
-                .get(&key)
-                .map_err(|error| TestError::message(error.to_string()))?;
-            Ok(record.map(|bytes| bytes.to_vec()))
-        })
-        .collect()
-}
-
 // RCV-04
 #[test]
 fn sigkill_during_window_commit_restarts_to_sequential_prefix() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data_dir = temp.path().join("window-commit-node");
-    spawn_and_kill_worker("window-commit", &data_dir, Duration::from_secs(120))?;
+    spawn_and_kill_worker("window-commit", &data_dir, Duration::from_secs(120), None)?;
 
-    let resumed = NodeState::open(crash_config("window-commit", data_dir), None)?;
-    let oracle = NodeState::open(
-        crash_config("window-commit", temp.path().join("oracle-node")),
-        None,
-    )?;
     let (prefix, window_a, window_b) = window_commit_blocks()?;
-    let touched: Vec<_> = prefix
+    let chain: Vec<Block> = prefix
         .iter()
         .chain(&window_a)
         .chain(&window_b)
-        .flat_map(|block| {
-            block
-                .txs
-                .iter()
-                .map(bitcoin_rs_consensus::primitives::Tx::txid)
-        })
+        .cloned()
         .collect();
-    let genesis =
-        bitcoin_rs_consensus::primitives::BlockImage::from_local(Network::Regtest.genesis_block());
-    oracle.apply_block(&genesis)?;
-    for block in prefix.iter().chain(&window_a) {
-        oracle.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+    assert_eq!(
+        restart_at_replayed_head(
+            &data_dir,
+            temp.path().join("oracle-node"),
+            &chain,
+            "window-commit"
+        )?,
+        prefix.len() + window_a.len(),
+        "a window killed inside its commit must leave the last durable window as the tip"
+    );
+    Ok(())
+}
+
+struct EpochCommitUntilKilled {
+    marker: PathBuf,
+    after_batch: bool,
+}
+
+impl EpochCommitUntilKilled {
+    fn hold(&self) -> core::result::Result<(), bitcoin_rs_storage::CommitError> {
+        std::fs::write(&self.marker, b"epoch-commit").map_err(|error| {
+            bitcoin_rs_storage::CommitError::Storage(bitcoin_rs_storage::StorageError::backend(
+                error.to_string(),
+            ))
+        })?;
+        loop {
+            std::thread::sleep(Duration::from_mins(1));
+        }
+    }
+}
+
+impl bitcoin_rs_storage::commit::CommitFault for EpochCommitUntilKilled {
+    fn before_commit(
+        &self,
+        _prefix: &bitcoin_rs_storage::commit::AcceptedPrefix,
+    ) -> core::result::Result<(), bitcoin_rs_storage::CommitError> {
+        if self.after_batch {
+            return Ok(());
+        }
+        self.hold()
+    }
+
+    fn after_commit(
+        &self,
+        _prefix: &bitcoin_rs_storage::commit::AcceptedPrefix,
+        _receipt: &bitcoin_rs_storage::DurableReceipt,
+    ) {
+        if self.after_batch {
+            let _ = self.hold();
+        }
+    }
+}
+
+fn run_epoch_worker(state: &NodeState, data_dir: &Path, scenario: &str) -> Result<()> {
+    let (prefix, window_a, window_b) = window_commit_blocks()?;
+    state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+        Network::Regtest.genesis_block(),
+    ))?;
+    for block in &prefix {
+        state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
             block.clone(),
         ))?;
     }
+    state.publish_checkpoint()?;
+    let chain = state.chainstate();
+    let marker = data_dir.join("crash-test-ready");
+    if matches!(scenario, "epoch-before-batch" | "epoch-after-batch") {
+        chain.set_commit_fault(std::sync::Arc::new(EpochCommitUntilKilled {
+            marker: marker.clone(),
+            after_batch: scenario == "epoch-after-batch",
+        }));
+    }
+    let images: Vec<_> = window_a
+        .iter()
+        .chain(&window_b)
+        .cloned()
+        .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+        .collect();
+    let refs: Vec<_> = images.iter().collect();
+    let mut epoch = chain
+        .hold_epoch(state.chain_followers())
+        .map_err(|error| TestError::message(error.to_string()))?;
+    for end in [window_a.len(), refs.len()] {
+        let committed = epoch
+            .connect_window(&refs[..end])
+            .map_err(|error| TestError::message(format!("{error:?}")))?;
+        if !committed.is_empty() {
+            return Err(TestError::message("the epoch committed before its close"));
+        }
+    }
+    if scenario == "epoch-open" {
+        std::fs::write(&marker, b"epoch-open")?;
+        loop {
+            std::thread::sleep(Duration::from_mins(1));
+        }
+    }
+    if scenario == "epoch-inside-batch" {
+        let (name, len) = newest_wal(data_dir)?;
+        std::fs::write(data_dir.join(WAL_BEFORE_BATCH), format!("{name}\n{len}"))?;
+        chain
+            .commit_authority()
+            .store()
+            .arm_persist_fault(PersistFault::KillBeforeSync);
+    }
+    epoch
+        .commit(&refs)
+        .map_err(|error| TestError::message(format!("{error:?}")))?;
+    Err(TestError::message(
+        "the epoch commit returned instead of holding or killing the process",
+    ))
+}
 
-    let last_committed = window_a
-        .last()
-        .ok_or_else(|| std::io::Error::other("window A has blocks"))?;
-    let resumed_tip = resumed
+fn coin_family(state: &NodeState) -> Result<CoinRows> {
+    Ok(state
+        .coins()
+        .store()
+        .iter_prefix(ColumnFamily::Coins, &[])?
+        .collect::<core::result::Result<Vec<_>, _>>()?)
+}
+
+fn epoch_chain() -> Result<(usize, Vec<Block>)> {
+    let (prefix, window_a, window_b) = window_commit_blocks()?;
+    let chain = prefix
+        .iter()
+        .chain(&window_a)
+        .chain(&window_b)
+        .cloned()
+        .collect();
+    Ok((prefix.len(), chain))
+}
+
+type CoinRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn engine_state(data_dir: &Path) -> Result<(usize, CoinRows)> {
+    let backend = test_config(data_dir.to_path_buf()).storage.backend;
+    let chainstate_dir = data_dir.join("chainstate");
+    match backend {
+        StorageBackend::RocksDb => engine_state_from(std::sync::Arc::new(
+            bitcoin_rs_storage::RocksDbStore::open_with_cache(chainstate_dir, 0)?,
+        )),
+        #[cfg(feature = "surrealkv")]
+        StorageBackend::SurrealKv => engine_state_from(std::sync::Arc::new(
+            bitcoin_rs_storage::SurrealKvStore::open_with_cache(chainstate_dir, 0)?,
+        )),
+        #[cfg(not(feature = "surrealkv"))]
+        StorageBackend::SurrealKv => Err(TestError::message(
+            "surrealkv is not compiled into this test binary",
+        )),
+        #[cfg(feature = "mdbx")]
+        StorageBackend::Mdbx => engine_state_from(std::sync::Arc::new(
+            bitcoin_rs_storage::MdbxStore::open_with_cache(chainstate_dir, 0)?,
+        )),
+        #[cfg(not(feature = "mdbx"))]
+        StorageBackend::Mdbx => Err(TestError::message(
+            "mdbx is not compiled into this test binary",
+        )),
+    }
+}
+
+fn engine_state_from<S: KvStore>(store: std::sync::Arc<S>) -> Result<(usize, CoinRows)> {
+    let head = bitcoin_rs_storage::DurableHeadStore::load(
+        &bitcoin_rs_storage::KvDurableHeadStore::new(store.clone()),
+    )?
+    .ok_or_else(|| TestError::message("the engine holds no durable head"))?;
+    let coins = store
+        .iter_prefix(ColumnFamily::Coins, &[])?
+        .collect::<core::result::Result<Vec<_>, _>>()?;
+    Ok((usize::try_from(head.height)?, coins))
+}
+
+fn restart_at_replayed_head(
+    data_dir: &Path,
+    oracle_dir: PathBuf,
+    chain: &[Block],
+    context: &str,
+) -> Result<usize> {
+    let (height, engine_coins) = engine_state(data_dir)?;
+    let resumed = NodeState::open(crash_config(context, data_dir.to_path_buf()), None)?;
+    let tip = resumed
         .chainstate()
         .applied_tip_snapshot()
         .ok_or_else(|| std::io::Error::other("restarted node has no applied tip"))?;
     assert_eq!(
-        (resumed_tip.height, resumed_tip.hash),
-        (102, last_committed.block_hash().0),
-        "a window killed inside its commit must leave the last durable window as the tip"
+        usize::try_from(tip.height)?,
+        height,
+        "{context}: restart lands on the durable head the engine holds"
+    );
+    let head = height
+        .checked_sub(1)
+        .and_then(|index| chain.get(index))
+        .ok_or_else(|| {
+            TestError::message(format!("{context}: head height {height} is off the chain"))
+        })?;
+    assert_eq!(
+        tip.hash,
+        head.block_hash().0,
+        "{context}: the tip is a block of the chain"
+    );
+    let oracle = NodeState::open(crash_config(context, oracle_dir), None)?;
+    oracle.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+        Network::Regtest.genesis_block(),
+    ))?;
+    for block in &chain[..height] {
+        oracle.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+            block.clone(),
+        ))?;
+    }
+    let replayed = coin_family(&oracle)?;
+    assert!(
+        engine_coins == replayed,
+        "{context}: engine coins before restart ({} rows) differ from sequential execution to the durable head ({} rows)",
+        engine_coins.len(),
+        replayed.len()
+    );
+    let restarted = coin_family(&resumed)?;
+    assert!(
+        restarted == replayed,
+        "{context}: restarted coins ({} rows) differ from sequential execution to the durable head ({} rows)",
+        restarted.len(),
+        replayed.len()
+    );
+    let (restarted, replayed) = (
+        resumed.chainstate().coin_stats_handle().snapshot(),
+        oracle.chainstate().coin_stats_handle().snapshot(),
     );
     assert_eq!(
-        coin_records(&resumed, &touched)?,
-        coin_records(&oracle, &touched)?,
-        "restarted coins must equal sequential execution of the durable prefix"
+        (
+            restarted.muhash.finalize_hash(),
+            restarted.height,
+            restarted.total_amount,
+            restarted.bogo_size,
+            restarted.tx_count,
+            restarted.utxo_count,
+        ),
+        (
+            replayed.muhash.finalize_hash(),
+            replayed.height,
+            replayed.total_amount,
+            replayed.bogo_size,
+            replayed.tx_count,
+            replayed.utxo_count,
+        ),
+        "{context}: restarted coin statistics equal sequential execution to the durable head"
     );
+    Ok(height)
+}
+
+// RCV-03, RCV-04, SYNC-02
+#[test]
+fn sigkill_around_an_epoch_commit_restarts_at_the_old_or_the_new_head() -> Result<()> {
+    let (old, chain) = epoch_chain()?;
+    for (scenario, head) in [
+        ("epoch-open", old),
+        ("epoch-before-batch", old),
+        ("epoch-after-batch", chain.len()),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join(format!("{scenario}-node"));
+        spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
+
+        assert_eq!(
+            restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, scenario)?,
+            head,
+            "scenario {scenario} restarts at the head its last durable batch names"
+        );
+    }
     Ok(())
+}
+
+const WAL_BEFORE_BATCH: &str = "wal-before-batch";
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+fn newest_wal(data_dir: &Path) -> Result<(String, u64)> {
+    let mut newest: Option<(u64, String, u64)> = None;
+    for entry in std::fs::read_dir(data_dir.join("chainstate"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(number) = name
+            .strip_suffix(".log")
+            .and_then(|stem| stem.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(best, _, _)| number > *best) {
+            newest = Some((number, name, entry.metadata()?.len()));
+        }
+    }
+    newest
+        .map(|(_, name, len)| (name, len))
+        .ok_or_else(|| TestError::message("the chainstate engine has no write-ahead log"))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum WalCut {
+    Whole,
+    LostBatch,
+    LastByte,
+}
+
+#[cfg(unix)]
+fn cut_wal(data_dir: &Path, cut: WalCut) -> Result<()> {
+    let record = std::fs::read_to_string(data_dir.join(WAL_BEFORE_BATCH))?;
+    let (name, before) = record
+        .split_once('\n')
+        .ok_or_else(|| TestError::message("malformed write-ahead log record"))?;
+    let before: u64 = before
+        .parse()
+        .map_err(|error: std::num::ParseIntError| TestError::message(error.to_string()))?;
+    let (newest, after) = newest_wal(data_dir)?;
+    assert_eq!(
+        newest, name,
+        "the killed batch went to the recorded write-ahead log"
+    );
+    assert!(
+        after > before,
+        "the killed batch reached the write-ahead log"
+    );
+    let len = match cut {
+        WalCut::Whole => return Ok(()),
+        WalCut::LostBatch => before,
+        WalCut::LastByte => after - 1,
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(data_dir.join("chainstate").join(name))?
+        .set_len(len)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn await_self_kill(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, None)?;
+    let deadline = Instant::now() + budget;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            let _ = child.wait();
+            return Err(TestError::message(format!(
+                "crash worker for {scenario} did not reach the kill seam"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if status.signal() != Some(SIGKILL) {
+        let stderr = worker_stderr(&stderr_path);
+        return Err(TestError::message(format!(
+            "crash worker for {scenario} ended with {status} instead of SIGKILL: {stderr}"
+        )));
+    }
+    Ok(())
+}
+
+// RCV-03, RCV-04
+#[cfg(unix)]
+#[test]
+fn sigkill_inside_the_epoch_batch_write_restarts_at_the_old_or_the_new_head() -> Result<()> {
+    if !selected_backend_is_rocksdb() {
+        return Ok(());
+    }
+    let (old, chain) = epoch_chain()?;
+    for (cut, head) in [
+        (WalCut::Whole, chain.len()),
+        (WalCut::LostBatch, old),
+        (WalCut::LastByte, old),
+    ] {
+        let context = format!("{cut:?}");
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("epoch-inside-batch-node");
+        await_self_kill("epoch-inside-batch", &data_dir, Duration::from_secs(120))?;
+        cut_wal(&data_dir, cut)?;
+
+        assert_eq!(
+            restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, &context)?,
+            head,
+            "{context}: the engine resolves the killed batch to the whole batch or none of it"
+        );
+    }
+    Ok(())
+}
+
+// RCV-04, CMT-04
+#[test]
+fn a_faulted_epoch_batch_closes_admission_and_restarts_at_a_replayed_head() -> Result<()> {
+    if !selected_backend_is_rocksdb() {
+        return Ok(());
+    }
+    let (old, chain) = epoch_chain()?;
+    let epoch_blocks: Vec<_> = chain[old..]
+        .iter()
+        .cloned()
+        .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+        .collect();
+    for (fault, head) in [
+        (PersistFault::FailApply, old),
+        (PersistFault::FailSync, chain.len()),
+    ] {
+        let context = format!("{fault:?}");
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("faulted-node");
+        let state = NodeState::open(crash_config(&context, data_dir.clone()), None)?;
+        state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+            Network::Regtest.genesis_block(),
+        ))?;
+        for block in &chain[..old] {
+            state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+                block.clone(),
+            ))?;
+        }
+        state.publish_checkpoint()?;
+        let chainstate = state.chainstate();
+        let error = {
+            let mut epoch = chainstate
+                .hold_epoch(state.chain_followers())
+                .map_err(|error| TestError::message(error.to_string()))?;
+            let refs: Vec<_> = epoch_blocks.iter().collect();
+            if !epoch
+                .connect_window(&refs)
+                .map_err(|error| TestError::message(format!("{error:?}")))?
+                .is_empty()
+            {
+                return Err(TestError::message("the epoch committed before its close"));
+            }
+            chainstate
+                .commit_authority()
+                .store()
+                .arm_persist_fault(fault);
+            epoch.commit(&refs).err().ok_or_else(|| {
+                TestError::message(format!("{context}: the faulted batch committed"))
+            })?
+        };
+        assert_eq!(
+            error.disposition,
+            bitcoin_rs_chain::WindowApplyDisposition::Fatal,
+            "{context}: a failed epoch batch is fatal"
+        );
+        assert!(
+            chainstate.commit_authority().is_admission_closed(),
+            "{context}: a failed epoch batch closes mutation admission"
+        );
+        assert!(
+            !chainstate.coins().has_dirty(),
+            "{context}: a failed epoch batch drops every dirty coin record"
+        );
+        drop(chainstate);
+        drop(state);
+
+        assert_eq!(
+            restart_at_replayed_head(&data_dir, temp.path().join("oracle-node"), &chain, &context)?,
+            head,
+            "{context}: restart resolves the failed batch by the durable head"
+        );
+    }
+    Ok(())
+}
+
+const CORE_SUBSIDY_SAT: u64 = 5_000_000_000;
+const CORE_SPEND_SAT: u64 = 100_000_000;
+const OP_1: u8 = 0x51;
+const OP_2: u8 = 0x52;
+const OP_EQUAL: u8 = 0x87;
+
+struct CoreVector {
+    prefix: Vec<Block>,
+    window_a: Vec<Block>,
+    window_b: Vec<Block>,
+}
+
+fn core_spend(previous_output: OutPoint, script_sig: Vec<u8>, outputs: &[&[u8]]) -> Tx {
+    Tx {
+        version: 2,
+        lock_time: LockTime::ZERO,
+        inputs: vec![TxIn {
+            previous_output,
+            script_sig: Script::from_bytes(script_sig),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        outputs: outputs
+            .iter()
+            .map(|script| TxOut {
+                value: Amount::from_sat(CORE_SPEND_SAT),
+                script_pubkey: Script::from_bytes(script.to_vec()),
+            })
+            .collect(),
+    }
+}
+
+fn core_block(prev_blockhash: BlockHash, height: u32, txs: Vec<Tx>) -> Result<Block> {
+    let mut height_push = regtest_fixture::script_num_push(i64::from(height));
+    height_push.resize(height_push.len().max(2), 0x00);
+    let coinbase = Tx {
+        version: 2,
+        lock_time: LockTime::ZERO,
+        inputs: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: Script::from_bytes(height_push),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        outputs: vec![TxOut {
+            value: Amount::from_sat(CORE_SUBSIDY_SAT),
+            script_pubkey: Script::from_bytes(vec![OP_1]),
+        }],
+    };
+    let mut block = Block {
+        header: Header {
+            version: 4,
+            prev_blockhash,
+            merkle_root: Hash256::default(),
+            time: Network::Regtest.genesis_block().header.time + height,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        },
+        txs: core::iter::once(coinbase).chain(txs).collect(),
+    };
+    block.header.merkle_root = regtest_fixture::merkle_root(&block.txs)
+        .ok_or_else(|| std::io::Error::other("test block has no merkle root"))?;
+    regtest_fixture::mine_block_to_declared_target(&mut block)?;
+    Ok(block)
+}
+
+fn core_vector() -> Result<CoreVector> {
+    let mut parent = Network::Regtest.genesis_block().block_hash();
+    let mut prefix = Vec::new();
+    for height in 1..=100_u32 {
+        let block = core_block(parent, height, Vec::new())?;
+        parent = block.block_hash();
+        prefix.push(block);
+    }
+    let coinbase_of = |height: usize| OutPoint::new(prefix[height - 1].txs[0].txid(), 0);
+    let equal_two: &[u8] = &[OP_2, OP_EQUAL];
+    let locked = core_spend(coinbase_of(1), Vec::new(), &[equal_two, equal_two]);
+    let locked_txid = locked.txid();
+    let block101 = core_block(parent, 101, vec![locked])?;
+    let unlock = core_spend(OutPoint::new(locked_txid, 0), vec![OP_2], &[&[OP_1]]);
+    let block102 = core_block(block101.block_hash(), 102, vec![unlock])?;
+    let plain = core_spend(coinbase_of(2), Vec::new(), &[&[OP_1]]);
+    let block103 = core_block(block102.block_hash(), 103, vec![plain])?;
+    let false_unlock = core_spend(OutPoint::new(locked_txid, 1), vec![OP_1], &[&[OP_1]]);
+    let block104 = core_block(block103.block_hash(), 104, vec![false_unlock])?;
+    let block105 = core_block(block104.block_hash(), 105, Vec::new())?;
+    Ok(CoreVector {
+        prefix,
+        window_a: vec![block101, block102],
+        window_b: vec![block103, block104, block105],
+    })
+}
+
+const CORE_TIP: &str = "097ce04d1066197a9af853d0bd917d26c923f591ca02425370017ec042a6a07d";
+const CORE_REJECTED: &str = "50bdcb5fcee9cb996dc824893f8b390d78bf3ef23f577823e4623f1acb0a4334";
+const CORE_REJECT_CLASS: &str = "block-script-verify-flag-failed";
+const CORE_MUHASH: &str = "59f07fb9ef9c032fc055e5134b303d3d95bec97a7b0ae328b1179886f7377d45";
+const CORE_TXOUTS: u64 = 104;
+
+fn assert_core_tip(state: &NodeState, context: &str) -> Result<()> {
+    let chainstate = state.chainstate();
+    let tip = chainstate
+        .applied_tip_snapshot()
+        .ok_or_else(|| std::io::Error::other("the node has no applied tip"))?;
+    assert_eq!(tip.hash.to_string(), CORE_TIP, "{context}: applied tip");
+    let head = state
+        .durable_head()
+        .load()?
+        .ok_or_else(|| TestError::message("the durable head must exist"))?;
+    assert_eq!(head.tip.to_string(), CORE_TIP, "{context}: durable head");
+    let stats = chainstate.coin_stats_handle().snapshot();
+    assert_eq!(
+        stats.muhash.finalize_hash().to_string_be(),
+        CORE_MUHASH,
+        "{context}: coins at the head"
+    );
+    assert_eq!(stats.utxo_count, CORE_TXOUTS, "{context}: coin count");
+    Ok(())
+}
+
+// WIN-08, RCV-04, SYNC-02
+#[test]
+fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> Result<()> {
+    let vector = core_vector()?;
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("core-vector-node");
+    let config = crash_config("core-vector", data_dir.clone());
+    let state = NodeState::open(config.clone(), None)?;
+    state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+        Network::Regtest.genesis_block(),
+    ))?;
+    for block in &vector.prefix {
+        state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
+            block.clone(),
+        ))?;
+    }
+    let images = |blocks: &[Block]| -> Vec<bitcoin_rs_consensus::primitives::BlockImage> {
+        blocks
+            .iter()
+            .cloned()
+            .map(bitcoin_rs_consensus::primitives::BlockImage::from_local)
+            .collect()
+    };
+    let (window_a, window_b) = (images(&vector.window_a), images(&vector.window_b));
+    let refs: Vec<_> = window_a.iter().chain(&window_b).collect();
+    let chainstate = state.chainstate();
+    let error = {
+        let mut epoch = chainstate
+            .hold_epoch(state.chain_followers())
+            .map_err(|error| TestError::message(error.to_string()))?;
+        if !epoch
+            .connect_window(&refs[..window_a.len()])
+            .map_err(|error| TestError::message(format!("{error:?}")))?
+            .is_empty()
+        {
+            return Err(TestError::message("the epoch committed before the failure"));
+        }
+        epoch
+            .connect_window(&refs)
+            .err()
+            .ok_or_else(|| TestError::message("the epoch connects the invalid script"))?
+    };
+
+    let applied_in_window_b = error
+        .applied
+        .checked_sub(window_a.len())
+        .ok_or_else(|| TestError::message("the epoch did not commit the first window"))?;
+    let first_failure = vector
+        .window_b
+        .get(applied_in_window_b)
+        .ok_or_else(|| TestError::message("the failure names no block of the window"))?;
+    assert_eq!(first_failure.block_hash().0.to_string(), CORE_REJECTED);
+    let ConnectFailure::Apply(bitcoin_rs_chain::ApplyError::Consensus(consensus)) =
+        error.source.as_ref()
+    else {
+        return Err(TestError::message(format!(
+            "the first failure is not a consensus rejection: {}",
+            error.source
+        )));
+    };
+    let invalid_code = bitcoin_rs_consensus::script::ScriptError::Invalid {
+        code: bitcoin_rs_consensus::script::ScriptErrCode::EvalFalse,
+    }
+    .to_string();
+    assert!(
+        matches!(
+            consensus,
+            bitcoin_rs_consensus::ConsensusError::Script { reason, .. } if *reason == invalid_code
+        ),
+        "the first failure is Core's SCRIPT_ERR_EVAL_FALSE: {consensus}"
+    );
+    assert_eq!(
+        bitcoin_rs_wire::mining::consensus_reject_reason(consensus)
+            .split_once(' ')
+            .map(|(class, _)| class),
+        Some(CORE_REJECT_CLASS)
+    );
+    assert_eq!(
+        error
+            .committed
+            .iter()
+            .map(|outcome| outcome.hash.to_string())
+            .collect::<Vec<_>>(),
+        vector
+            .window_a
+            .iter()
+            .chain(&vector.window_b[..applied_in_window_b])
+            .map(|block| block.block_hash().0.to_string())
+            .collect::<Vec<_>>(),
+        "the epoch commits every block before the first failure"
+    );
+    assert_core_tip(&state, "after the failure")?;
+    drop(chainstate);
+    drop(state);
+
+    let chain: Vec<Block> = vector
+        .prefix
+        .iter()
+        .chain(&vector.window_a)
+        .chain(&vector.window_b)
+        .cloned()
+        .collect();
+    assert_eq!(
+        restart_at_replayed_head(
+            &data_dir,
+            temp.path().join("oracle-node"),
+            &chain,
+            "core-vector"
+        )?,
+        vector.prefix.len() + vector.window_a.len() + applied_in_window_b,
+        "the engine holds the head before the first failure"
+    );
+    assert_core_tip(&NodeState::open(config, None)?, "after a restart")
 }

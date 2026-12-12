@@ -1,9 +1,13 @@
-use bitcoin_rs_p2p::inv::native_block_hash;
+use bitcoin_rs_p2p::inv::{TransactionId, native_block_hash};
 
 use std::sync::Arc;
 
-use bitcoin::bip152::{BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds};
+use bitcoin::Transaction as RegistryTransaction;
+use bitcoin::bip152::{
+    BlockTransactions, BlockTransactionsRequest, HeaderAndShortIds, PrefilledTransaction, ShortId,
+};
 use bitcoin::blockdata::block::Block as RegistryBlock;
+use bitcoin::blockdata::block::Header as RegistryHeader;
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
@@ -11,7 +15,7 @@ use bitcoin_rs_chain::chain::{BlockTree, BlockTreeReader, NodeStatus, TipReader}
 use bitcoin_rs_consensus::header_rules::ChainWork;
 use bitcoin_rs_consensus::primitives::layout::{ParsedBlock, ParsedTransaction};
 use bitcoin_rs_consensus::primitives::{
-    BlockHash, BlockImage, Hash256, Header, Network, deserialize,
+    BlockHash, BlockImage, Hash256, Header, Network, Tx, deserialize,
 };
 use bitcoin_rs_storage::block_body::BlockBodySource;
 use parking_lot::Mutex;
@@ -21,6 +25,7 @@ use parking_lot::RwLock;
 use bitcoin_rs_p2p::dispatch::{
     ChainQuery, CommittedTip, FilterRequest, FilterServing, InventoryServing, StaleTipHeaders,
 };
+use bitcoin_rs_p2p::inbound::block_memory::{BlockMemory, BlockMemoryCredit};
 use bitcoin_rs_p2p::staletip::{
     CompressedHeader, MAX_STALETIP_HEADERS, STALETIP_RECENT_WINDOW, StaleTipAnnouncement,
 };
@@ -39,20 +44,61 @@ enum ServingPolicy {
     BlockTransactions,
 }
 
-type HeldBlock = (Hash256, Arc<BlockImage>);
+pub(super) struct HeldBlock {
+    pub(super) body: BlockImage,
+    transaction_index: Box<[(TransactionId, usize)]>,
+    _credit: BlockMemoryCredit,
+}
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RecentBlockSlot {
-    inner: Arc<Mutex<Option<HeldBlock>>>,
+    inner: Arc<Mutex<Option<Arc<HeldBlock>>>>,
+    memory: Arc<BlockMemory>,
 }
 
 impl RecentBlockSlot {
-    pub fn store(&self, hash: Hash256, block: Arc<BlockImage>) {
-        *self.inner.lock() = Some((hash, block));
+    #[must_use]
+    pub fn new(memory: Arc<BlockMemory>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            memory,
+        }
+    }
+
+    pub(super) fn prepare(&self, block: &BlockImage) -> Result<Arc<HeldBlock>, PeerError> {
+        let entry_count = block.tx_count().checked_mul(2).ok_or_else(|| {
+            PeerError::Io(std::io::Error::other("recent block index size overflow"))
+        })?;
+        let bytes = entry_count
+            .checked_mul(core::mem::size_of::<(TransactionId, usize)>())
+            .and_then(|index| index.checked_add(block.retained_heap_bytes()))
+            .and_then(|heap| heap.checked_add(core::mem::size_of::<(usize, usize, HeldBlock)>()))
+            .ok_or_else(|| {
+                PeerError::Io(std::io::Error::other(
+                    "recent block retention size overflow",
+                ))
+            })?;
+        let credit = self.memory.try_reserve(bytes)?;
+        let mut transaction_index = Vec::with_capacity(entry_count);
+        for position in 0..block.tx_count() {
+            let tx = block.tx(position);
+            transaction_index.push((TransactionId::Txid(tx.txid()), position));
+            transaction_index.push((TransactionId::Wtxid(tx.wtxid()), position));
+        }
+        transaction_index.sort_unstable();
+        Ok(Arc::new(HeldBlock {
+            body: block.clone(),
+            transaction_index: transaction_index.into_boxed_slice(),
+            _credit: credit,
+        }))
+    }
+
+    pub(super) fn store(&self, held: Arc<HeldBlock>) -> Option<Arc<HeldBlock>> {
+        self.inner.lock().replace(held)
     }
 
     #[must_use]
-    pub fn load(&self) -> Option<(Hash256, Arc<BlockImage>)> {
+    pub(super) fn load(&self) -> Option<Arc<HeldBlock>> {
         self.inner.lock().clone()
     }
 }
@@ -64,7 +110,7 @@ pub struct ActiveChainQuery {
     block_body_source: Option<Arc<dyn BlockBodySource>>,
     network: Network,
     compact_filters: Option<Arc<dyn bitcoin_rs_index::CompactFilterQuery>>,
-    recent: RecentBlockSlot,
+    recent: Option<RecentBlockSlot>,
 }
 
 impl ActiveChainQuery {
@@ -76,7 +122,7 @@ impl ActiveChainQuery {
             block_body_source: None,
             network,
             compact_filters: None,
-            recent: RecentBlockSlot::default(),
+            recent: None,
         }
     }
 
@@ -97,7 +143,7 @@ impl ActiveChainQuery {
 
     #[must_use]
     pub fn with_recent_block(mut self, recent: RecentBlockSlot) -> Self {
-        self.recent = recent;
+        self.recent = Some(recent);
         self
     }
 
@@ -186,9 +232,9 @@ impl ActiveChainQuery {
             .map(|(body, _)| Message::BlockBytes(body))
     }
 
-    fn recent_body(&self, hash: BlockHash) -> Option<Arc<BlockImage>> {
-        let (slot_hash, body) = self.recent.load()?;
-        (BlockHash::from(slot_hash) == hash).then_some(body)
+    fn recent_body(&self, hash: BlockHash) -> Option<Arc<HeldBlock>> {
+        let held = self.recent.as_ref()?.load()?;
+        (held.body.block_hash() == hash).then_some(held)
     }
 
     fn held_inventory_eligible(&self, hash: BlockHash) -> bool {
@@ -366,6 +412,15 @@ impl core::fmt::Debug for ActiveChainQuery {
 }
 
 impl ChainQuery for ActiveChainQuery {
+    fn recent_transaction(&self, id: TransactionId) -> Option<Tx> {
+        let held = self.recent.as_ref()?.load()?;
+        let position = held
+            .transaction_index
+            .partition_point(|(candidate, _)| *candidate < id);
+        let (found, index) = *held.transaction_index.get(position)?;
+        (found == id).then(|| held.body.tx(index).materialize())
+    }
+
     fn compact_filters_ready(&self) -> bool {
         self.compact_filters
             .as_ref()
@@ -579,7 +634,7 @@ impl ChainQuery for ActiveChainQuery {
                         outcome.halted = true;
                         return Ok(outcome);
                     }
-                    match cmpct_message_from_image(&body, version) {
+                    match cmpct_message_from_image(&body.body, version) {
                         Some(message) => serve(message)?,
                         None => outcome.not_found.push(*item),
                     }
@@ -612,7 +667,7 @@ impl ChainQuery for ActiveChainQuery {
             if !headroom() {
                 return Ok(None);
             }
-            return Self::blocktxn_message(body.bytes().as_ref(), request, compact_version);
+            return Self::blocktxn_message(body.body.bytes().as_ref(), request, compact_version);
         }
         let Some((tip_height, height)) =
             self.serving_position(hash, ServingPolicy::BlockTransactions)
@@ -738,7 +793,7 @@ impl ActiveChainQuery {
         policy: ServingPolicy,
     ) -> Option<Message> {
         if let Some(body) = self.recent_body(hash) {
-            return cmpct_message_from_image(&body, compact_version?);
+            return cmpct_message_from_image(&body.body, compact_version?);
         }
         self.serving_position(hash, policy)?;
         let version = u32::try_from(compact_version?).ok()?;
@@ -849,13 +904,55 @@ fn fresh_nonce() -> u64 {
 
 pub(crate) fn cmpct_message_from_image(image: &BlockImage, version: u64) -> Option<Message> {
     let version = u32::try_from(version).ok()?;
+    cmpct_message_from_image_with_nonce(image, version, fresh_nonce())
+}
+
+fn cmpct_message_from_image_with_nonce(
+    image: &BlockImage,
+    version: u32,
+    nonce: u64,
+) -> Option<Message> {
     if version != 1 && version != 2 {
         return None;
     }
-    let registry = bitcoin::consensus::encode::deserialize::<RegistryBlock>(image.bytes()).ok()?;
-    let cmpct = HeaderAndShortIds::from_block(&registry, fresh_nonce(), version, &[]).ok()?;
+    let header =
+        bitcoin::consensus::encode::deserialize::<RegistryHeader>(&image.header_bytes()).ok()?;
+    let siphash_keys = ShortId::calculate_siphash_keys(&header, nonce);
+    let mut short_ids = Vec::with_capacity(image.tx_count().saturating_sub(1));
+    for index in 1..image.tx_count() {
+        let view = image.tx(index);
+        let txid = view.txid();
+        let wtxid = view.wtxid();
+        let id_bytes = if version == 1 {
+            txid.as_bytes()
+        } else {
+            wtxid.as_bytes()
+        };
+        short_ids.push(ShortId::with_siphash_keys(id_bytes, siphash_keys));
+    }
+    let mut prefilled_txs = Vec::new();
+    if image.tx_count() > 0 {
+        let mut coinbase = bitcoin::consensus::encode::deserialize::<RegistryTransaction>(
+            image.tx(0).span_bytes(),
+        )
+        .ok()?;
+        if version == 1 {
+            for input in &mut coinbase.input {
+                input.witness.clear();
+            }
+        }
+        prefilled_txs.push(PrefilledTransaction {
+            idx: 0,
+            tx: coinbase,
+        });
+    }
     Some(Message::CmpctBlock(CmpctBlock {
-        compact_block: cmpct,
+        compact_block: HeaderAndShortIds {
+            header,
+            nonce,
+            short_ids,
+            prefilled_txs,
+        },
     }))
 }
 
@@ -907,7 +1004,11 @@ mod tests {
         }
     }
 
-    type TestResult = Result<(), TestError>;
+    type TestResult<T = ()> = Result<T, TestError>;
+
+    fn recent_slot() -> RecentBlockSlot {
+        RecentBlockSlot::new(Arc::new(BlockMemory::default()))
+    }
 
     struct SingleBlockSource {
         height: u32,
@@ -2529,6 +2630,78 @@ mod tests {
         Ok(())
     }
 
+    fn legacy_cmpct_from_image(image: &BlockImage, version: u32, nonce: u64) -> Option<CmpctBlock> {
+        let registry =
+            bitcoin::consensus::encode::deserialize::<RegistryBlock>(image.bytes()).ok()?;
+        Some(CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&registry, nonce, version, &[]).ok()?,
+        })
+    }
+
+    fn handy_cmpct_image(tx_count: usize, witness_stride: usize) -> TestResult<BlockImage> {
+        let header = seed_headers(2)[1];
+        let mut txs = Vec::with_capacity(tx_count);
+        if tx_count > 0 {
+            let mut coinbase = test_tx(0xC0);
+            coinbase.inputs[0].witness = vec![vec![0x51; 32]].into();
+            txs.push(coinbase);
+            for index in 1..tx_count {
+                let byte = u8::try_from(index & 0xFF)?;
+                let mut tx = test_tx(byte);
+                if witness_stride > 0 && index % witness_stride == 0 {
+                    for input in &mut tx.inputs {
+                        input.witness = vec![vec![0x51; 32]].into();
+                    }
+                }
+                txs.push(tx);
+            }
+        }
+        let block = Block { header, txs };
+        let bytes = consensus_bytes(&block);
+        BlockImage::from_raw(bytes::Bytes::from(bytes))
+            .map_err(|_| TestError::Missing("handy cmpct image must parse"))
+    }
+
+    fn served_cmpct(image: &BlockImage, version: u32, nonce: u64) -> Option<CmpctBlock> {
+        match cmpct_message_from_image_with_nonce(image, version, nonce) {
+            Some(Message::CmpctBlock(cmpct)) => Some(cmpct),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compact_serving_matches_full_deserialize_path() -> TestResult {
+        for tx_count in [0_usize, 1, 2, 17, 129] {
+            for witness_stride in [0_usize, 1, 3] {
+                for version in [1_u32, 2] {
+                    for nonce in [0_u64, 1, 0x9E37_79B9_7F4A_7C15, u64::MAX] {
+                        let image = handy_cmpct_image(tx_count, witness_stride)?;
+                        let legacy = legacy_cmpct_from_image(&image, version, nonce)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "legacy cmpct missing: tx_count={tx_count} witness_stride={witness_stride} version={version} nonce={nonce}"
+                                )
+                            });
+                        let served = served_cmpct(&image, version, nonce).unwrap_or_else(|| {
+                            panic!(
+                                "served cmpct missing: tx_count={tx_count} witness_stride={witness_stride} version={version} nonce={nonce}"
+                            )
+                        });
+                        assert_eq!(
+                            bitcoin::consensus::encode::serialize(&legacy.compact_block),
+                            bitcoin::consensus::encode::serialize(&served.compact_block),
+                            "tx_count={tx_count} witness_stride={witness_stride} version={version} nonce={nonce}"
+                        );
+                    }
+                }
+            }
+        }
+        let image = handy_cmpct_image(17, 1)?;
+        assert!(cmpct_message_from_image(&image, 99).is_none());
+        assert!(cmpct_message_from_image(&image, u64::from(u32::MAX) + 1).is_none());
+        Ok(())
+    }
+
     #[test]
     fn compact_exchange_keeps_the_mutually_supported_version() -> TestResult {
         use bitcoin::p2p::Magic;
@@ -2568,6 +2741,7 @@ mod tests {
                             version,
                         }),
                         Some(&query),
+                        None,
                         None,
                         &|| true,
                         &|| true,
@@ -2657,6 +2831,7 @@ mod tests {
                     }),
                     Some(&query),
                     None,
+                    None,
                     &|| true,
                     &|| true,
                     &mut |_| panic!("sendcmpct does not emit a response"),
@@ -2687,6 +2862,7 @@ mod tests {
                         },
                     }),
                     Some(&query),
+                    None,
                     None,
                     &|| true,
                     &|| true,
@@ -2744,6 +2920,7 @@ mod tests {
             peer,
             request,
             Some(query),
+            None,
             None,
             &|| true,
             &|| true,
@@ -3334,15 +3511,88 @@ mod tests {
         headers.iter().map(Header::compute_hash).collect()
     }
 
+    // P2P-01
+    #[test]
+    fn recent_block_lookup_keeps_typed_identities_and_one_body() -> TestResult {
+        use bitcoin_rs_consensus::primitives::block::{
+            block_image_materialize_call_count, transaction_view_materialize_call_count,
+            unwatch_materializations, watch_materializations,
+        };
+        use bitcoin_rs_consensus::primitives::{Txid, Witness, Wtxid};
+        use bitcoin_rs_p2p::inv::TransactionId;
+
+        let coinbase = Network::Regtest.genesis_block().txs[0].clone();
+        let mut witness = test_tx(3);
+        witness.inputs[0].witness = Witness::from_stack(vec![vec![0x51]]);
+        assert_ne!(witness.txid().as_bytes(), witness.wtxid().as_bytes());
+        let block = Block {
+            header: test_header(BlockHash::default(), 21),
+            txs: vec![coinbase.clone(), witness.clone()],
+        };
+        let image = Arc::new(BlockImage::from_local(block));
+        watch_materializations(&image);
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&image)?));
+        assert_eq!(transaction_view_materialize_call_count(&image), 0);
+        let query = query_with(Vec::new())?.with_recent_block(slot.clone());
+        for tx in [&coinbase, &witness] {
+            assert_eq!(
+                query.recent_transaction(TransactionId::Txid(tx.txid())),
+                Some(tx.clone())
+            );
+            assert_eq!(
+                query.recent_transaction(TransactionId::Wtxid(tx.wtxid())),
+                Some(tx.clone())
+            );
+        }
+        assert_eq!(
+            query.recent_transaction(TransactionId::Txid(Txid::from(Hash256::from_le_bytes(
+                witness.wtxid().as_bytes(),
+            )))),
+            None
+        );
+        assert_eq!(
+            query.recent_transaction(TransactionId::Wtxid(Wtxid::from(Hash256::from_le_bytes(
+                witness.txid().as_bytes(),
+            )))),
+            None
+        );
+        assert_eq!(block_image_materialize_call_count(&image), 0);
+        assert_eq!(transaction_view_materialize_call_count(&image), 4);
+        let replacement = test_tx(4);
+        let next = Arc::new(BlockImage::from_local(Block {
+            header: test_header(image.block_hash(), 22),
+            txs: vec![replacement.clone()],
+        }));
+        drop(slot.store(slot.prepare(&next)?));
+        assert_eq!(
+            slot.load().map(|held| held.body.block_hash()),
+            Some(next.block_hash())
+        );
+        for tx in [&coinbase, &witness] {
+            assert_eq!(
+                query.recent_transaction(TransactionId::Txid(tx.txid())),
+                None
+            );
+            assert_eq!(
+                query.recent_transaction(TransactionId::Wtxid(tx.wtxid())),
+                None
+            );
+        }
+        assert_eq!(
+            query.recent_transaction(TransactionId::Txid(replacement.txid())),
+            Some(replacement)
+        );
+        unwatch_materializations(&image);
+        Ok(())
+    }
+
     #[test]
     fn held_early_body_answers_before_the_store() -> TestResult {
         let headers = seed_headers(2);
         let block = block_at(&headers, 1)?;
-        let slot = RecentBlockSlot::default();
-        slot.store(
-            Hash256::from(block.block_hash()),
-            Arc::new(BlockImage::from_local(block.clone())),
-        );
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(block.clone()))?));
         let query = query_with(headers)?.with_recent_block(slot);
         let request = bitcoin::bip152::BlockTransactionsRequest {
             block_hash: wire_block_hash(block.block_hash()),
@@ -3401,8 +3651,8 @@ mod tests {
         let mut block = block_at(&headers, 1)?;
         block.header.nonce = 0x7a7a_7a7a;
         let hash = block.block_hash();
-        let slot = RecentBlockSlot::default();
-        slot.store(Hash256::from(hash), Arc::new(BlockImage::from_local(block)));
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(block))?));
         let query = query_with(headers)?.with_recent_block(slot);
         let compact = Inventory::CompactBlock(wire_block_hash(hash));
         let full = Inventory::Block(wire_block_hash(hash));
@@ -3449,11 +3699,8 @@ mod tests {
     fn held_invalid_body_is_not_served_from_inventory() -> TestResult {
         let headers = seed_headers(2);
         let block = block_at(&headers, 1)?;
-        let slot = RecentBlockSlot::default();
-        slot.store(
-            Hash256::from(block.block_hash()),
-            Arc::new(BlockImage::from_local(block.clone())),
-        );
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(block.clone()))?));
         let query = query_with(headers)?.with_recent_block(slot);
         {
             let mut tree = query.block_tree.write();
@@ -3484,12 +3731,9 @@ mod tests {
             let tip = tree.tip_id().ok_or("tip")?;
             tree.node_mut(tip)?.header.time = stale.header.time + 2_592_000;
         }
-        let slot = RecentBlockSlot::default();
-        slot.store(
-            Hash256::from(stale.block_hash()),
-            Arc::new(BlockImage::from_local(stale.clone())),
-        );
-        query.recent = slot;
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(stale.clone()))?));
+        query.recent = Some(slot);
         let item = Inventory::CompactBlock(wire_block_hash(stale.block_hash()));
         let mut served = Vec::new();
         let outcome = query.serve_inventory_blocks(&[item], Some(2), &|| true, &mut |message| {
@@ -3508,11 +3752,8 @@ mod tests {
     fn held_tip_child_body_is_served_from_inventory() -> TestResult {
         let headers = seed_headers(3);
         let block = block_at(&headers, 2)?;
-        let slot = RecentBlockSlot::default();
-        slot.store(
-            Hash256::from(block.block_hash()),
-            Arc::new(BlockImage::from_local(block.clone())),
-        );
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(block.clone()))?));
         let query = query_with(headers[..2].to_vec())?.with_recent_block(slot);
         {
             let mut tree = query.block_tree.write();
@@ -3545,11 +3786,8 @@ mod tests {
             txs: vec![test_tx(1), test_tx(2)],
         };
         let parent_hash = headers[1].compute_hash();
-        let slot = RecentBlockSlot::default();
-        slot.store(
-            Hash256::from(block.block_hash()),
-            Arc::new(BlockImage::from_local(block.clone())),
-        );
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(block.clone()))?));
         let query = query_with(headers)?.with_recent_block(slot);
         {
             let mut tree = query.block_tree.write();
@@ -3577,11 +3815,8 @@ mod tests {
     fn held_deep_body_uses_full_block_inventory_policy() -> TestResult {
         let headers = seed_headers(8);
         let block = block_at(&headers, 1)?;
-        let slot = RecentBlockSlot::default();
-        slot.store(
-            Hash256::from(block.block_hash()),
-            Arc::new(BlockImage::from_local(block.clone())),
-        );
+        let slot = recent_slot();
+        drop(slot.store(slot.prepare(&BlockImage::from_local(block.clone()))?));
         let query = chain_at(&headers, 1, &block)?.with_recent_block(slot);
         let item = Inventory::CompactBlock(wire_block_hash(block.block_hash()));
         let mut served = Vec::new();

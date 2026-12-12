@@ -117,7 +117,7 @@ Wire ingress is bounded: `addr` and `addrv2` messages accept at most 1000 entrie
 
 `BlockSync` owns header requests. A request goes to one selected peer, records `AwaitingResponse`, and times out after 5 seconds. A timeout disconnects the source rather than leaving a stalled request in place. A chain-sync probe fires after 20 minutes without progress, and up to 4 outbound peers are protected from eviction while syncing.
 
-Inbound headers pass through `HeadersSyncState::process`, which decides presync, redownload, or final phase. Only admitted headers reach `Chainstate::admit_headers`. The sync contract is [docs/contracts/synchronization.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/synchronization.md) (`SYNC-01` through `SYNC-07`).
+A peer page that continues a live presync state passes through `HeadersSyncState::process`, which decides presync, redownload, or final phase. `BlockSync::presync_fork` decides admission for every other nonempty peer page whose first parent is known and valid: it checks that the page is self-valid and compares its work with the anti-DoS work threshold. A page whose first parent is unknown is refused, and a page whose first parent is `Invalid` goes to `admit_headers`, which stores none of it. Empty pages and `submitheader` do not go through this gate (`P2P-10`). A nonempty page without a source goes through the same gate if its first parent is known and valid. A staged body keeps its recorded source after the peer disconnects. The node retries its header without starting a presync session. Only pages that clear the work gate reach `Chainstate::admit_headers`, the final admission check, and presync pages reach it only as their `ready_headers`. The sync contract is [docs/contracts/synchronization.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/synchronization.md) (`SYNC-01` through `SYNC-07`).
 
 ## Contract clauses
 
@@ -132,7 +132,7 @@ Inbound headers pass through `HeadersSyncState::process`, which decides presync,
 | `P2P-07` | Block announcements lead with headers and never trigger a body request |
 | `P2P-08` | The accept loop is the sole inbound admission caller |
 | `P2P-09` | Block-body service eligibility has one predicate |
-| `P2P-10` | Header presync is the sole admission decider |
+| `P2P-10` | Header admission has one decider for each page path and gates admission on committed work |
 | `P2P-11` | BIP324 negotiation and key schedule ownership |
 
 ## Tests that pin p2p

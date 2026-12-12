@@ -14,6 +14,7 @@ under fuzz/ so the script's same-filesystem guard holds.
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -44,9 +45,7 @@ printf 'rustc 1.99.0-nightly (0000000 2026-01-01)\\nhost: x86_64-unknown-linux-g
 """
 
 CARGO_STUB = """#!/bin/sh
-if [ "$1" = "+nightly" ]; then
-    shift
-fi
+case "$1" in +nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) shift ;; esac
 if [ "$1" = "fuzz" ] && [ "$2" = "list" ]; then
     printf '%s\\n' "${STUB_TARGET}"
 fi
@@ -104,6 +103,7 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
             "GITHUB_REPOSITORY",
             "GITHUB_RUN_ID",
             "GITHUB_STEP_SUMMARY",
+            "BITCOIN_RS_NIGHTLY",
         ):
             environment.pop(key, None)
         return subprocess.run(
@@ -132,6 +132,21 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
         digest = hashlib.sha1(content).hexdigest()
         self.assertEqual((published / digest).read_bytes(), content)
 
+    def test_caller_bare_nightly_override_uses_pinned_toolchain(self):
+        prior = os.environ.get("BITCOIN_RS_NIGHTLY")
+
+        def restore_prior():
+            if prior is None:
+                os.environ.pop("BITCOIN_RS_NIGHTLY", None)
+            else:
+                os.environ["BITCOIN_RS_NIGHTLY"] = prior
+
+        self.addCleanup(restore_prior)
+        os.environ["BITCOIN_RS_NIGHTLY"] = "nightly"
+        self._add_seed(b"worker seed")
+        completed = self._run_campaign()
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_oversized_seed_is_not_published(self):
         self._add_seed(b"x" * (BUDGET + 1))
         self._assert_refused("oversized")
@@ -150,6 +165,64 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
         real.write_bytes(content)
         (self.corpus / hashlib.sha1(content).hexdigest()).symlink_to(real)
         self._assert_refused("non-regular")
+
+    def test_starter_seed_set_seeds_the_campaign(self):
+        starter = REPO_ROOT / "fuzz" / "seeds" / TARGET
+        backup_parent = Path(
+            tempfile.mkdtemp(prefix=".tmp-starter-backup-", dir=REPO_ROOT / "fuzz")
+        )
+        self.addCleanup(shutil.rmtree, backup_parent, True)
+        backup = backup_parent / "starter-backup"
+        if starter.exists() or starter.is_symlink():
+            shutil.move(str(starter), str(backup))
+
+            def _restore_starter():
+                shutil.rmtree(starter, ignore_errors=True)
+                shutil.move(str(backup), str(starter))
+
+            self.addCleanup(_restore_starter)
+        else:
+            self.addCleanup(shutil.rmtree, starter, True)
+        starter.mkdir(parents=True)
+        digests = []
+        for content in (b"starter-seed-a", b"starter-seed-b"):
+            digest = hashlib.sha1(content).hexdigest()
+            digests.append(digest)
+            (starter / digest).write_bytes(content)
+        completed = self._run_campaign()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self._published_entries(), sorted(digests))
+
+    def test_populated_campaign_corpus_is_preserved_over_starter_seeds(self):
+        starter = REPO_ROOT / "fuzz" / "seeds" / TARGET
+        backup_parent = Path(
+            tempfile.mkdtemp(prefix=".tmp-starter-backup-", dir=REPO_ROOT / "fuzz")
+        )
+        self.addCleanup(shutil.rmtree, backup_parent, True)
+        backup = backup_parent / "starter-backup"
+        if starter.exists() or starter.is_symlink():
+            shutil.move(str(starter), str(backup))
+
+            def _restore_starter():
+                shutil.rmtree(starter, ignore_errors=True)
+                shutil.move(str(backup), str(starter))
+
+            self.addCleanup(_restore_starter)
+        else:
+            self.addCleanup(shutil.rmtree, starter, True)
+        starter.mkdir(parents=True)
+        starter_content = b"starter-seed-must-not-enter"
+        starter_digest = hashlib.sha1(starter_content).hexdigest()
+        (starter / starter_digest).write_bytes(starter_content)
+
+        existing_content = b"existing-campaign-seed"
+        existing_digest = hashlib.sha1(existing_content).hexdigest()
+        self._add_seed(existing_content)
+        completed = self._run_campaign()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self._published_entries(), [existing_digest])
+        published = self.output / "corpus" / TARGET / existing_digest
+        self.assertEqual(published.read_bytes(), existing_content)
 
 
 if __name__ == "__main__":

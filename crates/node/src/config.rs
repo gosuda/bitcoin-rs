@@ -2,6 +2,9 @@ use crate::options::{IndexBundleDirError, OptionParseError, UserConfig, check_in
 use bitcoin_rs_chain::ValidationMode;
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_consensus::verify_block::{
+    BIP360_P2MR_PROFILE_NAME, ExperimentProfileError, RuleProfile,
+};
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_p2p::PeerNetwork;
 use bitcoin_rs_p2p::endpoint::{ClassifiedEndpoint, classify_endpoint};
@@ -40,6 +43,8 @@ pub enum ConfigError {
     PoolDatadirEmpty,
     #[error("data-dir must not be empty")]
     DataDirEmpty,
+    #[error("invalid log level {level:?}")]
+    InvalidLogLevel { level: String },
     #[error("--pool requires an explicit --pool-v1-bind or --pool-sv2-bind")]
     PoolBindMissing,
     #[error("pool listener addresses must differ")]
@@ -100,8 +105,8 @@ pub enum ConfigError {
     PoolDatadirMissing,
     #[error("--pool requires --pool-share-difficulty")]
     PoolShareDifficultyMissing,
-    #[error("--pool requires --mining-payout-address")]
-    PoolPayoutAddressMissing,
+    #[error("--mining-payout-address must encode the --pool-reward-script scriptPubKey")]
+    PoolPayoutScriptMismatch,
     #[error("invalid mining payout address: {parse_error}")]
     PayoutAddressInvalid {
         parse_error: Box<bitcoin::address::ParseError>,
@@ -131,12 +136,30 @@ pub enum ConfigError {
     EsploraMaxQueries,
     #[error("public-bind and rpc-bind must not overlap")]
     RpcBindOverlap,
+    #[error("public allowed host must not be empty")]
+    PublicAllowedHostEmpty,
+    #[error("public allowed origin must not be empty")]
+    PublicAllowedOriginEmpty,
     #[error("unsupported storage backend {backend}")]
     StorageBackendUnsupported { backend: StorageBackend },
     #[error(
         "validation engine `{engine}` is not supported by this build: bitcoinkernel support is not compiled in (enable the `kernel` feature)"
     )]
     ValidationEngineUnsupported { engine: ValidationEngine },
+    #[error(
+        "the {BIP360_P2MR_PROFILE_NAME} rule profile requires validation engine `native`; engine `{engine}` does not enforce it"
+    )]
+    ExperimentRequiresNativeEngine { engine: ValidationEngine },
+    #[error(transparent)]
+    ExperimentProfile(#[from] ExperimentProfileError),
+    #[error(
+        "--assume-valid-height {height} requires --validation-mode assume-valid; full mode executes every script"
+    )]
+    AssumeValidHeightWithFullMode { height: u32 },
+    #[error(
+        "--assume-valid-height {height} is not pinned for {network}; only the network assume-valid anchor height skips scripts"
+    )]
+    AssumeValidHeightNotAnchor { height: u32, network: &'static str },
     #[error("--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay")]
     StaleTipPrefersBlocks,
     #[error(transparent)]
@@ -187,6 +210,20 @@ pub enum ConfigError {
     IndexBundleRequiresTxindex { flag: &'static str },
     #[error("transaction, script and compact-filter indexing are not compatible with -prune")]
     PruneWithIndexes,
+    #[error(
+        "prune target {prune_target_mb} MiB exceeds the {max_prune_target_mb} MiB limit that getblockchaininfo can report"
+    )]
+    PruneTargetTooLarge {
+        prune_target_mb: u64,
+        max_prune_target_mb: u64,
+    },
+    #[error(
+        "prune target {prune_target_mb} MiB is below the automatic minimum of {minimum_prune_target_mb} MiB; use 1 for manual pruning or a higher number"
+    )]
+    PruneTargetBelowMinimum {
+        prune_target_mb: u64,
+        minimum_prune_target_mb: u64,
+    },
     #[error(transparent)]
     RpcAuth(#[from] bitcoin_rs_wire::auth::AuthError),
     #[error("failed to generate RPC cookie randomness: {randomness_error}")]
@@ -383,6 +420,44 @@ impl PoolConfig {
         Ok(())
     }
 }
+pub(crate) fn validate_log_level(level: &str) -> Result<(), ConfigError> {
+    if level.trim().is_empty() {
+        return Err(ConfigError::InvalidLogLevel {
+            level: level.to_owned(),
+        });
+    }
+    let directive = if level == "info" {
+        "info,rocksdb=warn".to_owned()
+    } else if level.contains(',') || level.contains('=') {
+        level.to_owned()
+    } else {
+        format!("{level},rocksdb=warn")
+    };
+    if tracing_subscriber::filter::EnvFilter::try_new(&directive).is_err() {
+        return Err(ConfigError::InvalidLogLevel {
+            level: level.to_owned(),
+        });
+    }
+    for token in level.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ConfigError::InvalidLogLevel {
+                level: level.to_owned(),
+            });
+        }
+        if !token.contains('=')
+            && token
+                .parse::<tracing_subscriber::filter::LevelFilter>()
+                .is_err()
+        {
+            return Err(ConfigError::InvalidLogLevel {
+                level: level.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn parse_reward_script_hex(reward: &str) -> Result<Vec<u8>, ConfigError> {
     if reward.len() > 20_000 || !reward.len().is_multiple_of(2) {
         return Err(ConfigError::PoolRewardScriptBoundedHex);
@@ -472,11 +547,48 @@ fn resolve_pool(settings: &UserConfig) -> Result<Option<PoolConfig>, ConfigError
     }))
 }
 
+pub const MIN_PRUNE_TARGET_MB: u64 = 550;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PruneMode {
+    Disabled,
+    Manual,
+    Automatic { target_bytes: u64 },
+}
+
+impl PruneMode {
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    #[must_use]
+    pub const fn automatic_target_bytes(self) -> Option<u64> {
+        match self {
+            Self::Automatic { target_bytes } => Some(target_bytes),
+            Self::Disabled | Self::Manual => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StorageConfig {
     pub backend: StorageBackend,
     pub dbcache_mb: u64,
     pub prune_target_mb: u64,
+}
+
+impl StorageConfig {
+    #[must_use]
+    pub const fn prune_mode(&self) -> PruneMode {
+        match self.prune_target_mb {
+            0 => PruneMode::Disabled,
+            1 => PruneMode::Manual,
+            mb => PruneMode::Automatic {
+                target_bytes: mb.saturating_mul(1024 * 1024),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -502,9 +614,14 @@ pub struct RpcConfig {
     pub public_bind: Option<SocketAddr>,
     pub max_connections: usize,
     pub public_max_connections: usize,
+    pub esplora_enabled: bool,
+    pub esplora_broadcast_enabled: bool,
+    pub public_allowed_hosts: Vec<String>,
+    pub public_allowed_origins: Vec<String>,
     pub esplora_max_queries: usize,
     pub rest: bool,
     pub silent_payments: bool,
+    pub allow_bip125_argument: bool,
     pub compressed_transactions: bool,
     pub auth: Auth,
 }
@@ -530,11 +647,13 @@ pub struct ValidationConfig {
     pub assume_valid_height: u32,
     pub mode: ValidationMode,
     pub engine: ValidationEngine,
+    pub bip360_p2mr_experiment: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MiningConfig {
     pub payout_script: Vec<u8>,
+    pub coinbase_reserve: bitcoin_rs_wire::mining::CoinbaseReserve,
 }
 
 #[derive(Clone, Debug)]
@@ -542,7 +661,6 @@ pub struct NodeConfig {
     pub network: Network,
     pub data_dir: PathBuf,
     pub persist_mempool: bool,
-    pub assumeutxo_manifest: Option<PathBuf>,
     pub mempool_snapshot_max_bytes: u64,
     pub mempool_snapshot_restore_timeout_secs: u64,
     pub storage: StorageConfig,
@@ -575,13 +693,23 @@ impl NodeConfig {
             .data_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".bitcoin-rs"));
+        let validation_mode = settings
+            .validation
+            .mode
+            .unwrap_or(ValidationMode::AssumeValid);
+        let assume_valid_height = settings.validation.assume_valid_height.unwrap_or(
+            if matches!(validation_mode, ValidationMode::Full) {
+                0
+            } else {
+                profile.assume_valid_height
+            },
+        );
         Self {
             network: selection.consensus_network(),
             persist_mempool: settings.persist_mempool.unwrap_or(true),
             mempool_snapshot_max_bytes,
             mempool_snapshot_restore_timeout_secs,
             data_dir,
-            assumeutxo_manifest: settings.assumeutxo_manifest.clone(),
             storage: StorageConfig {
                 backend: settings.storage.backend.unwrap_or(DEFAULT_STORAGE_BACKEND),
                 dbcache_mb: settings.storage.dbcache_mb.unwrap_or(DEFAULT_DBCACHE_MB),
@@ -613,32 +741,30 @@ impl NodeConfig {
             },
             notifications: settings.notifications.clone().unwrap_or_default(),
             validation: ValidationConfig {
-                assume_valid_height: settings
-                    .validation
-                    .assume_valid_height
-                    .unwrap_or(profile.assume_valid_height),
-                mode: settings
-                    .validation
-                    .mode
-                    .unwrap_or(ValidationMode::AssumeValid),
+                assume_valid_height,
+                mode: validation_mode,
                 engine: settings
                     .validation
                     .engine
                     .unwrap_or(ValidationEngine::Native),
+                bip360_p2mr_experiment: settings.validation.bip360_p2mr_experiment.unwrap_or(false),
             },
             mining: MiningConfig::default(),
             pool: None,
         }
     }
 
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<RuleProfile, ConfigError> {
         if self.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::DataDirEmpty);
         }
+        validate_log_level(&self.observability.log_level)?;
         if let Some(pool) = &self.pool {
             pool.validate()?;
-            if self.mining.payout_script.is_empty() {
-                return Err(ConfigError::PoolPayoutAddressMissing);
+            if !self.mining.payout_script.is_empty()
+                && self.mining.payout_script != pool.reward_script
+            {
+                return Err(ConfigError::PoolPayoutScriptMismatch);
             }
         }
         if !(self.mempool_snapshot_max_bytes >= 1024 * 1024
@@ -675,6 +801,22 @@ impl NodeConfig {
         if self.rpc.esplora_max_queries == 0 {
             return Err(ConfigError::EsploraMaxQueries);
         }
+        if self
+            .rpc
+            .public_allowed_hosts
+            .iter()
+            .any(|host| host.trim().is_empty())
+        {
+            return Err(ConfigError::PublicAllowedHostEmpty);
+        }
+        if self
+            .rpc
+            .public_allowed_origins
+            .iter()
+            .any(|origin| origin.trim().is_empty())
+        {
+            return Err(ConfigError::PublicAllowedOriginEmpty);
+        }
         if !self.rpc.public_bind.is_none_or(|address| {
             let management = self.rpc.bind;
             address.port() == 0
@@ -690,14 +832,46 @@ impl NodeConfig {
                 backend: self.storage.backend,
             });
         }
+        let rule_profile = self.rule_profile()?;
         if !self.validation.engine.is_supported() {
             return Err(ConfigError::ValidationEngineUnsupported {
                 engine: self.validation.engine,
             });
         }
+        if self.validation.assume_valid_height != 0 {
+            if matches!(self.validation.mode, ValidationMode::Full) {
+                return Err(ConfigError::AssumeValidHeightWithFullMode {
+                    height: self.validation.assume_valid_height,
+                });
+            }
+            if self
+                .network
+                .assume_valid_anchor()
+                .map_or(0, |(anchor_height, _)| anchor_height)
+                != self.validation.assume_valid_height
+            {
+                return Err(ConfigError::AssumeValidHeightNotAnchor {
+                    height: self.validation.assume_valid_height,
+                    network: self.network.identity_name(),
+                });
+            }
+        }
         if self.p2p.relay_offers.stale_tip_prefers_blocks && !self.p2p.relay_offers.stale_tip_relay
         {
             return Err(ConfigError::StaleTipPrefersBlocks);
+        }
+        if (2..MIN_PRUNE_TARGET_MB).contains(&self.storage.prune_target_mb) {
+            return Err(ConfigError::PruneTargetBelowMinimum {
+                prune_target_mb: self.storage.prune_target_mb,
+                minimum_prune_target_mb: MIN_PRUNE_TARGET_MB,
+            });
+        }
+        const MAX_PRUNE_TARGET_MB: u64 = i64::MAX.unsigned_abs() / (1024 * 1024);
+        if self.storage.prune_target_mb > MAX_PRUNE_TARGET_MB {
+            return Err(ConfigError::PruneTargetTooLarge {
+                prune_target_mb: self.storage.prune_target_mb,
+                max_prune_target_mb: MAX_PRUNE_TARGET_MB,
+            });
         }
         if self.storage.prune_target_mb > 0
             && (self.indexes.txindex
@@ -710,7 +884,19 @@ impl NodeConfig {
         self.validate_p2p_network()?;
         self.p2p.overlay.validate()?;
         bitcoin_rs_wire::zmq::validate_endpoint_configs(&self.notifications.zmq)?;
-        Ok(())
+        Ok(rule_profile)
+    }
+
+    fn rule_profile(&self) -> Result<RuleProfile, ConfigError> {
+        if !self.validation.bip360_p2mr_experiment {
+            return Ok(RuleProfile::BITCOIN);
+        }
+        if self.validation.engine != ValidationEngine::Native {
+            return Err(ConfigError::ExperimentRequiresNativeEngine {
+                engine: self.validation.engine,
+            });
+        }
+        Ok(RuleProfile::bip360_p2mr(self.network)?)
     }
 
     fn validate_p2p_network(&self) -> Result<(), ConfigError> {
@@ -862,6 +1048,7 @@ fn materialize_p2p(
         v2_transport: settings.v2_transport.unwrap_or(true),
         relay_offers: bitcoin_rs_p2p::RelayOffers {
             package_relay: settings.package_relay.unwrap_or(false),
+            bip333_aliases: settings.bip333_aliases.unwrap_or(false),
             stale_tip_relay: settings.stale_tip_relay.unwrap_or(false),
             stale_tip_prefers_blocks: settings.stale_tip_prefers_blocks.unwrap_or(false),
         },
@@ -879,11 +1066,16 @@ fn materialize_rpc(
         public_bind: settings.public_bind,
         max_connections: settings.max_connections.unwrap_or(128),
         public_max_connections: settings.public_max_connections.unwrap_or(128),
+        esplora_enabled: settings.esplora_enabled.unwrap_or(true),
+        esplora_broadcast_enabled: settings.esplora_broadcast_enabled.unwrap_or(true),
+        public_allowed_hosts: settings.public_allowed_hosts.clone().unwrap_or_default(),
+        public_allowed_origins: settings.public_allowed_origins.clone().unwrap_or_default(),
         esplora_max_queries: settings
             .esplora_max_queries
             .unwrap_or(bitcoin_rs_wire::esplora::DEFAULT_MAX_QUERIES.get()),
         rest: settings.rest.unwrap_or(false),
         silent_payments: settings.silent_payments.unwrap_or(false),
+        allow_bip125_argument: settings.deprecated_rpc.is_some(),
         compressed_transactions: settings.compressed_transactions.unwrap_or(false),
         auth,
     }
@@ -894,14 +1086,29 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     for layer in layers {
         settings.overlay(layer);
     }
+    if let Some(value) = &settings.rpc.deprecated_rpc
+        && value != "bip125"
+    {
+        return Err(OptionParseError::InvalidValue {
+            flag: "deprecatedrpc",
+            value: value.clone(),
+            expected: "bip125",
+        }
+        .into());
+    }
     let selection = settings.network.unwrap_or(NetworkSelection::Mainnet);
     let mut config = NodeConfig::materialize(&settings, selection);
     config.pool = resolve_pool(&settings)?;
-    if config.pool.is_some() && settings.mining.payout_address.is_none() {
-        return Err(ConfigError::PoolPayoutAddressMissing);
+    if let Some(weight) = settings.mining.reserved_weight {
+        config.mining.coinbase_reserve = bitcoin_rs_wire::mining::CoinbaseReserve::external(weight);
     }
     if let Some(address) = settings.mining.payout_address {
         config.mining.payout_script = decode_payout_script(config.network, &address)?;
+    }
+    if matches!(config.validation.mode, ValidationMode::Full)
+        && let Some(height) = settings.validation.assume_valid_height
+    {
+        return Err(ConfigError::AssumeValidHeightWithFullMode { height });
     }
     config.validate()?;
     Ok(config)
@@ -1176,7 +1383,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Auth, ConfigError, NetworkSelection, NodeConfig, ScriptIndexMode, ValidationEngine,
+        Auth, ConfigError, MIN_PRUNE_TARGET_MB, NetworkSelection, NodeConfig, PruneMode,
+        ScriptIndexMode, ValidationEngine, ValidationMode,
     };
     use crate::options::{
         P2pOverrides, RpcOverrides, StorageOverrides, UserConfig, ValidationOverrides,
@@ -1190,13 +1398,44 @@ mod tests {
                 v1_bind: Some(SocketAddr::from(([127, 0, 0, 1], 3333))),
                 share_difficulty: Some("1".to_owned()),
                 window_work: Some(1000),
-                reward_script: Some("51".to_owned()),
+                reward_script: Some(
+                    "76a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac".to_owned(),
+                ),
                 ..Default::default()
             },
             mining: crate::options::MiningOverrides {
                 payout_address: Some("1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_owned()),
+                ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    // API-11
+    #[test]
+    fn mining_coinbase_reserve_defaults_and_clamps_weight() {
+        let default = resolved(&[]);
+        assert_eq!(default.mining.coinbase_reserve.weight, 8_000);
+        assert_eq!(default.mining.coinbase_reserve.sigops, 400);
+        for (requested, expected) in [
+            (0, 2_000),
+            (1_999, 2_000),
+            (2_000, 2_000),
+            (8_000, 8_000),
+            (4_000_000, 4_000_000),
+            (4_000_001, 4_000_000),
+            (u64::MAX, 4_000_000),
+        ] {
+            let layer = UserConfig {
+                mining: crate::options::MiningOverrides {
+                    reserved_weight: Some(requested),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let config = resolved(&[&layer]);
+            assert_eq!(config.mining.coinbase_reserve.weight, expected);
+            assert_eq!(config.mining.coinbase_reserve.sigops, 400);
         }
     }
 
@@ -1230,7 +1469,7 @@ mod tests {
     #[cfg(feature = "pool")]
     #[test]
     fn pool_requires_explicit_policy_and_listener() {
-        for missing in 0..7 {
+        for missing in 0..6 {
             let mut layer = pool_layer();
             match missing {
                 0 => layer.pool.datadir = None,
@@ -1238,8 +1477,7 @@ mod tests {
                 2 => layer.pool.share_difficulty = None,
                 3 => layer.pool.window_work = None,
                 4 => layer.pool.reward_script = None,
-                5 => layer.mining.payout_address = None,
-                6 => layer.pool.datadir = Some(PathBuf::new()),
+                5 => layer.pool.datadir = Some(PathBuf::new()),
                 _ => unreachable!(),
             }
             assert!(
@@ -1247,6 +1485,42 @@ mod tests {
                 "missing explicit input {missing}"
             );
         }
+
+        let mut layer = pool_layer();
+        layer.mining.payout_address = None;
+        assert!(
+            super::resolve(&[&layer]).is_ok(),
+            "the reward script alone is sufficient without a payout address"
+        );
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn pool_payout_address_must_encode_the_reward_script() -> Result<(), TestError> {
+        let mut layer = pool_layer();
+        layer.pool.reward_script = Some("51".to_owned());
+        match super::resolve(&[&layer]) {
+            Err(ConfigError::PoolPayoutScriptMismatch) => {}
+            other => panic!("payout address and reward script must match: {other:?}"),
+        }
+
+        let mut layer = pool_layer();
+        layer.pool.reward_script = Some("51".to_owned());
+        layer.mining.payout_address = None;
+        let config = super::resolve(&[&layer])?;
+        let pool = config
+            .pool
+            .ok_or(TestError::Missing("pool configuration"))?;
+        assert_eq!(pool.reward_script, vec![0x51]);
+        assert!(config.mining.payout_script.is_empty());
+
+        let matching = pool_layer();
+        let config = super::resolve(&[&matching])?;
+        let pool = config
+            .pool
+            .ok_or(TestError::Missing("pool configuration"))?;
+        assert_eq!(config.mining.payout_script, pool.reward_script);
+        Ok(())
     }
 
     #[cfg(feature = "pool")]
@@ -2108,9 +2382,149 @@ mod tests {
         ));
     }
 
+    // API-08
+    #[test]
+    fn public_exposure_defaults_stay_open() {
+        let config = resolved(&[]);
+        assert!(config.rpc.esplora_enabled);
+        assert!(config.rpc.esplora_broadcast_enabled);
+        assert!(config.rpc.public_allowed_hosts.is_empty());
+        assert!(config.rpc.public_allowed_origins.is_empty());
+    }
+
+    // API-08
+    #[test]
+    fn esplora_toggles_disable_read_and_broadcast() {
+        let disabled = UserConfig {
+            rpc: RpcOverrides {
+                esplora_enabled: Some(false),
+                ..RpcOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        assert!(!resolved(&[&disabled]).rpc.esplora_enabled);
+        let quiet = UserConfig {
+            rpc: RpcOverrides {
+                esplora_broadcast_enabled: Some(false),
+                ..RpcOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = resolved(&[&quiet]);
+        assert!(config.rpc.esplora_enabled);
+        assert!(!config.rpc.esplora_broadcast_enabled);
+    }
+
+    // API-08
+    #[test]
+    fn public_allowlist_entries_must_not_be_blank() {
+        let hosts = UserConfig {
+            rpc: RpcOverrides {
+                public_allowed_hosts: Some(vec![" ".to_owned()]),
+                ..RpcOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        assert!(matches!(
+            super::resolve(&[&hosts]),
+            Err(ConfigError::PublicAllowedHostEmpty)
+        ));
+        let origins = UserConfig {
+            rpc: RpcOverrides {
+                public_allowed_origins: Some(vec![" ".to_owned()]),
+                ..RpcOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        assert!(matches!(
+            super::resolve(&[&origins]),
+            Err(ConfigError::PublicAllowedOriginEmpty)
+        ));
+    }
+
+    // API-08
+    #[test]
+    fn public_allowlist_blank_env_is_rejected() {
+        for (key, value) in [
+            ("BITCOIN_RS_PUBLIC_ALLOWED_HOSTS", "   "),
+            ("BITCOIN_RS_PUBLIC_ALLOWED_ORIGINS", " , "),
+        ] {
+            let mut upper = UserConfig::default();
+            let Err(error) = upper.apply_env(key, std::ffi::OsStr::new(value)) else {
+                panic!("blank allowlist env must fail: {key}={value:?}");
+            };
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::OptionParse(
+                        crate::options::OptionParseError::BlankPublicAllowlist
+                    )
+                ),
+                "{key}={value:?} gave the wrong error: {error:?}"
+            );
+        }
+    }
+
+    // API-08
+    #[test]
+    fn public_allowlist_env_parses_comma_lists() {
+        let mut upper = UserConfig::default();
+        upper
+            .apply_env(
+                "BITCOIN_RS_PUBLIC_ALLOWED_HOSTS",
+                std::ffi::OsStr::new("example.com, api.example.com"),
+            )
+            .unwrap_or_else(|error| panic!("hosts env must parse: {error}"));
+        upper
+            .apply_env(
+                "BITCOIN_RS_PUBLIC_ALLOWED_ORIGINS",
+                std::ffi::OsStr::new("https://app.example"),
+            )
+            .unwrap_or_else(|error| panic!("origins env must parse: {error}"));
+        let config = resolved(&[&upper]);
+        assert_eq!(
+            config.rpc.public_allowed_hosts,
+            vec!["example.com".to_owned(), "api.example.com".to_owned()]
+        );
+        assert_eq!(
+            config.rpc.public_allowed_origins,
+            vec!["https://app.example".to_owned()]
+        );
+    }
+
     fn resolved(layers: &[&UserConfig]) -> NodeConfig {
         super::resolve(layers)
             .unwrap_or_else(|error| panic!("valid layered configuration: {error}"))
+    }
+
+    #[test]
+    fn invalid_log_levels_are_rejected_and_valid_levels_resolve() {
+        for level in ["", "   ", "not a level!!", "debg", "bitcoin_rs_node=tracee"] {
+            let layer = UserConfig {
+                observability: crate::options::ObservabilityOverrides {
+                    log_level: Some(level.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let Err(error) = super::resolve(&[&layer]) else {
+                panic!("log level {level:?} must fail validation")
+            };
+            assert!(
+                matches!(error, ConfigError::InvalidLogLevel { .. }),
+                "log level {level:?} gave the wrong error: {error:?}"
+            );
+        }
+        for level in ["debug", "bitcoin_rs_node=trace", "off"] {
+            let layer = UserConfig {
+                observability: crate::options::ObservabilityOverrides {
+                    log_level: Some(level.to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(resolved(&[&layer]).observability.log_level, level);
+        }
     }
 
     #[test]
@@ -2278,6 +2692,65 @@ mod tests {
         );
     }
 
+    fn bip360_p2mr_layer(network: NetworkSelection, engine: ValidationEngine) -> UserConfig {
+        UserConfig {
+            network: Some(network),
+            validation: ValidationOverrides {
+                engine: Some(engine),
+                bip360_p2mr_experiment: Some(true),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        }
+    }
+
+    // SCR-07
+    #[test]
+    #[cfg(feature = "p2mr-pqsig")]
+    fn bip360_p2mr_experiment_runs_on_regtest_with_the_verifiers() {
+        let regtest = bip360_p2mr_layer(NetworkSelection::Regtest, ValidationEngine::Native);
+        let config = resolved(&[&regtest]);
+        assert!(config.validation.bip360_p2mr_experiment);
+        assert!(matches!(
+            config.rule_profile(),
+            Ok(profile) if profile.enforces_bip360_p2mr()
+        ));
+    }
+
+    #[test]
+    fn bip360_p2mr_experiment_is_off_by_default_and_regtest_only() {
+        assert!(!resolved(&[]).validation.bip360_p2mr_experiment);
+        for network in [
+            NetworkSelection::Mainnet,
+            NetworkSelection::Testnet3,
+            NetworkSelection::Testnet4,
+            NetworkSelection::Signet,
+            NetworkSelection::Drynet4,
+        ] {
+            let layer = bip360_p2mr_layer(network, ValidationEngine::Native);
+            assert!(
+                matches!(
+                    super::resolve(&[&layer]),
+                    Err(ConfigError::ExperimentProfile(
+                        super::ExperimentProfileError::Network { .. }
+                    ))
+                ),
+                "{network:?} must refuse the P2MR experiment at startup"
+            );
+        }
+    }
+
+    #[test]
+    fn bip360_p2mr_experiment_refuses_the_kernel_engine_in_every_build() {
+        let layer = bip360_p2mr_layer(NetworkSelection::Regtest, ValidationEngine::Kernel);
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::ExperimentRequiresNativeEngine {
+                engine: ValidationEngine::Kernel
+            })
+        ));
+    }
+
     #[test]
     #[cfg(not(feature = "kernel"))]
     fn validation_engine_kernel_is_rejected_without_kernel_support() {
@@ -2407,9 +2880,10 @@ mod tests {
                 ..P2pOverrides::default()
             },
             validation: ValidationOverrides {
-                assume_valid_height: Some(7),
+                assume_valid_height: Some(0),
                 mode: None,
                 engine: None,
+                bip360_p2mr_experiment: None,
             },
             ..UserConfig::default()
         };
@@ -2432,13 +2906,100 @@ mod tests {
             "a later bare network selection keeps the seed choice an operator set"
         );
         assert_eq!(
-            config.validation.assume_valid_height, 7,
+            config.validation.assume_valid_height, 0,
             "a later bare network selection keeps the height an operator pinned"
         );
         assert_eq!(
             config.p2p.magic,
             bitcoin_rs_consensus::primitives::Network::Regtest.magic(),
             "a field no layer set still fills from the winning profile"
+        );
+    }
+
+    #[test]
+    fn assume_valid_height_rejects_unpinned_heights_and_full_mode() {
+        let anchor_height = bitcoin_rs_consensus::primitives::Network::Mainnet
+            .assume_valid_anchor()
+            .map_or(0, |(height, _)| height);
+
+        for (network, height) in [
+            (NetworkSelection::Mainnet, 900_000),
+            (NetworkSelection::Regtest, 10),
+        ] {
+            let layer = UserConfig {
+                network: Some(network),
+                validation: ValidationOverrides {
+                    assume_valid_height: Some(height),
+                    ..ValidationOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let Err(error) = super::resolve(&[&layer]) else {
+                panic!("{network:?} height {height} is not an assume-valid anchor");
+            };
+            assert!(
+                matches!(error, ConfigError::AssumeValidHeightNotAnchor { .. }),
+                "{network:?} height {height}: {error:?}"
+            );
+        }
+
+        let anchored = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(anchor_height),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = super::resolve(&[&anchored])
+            .unwrap_or_else(|error| panic!("the mainnet anchor height must resolve: {error}"));
+        assert_eq!(config.validation.assume_valid_height, anchor_height);
+
+        let bare_full = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let config = super::resolve(&[&bare_full])
+            .unwrap_or_else(|error| panic!("bare full validation must resolve: {error}"));
+        assert!(matches!(config.validation.mode, ValidationMode::Full));
+        assert_eq!(config.validation.assume_valid_height, 0);
+
+        let full_with_anchor = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(anchor_height),
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let Err(error) = super::resolve(&[&full_with_anchor]) else {
+            panic!("an explicit assume-valid height with full mode must fail");
+        };
+        assert!(
+            matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
+            "{error:?}"
+        );
+
+        let full_with_zero = UserConfig {
+            network: Some(NetworkSelection::Mainnet),
+            validation: ValidationOverrides {
+                assume_valid_height: Some(0),
+                mode: Some(ValidationMode::Full),
+                ..ValidationOverrides::default()
+            },
+            ..UserConfig::default()
+        };
+        let Err(error) = super::resolve(&[&full_with_zero]) else {
+            panic!("an explicit zero assume-valid height with full mode must fail");
+        };
+        assert!(
+            matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
+            "{error:?}"
         );
     }
 
@@ -2467,6 +3028,74 @@ mod tests {
                 panic!("prune with indexes must fail validation");
             };
             assert!(matches!(error, ConfigError::PruneWithIndexes), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn prune_target_beyond_the_rpc_reportable_size_is_refused() {
+        let max_mb = i64::MAX.unsigned_abs() / (1024 * 1024);
+        for (prune_target_mb, accepted) in [(max_mb, true), (max_mb + 1, false)] {
+            let user = UserConfig {
+                storage: StorageOverrides {
+                    prune_target_mb: Some(prune_target_mb),
+                    ..StorageOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let result = super::resolve(&[&user]);
+            if accepted {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ConfigError::PruneTargetTooLarge { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn prune_below_the_automatic_minimum_is_refused() {
+        for (prune_target_mb, expected_mode) in [
+            (0, Some(PruneMode::Disabled)),
+            (1, Some(PruneMode::Manual)),
+            (2, None),
+            (MIN_PRUNE_TARGET_MB - 1, None),
+            (
+                MIN_PRUNE_TARGET_MB,
+                Some(PruneMode::Automatic {
+                    target_bytes: MIN_PRUNE_TARGET_MB * 1024 * 1024,
+                }),
+            ),
+        ] {
+            let user = UserConfig {
+                storage: StorageOverrides {
+                    prune_target_mb: Some(prune_target_mb),
+                    ..StorageOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let result = super::resolve(&[&user]);
+            match expected_mode {
+                Some(mode) => {
+                    let config = result.unwrap_or_else(|error| {
+                        panic!("prune={prune_target_mb} must be accepted: {error}")
+                    });
+                    assert_eq!(config.storage.prune_mode(), mode);
+                }
+                None => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ConfigError::PruneTargetBelowMinimum {
+                                prune_target_mb: rejected,
+                                minimum_prune_target_mb: MIN_PRUNE_TARGET_MB,
+                            }) if rejected == prune_target_mb
+                        ),
+                        "prune={prune_target_mb} must be refused: {result:?}"
+                    );
+                }
+            }
         }
     }
 

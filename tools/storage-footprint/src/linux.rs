@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(
             report.classes.block_files.framing_bytes,
             2 * frames::RECORD_HEADER_LEN,
-            "oracle: two 44-byte record headers"
+            "oracle: two 48-byte record headers"
         );
         assert_eq!(
             report.classes.block_files.unframed_bytes, 0,

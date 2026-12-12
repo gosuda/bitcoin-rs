@@ -6,7 +6,7 @@ use bitcoin_rs_storage::utxo::contract::{
 };
 use bitcoin_rs_storage::{DurableHead, pruning::HistoryLease};
 
-use crate::{AssumeUtxoDiskStatus, Chainstate};
+use crate::Chainstate;
 
 /// Limit the owned raw record before copying and decoding. Engine-internal
 /// pages/cache/decompression are outside the storage method's copy bound.
@@ -209,22 +209,6 @@ fn certified(
     hash: Hash256,
 ) -> Result<bool, BlockSpendsError> {
     let mut remaining = 4096;
-    match head.assumeutxo {
-        AssumeUtxoDiskStatus::Failed { .. } => return Err(BlockSpendsError::Closed),
-        AssumeUtxoDiskStatus::Validating {
-            base_height,
-            historical_height,
-            historical_hash,
-            ..
-        } if height <= base_height => {
-            return if height <= historical_height {
-                ancestor_is(tree, historical_hash, height, hash, &mut remaining)
-            } else {
-                Ok(false)
-            };
-        }
-        _ => {}
-    }
     if ancestor_is(tree, head.tip, height, hash, &mut remaining)? {
         return Ok(true);
     }
@@ -257,7 +241,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use crate::{
-        AssumeUtxoDiskStatus, Chainstate,
+        Chainstate,
         test_fixtures::{TestError, TestResult, handles},
         test_support::MemoryBodies,
     };
@@ -376,101 +360,6 @@ mod tests {
         );
         assert!(matches!(
             f.chain.block_spends(hash(&fork), Hash256::default()),
-            Err(BlockSpendsError::Retry)
-        ));
-        Ok(())
-    }
-
-    // ARCH-07
-    #[test]
-    fn snapshot_prefix_needs_archived_progress_even_when_rows_exist() -> TestResult {
-        let f = fixture(2)?;
-        let prior = f
-            .chain
-            .durable_head
-            .load()?
-            .ok_or(TestError::Missing("no head"))?;
-        let mut next = prior;
-        next.commit_id += 1;
-        next.assumeutxo = AssumeUtxoDiskStatus::Validating {
-            base_height: 2,
-            base_hash: hash(&f.blocks[2]),
-            expected_hash_serialized: Hash256::default(),
-            chain_tx_count: 3,
-            historical_height: 0,
-            historical_hash: hash(&f.blocks[0]),
-            pending: None,
-            checkpoint: None,
-        };
-        f.chain
-            .commit_authority
-            .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                expected_head: Some(prior),
-                next_head: next,
-                undo_rows: Vec::new(),
-                body_rows: Vec::new(),
-                attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-            })
-            .map_err(StorageError::backend)?;
-        let queried = hash(&f.blocks[1]);
-        assert!(matches!(
-            f.chain.block_spends(queried, tip(&f.chain)?)?.spent,
-            Err(HistoryUnavailable::Missing)
-        ));
-        let prior = next;
-        if let &mut AssumeUtxoDiskStatus::Validating {
-            ref mut historical_height,
-            ref mut historical_hash,
-            ..
-        } = &mut next.assumeutxo
-        {
-            *historical_height = 1;
-            *historical_hash = queried;
-        }
-        next.commit_id += 1;
-        f.chain
-            .commit_authority
-            .commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                expected_head: Some(prior),
-                next_head: next,
-                undo_rows: Vec::new(),
-                body_rows: Vec::new(),
-                attestation: None,
-                coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-            })
-            .map_err(StorageError::backend)?;
-        assert_eq!(
-            f.chain.block_spends(queried, tip(&f.chain)?)?.spent?,
-            vec![vec![]]
-        );
-        let head = Arc::clone(f.chain.commit_authority());
-        *f.bodies.hook.lock() = Some(Box::new(move || {
-            let mut advanced = next;
-            advanced.commit_id += 1;
-            if let &mut AssumeUtxoDiskStatus::Validating {
-                ref mut historical_height,
-                ref mut historical_hash,
-                ..
-            } = &mut advanced.assumeutxo
-            {
-                *historical_height = 2;
-                *historical_hash = next.tip;
-            }
-            assert!(
-                head.commit_prefix(bitcoin_rs_storage::AcceptedPrefix {
-                    expected_head: Some(next),
-                    next_head: advanced,
-                    undo_rows: Vec::new(),
-                    body_rows: Vec::new(),
-                    attestation: None,
-                    coin_delta: bitcoin_rs_storage::WindowDelta::default(),
-                })
-                .is_ok()
-            );
-        }));
-        assert!(matches!(
-            f.chain.block_spends(queried, tip(&f.chain)?),
             Err(BlockSpendsError::Retry)
         ));
         Ok(())

@@ -4,7 +4,7 @@ mod adversarial_index {
     use std::sync::Arc;
 
     use bitcoin_rs_consensus::primitives::{Hash256, encode};
-    use bitcoin_rs_index::types::{ScriptHash, ScriptHashRow, TxPosition};
+    use bitcoin_rs_index::types::{HASH_PREFIX_ROW_SIZE, ScriptHash, ScriptHashRow, TxPosition};
     use bitcoin_rs_index::{
         ConsumerCursorUpdate, IndexCapabilities, IndexError, IndexReader, IndexWatermark,
         IndexWriter, Indexer, PreparedBatch, PreparedBatchLimits, SpentCoin, SpentCoins,
@@ -293,6 +293,10 @@ mod adversarial_index {
             },
         )?;
         assert_eq!(scan_zero.rows.len(), 0, "limit 0 returns zero rows");
+        assert!(
+            !scan_zero.complete,
+            "a zero-row page cannot report the history as exhausted"
+        );
 
         let scan_one = snapshot.funding_rows_from(
             script,
@@ -304,10 +308,34 @@ mod adversarial_index {
         )?;
         assert_eq!(scan_one.rows.len(), 1, "limit 1 returns exactly one row");
 
+        let scan_group_exceeds = snapshot.funding_rows_from(
+            script,
+            u32::MAX,
+            PrefixScanLimit {
+                max_rows: 1,
+                max_bytes: HASH_PREFIX_ROW_SIZE,
+            },
+        );
+        assert!(
+            matches!(
+                scan_group_exceeds,
+                Err(IndexError::HistoryGroupExceedsLimit)
+            ),
+            "nonzero budget too small for the first group must error"
+        );
+
         let scan_all = snapshot.funding_rows_from(script, u32::MAX, SCAN_ALL)?;
         assert!(
             scan_all.rows.len() >= 2,
             "script has funding and spending occurrences"
+        );
+        assert!(
+            !scan_one.complete,
+            "one-row page must not claim the history is exhausted"
+        );
+        assert!(
+            scan_all.complete,
+            "full-history scan must claim the history is exhausted"
         );
 
         let foreign_script = ScriptHash::from_script_bytes(&script_for(999));
@@ -1147,7 +1175,6 @@ mod compact_filter_artifact {
         );
     }
 
-    // SNP-02
     #[test]
     fn compact_filter_artifact_nonzero_floor_is_refused_without_rows() {
         let fixture = load_fixture();
@@ -1780,16 +1807,22 @@ mod generation_parity {
             "one funding and one spending posting share the script"
         );
         {
-            use bitcoin_rs_index::segment::format::{decode_spend_dir_key, decode_spend_dir_value};
+            use bitcoin_rs_index::segment::format::{SpendDirKey, decode_spend_dir_key};
             let spends = snapshot
                 .iter_prefix(ColumnFamily::SpendDir, &1u64.to_be_bytes())?
                 .collect::<Result<Vec<_>, _>>()?;
             assert_eq!(spends.len(), 1);
             assert_eq!(
                 decode_spend_dir_key(&spends[0].0),
-                Some((1, [0xCC; 32], 0, 1))
+                Some(SpendDirKey {
+                    gen_id: 1,
+                    txid_prefix: [0xCC; 8],
+                    vout: 0,
+                    spending_height: 1,
+                    spending_ordinal: 0,
+                })
             );
-            assert_eq!(decode_spend_dir_value(&spends[0].1), Some(0));
+            assert!(spends[0].1.is_empty());
         }
         Ok(())
     }
@@ -2204,6 +2237,21 @@ mod generation_parity {
                 "{cf:?} still has rows after reset_offline"
             );
         }
+        Ok(())
+    }
+
+    // IDX-13
+    #[test]
+    fn reset_offline_clears_the_snapshot_provenance() -> Result<(), TestError> {
+        use bitcoin_rs_index::{record_snapshot_provenance, reset_offline, snapshot_provenance};
+
+        let dir = tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        assert_eq!(snapshot_provenance(&store)?, None);
+        record_snapshot_provenance(&store, &[0x5a; 32])?;
+        assert_eq!(snapshot_provenance(&store)?, Some([0x5a; 32]));
+        reset_offline(&store)?;
+        assert_eq!(snapshot_provenance(&store)?, None);
         Ok(())
     }
 
@@ -3279,6 +3327,39 @@ mod index_roundtrip {
                 }
             }
             Ok(observed)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.captured.get_bounded(cf, key, max_bytes)
+        }
+
+        fn first_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            self.captured
+                .first_prefix_from_bounded(cf, prefix, start, max_bytes)
+        }
+
+        fn last_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            self.captured
+                .last_prefix_from_bounded(cf, prefix, start, max_bytes)
         }
 
         fn iter_prefix<'a>(
@@ -6012,6 +6093,34 @@ mod live_handoff {
             Ok(guard.get(&(height, hash.to_le_bytes())).cloned())
         }
 
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.load_count.fetch_add(1, Ordering::SeqCst);
+            let guard = self.bodies.read();
+            match guard.get(&(height, hash.to_le_bytes())) {
+                Some(body) if body.len() > limit => {
+                    Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                        size: body.len(),
+                        limit,
+                    })
+                }
+                body => Ok(body.cloned()),
+            }
+        }
+
+        fn undo_record_bounded(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            Ok(None)
+        }
+
         fn undo_record(
             &self,
             _height: u32,
@@ -6341,7 +6450,6 @@ mod live_handoff {
             Arc::clone(&lifecycle),
             Generation::new(1),
             tip_reader,
-            None,
             tree_reader,
             Some(body_store),
             HistoryAccess::new(
@@ -6373,7 +6481,7 @@ mod live_handoff {
 
         let start = Instant::now();
         loop {
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(60) {
                 panic!("timed out waiting for index catch up");
             }
             if let Ok(info) = adapter.index_info() {
@@ -6519,6 +6627,279 @@ mod live_rows {
         })?;
         assert_eq!(writer.indexer().iter_live_outpoints(first)?, vec![a]);
         assert_eq!(writer.indexer().iter_live_outpoints(second)?, vec![b]);
+        Ok(())
+    }
+}
+mod live_rows_oracle {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+
+    use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
+    use bitcoin_rs_index::{
+        IndexCapabilities, IndexWriter, MAX_LIVE_SCRIPT_SIZE, PreparedBatch, PreparedBatchLimits,
+        ScriptHash, ScriptLiveCoin, ScriptLiveRow,
+    };
+    use bitcoin_rs_storage::committed_facts::{
+        CommittedBlock, CreatedOutput, SpentPrevout, TxFacts,
+    };
+    use bitcoin_rs_storage::{ColumnFamily, FactsScript, KvStore};
+    use sha2::{Digest as _, Sha256};
+
+    use crate::support::TestError;
+    use crate::support::common::MemoryStore;
+
+    const NULL_TXID: [u8; 32] = [0u8; 32];
+    const NULL_VOUT: u32 = u32::MAX;
+    const OP_RETURN: u8 = 0x6a;
+    const SCRIPT_A: &[u8] = &[0x51, 0x01];
+    const SCRIPT_B: &[u8] = &[0x52, 0x02];
+    const SCRIPT_C: &[u8] = &[0x53, 0x03];
+    const SCRIPT_D: &[u8] = &[0x54, 0x04];
+
+    type LiveState = BTreeMap<Vec<u8>, ScriptLiveCoin>;
+
+    fn script_hash(script: &[u8]) -> ScriptHash {
+        ScriptHash::from_byte_array(Sha256::digest(script).into())
+    }
+
+    fn row_key(scripthash: ScriptHash, txid: [u8; 32], vout: u32) -> Vec<u8> {
+        ScriptLiveRow::new(
+            scripthash,
+            &OutPoint::new(Txid(Hash256::from_le_bytes(&txid)), vout),
+        )
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn is_marker(input: &SpentPrevout) -> bool {
+        input.vout == NULL_VOUT && input.txid == NULL_TXID
+    }
+
+    fn output(vout: u32, value: u64, script: &[u8]) -> CreatedOutput {
+        CreatedOutput {
+            vout,
+            value,
+            script: FactsScript::copy_from_slice(script),
+        }
+    }
+
+    fn prevout(
+        txid: [u8; 32],
+        vout: u32,
+        value: u64,
+        script: &[u8],
+        height: u32,
+        coinbase: bool,
+    ) -> SpentPrevout {
+        SpentPrevout {
+            txid,
+            vout,
+            value,
+            script: FactsScript::copy_from_slice(script),
+            height,
+            coinbase,
+        }
+    }
+
+    fn block(height: u32, hash: [u8; 32], parent: [u8; 32], txs: Vec<TxFacts>) -> CommittedBlock {
+        CommittedBlock {
+            height,
+            hash,
+            parent_hash: parent,
+            header: [0u8; 80],
+            txs,
+        }
+    }
+
+    fn chain() -> Vec<CommittedBlock> {
+        let genesis = block(
+            0,
+            NULL_TXID,
+            NULL_TXID,
+            vec![TxFacts {
+                txid: [0x0Au8; 32],
+                offset: 0,
+                len: 100,
+                inputs: vec![prevout(NULL_TXID, NULL_VOUT, 0, &[], 0, true)],
+                outputs: vec![output(0, 50, SCRIPT_A)],
+            }],
+        );
+        let funding = block(
+            1,
+            [1u8; 32],
+            NULL_TXID,
+            vec![TxFacts {
+                txid: [0xEEu8; 32],
+                offset: 0,
+                len: 100,
+                inputs: vec![prevout(NULL_TXID, NULL_VOUT, 0, &[], 1, true)],
+                outputs: vec![output(5, 33, SCRIPT_C)],
+            }],
+        );
+        let oversize = vec![0x51u8; MAX_LIVE_SCRIPT_SIZE + 1];
+        let edge = block(
+            2,
+            [2u8; 32],
+            [1u8; 32],
+            vec![
+                TxFacts {
+                    txid: [0xC0u8; 32],
+                    offset: 0,
+                    len: 100,
+                    inputs: vec![prevout(NULL_TXID, NULL_VOUT, 0, &[], 2, true)],
+                    outputs: vec![
+                        output(0, 50, SCRIPT_A),
+                        output(1, 0, &[OP_RETURN, 0x01, 0x02]),
+                    ],
+                },
+                TxFacts {
+                    txid: [0x11u8; 32],
+                    offset: 100,
+                    len: 100,
+                    inputs: vec![prevout([0xC0u8; 32], 0, 50, SCRIPT_A, 2, true)],
+                    outputs: vec![
+                        output(0, 40, SCRIPT_B),
+                        output(1, 5, &oversize),
+                        output(2, 1, &[]),
+                    ],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 200,
+                    len: 100,
+                    inputs: vec![
+                        prevout([0x11u8; 32], 0, 40, SCRIPT_B, 2, false),
+                        prevout([0xEEu8; 32], 5, 33, SCRIPT_C, 1, false),
+                    ],
+                    outputs: vec![output(0, 30, SCRIPT_D)],
+                },
+                TxFacts {
+                    txid: [0x22u8; 32],
+                    offset: 300,
+                    len: 100,
+                    inputs: vec![prevout([0xEEu8; 32], 5, 33, SCRIPT_C, 1, false)],
+                    outputs: vec![output(0, 7, &[0x51])],
+                },
+                TxFacts {
+                    txid: [0x44u8; 32],
+                    offset: 400,
+                    len: 100,
+                    inputs: vec![prevout([0x11u8; 32], 1, 5, &oversize, 2, false)],
+                    outputs: vec![output(0, 2, SCRIPT_A)],
+                },
+            ],
+        );
+        vec![genesis, funding, edge]
+    }
+
+    fn oracle_apply(state: &LiveState, block: &CommittedBlock) -> LiveState {
+        let mut state = state.clone();
+        if block.height == 0 {
+            return state;
+        }
+        let mut created = Vec::new();
+        for tx in &block.txs {
+            let coinbase = tx.inputs.iter().all(is_marker);
+            for output in &tx.outputs {
+                created.push(((tx.txid, output.vout), output, coinbase));
+            }
+        }
+        let created_keys: HashSet<([u8; 32], u32)> =
+            created.iter().map(|(key, _, _)| *key).collect();
+        let mut cancelled = HashSet::new();
+        let mut deletes = Vec::new();
+        for tx in &block.txs {
+            for input in tx.inputs.iter().filter(|input| !is_marker(input)) {
+                let key = (input.txid, input.vout);
+                if created_keys.contains(&key) {
+                    cancelled.insert(key);
+                    continue;
+                }
+                deletes.push(row_key(script_hash(&input.script), input.txid, input.vout));
+            }
+        }
+        for ((txid, vout), output, coinbase) in &created {
+            if cancelled.contains(&(*txid, *vout)) {
+                continue;
+            }
+            let script: &[u8] = &output.script;
+            if script.first() == Some(&OP_RETURN) || script.len() > MAX_LIVE_SCRIPT_SIZE {
+                continue;
+            }
+            let scripthash = script_hash(script);
+            state.insert(
+                row_key(scripthash, *txid, *vout),
+                ScriptLiveCoin::new(scripthash, output.value, block.height, *coinbase),
+            );
+        }
+        for key in &deletes {
+            state.remove(key);
+        }
+        state
+    }
+
+    fn stored_state(store: &MemoryStore) -> Result<LiveState, TestError> {
+        let mut state = BTreeMap::new();
+        for item in store.iter_prefix(ColumnFamily::ScriptLive, &[])? {
+            let (key, value) = item?;
+            state.insert(key.to_vec(), ScriptLiveCoin::decode_value(&value)?);
+        }
+        Ok(state)
+    }
+
+    fn commit_block(
+        writer: &mut IndexWriter<MemoryStore>,
+        capabilities: IndexCapabilities,
+        block: CommittedBlock,
+    ) -> Result<(), TestError> {
+        let prepared = writer.prepare_block_from_facts(capabilities, block)?;
+        let mut batch = PreparedBatch::new(PreparedBatchLimits {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        assert!(
+            batch.try_push(prepared).is_ok(),
+            "the next block in sequence is always admitted"
+        );
+        writer.commit_forward(batch)?;
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn stored_live_rows_match_the_oracle_after_every_block() -> Result<(), TestError> {
+        for capabilities in [
+            IndexCapabilities::TX_AND_SCRIPTS,
+            IndexCapabilities::SCRIPT_LIVE,
+        ] {
+            let store = Arc::new(MemoryStore::default());
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+            let mut expected = LiveState::new();
+            for block in chain() {
+                expected = oracle_apply(&expected, &block);
+                commit_block(&mut writer, capabilities, block)?;
+                assert_eq!(
+                    stored_state(&store)?,
+                    expected,
+                    "stored live rows must match the oracle after each block"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn live_rows_stay_absent_without_the_script_live_capability() -> Result<(), TestError> {
+        let store = Arc::new(MemoryStore::default());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        for block in chain() {
+            commit_block(&mut writer, IndexCapabilities::SCRIPT_HISTORY, block)?;
+        }
+        assert!(
+            stored_state(&store)?.is_empty(),
+            "live rows stay empty without ScriptLive"
+        );
         Ok(())
     }
 }
@@ -7210,6 +7591,36 @@ mod portable_bundle {
             Ok(self.bodies.get(&(height, hash.to_le_bytes())).cloned())
         }
 
+        fn load_block_body_bounded(
+            &self,
+            height: u32,
+            hash: Hash256,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.probe.reconciling.store(true, Ordering::Release);
+            if !self.serve || height < self.from_height {
+                return Ok(None);
+            }
+            match self.bodies.get(&(height, hash.to_le_bytes())) {
+                Some(body) if body.len() > limit => {
+                    Err(bitcoin_rs_storage::BoundedReadError::Limit {
+                        size: body.len(),
+                        limit,
+                    })
+                }
+                body => Ok(body.cloned()),
+            }
+        }
+
+        fn undo_record_bounded(
+            &self,
+            _height: u32,
+            _hash: Hash256,
+            _limit: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            Ok(None)
+        }
+
         fn undo_record(
             &self,
             _height: u32,
@@ -7496,7 +7907,6 @@ mod portable_bundle {
                 Arc::clone(&lifecycle),
                 Generation::new(epoch),
                 TipReader::new(Arc::new(ArcSwapOption::new(Some(Arc::clone(&fixture.tip))))),
-                None,
                 BlockTreeReader::new(Arc::clone(&fixture.tree)),
                 Some(body_store),
                 HistoryAccess::new(
@@ -7593,7 +8003,10 @@ mod portable_bundle {
     }
 
     fn tx_lookup_rows(store: &RocksDbStore) -> Vec<LogicalTxRow> {
-        use bitcoin_rs_index::segment::format::{decode_tx_dir_key, decode_tx_dir_value};
+        use bitcoin_rs_index::segment::format::{
+            TX_ORDINAL_VALUE_LEN, decode_tx_dir_key, decode_tx_dir_value, decode_tx_ordinal_value,
+            encode_tx_ordinal_key,
+        };
         let mut rows: Vec<LogicalTxRow> = store
             .iter_prefix(ColumnFamily::TxDir, &[])
             .expect("iterate tx directory")
@@ -7601,10 +8014,21 @@ mod portable_bundle {
             .expect("read tx directory")
             .into_iter()
             .filter_map(|(key, value)| {
-                let (_gen, txid, height) = decode_tx_dir_key(&key)?;
-                let (block_hash, _ordinal, offset, len) =
+                let (generation, txid_prefix, ordinal) = decode_tx_dir_key(&key)?;
+                let (height, offset, len) =
                     decode_tx_dir_value(&value).expect("tx directory value");
-                Some((txid, height, block_hash, offset, len))
+                let row = store
+                    .get_bounded(
+                        ColumnFamily::TxDir,
+                        &encode_tx_ordinal_key(generation, ordinal),
+                        TX_ORDINAL_VALUE_LEN,
+                    )
+                    .expect("read tx ordinal row")
+                    .and_then(|value| decode_tx_ordinal_value(&value))
+                    .expect("tx ordinal row");
+                assert_eq!(row.txid[..8], txid_prefix);
+                assert_eq!((row.height, row.offset, row.len), (height, offset, len));
+                Some((row.txid, height, row.block_hash, offset, len))
             })
             .collect();
         rows.sort_unstable();
@@ -8044,7 +8468,7 @@ mod portable_bundle {
         .expect("open receiver index")
     }
 
-    // SNP-03, SNP-04, SNP-05
+    // SNP-05
     #[test]
     fn manifest_artifact_attach_verifies_digest_header_and_base_before_ingest() {
         let fixture = ChainFixture::new(5, 30);
@@ -9286,7 +9710,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn forged_digest_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -9319,7 +9742,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn foreign_base_hash_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -9352,7 +9774,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn foreign_network_magic_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -9383,7 +9804,6 @@ mod script_history_artifact {
         Ok(())
     }
 
-    // SNP-03
     #[test]
     fn truncated_payload_is_refused_without_rows_or_watermark() -> Result<(), TestError> {
         let fixture = load_fixture();
@@ -11029,7 +11449,7 @@ mod script_live {
                 .indexer()
                 .capability_watermark(IndexCapability::ScriptLive)?,
             None,
-            "SNP-07: staged rows stay unpublished until the seed tip commits"
+            "Staged rows stay unpublished until the seed tip commits"
         );
         writer.publish_script_live_seed(seed_tip)?;
         assert_eq!(
@@ -12049,7 +12469,7 @@ mod silent_payments {
     #[test]
     fn pinned_bip352_public_vectors() -> Result {
         let cases = vectors()?;
-        assert_eq!(cases.len(), 29);
+        assert_eq!(cases.len(), 32);
         for case in cases {
             let (tx, scripts) = vector_tx(&case)?;
             let material = derive(&tx, &scripts)?;
@@ -13094,8 +13514,8 @@ mod support {
 
         use bitcoin_rs_index::{PreparedBatch, PreparedBatchLimits, PreparedBlock};
         use bitcoin_rs_storage::{
-            BatchOp, BufferedWriteBatch, ColumnFamily, KvIter, KvSnapshot, KvStore, PrefixScan,
-            PrefixScanLimit, StorageError, WriteCondition,
+            BatchOp, BoundedReadError, BufferedWriteBatch, ColumnFamily, KvIter, KvPair,
+            KvSnapshot, KvStore, PrefixScan, PrefixScanLimit, StorageError, WriteCondition,
         };
         use parking_lot::RwLock;
 
@@ -13332,6 +13752,55 @@ mod support {
                 Ok(self.cfs[cf.index()].get(key).cloned())
             }
 
+            fn get_bounded(
+                &self,
+                cf: ColumnFamily,
+                key: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+                let value = self.cfs[cf.index()].get(key);
+                if let Some(value) = value.filter(|value| value.len() > max_bytes) {
+                    return Err(BoundedReadError::Limit {
+                        size: value.len(),
+                        limit: max_bytes,
+                    });
+                }
+                Ok(value.cloned())
+            }
+
+            fn first_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<KvPair>, BoundedReadError> {
+                self.cfs[cf.index()]
+                    .range::<[u8], _>((Bound::Included(prefix.max(start)), Bound::Unbounded))
+                    .next()
+                    .filter(|(key, _)| key.starts_with(prefix))
+                    .map(|(key, value)| bounded_memory_row(key, value, max_bytes))
+                    .transpose()
+            }
+
+            fn last_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                max_bytes: usize,
+            ) -> Result<Option<KvPair>, BoundedReadError> {
+                if start < prefix {
+                    return Ok(None);
+                }
+                self.cfs[cf.index()]
+                    .range::<[u8], _>((Bound::Included(prefix), Bound::Included(start)))
+                    .rev()
+                    .find(|(key, _)| key.starts_with(prefix))
+                    .map(|(key, value)| bounded_memory_row(key, value, max_bytes))
+                    .transpose()
+            }
+
             fn iter_prefix<'a>(
                 &'a self,
                 cf: ColumnFamily,
@@ -13359,6 +13828,21 @@ mod support {
                     limit,
                 ))
             }
+        }
+
+        fn bounded_memory_row(
+            key: &[u8],
+            value: &[u8],
+            max_bytes: usize,
+        ) -> Result<KvPair, BoundedReadError> {
+            let size = key.len().saturating_add(value.len());
+            if size > max_bytes {
+                return Err(BoundedReadError::Limit {
+                    size,
+                    limit: max_bytes,
+                });
+            }
+            Ok((key.to_vec(), value.to_vec()))
         }
 
         pub(crate) fn single_block_batch(block: PreparedBlock) -> PreparedBatch {

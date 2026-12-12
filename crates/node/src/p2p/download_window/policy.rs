@@ -208,6 +208,8 @@ pub fn default_sync_budget(network: Network) -> SyncBudget {
 
 pub fn fast_sync_budget(network: Network) -> SyncBudget {
     SyncBudget {
+        max_retained_bytes: usize::try_from(crate::budget::FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES)
+            .unwrap_or(usize::MAX),
         fanout_peer_inflight: FAST_BLOCKS_IN_TRANSIT_PER_PEER,
         min_peers_for_fanout: FAST_MIN_PEERS_FOR_FANOUT,
         ..default_sync_budget(network)

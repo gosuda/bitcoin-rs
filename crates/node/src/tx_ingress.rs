@@ -14,6 +14,18 @@ use crate::state::NodeState;
 
 const TX_INGRESS_POLL: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+static WAIT_ENTERED_HOOK: parking_lot::Mutex<Option<crossbeam_channel::Sender<()>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+fn signal_wait_entered() {
+    let hook = WAIT_ENTERED_HOOK.lock().take();
+    if let Some(hook) = hook {
+        let _ = hook.send(());
+    }
+}
+
 pub fn spawn_tx_ingress_consumer(
     state: &NodeState,
     gateway: Arc<MempoolGateway>,
@@ -28,6 +40,7 @@ pub fn spawn_tx_ingress_consumer(
         applied_tip: chainstate.applied_tip_reader(),
         block_tree: chainstate.block_tree_reader(),
         network: chainstate.network(),
+        rule_profile: chainstate.rule_profile(),
         peer_table: state.peer_table(),
         tx_policy: Arc::clone(&state.tx_policy),
         mempool_gateway: gateway,
@@ -44,6 +57,15 @@ fn run_consumer_loop(
     shutdown: &bitcoin_rs_consensus::latch::LatchReader,
     tx_rx: &Receiver<crate::p2p::InboundBody>,
 ) {
+    run_consumer_loop_with_poll(consumer, shutdown, tx_rx, TX_INGRESS_POLL)
+}
+
+fn run_consumer_loop_with_poll(
+    consumer: &TxIngressConsumer,
+    shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+    tx_rx: &Receiver<crate::p2p::InboundBody>,
+    poll: Duration,
+) {
     while !shutdown.is_triggered() {
         let made_progress = consumer.process_retries();
         if made_progress {
@@ -53,13 +75,15 @@ fn run_consumer_loop(
                 Err(crossbeam_channel::TryRecvError::Disconnected) => break,
             }
         } else {
+            #[cfg(test)]
+            signal_wait_entered();
             crossbeam_channel::select! {
                 recv(tx_rx) -> recv => match recv {
                     Ok(body) => consumer.process_body(body),
                     Err(_) => break,
                 },
                 recv(shutdown.closed()) -> _ => break,
-                recv(crossbeam_channel::after(TX_INGRESS_POLL)) -> _ => {}
+                recv(crossbeam_channel::after(poll)) -> _ => {}
             }
         }
     }
@@ -70,6 +94,7 @@ struct TxIngressConsumer {
     applied_tip: TipReader,
     block_tree: BlockTreeReader,
     network: Network,
+    rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile,
     peer_table: Arc<bitcoin_rs_p2p::PeerTable>,
     pub(crate) tx_policy: Arc<crate::p2p::NodeTxPolicy>,
     mempool_gateway: Arc<MempoolGateway>,
@@ -84,6 +109,7 @@ impl TxIngressConsumer {
             self.applied_tip.clone(),
             self.block_tree.clone(),
             self.network,
+            self.rule_profile,
         )
     }
 
@@ -404,6 +430,7 @@ mod tests {
             applied_tip: TipReader::new(Arc::new(ArcSwapOption::empty())),
             block_tree: BlockTreeReader::new(Arc::new(RwLock::new(BlockTree::new()))),
             network: Network::Regtest,
+            rule_profile: bitcoin_rs_consensus::verify_block::RuleProfile::BITCOIN,
             peer_table: Arc::clone(&table),
             tx_policy,
             mempool_gateway: Arc::clone(gateway),
@@ -1064,14 +1091,18 @@ mod tests {
         let writer = bitcoin_rs_consensus::latch::LatchWriter::new();
         let shutdown = writer.reader();
         let (_tx, tx_rx) = crossbeam_channel::bounded(1);
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
-            run_consumer_loop(&consumer, &shutdown, &tx_rx);
+            *super::WAIT_ENTERED_HOOK.lock() = Some(entered_tx);
+            run_consumer_loop_with_poll(&consumer, &shutdown, &tx_rx, Duration::from_secs(60));
             let _ = done_tx.send(());
         });
-        std::thread::sleep(Duration::from_millis(5));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("tx ingress consumer never entered its wait path"));
         writer.trigger();
-        let res = done_rx.recv_timeout(Duration::from_millis(50));
+        let res = done_rx.recv_timeout(Duration::from_secs(5));
         assert!(
             res.is_ok(),
             "tx ingress consumer did not exit promptly: timed out waiting for trigger"

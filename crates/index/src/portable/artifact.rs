@@ -18,17 +18,18 @@
 //! A `TxLookup` record is `txid (32, LE) || height (4, BE) || count (1) ||
 //! TxPosition[count] (6 each)`.
 //!
-//! Records carry full transaction ids, never raw key-value rows, and appear in strictly
+//! `TxLookup` records carry full transaction ids, never raw key-value rows, and appear in strictly
 //! ascending `(txid[..8], height, txid[8..])` order: the stored-key order of the
 //! `TxConfirmed` family refined by the full id, so prefix collisions have a total
 //! order.
 //!
 //! A `ScriptHistory` record is `kind (1) || key || count (4, LE) || entries`. `kind` is `1` for
 //! the `Funding` family and `2` for `Spending`. For `Funding`, `key` is 12 bytes: the 8-byte
-//! script prefix then the history-inverted height. For `Spending`, `key` is 40 bytes: the spent
-//! outpoint's txid (32, LE) then its vout (4, BE) then the spending height (4, BE). `entries`
-//! holds `count` copies of one entry: a 71-byte `ScriptHistoryOccurrence` for `Funding`, a 6-byte
-//! `TxPosition` for `Spending`. Records appear in strictly ascending `(kind, key)` order, the
+//! script prefix then the history-inverted height. For `Spending`, `key` is 16 bytes: the first
+//! eight bytes of the spent outpoint's txid (LE) then its vout (4, BE) then the spending height
+//! (4, BE). Two outpoints can share that key, so one `Spending` record can hold the positions of
+//! more than one spending transaction. `entries` holds `count` copies of one entry: a 71-byte
+//! `ScriptHistoryOccurrence` for `Funding`, a 6-byte `TxPosition` for `Spending`. Records appear in strictly ascending `(kind, key)` order, the
 //! key order of each family, so each family streams into `ingest_sorted` in one pass.
 //!
 //! A `CompactFilters` record is `height (4, BE) || block hash (32, LE) || filter hash (32, LE) ||

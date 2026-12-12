@@ -25,6 +25,8 @@ test-seam = [
     "bitcoin-rs-wire/test-seam",
     "dep:toml",
 ]
+ibd-bench = ["test-seam", "ibd-identity"]
+ibd-identity = []
 
 # `kernel` is capability ("bitcoinkernel support is compiled in"), not
 # selection: the engine a run uses is `validation.engine` at runtime. The
@@ -33,6 +35,7 @@ default = ["zmq"]
 # chainstate's kernel feature is the kernel-capability propagator for the
 # chain stack and already forwards to `bitcoin-rs-consensus/kernel`.
 kernel = ["bitcoin-rs-chain/kernel"]
+p2mr-pqsig = ["bitcoin-rs-consensus/p2mr-pqsig"]
 zmq = ["bitcoin-rs-wire/zmq"]
 silent-payments = ["bitcoin-rs-wire/silent-payments"]
 pool = ["bitcoin-rs-wire/pool"]
@@ -87,11 +90,13 @@ toml = { workspace = true, optional = true }
 rustix.workspace = true
 
 [dev-dependencies]
+bitcoin-rs-consensus = { workspace = true, features = ["test-seam"] }
 bitcoin-rs-storage = { workspace = true, features = ["test-seam"] }
 bitcoin-rs-wire = { workspace = true, features = ["test-seam"] }
 bitcoin-rs-p2p = { workspace = true, features = ["test-seam"] }
 tempfile.workspace = true
 proptest.workspace = true
+ml-dsa.workspace = true
 # Own integration tests are separate crates, so they opt into the same
 # explicit seam used by the subsystem crates below.
 bitcoin-rs-node = { workspace = true, default-features = false, features = ["test-seam"] }
@@ -109,6 +114,18 @@ mining_sv2.workspace = true
 noise_sv2.workspace = true
 
 
+[[bench]]
+name = "evidence"
+harness = true
+required-features = ["ibd-bench"]
+test = false
+
+[[bench]]
+name = "sync_pipeline"
+harness = false
+required-features = ["ibd-bench"]
+test = false
+
 [[test]]
 name = "suite"
 path = "tests.rs"
@@ -123,5 +140,20 @@ name = "pool_ledger"
 path = "pool_ledger_tests.rs"
 
 [[test]]
+name = "pipeline_measurement"
+path = "pipeline_measurement_tests.rs"
+
+[[test]]
+name = "replay_capacity"
+path = "replay_capacity_tests.rs"
+
+[[test]]
 name = "global_pool"
 path = "global_pool_tests.rs"
+
+# The offline-import pool regression runs alone: the global rayon pool is
+# configured once per process, so no other test may configure it first.
+[[test]]
+name = "offline_pool"
+path = "offline_pool_tests.rs"
+

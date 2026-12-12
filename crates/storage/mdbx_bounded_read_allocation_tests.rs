@@ -3,7 +3,9 @@
 #[path = "test_support_error.rs"]
 mod error;
 
-use bitcoin_rs_storage::{BoundedReadError, ColumnFamily, KvStore, MdbxStore, StorageError};
+use bitcoin_rs_storage::{
+    BoundedReadError, ColumnFamily, KvPair, KvStore, MdbxStore, RocksDbStore, StorageError,
+};
 use error::TestResult;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -80,5 +82,100 @@ fn bounded_read_rejects_before_value_allocation() -> TestResult {
             "rejected value was allocated before checking its bound"
         );
     }
+    Ok(())
+}
+
+// BUD-01
+#[test]
+fn bounded_snapshot_locator_and_prefix_reads_reject_before_rust_copy() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let rocks = RocksDbStore::open(dir.path().join("rocks"))?;
+    let mdbx = MdbxStore::open(dir.path().join("mdbx"))?;
+    let cf = ColumnFamily::TxConfirmed;
+    let key = b"\x54large";
+    let value = vec![0x5a; 2 * 1024 * 1024];
+    let stores: [&dyn KvStore; 2] = [&rocks, &mdbx];
+    for store in stores {
+        store.put(cf, key, &value)?;
+        let snapshot = store.snapshot()?;
+        for limit in [0, value.len() - 1] {
+            for read in 0..4 {
+                LARGE_ALLOCATIONS.with(|count| count.set(Some(0)));
+                let (result, expected_size) = match read {
+                    0 => (
+                        snapshot.get_bounded(cf, key, limit).map(|_| ()),
+                        value.len(),
+                    ),
+                    1 => (
+                        snapshot
+                            .get_many_sorted_bounded(cf, &[key], limit)
+                            .map(|_| ()),
+                        value.len(),
+                    ),
+                    2 => (
+                        snapshot
+                            .first_prefix_from_bounded(cf, b"\x54", key, limit)
+                            .map(|_| ()),
+                        value.len() + key.len(),
+                    ),
+                    _ => (
+                        snapshot
+                            .last_prefix_from_bounded(cf, b"\x54", key, limit)
+                            .map(|_| ()),
+                        value.len() + key.len(),
+                    ),
+                };
+                let allocations = LARGE_ALLOCATIONS.with(|count| count.replace(None));
+                assert_eq!(
+                    result,
+                    Err(BoundedReadError::Limit {
+                        size: expected_size,
+                        limit
+                    })
+                );
+                assert_eq!(allocations, Some(0), "read {read} copied a row it refused");
+            }
+        }
+    }
+    Ok(())
+}
+
+// BUD-01
+#[test]
+fn mdbx_bounded_prefix_seeks_return_the_cursor_contract_rows() -> TestResult {
+    fn row(key: &[u8], value: &[u8]) -> Option<KvPair> {
+        Some((key.to_vec(), value.to_vec()))
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = MdbxStore::open(dir.path())?;
+    let cf = ColumnFamily::TxConfirmed;
+    for (key, value) in [
+        (b"p:1".as_slice(), b"large".as_slice()),
+        (b"p:2", b"x"),
+        (b"p:2x", b"y"),
+        (b"q:0", b"z"),
+    ] {
+        store.put(cf, key, value)?;
+    }
+    let snapshot = store.snapshot()?;
+    let first = |prefix: &[u8], start: &[u8], limit: usize| {
+        snapshot.first_prefix_from_bounded(cf, prefix, start, limit)
+    };
+    let last = |prefix: &[u8], start: &[u8], limit: usize| {
+        snapshot.last_prefix_from_bounded(cf, prefix, start, limit)
+    };
+
+    assert_eq!(first(b"p:", b"o", 8), Ok(row(b"p:1", b"large")));
+    assert_eq!(first(b"p:", b"p:2", 4), Ok(row(b"p:2", b"x")));
+    assert_eq!(first(b"p:", b"p:2j", 5), Ok(row(b"p:2x", b"y")));
+    assert_eq!(first(b"p:", b"q:0", 8), Ok(None));
+    assert_eq!(first(b"r:", b"", 8), Ok(None));
+
+    assert_eq!(last(b"p:", b"o", 8), Ok(None));
+    assert_eq!(last(b"p:", b"p:2", 4), Ok(row(b"p:2", b"x")));
+    assert_eq!(last(b"p:", b"p:2j", 4), Ok(row(b"p:2", b"x")));
+    assert_eq!(last(b"p:", b"z", 5), Ok(row(b"p:2x", b"y")));
+    assert_eq!(last(b"r:", b"z", 8), Ok(None));
     Ok(())
 }

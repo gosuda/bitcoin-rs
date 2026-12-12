@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -7,8 +8,8 @@ use bitcoin_rs_wire::mining::pool::ledger as pool_ledger;
 use bitcoin_rs_wire::mining::pool::stratum::sv1::{
     ConnectionLimiter, DifficultyPolicy, Server, ServerConfig, ServerDeps,
 };
-use bitcoin_rs_wire::mining::pool::{ExtranonceLayout, JobBookConfig, PoolCore};
-use bitcoin_rs_wire::mining::{CoinbaseBudget, MiningControl};
+use bitcoin_rs_wire::mining::pool::{ExtranonceLayout, JobBookConfig, PoolCore, RefreshError};
+use bitcoin_rs_wire::mining::{CoinbaseBudget, MiningControl, MiningControlError};
 
 use crate::run::RunError;
 
@@ -17,12 +18,414 @@ pub(crate) mod authority;
 pub mod ledger;
 #[cfg(feature = "pool-sv2")]
 mod sv2;
+pub(crate) struct PoolService {
+    config: crate::config::PoolConfig,
+    host: Arc<ledger::LedgerHost>,
+    core: Arc<PoolCore>,
+    #[cfg(feature = "pool-sv2")]
+    control: Arc<dyn MiningControl>,
+    chain: Arc<ledger::NodeChainView>,
+    cancel: bitcoin_rs_consensus::latch::LatchWriter,
+    worker: Option<JoinHandle<()>>,
+    abandoned: Arc<AtomicBool>,
+    v1_listener: Option<std::net::TcpListener>,
+    v1: Option<Server>,
+    #[cfg(feature = "pool-sv2")]
+    v2: Option<sv2::Sv2Service>,
+}
+
+struct LedgerComposer {
+    config: pool_ledger::PoolConfig,
+}
+impl crate::storage_backend::StoreConsumer for LedgerComposer {
+    type Output = (ledger::store::Ledger, u32);
+    type Error = RunError;
+    fn consume<S: KvStore>(self, store: Arc<S>) -> Result<Self::Output, Self::Error> {
+        let store: Arc<dyn KvStore> = store;
+        let ledger = match ledger::store::Ledger::create(Arc::clone(&store), self.config.clone()) {
+            Ok(ledger) => ledger,
+            Err(pool_ledger::LedgerError::PathExists) => {
+                ledger::store::Ledger::open(Arc::clone(&store), self.config)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let epoch = ledger.allocate_run_epoch()?;
+        Ok((ledger, epoch))
+    }
+}
+
+struct ComposedCore {
+    book: JobBookConfig,
+    outbox_items: usize,
+    outbox_bytes: usize,
+}
+
+const MAX_RETAINED_JOBS: usize = 64;
+const SESSION_SLOTS_PER_CONNECTION: usize = 2;
+const MAX_SHARES_PER_JOB: usize = 65_536;
+const MAX_OUTBOX_RECORDS: usize = 1024;
+const MAX_OUTBOX_BYTES: usize = 8 * 1024 * 1024;
+
+fn composed_core_config(max_connections: u32) -> Result<ComposedCore, RunError> {
+    let sessions = usize::try_from(max_connections)?
+        .checked_mul(SESSION_SLOTS_PER_CONNECTION)
+        .ok_or(RunError::PoolSessionBoundOverflow)?;
+    Ok(ComposedCore {
+        book: JobBookConfig {
+            budget: CoinbaseBudget {
+                additional_size: 0,
+                additional_sigops: 0,
+            },
+            extranonce: ExtranonceLayout::new(4, 4),
+            coinbase_tag: b"/btcrs/".to_vec(),
+            version_mask: bitcoin_rs_wire::mining::pool::BIP320_VERSION_MASK,
+            ntime_forward_secs: bitcoin_rs_wire::mining::pool::MAX_NTIME_FORWARD_SECS,
+            max_jobs: MAX_RETAINED_JOBS,
+            max_sessions: sessions,
+            max_shares_per_job: MAX_SHARES_PER_JOB,
+        },
+        outbox_items: MAX_OUTBOX_RECORDS,
+        outbox_bytes: MAX_OUTBOX_BYTES,
+    })
+}
+
+impl PoolService {
+    pub(crate) fn prepare(
+        state: &crate::state::NodeState,
+        control: &Arc<dyn MiningControl>,
+    ) -> Result<Option<Self>, RunError> {
+        let Some(config) = state.config().pool.as_ref() else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(&config.datadir)
+            .map_err(|source| RunError::PoolDataDirCreate { source })?;
+        let guard = crate::state::lock_pool_directory(&config.datadir)?;
+        let accounting = config.ledger_config();
+        let (ledger, epoch) = crate::storage_backend::open_generic(
+            "pool",
+            state.config().storage.backend,
+            &config.datadir.join("ledger"),
+            crate::storage_backend::EngineCache::default(),
+            &guard,
+            LedgerComposer { config: accounting },
+        )?;
+        let host = Arc::new(ledger::LedgerHost::new(
+            Arc::new(ledger),
+            epoch,
+            pool_ledger::PayoutPolicy {
+                min_payout_sat: config.min_payout_sat,
+                max_outputs: usize::try_from(config.max_payout_outputs)?,
+            },
+        ));
+        let composed = composed_core_config(config.max_connections)?;
+        let core = Arc::new(
+            PoolCore::new(composed.book, Arc::clone(control), host.clone())?
+                .with_ledger_retry(1, Duration::ZERO)
+                .with_outbox(composed.outbox_items, composed.outbox_bytes),
+        );
+        let chain = Arc::new(ledger::NodeChainView::new(
+            state.chainstate(),
+            state.stable_read(),
+            state.mempool_reader(),
+            state.derived_index_query(),
+            state.script_index_query(),
+        )?);
+        Ok(Some(Self {
+            config: config.clone(),
+            host,
+            core,
+            #[cfg(feature = "pool-sv2")]
+            control: Arc::clone(control),
+            chain,
+            cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
+            worker: None,
+            abandoned: Arc::new(AtomicBool::new(false)),
+            v1_listener: None,
+            v1: None,
+            #[cfg(feature = "pool-sv2")]
+            v2: None,
+        }))
+    }
+
+    pub(crate) fn handles(&self) -> bitcoin_rs_wire::context::PoolHandles {
+        bitcoin_rs_wire::context::PoolHandles {
+            operator: Some(self.host.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_worker(&mut self, worker: JoinHandle<()>) {
+        self.worker = Some(worker);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_v1_listener(&mut self, listener: std::net::TcpListener) {
+        self.v1_listener = Some(listener);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_reader(&self) -> bitcoin_rs_consensus::latch::LatchReader {
+        self.cancel.reader()
+    }
+
+    pub(crate) fn start(&mut self) -> Result<(), RunError> {
+        let mut refused_by_quarantine = false;
+        match self.core.refresh(None, Vec::new()) {
+            Ok(_) => {}
+            Err(RefreshError::Template(MiningControlError::Quarantined)) => {
+                refused_by_quarantine = true;
+                log::warn!(
+                    "pool listeners start with no job because a consensus quarantine is set"
+                );
+            }
+            Err(source) => return Err(RunError::PoolInitialTemplate { source }),
+        }
+        let limiter = Arc::new(ConnectionLimiter::new(
+            usize::try_from(self.config.max_connections)?,
+            usize::try_from(self.config.max_connections_per_ip)?,
+        )?);
+        if let Some(bind) = self.config.v1_bind {
+            let text = &self.config.share_difficulty;
+            let difficulty_debug = match DifficultyPolicy::new(text, text, text) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    return Err(RunError::PoolDifficulty {
+                        difficulty_debug: format!("{error:?}"),
+                    });
+                }
+            };
+            let mut config = ServerConfig::new(difficulty_debug);
+            config.max_connections = usize::try_from(self.config.max_connections)?;
+            config.max_connections_per_ip = usize::try_from(self.config.max_connections_per_ip)?;
+            let server_deps = ServerDeps {
+                pool: Arc::clone(&self.core),
+                accounts: self.host.clone(),
+                observer: None,
+            };
+            self.v1 = Some(match self.v1_listener.take() {
+                Some(listener) => Server::bind_with_limiter_on_listener(
+                    listener,
+                    config,
+                    server_deps,
+                    Arc::clone(&limiter),
+                )?,
+                None => Server::bind_with_limiter(bind, config, server_deps, Arc::clone(&limiter))?,
+            });
+        }
+        #[cfg(feature = "pool-sv2")]
+        if self.config.sv2_bind.is_some() {
+            self.v2 = Some(sv2::start(
+                &self.config,
+                Arc::clone(&self.core),
+                Arc::clone(&self.host),
+                Arc::clone(&self.control),
+                self.cancel.reader(),
+                Arc::clone(&limiter),
+            )?);
+        }
+        let abandoned = Arc::clone(&self.abandoned);
+        let core = Arc::clone(&self.core);
+        let host = Arc::clone(&self.host);
+        let chain = Arc::clone(&self.chain);
+        let cancel = self.cancel.reader();
+        self.worker = Some(
+            std::thread::Builder::new()
+                .name("pool-reconcile".into())
+                .spawn(move || {
+                    let current = std::thread::current();
+                    let _guard = cancel.on_cancel(move || current.unpark());
+                    while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
+                        match core.refresh(None, Vec::new()) {
+                            Ok(_) => {
+                                if std::mem::take(&mut refused_by_quarantine) {
+                                    log::info!("pool template refresh resumed after the consensus quarantine cleared");
+                                }
+                            }
+                            Err(RefreshError::Template(MiningControlError::Quarantined)) => {
+                                if !std::mem::replace(&mut refused_by_quarantine, true) {
+                                    log::warn!("pool template refresh refused while a consensus quarantine is set");
+                                }
+                            }
+                            Err(error) => {
+                                core.invalidate_active();
+                                log::warn!("pool template refresh unavailable: {error}");
+                            }
+                        }
+                        if let Err(error) = host.reconcile(&chain, &|| abandoned.load(Ordering::Acquire)) {
+                            tracing::error!(%error, "pool chain reconciliation failed");
+                        }
+                        if abandoned.load(Ordering::Acquire) {
+                            break;
+                        }
+                        core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
+                        std::thread::park_timeout(Duration::from_millis(250));
+                    }
+                    if !abandoned.load(Ordering::Acquire) {
+                        core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
+                        while !abandoned.load(Ordering::Acquire) && matches!(host.drain_one_block_record(), Ok(true)) {}
+                    }
+                })?,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        self.cancel.trigger();
+        if let Some(server) = self.v1.as_ref() {
+            server.cancel_writer().trigger();
+        }
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_ref() {
+            server.stop();
+        }
+        if let Some(worker) = self.worker.as_ref() {
+            worker.thread().unpark();
+        }
+    }
+
+    pub(crate) fn abandon(&mut self) {
+        self.request_shutdown();
+        self.abandoned.store(true, Ordering::Release);
+        if let Some(server) = self.v1.as_mut() {
+            server.abandon();
+        }
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_mut() {
+            server.abandon();
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            drop(worker);
+        }
+    }
+
+    pub(crate) fn terminate_on_producer_timeout(&mut self) {
+        self.abandon();
+    }
+
+    pub(crate) fn shutdown(&mut self, deadline: Instant) -> Result<(), RunError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(RunError::PoolShutdownDeadlineExceeded);
+        }
+        self.request_shutdown();
+        let mut failure = None;
+        if let Some(server) = self.v1.as_mut() {
+            match server.shutdown_until(deadline) {
+                Ok(report) => {
+                    if report.sessions_panicked != 0 {
+                        failure = Some(RunError::PoolSv1SessionPanicked);
+                    }
+                    self.v1.take();
+                }
+                Err(error) => {
+                    server.abandon();
+                    self.abandoned.store(true, Ordering::Release);
+                    failure = Some(error.into());
+                }
+            }
+        }
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_mut() {
+            match server.stop_join(deadline) {
+                Ok(()) => {
+                    self.v2.take();
+                }
+                Err(error) => {
+                    server.abandon();
+                    self.abandoned.store(true, Ordering::Release);
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                if worker.join().is_err() {
+                    failure = Some(RunError::PoolReconciliationPanicked);
+                }
+            } else {
+                log::error!("pool reconciliation worker still blocked; abandoning join");
+                self.abandoned.store(true, Ordering::Release);
+                if let Some(server) = self.v1.as_mut() {
+                    server.abandon();
+                }
+                #[cfg(feature = "pool-sv2")]
+                if let Some(server) = self.v2.as_mut() {
+                    server.abandon();
+                }
+                drop(worker);
+                failure = Some(RunError::PoolShutdownDeadlineExceeded);
+            }
+        }
+        if !self.abandoned.load(Ordering::Acquire) {
+            if Instant::now() < deadline {
+                self.core.drain_outbox_until(&|| {
+                    self.abandoned.load(Ordering::Acquire) || Instant::now() >= deadline
+                });
+            }
+            while Instant::now() < deadline {
+                match self.host.drain_one_block_record() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        failure = Some(error.into());
+                        break;
+                    }
+                }
+            }
+            if self.host.pending_block_records() != 0 {
+                failure = Some(RunError::PoolUnrecordedFoundBlocks);
+            }
+            if self.core.pending_ledger_writes() != 0 {
+                failure = Some(RunError::PoolUnrecordedAccountingWork);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PoolService {
+    fn drop(&mut self) {
+        if self.abandoned.load(Ordering::Acquire) {
+            let _ = self.v1.as_mut().map(|server| server.abandon());
+            #[cfg(feature = "pool-sv2")]
+            let _ = self.v2.as_mut().map(|server| server.abandon());
+            let _ = self.worker.take().map(|worker| {
+                worker.thread().unpark();
+            });
+            return;
+        }
+        let _ = self.shutdown(Instant::now() + Duration::from_secs(10));
+        if let Some(server) = self.v1.as_mut() {
+            server.abandon();
+        }
+        #[cfg(feature = "pool-sv2")]
+        if let Some(server) = self.v2.as_mut() {
+            server.abandon();
+        }
+        let _ = self.worker.take().map(|worker| {
+            worker.thread().unpark();
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::Path, sync::Arc};
 
     use bitcoin_rs_consensus::primitives::{Block, BlockHash, Hash256, Header, Txid};
-    use bitcoin_rs_storage::KvStore;
+    use bitcoin_rs_storage::{
+        BufferedWriteBatch, ColumnFamily, KvIter, KvSnapshot, KvStore, PersistFault, PrefixScan,
+        PrefixScanLimit, StorageError, WriteCondition,
+    };
     use bitcoin_rs_wire::context::PoolOperator;
     use bitcoin_rs_wire::mining::pool::ledger as pool_ledger;
     use bitcoin_rs_wire::mining::pool::ledger::{
@@ -587,7 +990,7 @@ mod tests {
             "pool",
             backend,
             &ledger_path,
-            None,
+            crate::storage_backend::EngineCache::default(),
             &guard,
             super::LedgerComposer { config: policy() },
         )?;
@@ -596,7 +999,7 @@ mod tests {
             "pool",
             backend,
             &ledger_path,
-            None,
+            crate::storage_backend::EngineCache::default(),
             &guard,
             super::LedgerComposer { config: policy() },
         )?;
@@ -610,7 +1013,7 @@ mod tests {
             "pool",
             backend,
             &ledger_path,
-            None,
+            crate::storage_backend::EngineCache::default(),
             &guard,
             super::LedgerComposer { config: mismatch },
         )
@@ -677,15 +1080,27 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn pool_prepare_holds_directory_lock_for_service_lifetime() -> TestResult {
-        let directory = tempfile::tempdir()?;
-        let pool_datadir = directory.path().join("pool");
-        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
+    fn prepared_service(
+        directory: &Path,
+        port: u16,
+    ) -> Result<(crate::state::NodeState, super::PoolService), TestError> {
+        let pool_datadir = directory.join("pool");
+        let config = enabled_pool_config(directory.join("node"), &pool_datadir, port)?;
+        let state = crate::state::NodeState::open(config, None)?;
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        let service = super::PoolService::prepare(&state, &control)?
+            .ok_or(TestError::Missing("enabled pool must prepare a service"))?;
+        Ok((state, service))
+    }
+
+    fn enabled_pool_config(
+        node_datadir: std::path::PathBuf,
+        pool_datadir: &Path,
+        port: u16,
+    ) -> Result<crate::config::NodeConfig, TestError> {
         let mut config = crate::config::NodeConfig::default_for_network(crate::Network::Regtest);
-        config.data_dir = directory.path().join("node");
+        config.data_dir = node_datadir;
         config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         config.rpc.auth = crate::Auth::basic("user", "password");
         config.indexes.txindex = false;
@@ -695,7 +1110,7 @@ mod tests {
         config.storage.backend = bitcoin_rs_storage::StorageBackend::RocksDb;
         config.mining.payout_script = vec![0x51];
         config.pool = Some(crate::config::PoolConfig {
-            datadir: pool_datadir.clone(),
+            datadir: pool_datadir.to_path_buf(),
             v1_bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
             sv2_bind: None,
             sv2_authority_key: None,
@@ -715,6 +1130,338 @@ mod tests {
             min_payout_sat: 1_000,
             max_payout_outputs: 10,
         });
+        Ok(config)
+    }
+
+    struct ParkingStore {
+        inner: bitcoin_rs_storage::RocksDbStore,
+        read_park: parking_lot::Mutex<Option<Arc<crate::test_support::ParkPoint>>>,
+        commit_park: parking_lot::Mutex<Option<Arc<crate::test_support::ParkPoint>>>,
+    }
+
+    impl KvStore for ParkingStore {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            let park = self.commit_park.lock().take();
+            if let Some(park) = park {
+                park.park();
+            }
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            let park = self.read_park.lock().take();
+            if let Some(park) = park {
+                park.park();
+            }
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<bitcoin_rs_storage::Bytes>>, StorageError> {
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    fn quarantine_evidence() -> bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+        bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+            source: "operator".to_owned(),
+            reason: "suspected split".to_owned(),
+            block_hash: None,
+            block_height: None,
+            detail: String::new(),
+        }
+    }
+
+    struct PendingRound {
+        state: crate::state::NodeState,
+        store: Arc<ParkingStore>,
+        ledger: Arc<Ledger>,
+        host: LedgerHost,
+        view: super::ledger::NodeChainView,
+        hash: [u8; 32],
+        reward: u64,
+        _directory: tempfile::TempDir,
+    }
+
+    impl PendingRound {
+        fn open() -> Result<Self, TestError> {
+            use bitcoin_rs_chain::chain::regtest_fixture;
+            use bitcoin_rs_consensus::primitives::{BlockImage, Network, Script};
+
+            let directory = tempfile::tempdir()?;
+            let mut node_config =
+                crate::config::NodeConfig::default_for_network(crate::Network::Regtest);
+            node_config.data_dir = directory.path().join("node");
+            node_config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+            node_config.rpc.auth = crate::Auth::basic("user", "password");
+            node_config.indexes.txindex = false;
+            node_config.indexes.script_index = crate::config::ScriptIndexMode::Disabled;
+            node_config.p2p.listen.clear();
+            node_config.observability.metrics_bind = None;
+            let state = crate::state::NodeState::open(node_config, None)?;
+            let genesis = Network::Regtest.genesis_block();
+            state.apply_block(&BlockImage::from_local(genesis.clone()))?;
+            let mut coinbase = regtest_fixture::coinbase(1);
+            coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0x51]);
+            let reward = coinbase.outputs[0].value.to_sat();
+            let block = regtest_fixture::mined_block_with_prev_hash(
+                genesis.block_hash(),
+                1,
+                vec![coinbase],
+            )?;
+            state.apply_block(&BlockImage::from_local(block.clone()))?;
+
+            let mut ledger_config = config();
+            ledger_config.coinbase_maturity = 1;
+            let store = Arc::new(ParkingStore {
+                inner: bitcoin_rs_storage::RocksDbStore::open_with_cache(
+                    directory.path().join("ledger"),
+                    0,
+                )?,
+                read_park: parking_lot::Mutex::new(None),
+                commit_park: parking_lot::Mutex::new(None),
+            });
+            let ledger_store: Arc<dyn KvStore> = Arc::<ParkingStore>::clone(&store);
+            let ledger = Arc::new(Ledger::create(ledger_store, ledger_config)?);
+            ledger.set_payout_script(MinerId(42), &[0x51])?;
+            let host = LedgerHost::new(Arc::clone(&ledger), EPOCH, payout_policy());
+            let mut found = found_block()?;
+            found.share.header = block.header;
+            found.share.hash = block.block_hash();
+            found.share.height = 1;
+            found.share.previous_block_hash = genesis.block_hash();
+            found.coinbase_txid = block.txs[0].txid();
+            found.coinbase_value = reward;
+            found.block = block.clone();
+            host.record_found_block(MinerId(42), &found)?;
+            let view = super::ledger::NodeChainView::new(
+                state.chainstate(),
+                state.stable_read(),
+                state.mempool_reader(),
+                state.derived_index_query(),
+                state.script_index_query(),
+            )?;
+            Ok(Self {
+                state,
+                store,
+                ledger,
+                host,
+                view,
+                hash: Hash256::from(block.block_hash()).to_le_bytes(),
+                reward,
+                _directory: directory,
+            })
+        }
+
+        fn round_state(&self) -> Result<RoundState, TestError> {
+            Ok(self
+                .ledger
+                .round_for_block(&self.hash)?
+                .ok_or(TestError::Missing("recorded round"))?
+                .state)
+        }
+    }
+
+    // POOL-10
+    #[test]
+    fn reconciliation_credits_no_round_while_a_consensus_quarantine_is_set() -> TestResult {
+        let round = PendingRound::open()?;
+
+        round
+            .state
+            .chainstate()
+            .set_consensus_quarantine(quarantine_evidence())
+            .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
+        round.host.reconcile(&round.view, &|| false)?;
+        assert_eq!(round.round_state()?, RoundState::Pending);
+        assert_eq!(round.ledger.balance(MinerId(42))?, Balance::default());
+
+        round
+            .state
+            .chainstate()
+            .clear_consensus_quarantine("verified")
+            .map_err(|_| TestError::ExpectationFailed("quarantine clear"))?;
+        round.host.reconcile(&round.view, &|| false)?;
+        assert_eq!(round.round_state()?, RoundState::Matured);
+        assert_eq!(
+            round.ledger.balance(MinerId(42))?.available_sat,
+            round.reward
+        );
+        Ok(())
+    }
+
+    // API-39, POOL-10
+    #[test]
+    fn a_set_waits_for_the_reconcile_page_in_progress() -> TestResult {
+        let round = PendingRound::open()?;
+        let (point, handle) = crate::test_support::park_point();
+        *round.store.commit_park.lock() = Some(point);
+        let chain = round.state.chainstate();
+        let quarantine = chain.consensus_quarantine_reader();
+
+        let staged = handle.set_while_parked(
+            || quarantine.is_quarantined(),
+            || round.host.reconcile(&round.view, &|| false),
+            || {
+                chain
+                    .set_consensus_quarantine(quarantine_evidence())
+                    .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
+                round.round_state()
+            },
+        )?;
+
+        assert!(
+            !staged.returned_while_parked,
+            "a set answered while a reconcile page was still in progress"
+        );
+        staged.guarded?;
+        assert_eq!(
+            staged.set?,
+            RoundState::Matured,
+            "the set answered before the reconcile page committed"
+        );
+        assert_eq!(
+            round.ledger.balance(MinerId(42))?.available_sat,
+            round.reward
+        );
+        Ok(())
+    }
+
+    // POOL-10
+    #[test]
+    fn a_set_that_lands_before_a_pages_abort_check_stops_the_page() -> TestResult {
+        let round = PendingRound::open()?;
+        let (point, handle) = crate::test_support::park_point();
+        *round.store.read_park.lock() = Some(point);
+        let chain = round.state.chainstate();
+        let quarantine = chain.consensus_quarantine_reader();
+
+        let staged = handle.set_while_parked(
+            || quarantine.is_quarantined(),
+            || round.host.reconcile(&round.view, &|| false),
+            || {
+                chain
+                    .set_consensus_quarantine(quarantine_evidence())
+                    .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
+                round.round_state()
+            },
+        )?;
+
+        staged.guarded?;
+        assert_eq!(
+            staged.set?,
+            RoundState::Pending,
+            "a page that saw the quarantine at its abort check applied a chain observation"
+        );
+        assert_eq!(round.ledger.balance(MinerId(42))?, Balance::default());
+        Ok(())
+    }
+
+    // POOL-09, POOL-10
+    #[test]
+    fn pool_start_under_consensus_quarantine_binds_listeners_without_a_job() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = probe.local_addr()?.port();
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the held probe must deny a thief the port it guards"
+        );
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, port)?;
+        let state = crate::state::NodeState::open(config, None)?;
+        let fake = Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        *fake.fail.lock() = Some(MiningControlError::Quarantined);
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> = fake;
+        let Some(mut service) = super::PoolService::prepare(&state, &control)? else {
+            panic!("enabled pool must prepare a service");
+        };
+        service.v1_listener = Some(probe);
+        service.start()?;
+        assert!(service.core.current_job().is_none());
+        assert!(service.core.is_quarantined());
+        std::net::TcpStream::connect(("127.0.0.1", port))?;
+        service.shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    #[test]
+    fn pool_prepare_holds_directory_lock_for_service_lifetime() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let config = enabled_pool_config(directory.path().join("node"), &pool_datadir, 48121)?;
         let state = crate::state::NodeState::open(config, None)?;
         let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
             Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
@@ -729,282 +1476,162 @@ mod tests {
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
         Ok(())
     }
-}
 
-pub(crate) struct PoolService {
-    config: crate::config::PoolConfig,
-    host: Arc<ledger::LedgerHost>,
-    core: Arc<PoolCore>,
-    #[cfg(feature = "pool-sv2")]
-    control: Arc<dyn MiningControl>,
-    chain: Arc<ledger::NodeChainView>,
-    cancel: bitcoin_rs_consensus::latch::LatchWriter,
-    worker: Option<JoinHandle<()>>,
-    v1: Option<Server>,
-    #[cfg(feature = "pool-sv2")]
-    v2: Option<sv2::Sv2Service>,
-}
-
-struct LedgerComposer {
-    config: pool_ledger::PoolConfig,
-}
-impl crate::storage_backend::StoreConsumer for LedgerComposer {
-    type Output = (ledger::store::Ledger, u32);
-    type Error = RunError;
-    fn consume<S: KvStore>(self, store: Arc<S>) -> Result<Self::Output, Self::Error> {
-        let store: Arc<dyn KvStore> = store;
-        let ledger = match ledger::store::Ledger::create(Arc::clone(&store), self.config.clone()) {
-            Ok(ledger) => ledger,
-            Err(pool_ledger::LedgerError::PathExists) => {
-                ledger::store::Ledger::open(Arc::clone(&store), self.config)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let epoch = ledger.allocate_run_epoch()?;
-        Ok((ledger, epoch))
-    }
-}
-
-struct ComposedCore {
-    book: JobBookConfig,
-    outbox_items: usize,
-    outbox_bytes: usize,
-}
-
-const MAX_RETAINED_JOBS: usize = 64;
-const SESSION_SLOTS_PER_CONNECTION: usize = 2;
-const MAX_SHARES_PER_JOB: usize = 65_536;
-const MAX_OUTBOX_RECORDS: usize = 1024;
-const MAX_OUTBOX_BYTES: usize = 8 * 1024 * 1024;
-
-fn composed_core_config(max_connections: u32) -> Result<ComposedCore, RunError> {
-    let sessions = usize::try_from(max_connections)?
-        .checked_mul(SESSION_SLOTS_PER_CONNECTION)
-        .ok_or(RunError::PoolSessionBoundOverflow)?;
-    Ok(ComposedCore {
-        book: JobBookConfig {
-            budget: CoinbaseBudget {
-                additional_size: 0,
-                additional_sigops: 0,
-            },
-            extranonce: ExtranonceLayout::new(4, 4),
-            coinbase_tag: b"/btcrs/".to_vec(),
-            version_mask: bitcoin_rs_wire::mining::pool::BIP320_VERSION_MASK,
-            ntime_forward_secs: bitcoin_rs_wire::mining::pool::MAX_NTIME_FORWARD_SECS,
-            max_jobs: MAX_RETAINED_JOBS,
-            max_sessions: sessions,
-            max_shares_per_job: MAX_SHARES_PER_JOB,
-        },
-        outbox_items: MAX_OUTBOX_RECORDS,
-        outbox_bytes: MAX_OUTBOX_BYTES,
-    })
-}
-
-impl PoolService {
-    pub(crate) fn prepare(
-        state: &crate::state::NodeState,
-        control: &Arc<dyn MiningControl>,
-    ) -> Result<Option<Self>, RunError> {
-        let Some(config) = state.config().pool.as_ref() else {
-            return Ok(None);
-        };
-        std::fs::create_dir_all(&config.datadir)
-            .map_err(|source| RunError::PoolDataDirCreate { source })?;
-        let guard = crate::state::lock_pool_directory(&config.datadir)?;
-        let accounting = config.ledger_config();
-        let (ledger, epoch) = crate::storage_backend::open_generic(
-            "pool",
-            state.config().storage.backend,
-            &config.datadir.join("ledger"),
-            None,
-            &guard,
-            LedgerComposer { config: accounting },
-        )?;
-        let host = Arc::new(ledger::LedgerHost::new(
-            Arc::new(ledger),
-            epoch,
-            pool_ledger::PayoutPolicy {
-                min_payout_sat: config.min_payout_sat,
-                max_outputs: usize::try_from(config.max_payout_outputs)?,
-            },
-        ));
-        let composed = composed_core_config(config.max_connections)?;
-        let core = Arc::new(
-            PoolCore::new(composed.book, Arc::clone(control), host.clone())?
-                .with_ledger_retry(1, Duration::ZERO)
-                .with_outbox(composed.outbox_items, composed.outbox_bytes),
-        );
-        let chain = Arc::new(ledger::NodeChainView::new(
-            state.chainstate(),
-            state.stable_read(),
-            state.mempool_reader(),
-            state.derived_index_query(),
-            state.script_index_query(),
-        )?);
-        Ok(Some(Self {
-            config: config.clone(),
-            host,
-            core,
-            #[cfg(feature = "pool-sv2")]
-            control: Arc::clone(control),
-            chain,
-            cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
-            worker: None,
-            v1: None,
-            #[cfg(feature = "pool-sv2")]
-            v2: None,
-        }))
-    }
-
-    pub(crate) fn handles(&self) -> bitcoin_rs_wire::context::PoolHandles {
-        bitcoin_rs_wire::context::PoolHandles {
-            operator: Some(self.host.clone()),
-        }
-    }
-
-    pub(crate) fn start(&mut self) -> Result<(), RunError> {
-        self.core
-            .refresh(None, Vec::new())
-            .map_err(|source| RunError::PoolInitialTemplate { source })?;
-        let limiter = Arc::new(ConnectionLimiter::new(
-            usize::try_from(self.config.max_connections)?,
-            usize::try_from(self.config.max_connections_per_ip)?,
-        )?);
-        if let Some(bind) = self.config.v1_bind {
-            let text = &self.config.share_difficulty;
-            let difficulty_debug = match DifficultyPolicy::new(text, text, text) {
-                Ok(policy) => policy,
-                Err(error) => {
-                    return Err(RunError::PoolDifficulty {
-                        difficulty_debug: format!("{error:?}"),
-                    });
-                }
-            };
-            let mut config = ServerConfig::new(difficulty_debug);
-            config.max_connections = usize::try_from(self.config.max_connections)?;
-            config.max_connections_per_ip = usize::try_from(self.config.max_connections_per_ip)?;
-            self.v1 = Some(Server::bind_with_limiter(
-                bind,
-                config,
-                ServerDeps {
-                    pool: Arc::clone(&self.core),
-                    accounts: self.host.clone(),
-                    observer: None,
-                },
-                Arc::clone(&limiter),
-            )?);
-        }
-        #[cfg(feature = "pool-sv2")]
-        if self.config.sv2_bind.is_some() {
-            self.v2 = Some(sv2::start(
-                &self.config,
-                Arc::clone(&self.core),
-                Arc::clone(&self.host),
-                Arc::clone(&self.control),
-                self.cancel.reader(),
-                Arc::clone(&limiter),
-            )?);
-        }
-        let core = Arc::clone(&self.core);
-        let host = Arc::clone(&self.host);
-        let chain = Arc::clone(&self.chain);
-        let cancel = self.cancel.reader();
-        self.worker = Some(
+    // POOL-09
+    #[test]
+    fn shutdown_detaches_a_blocked_reconcile_worker() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (_state, mut service) = prepared_service(directory.path(), 1)?;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        service.worker = Some(
             std::thread::Builder::new()
-                .name("pool-reconcile".into())
+                .name("pool-reconcile-blocked".into())
                 .spawn(move || {
-                    let current = std::thread::current();
-                    let _guard = cancel.on_cancel(move || current.unpark());
-                    while !cancel.is_triggered() {
-                        if let Err(error) = core.refresh(None, Vec::new()) {
-                            core.invalidate_active();
-                            tracing::warn!(%error, "pool template refresh unavailable");
-                        }
-                        if let Err(error) = host.reconcile(&chain) {
-                            tracing::error!(%error, "pool chain reconciliation failed");
-                        }
-                        core.drain_outbox();
-                        std::thread::park_timeout(Duration::from_millis(250));
-                    }
-                    core.drain_outbox();
-                    while matches!(host.drain_one_block_record(), Ok(true)) {}
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
                 })?,
         );
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| TestError::Timeout("the synthetic worker never blocked"))?;
+        let error = service
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_millis(50))
+            .err()
+            .ok_or(TestError::Missing(
+                "a blocked worker must exceed the shutdown deadline",
+            ))?;
+        assert!(
+            matches!(error, crate::run::RunError::PoolShutdownDeadlineExceeded),
+            "a blocked worker must report the deadline, not {error:?}"
+        );
+        assert!(
+            service.worker.is_none(),
+            "the deadline path must detach the worker instead of retaining it for Drop"
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("pool-drop-witness".into())
+            .spawn(move || {
+                drop(service);
+                let _ = done_tx.send(());
+            })?;
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| {
+                TestError::Timeout("drop must return promptly after a detached shutdown")
+            })?;
+        let _ = release_tx.send(());
         Ok(())
     }
 
-    pub(crate) fn shutdown(&mut self, deadline: Instant) -> Result<(), RunError> {
-        self.cancel.trigger();
-        let mut failure = None;
-        if let Some(server) = self.v1.as_mut() {
-            match server.shutdown_until(deadline) {
-                Ok(report) => {
-                    if report.sessions_panicked != 0 {
-                        failure = Some(RunError::PoolSv1SessionPanicked);
-                    }
-                    self.v1.take();
-                }
-                Err(error) => failure = Some(error.into()),
-            }
-        }
-        #[cfg(feature = "pool-sv2")]
-        if let Some(server) = self.v2.as_mut() {
-            match server.stop_join(deadline) {
-                Ok(()) => {
-                    self.v2.take();
-                }
-                Err(error) => failure = Some(error),
-            }
-        }
-        if let Some(worker) = self.worker.as_ref() {
-            worker.thread().unpark();
-            while !worker.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if !worker.is_finished() {
-                failure = Some(RunError::PoolShutdownDeadlineExceeded);
-            } else if let Some(worker) = self.worker.take() {
-                if worker.join().is_err() {
-                    failure = Some(RunError::PoolReconciliationPanicked);
-                }
-            }
-        }
-        if Instant::now() < deadline {
-            self.core.drain_outbox();
-        }
-        while Instant::now() < deadline {
-            match self.host.drain_one_block_record() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    failure = Some(error.into());
-                    break;
-                }
-            }
-        }
-        if self.host.pending_block_records() != 0 {
-            failure = Some(RunError::PoolUnrecordedFoundBlocks);
-        }
-        if self.core.pending_ledger_writes() != 0 {
-            failure = Some(RunError::PoolUnrecordedAccountingWork);
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok(())
-    }
-}
+    // POOL-09
+    #[test]
+    fn abandoned_worker_keeps_later_shutdown_out_of_the_ledger() -> TestResult {
+        use super::ledger::BlockRecordOutcome;
 
-impl Drop for PoolService {
-    fn drop(&mut self) {
-        if let Err(error) = self.shutdown(Instant::now() + Duration::from_secs(10)) {
-            tracing::error!(%error, "pool shutdown failed");
-        }
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            if worker.join().is_err() {
-                tracing::error!("pool reconciliation worker panicked during final join");
-            }
-        }
+        let directory = tempfile::tempdir()?;
+        let (_state, mut service) = prepared_service(directory.path(), 1)?;
+        let found = found_block()?;
+        let conflict = ShareCredit {
+            header_hash: Hash256::from(found.share.hash).to_le_bytes(),
+            job: 0,
+            account: MinerId(7),
+            extranonce: found.share.extranonce.clone(),
+            nonce: found.share.header.nonce,
+            version: found.share.header.version,
+            ntime: found.share.header.time,
+            work: 1,
+        };
+        service.host.ledger_store().record_share(&conflict)?;
+        let permit = service
+            .host
+            .try_reserve_block_slot()
+            .ok_or(TestError::Missing("a free block record slot"))?;
+        let (outcome, charge) = permit.record_or_enqueue(
+            MinerId(42),
+            &found,
+            &Err(MiningControlError::Rejected("stale candidate".into())),
+        );
+        assert!(
+            matches!(outcome, BlockRecordOutcome::Queued),
+            "a block that conflicts with a recorded share must wait in the queue"
+        );
+        assert!(charge.is_none(), "a rejected submission keeps no waiter");
+        let host = Arc::clone(&service.host);
+        assert_eq!(host.pending_block_records(), 1);
+        let worker_host = Arc::clone(&service.host);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        service.worker = Some(
+            std::thread::Builder::new()
+                .name("pool-reconcile-in-ledger-write".into())
+                .spawn(move || {
+                    let write = worker_host.ledger_store().begin_write();
+                    let _ = entered_tx.send(write.is_ok());
+                    let _ = release_rx.recv();
+                    drop(write);
+                    drop(worker_host);
+                    let _ = exited_tx.send(());
+                })?,
+        );
+        let holds_writer = entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                TestError::Timeout("the synthetic worker never reached its ledger write")
+            })?;
+        assert!(
+            holds_writer,
+            "the synthetic worker must hold the ledger writer"
+        );
+        service
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_millis(50))
+            .err()
+            .ok_or(TestError::UnexpectedSuccess(
+                "shutdown with a worker blocked past the deadline succeeded",
+            ))?;
+        assert!(
+            service.worker.is_none(),
+            "the deadline path must detach the worker"
+        );
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let witness = std::thread::Builder::new()
+            .name("pool-shutdown-witness".into())
+            .spawn(move || {
+                let again = service
+                    .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                let _ = result_tx.send(again);
+                drop(service);
+                let _ = done_tx.send(());
+            })?;
+        let returned = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = release_tx.send(());
+        witness.join().map_err(|_| TestError::ThreadPanicked)?;
+        exited_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| {
+                TestError::Timeout("the synthetic worker never released the ledger writer")
+            })?;
+        returned.map_err(|_| {
+            TestError::Timeout("a later shutdown waited for the abandoned worker's ledger write")
+        })?;
+        let again = result_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .map_err(|_| TestError::Timeout("the later shutdown reported no result"))?;
+        assert!(
+            matches!(
+                again,
+                Err(crate::run::RunError::PoolShutdownDeadlineExceeded)
+            ),
+            "a later shutdown after abandonment must report the deadline, not {again:?}"
+        );
+        assert_eq!(
+            host.pending_block_records(),
+            1,
+            "a later shutdown after abandonment must not touch the queued block record"
+        );
+        Ok(())
     }
 }

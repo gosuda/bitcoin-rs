@@ -1,7 +1,7 @@
 use super::SameBlockSpentSet;
 use super::{
-    BlockLocalUtxoView, BlockProvenance, BlockTxPlan, BlockValidationContext, ByteEquality,
-    Chainstate, LOCAL_OVERLAY_TXID_SET_THRESHOLD, PreparedApply, ResolvedUtxoView,
+    BlockLocalUtxoView, BlockTxPlan, BlockValidationContext, ByteEquality, Chainstate,
+    LOCAL_OVERLAY_TXID_SET_THRESHOLD, PreparedApply, ResolvedUtxoView,
     prevout_slot_and_script_bytes,
 };
 use crate::error::ApplyError;
@@ -64,6 +64,8 @@ pub(super) fn prepare_apply<'b, S: bitcoin_rs_storage::utxo::contract::OutputSou
         view,
         tx_plan,
         resolved,
+        legacy_sigop_cost: None,
+        bip30_duplicate_visible: None,
     })
 }
 
@@ -216,9 +218,9 @@ pub(super) fn resolve_block_prevouts(
     tx_plan: &BlockTxPlan,
     height: u32,
     txids: &[Txid],
-    mut prevouts: Option<&mut super::window::WindowPrevouts>,
+    prevouts: Option<&super::window::WindowPrevouts>,
 ) -> core::result::Result<Vec<Vec<Option<TxOut>>>, ApplyError> {
-    let admitted_bytes = if let Some(p) = prevouts.as_deref_mut() {
+    let admitted_bytes = if let Some(p) = prevouts {
         let needed = preflight_block_prevouts_bytes(&resolved, image, tx_plan, height, txids)?;
         if !p.admit(needed) {
             return Err(ApplyError::StagedBudgetExhausted);
@@ -274,57 +276,6 @@ pub(super) fn resolve_block_prevouts(
     }
 }
 
-fn run_non_script_checks_only(
-    view: &bitcoin_rs_consensus::BlockView<'_>,
-    tx_plan: &BlockTxPlan,
-    resolved: Arc<ResolvedUtxoView>,
-    txids: &[Txid],
-    height: u32,
-    locktime_cutoff: u32,
-    flags: bitcoin_rs_consensus::script::VerifyFlags,
-) -> core::result::Result<(), ApplyError> {
-    let tx_count = view.tx_count();
-    if !tx_plan.needs_local_utxo_overlay {
-        for tx_index in 0..tx_count {
-            let tx = view.tx_view(tx_index);
-            if tx.is_coinbase() {
-                continue;
-            }
-            bitcoin_rs_consensus::verify_tx::verify_transaction_non_script_view(
-                tx,
-                &*resolved,
-                height,
-                locktime_cutoff,
-                flags,
-            )?;
-        }
-        return Ok(());
-    }
-    let Some(image) = view.image() else {
-        return Ok(());
-    };
-    let mut local_view = BlockLocalUtxoView::new(resolved, image, height, tx_plan.overlay_capacity);
-    for (tx_index, &txid) in txids.iter().enumerate() {
-        let tx = image.tx(tx_index);
-        let tx_index_u32 =
-            u32::try_from(tx_index).map_err(|_| ApplyError::VoutOverflow { txid })?;
-        if tx.is_coinbase() {
-            local_view.add_outputs(tx_index_u32, txid, tx.output_count())?;
-            continue;
-        }
-        bitcoin_rs_consensus::verify_tx::verify_transaction_non_script_view(
-            bitcoin_rs_consensus::primitives::TxView::View(tx),
-            &local_view,
-            height,
-            locktime_cutoff,
-            flags,
-        )?;
-        local_view.spend_inputs(&tx);
-        local_view.add_outputs(tx_index_u32, txid, tx.output_count())?;
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ScriptsRan {
     Executed,
@@ -341,25 +292,15 @@ pub(super) fn verify_block_transactions(
     tx_plan: &BlockTxPlan,
     resolved: Arc<ResolvedUtxoView>,
     context: &BlockValidationContext,
-    provenance: BlockProvenance,
+    skip_scripts: bool,
     script_source: &bitcoin_rs_consensus::kernel::BlockScriptSource,
-    script_cache: Option<&bitcoin_rs_consensus::ScriptExecutionCache>,
+    script_cache: bitcoin_rs_consensus::verify_tx::BlockScriptCache<'_>,
 ) -> core::result::Result<(ScriptsRan, Option<super::PrevoutHold>), ApplyError> {
     debug_assert_eq!(view.tx_count(), view.txids().len());
     if tx_plan.only_coinbase {
         return Ok((ScriptsRan::Executed, None));
     }
-    let skip_scripts = handles.scripts_verified_upstream(provenance, context.height, context.hash);
     if skip_scripts {
-        run_non_script_checks_only(
-            view,
-            tx_plan,
-            resolved,
-            view.txids(),
-            context.height,
-            context.locktime_cutoff,
-            context.flags,
-        )?;
         return Ok((ScriptsRan::Skipped, None));
     }
     let resolution_started = tracing::enabled!(tracing::Level::DEBUG).then(quanta::Instant::now);

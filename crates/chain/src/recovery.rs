@@ -6,13 +6,10 @@ use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
 use bitcoin_rs_storage::utxo::UtxoSet;
 use std::path::{Path, PathBuf};
 
-use crate::assumeutxo_snapshot::SnapshotAnchorError;
-
 pub const STALE_RESTORE_ERROR_THRESHOLD: u32 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeSource {
-    Snapshot,
     Cold,
     Checkpoint,
 }
@@ -27,8 +24,6 @@ pub enum RecoveryError {
     Chain(#[from] crate::chain::ChainError),
     #[error(transparent)]
     Utxo(#[from] bitcoin_rs_storage::utxo::UtxoError),
-    #[error(transparent)]
-    Snapshot(#[from] SnapshotAnchorError),
     #[error(transparent)]
     Storage(#[from] bitcoin_rs_storage::StorageError),
     #[error("read the script attestation of the durable head")]
@@ -53,10 +48,6 @@ pub enum RecoveryError {
         #[source]
         source: std::io::Error,
     },
-    #[error("snapshot-base checkpoint does not match the pinned commitment/count")]
-    PinnedCheckpointMismatch,
-    #[error("snapshot-base checkpoint is missing")]
-    SnapshotBaseCheckpointMissing,
     #[error(
         "runtime checkpoint is missing its engine image; recover a complete checkpoint or resync into a new datadir"
     )]
@@ -65,10 +56,6 @@ pub enum RecoveryError {
         "full validation requires an unpruned datadir; restart with --validation-mode assume-valid or resync"
     )]
     PrunedDatadirNeedsFullValidation,
-    #[error(
-        "full validation cannot revalidate an assumeutxo datadir that is still validating its historical suffix; restart with --validation-mode assume-valid or resync"
-    )]
-    AssumeUtxoValidatingNeedsFullValidation,
 }
 
 pub fn requires_full_revalidation(data_dir: &Path) -> bool {
@@ -102,12 +89,6 @@ pub fn require_full_script_attestation(
         .map_err(|source| RecoveryError::AttestationRead { source })?;
     if attested >= ScriptAttestation::Full {
         return Ok(());
-    }
-    if matches!(
-        head.assumeutxo,
-        bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating { .. }
-    ) {
-        return Err(RecoveryError::AssumeUtxoValidatingNeedsFullValidation);
     }
     if pruned {
         return Err(RecoveryError::PrunedDatadirNeedsFullValidation);
@@ -205,42 +186,79 @@ pub fn install_engine_checkpoint(
     let snap = snapshot.snapshot()?;
     for cf in COMMIT_BATCH_FAMILIES {
         let mut batch = target.new_batch();
-        for pair in snap.iter_prefix(cf, &[])? {
-            let (key, value) = pair?;
-            if target.get(cf, &key)?.is_none() && !below_prune_line(&key) {
-                batch.put(cf, &key, &value);
+        {
+            let held = target.snapshot()?;
+            for row in absent_rows(snap.iter_prefix(cf, &[])?, held.iter_prefix(cf, &[])?) {
+                let (key, value) = row?;
+                if !below_prune_line(&key) {
+                    batch.put(cf, &key, &value);
+                }
             }
         }
         target.write_durable(batch)?;
     }
-    let mut rows = snap.iter_prefix(Coins, &[])?;
+    let held = target.snapshot()?;
     let mut source_error = None;
-    let absent_rows = std::iter::from_fn(|| {
-        if source_error.is_some() {
-            return None;
+    let image_coins = snap.iter_prefix(Coins, &[])?.map(|row| {
+        let (key, value) = row?;
+        bitcoin_rs_storage::CoinKey::from_slice(&key)?;
+        Ok((key, value))
+    });
+    let absent_coins =
+        absent_rows(Box::new(image_coins), held.iter_prefix(Coins, &[])?).map_while(|row| {
+            let coin = row.and_then(|(key, value)| {
+                Ok((
+                    bitcoin_rs_storage::CoinKey::from_slice(&key)?,
+                    bytes::Bytes::from(value),
+                ))
+            });
+            coin.map_err(|error| source_error = Some(error)).ok()
+        });
+    chain.coins.ingest_sorted(absent_coins)?;
+    source_error.map_or(Ok(()), Err)
+}
+
+fn absent_rows<'a>(
+    image: bitcoin_rs_storage::KvIter<'a>,
+    mut target: bitcoin_rs_storage::KvIter<'a>,
+) -> impl Iterator<Item = Result<bitcoin_rs_storage::KvPair, bitcoin_rs_storage::StorageError>> + 'a
+{
+    const UNORDERED: bitcoin_rs_storage::StorageError =
+        bitcoin_rs_storage::StorageError::InvalidOperation(
+            "engine image install keys are not strictly ascending",
+        );
+    let mut held: Option<Vec<u8>> = None;
+    let mut exhausted = false;
+    let mut last_image: Option<Vec<u8>> = None;
+    image.filter_map(move |row| {
+        let (key, value) = match row {
+            Ok(row) => row,
+            Err(error) => return Some(Err(error)),
+        };
+        match &mut last_image {
+            Some(last) if *last >= key => return Some(Err(UNORDERED)),
+            Some(last) => last.clone_from(&key),
+            None => last_image = Some(key.clone()),
         }
-        loop {
-            let row = rows.next()?;
-            let absent_row = (|| {
-                let (key, value) = row?;
-                let key = bitcoin_rs_storage::CoinKey::from_slice(&key)?;
-                if target.get(Coins, key.as_bytes())?.is_some() {
-                    return Ok(None);
+        while !exhausted && held.as_ref().is_none_or(|held| *held < key) {
+            match target.next().transpose() {
+                Ok(next) => {
+                    let next = next.map(|(next, _)| next);
+                    if held
+                        .as_ref()
+                        .zip(next.as_ref())
+                        .is_some_and(|(held, next)| held >= next)
+                    {
+                        return Some(Err(UNORDERED));
+                    }
+                    exhausted = next.is_none();
+                    held = next;
                 }
-                Ok(Some((key, bytes::Bytes::from(value))))
-            })();
-            match absent_row {
-                Ok(Some(row)) => return Some(row),
-                Ok(None) => continue,
-                Err(error) => {
-                    source_error = Some(error);
-                    return None;
-                }
+                Err(error) => return Some(Err(error)),
             }
         }
-    });
-    chain.coins.ingest_sorted(absent_rows)?;
-    source_error.map_or(Ok(()), Err)
+        (held.as_ref() != Some(&key)).then_some(Ok((key, value)))
+    })
 }
 
 fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
@@ -256,13 +274,15 @@ fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
 /// Resolves the rolling coin stats of a restored chainstate.
 ///
 /// The restore seeds the listener with the stats published at the restore
-/// base. Boot reconciliation can replay blocks between that base and the
-/// durable head over an engine that already holds the committed coin rows of
-/// the head. A replayed commit cannot advance seeded stats correctly: its
-/// stored pre-image is already the post-image. When the restored base differs
-/// from the durable head, the listener is reseeded from a full scan of the
-/// committed coin set at the head before boot recovery publishes a checkpoint
-/// or the next commit advances it by the committed pre and post images.
+/// base. Boot reconciliation replays blocks between that base and the durable
+/// head and keeps the head, so a replay batch writes no coin statistics row and
+/// adds no change to the listener: a cold restore rebuilds every coin row, and
+/// a warm restore mixes the coin rows of the head with checkpoint rows that the
+/// replay deletes. When the restored base differs
+/// from the durable head, the listener is reseeded from the coin statistics row
+/// of the head, or from a full scan of the committed coin set at the head when
+/// recovery does not accept the row (RCV-19), before boot recovery publishes a
+/// checkpoint or the next commit advances it.
 pub fn settle_restored_coin_stats(
     chainstate: &crate::Chainstate,
     restored_tip: Option<&TipSnapshot>,
@@ -278,21 +298,52 @@ pub fn settle_restored_coin_stats(
     let Some(applied) = applied.as_ref().filter(|tip| tip.hash == head.tip) else {
         return Ok(());
     };
-    let stats = crate::assumeutxo::engine_coin_stats(chainstate.coins.store().as_ref(), applied)
-        .map_err(|error| match error {
-            crate::AssumeUtxoError::Storage(source) => RecoveryError::Storage(source),
-            crate::AssumeUtxoError::Utxo(source) => RecoveryError::Utxo(source),
-            other => {
-                RecoveryError::Storage(bitcoin_rs_storage::StorageError::backend(other.to_string()))
-            }
-        })?;
+    let stats = match chainstate.coins.committed_stats(&head)? {
+        Some(stats) => stats,
+        None => engine_coin_stats(chainstate.coins.store().as_ref(), applied)?,
+    };
     chainstate.coin_stats.reset(stats);
     Ok(())
 }
 
+fn engine_coin_stats(
+    engine: &dyn bitcoin_rs_storage::KvStore,
+    tip: &crate::chain::TipSnapshot,
+) -> Result<bitcoin_rs_storage::utxo::stats::CoinStats, RecoveryError> {
+    use bitcoin_rs_storage::utxo::SnapshotCoinObserver;
+    let mut accumulator =
+        bitcoin_rs_storage::utxo::stats::CoinStatsAccumulator::with_parallel_muhash(tip.height);
+    for item in engine.iter_prefix(bitcoin_rs_storage::ColumnFamily::Coins, &[])? {
+        let (key, value) = item?;
+        let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
+            RecoveryError::Storage(bitcoin_rs_storage::StorageError::InvalidOperation(
+                "coin key is not a 32-byte txid",
+            ))
+        })?;
+        let txid = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&key);
+        let record =
+            bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(value.into_boxed_slice())?;
+        if record.txid() != txid {
+            return Err(bitcoin_rs_storage::utxo::UtxoError::CorruptRecord.into());
+        }
+        for out in record.outputs() {
+            accumulator.observe_coin(bitcoin_rs_storage::utxo::SnapshotCoin {
+                txid,
+                vout: out.vout,
+                value: out.value,
+                script_pubkey: out.script_pubkey,
+                height: out.height,
+                coinbase: out.coinbase,
+            });
+        }
+    }
+    let mut stats = accumulator.into_stats();
+    stats.tx_count = tip.chain_tx_count.to_wire();
+    Ok(stats)
+}
+
 fn restored_state(restored: crate::checkpoint::RestoredChainstate) -> RestoredState {
     let crate::checkpoint::RestoredChainstate {
-        generation: _,
         utxo,
         coin_stats,
         tree,
@@ -311,59 +362,6 @@ fn restored_state(restored: crate::checkpoint::RestoredChainstate) -> RestoredSt
         engine,
         _scratch: engine_scratch,
     }
-}
-
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) fn restore_snapshot(
-    data_dir: &Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-) -> Result<InitialChainstate, RecoveryError> {
-    Ok(restore_snapshot_with_engine(data_dir, network, pinned)?.initial)
-}
-
-fn restore_snapshot_with_engine(
-    data_dir: &Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-) -> Result<RestoredState, RecoveryError> {
-    let config = header_checkpoint_config(network);
-    let data = bitcoin_rs_storage::checkpoint::fs::open_data_dir(data_dir)?;
-    if let crate::checkpoint::CheckpointLoad::Complete(restored) =
-        crate::checkpoint::load_checkpoint_from_dir_with_path(
-            &data,
-            Some(data_dir),
-            config,
-            bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
-        )?
-    {
-        let compatible = restored
-            .tree
-            .node_at_height_from(restored.applied_tip.tip_id, pinned.height)
-            .and_then(|id| restored.tree.node(id).ok())
-            .is_some_and(|node| node.hash == pinned.block_hash);
-        if !compatible {
-            return Err(RecoveryError::PinnedCheckpointMismatch);
-        }
-        let image = restored
-            .engine
-            .as_ref()
-            .ok_or(RecoveryError::CheckpointEngineImageMissing)?;
-        if restored.applied_tip.height == pinned.height {
-            let snap = image.snapshot().map_err(RecoveryError::Storage)?;
-            let coins_match = bitcoin_rs_storage::utxo::snapshot::hash_serialized_3_snapshot(
-                snap.as_ref(),
-                Some(pinned.height),
-            )? == pinned.hash_serialized;
-            if !coins_match
-                || restored.applied_tip.chain_tx_count.to_wire() != pinned.chain_tx_count
-            {
-                return Err(RecoveryError::PinnedCheckpointMismatch);
-            }
-        }
-        return Ok(restored_state(*restored));
-    }
-    Err(RecoveryError::SnapshotBaseCheckpointMissing)
 }
 
 fn cold_initial_chainstate(
@@ -430,30 +428,15 @@ fn full_revalidation_cold_start(
 pub fn prepare_initial_chainstate(
     data_dir: &Path,
     network: bitcoin_rs_consensus::primitives::Network,
-    durable_head: Option<&bitcoin_rs_storage::DurableHead>,
-    in_flight: Option<&bitcoin_rs_storage::SnapshotActivationMarker>,
 ) -> Result<InitialChainstate, RecoveryError> {
-    Ok(prepare_initial_state_with_engine(data_dir, network, durable_head, in_flight)?.initial)
+    Ok(prepare_initial_state_with_engine(data_dir, network)?.initial)
 }
 
 pub fn prepare_initial_state_with_engine(
     data_dir: &Path,
     network: bitcoin_rs_consensus::primitives::Network,
-    durable_head: Option<&bitcoin_rs_storage::DurableHead>,
-    in_flight: Option<&bitcoin_rs_storage::SnapshotActivationMarker>,
 ) -> Result<RestoredState, RecoveryError> {
-    if in_flight.is_some() {
-        return Ok(RestoredState {
-            initial: no_checkpoint_cold_start(data_dir, network)?,
-            engine: None,
-            _scratch: None,
-        });
-    }
     let checkpoint_data_dir = open_checkpoint_data_dir(data_dir)?;
-    let anchor = durable_head
-        .map(|head| crate::assumeutxo_snapshot::trusted_anchor(network, &head.assumeutxo))
-        .transpose()?
-        .flatten();
     let checkpoint_config = header_checkpoint_config(network);
     if requires_full_revalidation(data_dir) {
         return Ok(RestoredState {
@@ -461,9 +444,6 @@ pub fn prepare_initial_state_with_engine(
             engine: None,
             _scratch: None,
         });
-    }
-    if let Some(pinned) = anchor {
-        return restore_snapshot_with_engine(data_dir, network, pinned);
     }
     let checkpoint_load = crate::checkpoint::load_checkpoint_from_dir_with_path(
         &checkpoint_data_dir,
@@ -741,5 +721,345 @@ pub fn publish_snapshot_base_checkpoint(
         crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip => {
             Err(ConvertedCheckpointError::Skipped)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_storage::ColumnFamily::{self, BlockBodies, Coins, UndoData, UtxoMeta};
+    use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::{
+        BufferedWriteBatch, KvIter, KvSnapshot, KvStore, MemoryKvStore, PersistFault, PrefixScan,
+        PrefixScanLimit, RocksDbStore, StorageError, WriteCondition,
+    };
+
+    use crate::test_fixtures::{TestError, TestResult, handles_with_store};
+
+    #[derive(Default)]
+    struct PointReadCount {
+        inner: MemoryKvStore,
+        reads: Arc<AtomicUsize>,
+    }
+
+    struct CountedSnapshot<'a> {
+        inner: Box<dyn KvSnapshot + 'a>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl KvSnapshot for CountedSnapshot<'_> {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(cf, key)
+        }
+
+        fn get_many_sorted(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
+            self.reads.fetch_add(keys.len(), Ordering::SeqCst);
+            self.inner.get_many_sorted(cf, keys)
+        }
+
+        fn iter_prefix<'b>(
+            &'b self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'b>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+    }
+
+    impl KvStore for PointReadCount {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write_durable(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[WriteCondition<'_>],
+            batch: BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            Ok(Box::new(CountedSnapshot {
+                inner: self.inner.snapshot()?,
+                reads: Arc::clone(&self.reads),
+            }))
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<bytes::Bytes>>, StorageError> {
+            self.reads.fetch_add(keys.len(), Ordering::SeqCst);
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+
+    fn height_key(prefix: u8, height: u32) -> Vec<u8> {
+        let mut key = vec![prefix];
+        key.extend_from_slice(&height.to_be_bytes());
+        key.extend_from_slice(&[0xab; 32]);
+        key
+    }
+
+    fn coin_key(index: u32) -> Vec<u8> {
+        let mut key = vec![0x11; 28];
+        key.extend_from_slice(&index.to_be_bytes());
+        key
+    }
+
+    fn put_rows(store: &dyn KvStore, cf: ColumnFamily, rows: &Rows) -> TestResult {
+        let mut batch = store.new_batch();
+        for (key, value) in rows {
+            batch.put(cf, key, value);
+        }
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    fn rows_of(store: &dyn KvStore, cf: ColumnFamily) -> TestResult<Rows> {
+        Ok(store.iter_prefix(cf, &[])?.collect::<Result<Rows, _>>()?)
+    }
+
+    fn install<S: KvStore>(target: &Arc<S>, image: MemoryKvStore) -> TestResult {
+        let chain = handles_with_store(
+            Network::Regtest,
+            Arc::new(UtxoSet::new()),
+            Arc::clone(target),
+        );
+        let image: Arc<dyn KvStore> = Arc::new(image);
+        super::install_engine_checkpoint(&chain, Some(&image))?;
+        Ok(())
+    }
+
+    fn held_image_reads(rows: u32) -> TestResult<usize> {
+        let target = Arc::new(PointReadCount::default());
+        let image = MemoryKvStore::new();
+        let live: &dyn KvStore = &*target;
+        for store in [live, &image] {
+            put_rows(
+                store,
+                UndoData,
+                &(0..rows).map(|h| (height_key(b'u', h), vec![1])).collect(),
+            )?;
+            put_rows(
+                store,
+                BlockBodies,
+                &(0..rows).map(|h| (height_key(b'b', h), vec![2])).collect(),
+            )?;
+            put_rows(
+                store,
+                Coins,
+                &(0..rows).map(|i| (coin_key(i), vec![3])).collect(),
+            )?;
+        }
+        target.reads.store(0, Ordering::SeqCst);
+        install(&target, image)?;
+        Ok(target.reads.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn installing_an_image_the_engine_already_holds_reads_no_row_by_point_lookup() -> TestResult {
+        let one = held_image_reads(1)?;
+        let many = held_image_reads(512)?;
+        assert_eq!(
+            many, one,
+            "point reads must not grow with the image rows the engine already holds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_image_coin_key_fails_the_install_even_when_the_engine_holds_it() -> TestResult {
+        let target = Arc::new(MemoryKvStore::new());
+        let image = MemoryKvStore::new();
+        let short_key = Rows::from([(vec![0x11; 31], vec![3])]);
+        put_rows(&*target, Coins, &short_key)?;
+        put_rows(&image, Coins, &short_key)?;
+        assert!(matches!(
+            install(&target, image),
+            Err(TestError::Storage(StorageError::InvalidOperation(_)))
+        ));
+        Ok(())
+    }
+
+    fn keys(keys: &[&[u8]]) -> KvIter<'static> {
+        Box::new(
+            keys.iter()
+                .map(|key| Ok((key.to_vec(), Vec::new())))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )
+    }
+
+    #[test]
+    fn the_install_join_refuses_keys_that_do_not_ascend() {
+        let unordered = |image: &[&[u8]], target: &[&[u8]]| {
+            super::absent_rows(keys(image), keys(target))
+                .any(|row| matches!(row, Err(StorageError::InvalidOperation(_))))
+        };
+        assert!(unordered(&[b"a", b"b", b"c"], &[b"b", b"a"]));
+        assert!(unordered(&[b"a", b"c", b"b"], &[]));
+        assert!(unordered(&[b"a", b"a"], &[]));
+        assert!(!unordered(&[b"a", b"b", b"c"], &[b"a", b"c"]));
+    }
+
+    #[test]
+    fn a_warm_install_copies_only_absent_rows_above_the_prune_line() -> TestResult {
+        let rocks = tempfile::tempdir()?;
+        warm_install_copies_only_absent_rows(&Arc::new(MemoryKvStore::new()))?;
+        warm_install_copies_only_absent_rows(&Arc::new(RocksDbStore::open(rocks.path())?))
+    }
+
+    fn warm_install_copies_only_absent_rows<S: KvStore>(target: &Arc<S>) -> TestResult {
+        target.put(UtxoMeta, b"node:pruneheight", &10_u32.to_be_bytes())?;
+        let image = MemoryKvStore::new();
+        for (cf, prefix) in [(UndoData, b'u'), (BlockBodies, b'b')] {
+            put_rows(
+                &**target,
+                cf,
+                &Rows::from([
+                    (height_key(prefix, 20), b"live".to_vec()),
+                    (height_key(prefix, 40), b"live-only".to_vec()),
+                ]),
+            )?;
+            put_rows(
+                &image,
+                cf,
+                &Rows::from([
+                    (height_key(prefix, 5), b"pruned".to_vec()),
+                    (height_key(prefix, 20), b"image".to_vec()),
+                    (height_key(prefix, 30), b"absent".to_vec()),
+                    (height_key(prefix, 50), b"tail".to_vec()),
+                ]),
+            )?;
+        }
+        put_rows(
+            &**target,
+            Coins,
+            &Rows::from([(coin_key(2), b"live".to_vec())]),
+        )?;
+        put_rows(
+            &image,
+            Coins,
+            &Rows::from([
+                (coin_key(1), b"head".to_vec()),
+                (coin_key(2), b"image".to_vec()),
+                (coin_key(3), b"tail".to_vec()),
+            ]),
+        )?;
+
+        install(target, image)?;
+
+        for (cf, prefix) in [(UndoData, b'u'), (BlockBodies, b'b')] {
+            assert_eq!(
+                rows_of(&**target, cf)?,
+                Rows::from([
+                    (height_key(prefix, 20), b"live".to_vec()),
+                    (height_key(prefix, 30), b"absent".to_vec()),
+                    (height_key(prefix, 40), b"live-only".to_vec()),
+                    (height_key(prefix, 50), b"tail".to_vec()),
+                ])
+            );
+        }
+        assert_eq!(
+            rows_of(&**target, Coins)?,
+            Rows::from([
+                (coin_key(1), b"head".to_vec()),
+                (coin_key(2), b"live".to_vec()),
+                (coin_key(3), b"tail".to_vec()),
+            ])
+        );
+        Ok(())
     }
 }

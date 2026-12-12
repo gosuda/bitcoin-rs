@@ -1,12 +1,25 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bitcoin_rs_chain::chain::{BlockTree, TipSnapshot};
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
 
 use crate::p2p::BlockStager;
+use crate::p2p::block_stager::StagedBlock;
 use bitcoin_rs_p2p::connection::PeerSource;
+use bitcoin_rs_p2p::inbound::block_memory::BlockMemoryCredit;
+
+pub(crate) trait Clock {
+    fn now(&self) -> Instant;
+}
+
+impl Clock for Instant {
+    fn now(&self) -> Instant {
+        *self
+    }
+}
 
 pub(crate) mod policy;
 
@@ -67,6 +80,36 @@ impl PeerRequest {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+pub(crate) struct StagedDelivery {
+    pub(crate) hash: Hash256,
+    pub(crate) next_expected_hash: Option<Hash256>,
+    pub(crate) payload: BlockImage,
+    pub(crate) source: Option<PeerSource>,
+    pub(crate) now: Instant,
+    pub(crate) credit: Option<BlockMemoryCredit>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AnsweredRequest {
+    owner: PeerSource,
+    height: u32,
+    order: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OwnerAnswer {
+    order: u64,
+    at: Instant,
+    quiet_release_at: Option<Instant>,
+}
+
+impl OwnerAnswer {
+    fn quiet_since(&self) -> Instant {
+        self.quiet_release_at
+            .map_or(self.at, |released| released.max(self.at))
     }
 }
 
@@ -152,6 +195,7 @@ const EWMA_MIN_SAMPLE_MS: u64 = 50;
 struct PendingBlock {
     owner: PeerSource,
     requested_at: Instant,
+    request_order: u64,
     height: u32,
     estimated_bytes: usize,
 }
@@ -168,6 +212,7 @@ struct StallEpisode {
     owner: PeerSource,
     front_hash: Hash256,
     since: Instant,
+    silence_since: Instant,
     info_logged: bool,
 }
 
@@ -232,6 +277,9 @@ struct PrefixProbe {
 
 const STALL_EPISODE_LOG_AGE: Duration = Duration::from_secs(1);
 const MAX_COLD_FRONT_HEDGES: usize = 2;
+const MAX_STALLED_FRONT_HEDGES_PER_EPISODE: u8 = 2;
+const MAX_STALLER_STRIKES_TRACKED: usize = 1024;
+const STALLER_STRIKE_DECAY_COOLDOWNS: u32 = 8;
 const PREFIX_PROBE_BLOCK_LIMIT: usize = 8;
 const PREFIX_PROBE_WIN_BLOCKS: usize = 4;
 const _: () = assert!(PREFIX_PROBE_WIN_BLOCKS > 0);
@@ -255,9 +303,11 @@ pub(crate) struct DownloadWindow {
     download_blocked_by_apply_since: Option<Instant>,
     ewma_block_bytes: usize,
     next_request_height: u32,
+    next_request_order: u64,
     request_tip: Option<(Hash256, u32)>,
     owner_downloading_since: HashMap<PeerSource, Instant>,
-    owner_last_body_at: HashMap<PeerSource, Instant>,
+    owner_answers: HashMap<PeerSource, OwnerAnswer>,
+    completed_elsewhere: HashMap<Hash256, AnsweredRequest>,
     fanout_eligible_peers: usize,
     fanout_engaged: bool,
     stall: Option<StallEpisode>,
@@ -267,11 +317,52 @@ pub(crate) struct DownloadWindow {
     last_front_advance: Option<Instant>,
     cold_front: Option<ColdFrontState>,
     cold_hedged_fronts: SmallVec<[Hash256; MAX_COLD_FRONT_HEDGES]>,
+    stalled_front_hedge: Option<StalledFrontHedge>,
     preferred_peer: Option<PeerSource>,
     prefix_probe: Option<PrefixProbe>,
     prefix_probe_attempted_owner: Option<PeerSource>,
     pending_timeout_observation: Option<PendingTimeoutObservation>,
     recent_stallers: HashMap<StallerKey, Instant>,
+    staller_strikes: HashMap<StallerKey, StallerStrikes>,
+    unanswered_stalls: HashMap<(PeerSource, Hash256), UnansweredStall>,
+    stored_bodies: HashMap<Hash256, Option<PeerSource>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StallerStrikes {
+    count: u32,
+    last_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UnansweredStall {
+    since: Instant,
+    observed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StalledFrontHedge {
+    owner: PeerSource,
+    front_hash: Hash256,
+    episode_since: Instant,
+    confirmed_since: Option<Instant>,
+    front_answered: bool,
+    attempts: u8,
+    last_attempt_at: Instant,
+    owner_answered_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HedgeBodyRequest {
+    ColdRace,
+    WarmRace,
+    WarmDebt,
+}
+
+impl HedgeBodyRequest {
+    pub(super) const fn is_warm(self) -> bool {
+        matches!(self, Self::WarmRace | Self::WarmDebt)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -301,9 +392,11 @@ impl DownloadWindow {
             download_blocked_by_apply_since: None,
             ewma_block_bytes: 256 * 1024,
             next_request_height: 1,
+            next_request_order: 0,
             request_tip: None,
             owner_downloading_since: HashMap::with_capacity(budget.max_pending_blocks),
-            owner_last_body_at: HashMap::with_capacity(budget.max_pending_blocks),
+            owner_answers: HashMap::with_capacity(budget.max_pending_blocks),
+            completed_elsewhere: HashMap::new(),
             fanout_eligible_peers: 0,
             fanout_engaged: false,
             stall: None,
@@ -313,11 +406,15 @@ impl DownloadWindow {
             last_front_advance: None,
             cold_front: None,
             cold_hedged_fronts: SmallVec::new(),
+            stalled_front_hedge: None,
             preferred_peer: None,
             prefix_probe: None,
             prefix_probe_attempted_owner: None,
             pending_timeout_observation: None,
             recent_stallers: HashMap::new(),
+            staller_strikes: HashMap::new(),
+            unanswered_stalls: HashMap::new(),
+            stored_bodies: HashMap::new(),
         }
     }
 
@@ -463,8 +560,9 @@ impl DownloadWindow {
         ctx: BlockedContext,
         stager: &BlockStager,
         tree: &BlockTree,
-        now: Instant,
+        clock: impl Clock,
     ) -> BlockedDecision {
+        let now = clock.now();
         let evicted = if let Some(next_apply_height) = ctx.next_apply_height {
             self.observe_intervals(ctx.apply_side_busy, now);
             self.advance_apply_side_stuck(
@@ -493,6 +591,12 @@ impl DownloadWindow {
                 _ => BlockedDecision::None,
             };
         }
+        if let Some(owner) = self.advance_unanswered_stall(now) {
+            return BlockedDecision::Blame {
+                owner,
+                reason: BlameReason::Staller,
+            };
+        }
         let mut hedge = None;
         if let Some(next_apply_height) = ctx.next_apply_height {
             hedge = self.advance_cold_front(next_apply_height, now);
@@ -501,6 +605,9 @@ impl DownloadWindow {
                     owner,
                     reason: BlameReason::Staller,
                 };
+            }
+            if hedge.is_none() {
+                hedge = self.advance_stalled_front_hedge(now);
             }
         }
         if let Some(owner) = self.advance_pending_timeout(now, self.active_downloading_peers()) {
@@ -635,6 +742,7 @@ impl DownloadWindow {
                     owner,
                     front_hash,
                     since: now,
+                    silence_since: now,
                     info_logged: false,
                 };
                 self.stall = Some(episode);
@@ -658,7 +766,7 @@ impl DownloadWindow {
                 "block sync: stall episode running"
             );
         }
-        if now.duration_since(episode.since) < effective_timeout {
+        if now.duration_since(episode.silence_since) < effective_timeout {
             return None;
         }
         count_stall_episode_cleared("fired");
@@ -667,6 +775,27 @@ impl DownloadWindow {
             .saturating_mul(2)
             .min(self.budget.stall_timeout_max);
         self.mark_peer_unresponsive(owner, now);
+        Some(owner)
+    }
+
+    fn advance_unanswered_stall(&mut self, now: Instant) -> Option<PeerSource> {
+        let effective_timeout = self.stall_timeout.max(self.stall_decay_floor());
+        let mut conviction = None;
+        for (&(owner, _), stall) in &mut self.unanswered_stalls {
+            if stall.observed {
+                if conviction.is_none_or(|(_, since)| stall.since < since) {
+                    conviction = Some((owner, stall.since));
+                }
+            } else if now.duration_since(stall.since) >= effective_timeout {
+                stall.observed = true;
+            }
+        }
+        let (owner, _) = conviction?;
+        self.unanswered_stalls
+            .retain(|(debtor, _), _| *debtor != owner);
+        self.stall_timeout = effective_timeout
+            .saturating_mul(2)
+            .min(self.budget.stall_timeout_max);
         Some(owner)
     }
 
@@ -713,7 +842,9 @@ impl DownloadWindow {
         if front.height != next_apply_height {
             return None;
         }
-        if stager.received_len() < self.budget.max_received_blocks / 2 {
+        if stager.received_len() < self.budget.max_received_blocks / 2
+            && stager.retained_attributed_bytes() < self.budget.max_retained_bytes / 2
+        {
             return None;
         }
         let has_staged_successor = stager.staged_hashes().any(|hash| {
@@ -791,17 +922,91 @@ impl DownloadWindow {
         ) {
             return;
         }
-        if !self.cold_hedged_fronts.contains(&hash) {
-            if self.cold_hedged_fronts.len() >= MAX_COLD_FRONT_HEDGES {
-                return;
+        if self.front_interval_ewma_ms.is_none() {
+            if !self.cold_hedged_fronts.contains(&hash) {
+                if self.cold_hedged_fronts.len() >= MAX_COLD_FRONT_HEDGES {
+                    return;
+                }
+                self.cold_hedged_fronts.push(hash);
             }
-            self.cold_hedged_fronts.push(hash);
+        }
+        if let Some(hedge) = self
+            .stalled_front_hedge
+            .as_mut()
+            .filter(|hedge| hedge.owner == owner && hedge.front_hash == hash)
+        {
+            hedge.confirmed_since.get_or_insert(hedge.episode_since);
         }
         self.cold_front = Some(ColdFrontState::Racing {
             owner,
             alternate,
             hash,
         });
+    }
+
+    fn advance_stalled_front_hedge(&mut self, now: Instant) -> Option<(PeerSource, Hash256)> {
+        if self.front_interval_ewma_ms.is_none()
+            || matches!(self.cold_front, Some(ColdFrontState::Racing { .. }))
+        {
+            return None;
+        }
+        if self
+            .stalled_front_hedge
+            .is_some_and(|hedge| hedge.front_answered)
+        {
+            self.stalled_front_hedge = None;
+        }
+        let episode = self.stall?;
+        let same_front = |state: &StalledFrontHedge| {
+            state.owner == episode.owner && state.front_hash == episode.front_hash
+        };
+        if self
+            .stalled_front_hedge
+            .is_some_and(|state| state.confirmed_since.is_some() && !same_front(&state))
+        {
+            return None;
+        }
+        if now.duration_since(episode.since) < self.budget.stall_timeout_initial {
+            return None;
+        }
+        let can_attempt = match self.stalled_front_hedge {
+            Some(state) if state.episode_since == episode.since && same_front(&state) => {
+                state.attempts < MAX_STALLED_FRONT_HEDGES_PER_EPISODE
+                    && now.duration_since(state.last_attempt_at)
+                        >= self.budget.stall_timeout_initial
+            }
+            _ => true,
+        };
+        if !can_attempt {
+            return None;
+        }
+        self.cold_front = Some(ColdFrontState::Waiting {
+            owner: episode.owner,
+            hash: episode.front_hash,
+            since: episode.since,
+        });
+        match &mut self.stalled_front_hedge {
+            Some(state) if state.episode_since == episode.since && same_front(state) => {
+                state.attempts = state.attempts.saturating_add(1);
+                state.last_attempt_at = now;
+            }
+            slot => {
+                let prior = (*slot).filter(same_front);
+                *slot = Some(StalledFrontHedge {
+                    owner: episode.owner,
+                    front_hash: episode.front_hash,
+                    episode_since: episode.since,
+                    confirmed_since: prior.and_then(|prior| prior.confirmed_since),
+                    front_answered: false,
+                    attempts: 1,
+                    last_attempt_at: now,
+                    owner_answered_at: prior
+                        .and_then(|prior| prior.owner_answered_at)
+                        .max(Some(episode.silence_since)),
+                });
+            }
+        }
+        Some((episode.owner, episode.front_hash))
     }
 
     pub(crate) const fn preferred_peer(&self) -> Option<PeerSource> {
@@ -919,7 +1124,53 @@ impl DownloadWindow {
         let cooldown = self.budget.staller_cooldown;
         self.recent_stallers
             .retain(|_, fired_at| now.duration_since(*fired_at) < cooldown);
-        self.recent_stallers.insert(StallerKey::from(source), now);
+        let key = StallerKey::from(source);
+        self.recent_stallers.insert(key, now);
+        let decay = self.staller_strike_decay();
+        self.staller_strikes
+            .retain(|_, strikes| now.duration_since(strikes.last_at) < decay);
+        if !self.staller_strikes.contains_key(&key)
+            && self.staller_strikes.len() >= MAX_STALLER_STRIKES_TRACKED
+            && let Some(weakest) = self
+                .staller_strikes
+                .iter()
+                .min_by_key(|(_, strikes)| (strikes.count, strikes.last_at))
+                .map(|(key, _)| *key)
+        {
+            self.staller_strikes.remove(&weakest);
+        }
+        let entry = self.staller_strikes.entry(key).or_insert(StallerStrikes {
+            count: 0,
+            last_at: now,
+        });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_at = now;
+    }
+
+    fn staller_strike_decay(&self) -> Duration {
+        self.budget
+            .staller_cooldown
+            .saturating_mul(STALLER_STRIKE_DECAY_COOLDOWNS)
+    }
+
+    pub(crate) fn peer_priority_key(
+        &self,
+        source: PeerSource,
+        now: Instant,
+    ) -> (u32, usize, core::cmp::Reverse<Option<Instant>>) {
+        let decay = self.staller_strike_decay();
+        let strikes = self
+            .staller_strikes
+            .get(&StallerKey::from(source))
+            .filter(|strikes| now.duration_since(strikes.last_at) < decay)
+            .map_or(0, |strikes| strikes.count);
+        let inflight = self
+            .pending
+            .values()
+            .filter(|pending| pending.owner == source)
+            .count();
+        let last_body_at = self.owner_answers.get(&source).map(|answer| answer.at);
+        (strikes, inflight, core::cmp::Reverse(last_body_at))
     }
 
     pub(crate) fn peer_in_staller_cooldown(&self, source: PeerSource, now: Instant) -> bool {
@@ -958,7 +1209,8 @@ impl DownloadWindow {
         let other = u32::try_from(active_downloading_peers.saturating_sub(1)).unwrap_or(u32::MAX);
         let raw_factor = BLOCK_DOWNLOAD_TIMEOUT_BASE
             .saturating_add(BLOCK_DOWNLOAD_TIMEOUT_PER_PEER.saturating_mul(other));
-        self.budget.block_spacing.saturating_mul(raw_factor) / 2
+        (self.budget.block_spacing.saturating_mul(raw_factor) / 2)
+            .min(self.budget.block_spacing.max(Duration::from_mins(20)))
     }
 
     fn owner_download_expired(
@@ -989,7 +1241,6 @@ impl DownloadWindow {
         match oldest_remaining {
             None => {
                 self.owner_downloading_since.remove(&owner);
-                self.owner_last_body_at.remove(&owner);
             }
             Some(oldest) if removed_requested_at < oldest => {
                 self.owner_downloading_since.insert(owner, now);
@@ -1015,6 +1266,12 @@ impl DownloadWindow {
         if !cold_front_owned {
             self.cold_front = None;
         }
+        if self
+            .stalled_front_hedge
+            .is_some_and(|state| !owns(&state.owner))
+        {
+            self.stalled_front_hedge = None;
+        }
         if self.preferred_peer.is_some_and(|peer| !owns(&peer)) {
             self.preferred_peer = None;
         }
@@ -1032,35 +1289,8 @@ impl DownloadWindow {
         if cancel_probe {
             self.prefix_probe = None;
         }
+        self.unanswered_stalls.retain(|(owner, _), _| owns(owner));
         self.retain_peer_assignments(owns);
-    }
-
-    pub(crate) fn retire_before(
-        &mut self,
-        stager: &mut BlockStager,
-        height: u32,
-        tree: &BlockTree,
-        now: Instant,
-    ) {
-        let retired = self
-            .pending
-            .iter()
-            .filter_map(|(hash, pending)| (pending.height < height).then_some(*hash))
-            .collect::<Vec<_>>();
-        for hash in retired {
-            self.remove_pending(&hash, now);
-        }
-        let retired = stager
-            .staged_hashes()
-            .filter(|hash| {
-                tree.lookup(*hash)
-                    .and_then(|id| tree.node(id).ok())
-                    .is_some_and(|node| node.height < height)
-            })
-            .collect::<Vec<_>>();
-        for hash in retired {
-            stager.discard(&hash);
-        }
     }
 
     fn retain_peer_assignments(&mut self, retain_owner: impl Fn(&PeerSource) -> bool) {
@@ -1081,8 +1311,9 @@ impl DownloadWindow {
         });
         self.owner_downloading_since
             .retain(|owner, _| retain_owner(owner));
-        self.owner_last_body_at
-            .retain(|owner, _| retain_owner(owner));
+        self.owner_answers.retain(|owner, _| retain_owner(owner));
+        self.completed_elsewhere
+            .retain(|_, completed| retain_owner(&completed.owner));
         self.next_request_height = retry_height;
     }
 
@@ -1095,9 +1326,10 @@ impl DownloadWindow {
         peer_best_height: u32,
         servable_floor: u32,
         tree: &BlockTree,
-        now: Instant,
+        clock: impl Clock,
         refusals: &mut RefusalFilter,
     ) -> Option<PeerRequest> {
+        let now = clock.now();
         if self.peer_has_expired_pending(source, now) || self.peer_in_staller_cooldown(source, now)
         {
             return None;
@@ -1124,9 +1356,10 @@ impl DownloadWindow {
         peer_best_height: u32,
         servable_floor: u32,
         tree: &BlockTree,
-        now: Instant,
+        clock: impl Clock,
         refusals: &mut RefusalFilter,
     ) -> Option<PeerRequest> {
+        let now = clock.now();
         self.retarget_request_branch(stager, chain_tip, request_start_height, tree, now);
         if self.staged_bytes_exhausted(stager) {
             return None;
@@ -1140,7 +1373,7 @@ impl DownloadWindow {
             stager,
             expired,
             batch_limit,
-            servable_floor,
+            servable_floor.max(request_start_height),
             &mut byte_capacity,
             refusals,
         );
@@ -1248,6 +1481,7 @@ impl DownloadWindow {
         tree: &BlockTree,
         now: Instant,
     ) {
+        self.reconcile_warm_hedge_branch(Some(chain_tip), None, tree, None, now);
         let Some((previous_hash, previous_height)) =
             self.request_tip.replace((chain_tip.hash, chain_tip.height))
         else {
@@ -1274,6 +1508,15 @@ impl DownloadWindow {
         for hash in stale_pending {
             self.remove_pending(&hash, now);
         }
+        self.unanswered_stalls.retain(|(_, hash), _| {
+            let Some(id) = tree.lookup(*hash) else {
+                return false;
+            };
+            let Ok(node) = tree.node(id) else {
+                return false;
+            };
+            tree.node_at_height_from(chain_tip.tip_id, node.height) == Some(id)
+        });
         let stale_staged: Vec<Hash256> = stager
             .staged_hashes()
             .filter(|hash| {
@@ -1287,14 +1530,72 @@ impl DownloadWindow {
         for hash in stale_staged {
             stager.discard(&hash);
         }
+        let stale_stored: Vec<Hash256> = self
+            .stored_bodies
+            .keys()
+            .copied()
+            .filter(|hash| {
+                let on_branch = tree
+                    .lookup(*hash)
+                    .and_then(|node_id| tree.node(node_id).ok())
+                    .map(|node| is_on_request_branch(node.hash, node.height));
+                on_branch != Some(true)
+            })
+            .collect();
+        self.forget_stored_bodies(&stale_stored);
 
         self.next_request_height = request_start_height;
         self.stall = None;
-        self.cold_front = None;
+        if !self.has_confirmed_warm_race() {
+            self.cold_front = None;
+        }
+        if self
+            .stalled_front_hedge
+            .is_some_and(|hedge| hedge.confirmed_since.is_none())
+        {
+            self.stalled_front_hedge = None;
+        }
         self.cold_hedged_fronts.clear();
         self.prefix_probe = None;
         self.prefix_probe_attempted_owner = None;
         self.pending_timeout_observation = None;
+    }
+
+    pub(super) fn reconcile_warm_hedge_branch(
+        &mut self,
+        chain_tip: Option<&TipSnapshot>,
+        applied_tip: Option<&TipSnapshot>,
+        tree: &BlockTree,
+        valid_reply: Option<(PeerSource, Hash256)>,
+        now: Instant,
+    ) {
+        let Some((chain_tip, front_hash)) = chain_tip.zip(
+            self.stalled_front_hedge
+                .as_ref()
+                .filter(|hedge| hedge.confirmed_since.is_some())
+                .map(|hedge| hedge.front_hash),
+        ) else {
+            return;
+        };
+        let front = tree.lookup(front_hash).and_then(|id| {
+            let height = tree.node(id).ok()?.height;
+            (tree.node_at_height_from(chain_tip.tip_id, height) == Some(id)).then_some((id, height))
+        });
+        let Some((id, height)) = front else {
+            if self.has_confirmed_warm_race() {
+                self.cold_front = None;
+            }
+            self.stalled_front_hedge = None;
+            return;
+        };
+        if applied_tip.is_some_and(|tip| {
+            height <= tip.height && tree.node_at_height_from(tip.tip_id, height) == Some(id)
+        }) && !valid_reply.is_some_and(|(source, hash)| {
+            hash == front_hash
+                && self.hedge_body_request(source, hash) == Some(HedgeBodyRequest::WarmRace)
+        }) {
+            self.retire_applied_delivery(front_hash, None, now);
+        }
     }
 
     fn extend_request_by_reverse_scan(
@@ -1315,7 +1616,8 @@ impl DownloadWindow {
             .pending
             .len()
             .saturating_add(stager.received_len())
-            .saturating_add(selected_hashes.map_or(0, SelectedHashes::len));
+            .saturating_add(selected_hashes.map_or(0, SelectedHashes::len))
+            .saturating_add(self.stored_bodies.len());
         let scan_limit = scan.remaining_limit.saturating_add(skipped_hashes);
         let scan_span = u32::try_from(scan_limit.saturating_sub(1)).unwrap_or(u32::MAX);
         let request_end_height = scan
@@ -1326,7 +1628,8 @@ impl DownloadWindow {
         else {
             return scan.next_request_height;
         };
-        let mut candidates = Vec::with_capacity(scan_limit);
+        let mut candidates: VecDeque<PeerRequestEntry> = VecDeque::new();
+        let mut eligible_total = 0_usize;
         while let Ok(node) = tree.node(cursor) {
             if node.height < scan.height {
                 break;
@@ -1334,9 +1637,14 @@ impl DownloadWindow {
             if !self.pending.contains_key(&node.hash)
                 && !stager.contains(&node.hash)
                 && selected_hashes.is_none_or(|hashes| !hashes.contains(&node.hash))
+                && !self.stored_bodies.contains_key(&node.hash)
             {
                 if refusals.keep(node.hash, node.height) {
-                    candidates.push(PeerRequestEntry {
+                    eligible_total += 1;
+                    if candidates.len() == scan.remaining_limit {
+                        candidates.pop_front();
+                    }
+                    candidates.push_back(PeerRequestEntry {
                         hash: node.hash,
                         height: node.height,
                     });
@@ -1347,9 +1655,8 @@ impl DownloadWindow {
             };
             cursor = parent;
         }
-        let scanned_all_eligible = candidates.len() < scan.remaining_limit;
-        let first_selected = candidates.len().saturating_sub(scan.remaining_limit);
-        for entry in candidates[first_selected..].iter().rev().copied() {
+        let scanned_all_eligible = eligible_total < scan.remaining_limit;
+        for entry in candidates.iter().rev().copied() {
             next_request_height = next_request_height.max(entry.height.saturating_add(1));
             entries.push(entry);
         }
@@ -1360,12 +1667,42 @@ impl DownloadWindow {
         next_request_height
     }
 
+    pub(crate) fn note_stored_bodies(
+        &mut self,
+        bodies: impl IntoIterator<Item = (Hash256, Option<PeerSource>)>,
+    ) {
+        self.stored_bodies.extend(bodies);
+    }
+
+    pub(crate) fn stored_source(&self, hash: &Hash256) -> Option<PeerSource> {
+        self.stored_bodies.get(hash).copied().flatten()
+    }
+
+    pub(crate) fn forget_stored_bodies(&mut self, hashes: &[Hash256]) {
+        for hash in hashes {
+            self.stored_bodies.remove(hash);
+        }
+    }
+
+    pub(crate) fn forget_stored_body(&mut self, hash: Hash256) {
+        self.stored_bodies.remove(&hash);
+    }
+
+    pub(crate) fn clear_stored_bodies(&mut self) {
+        self.stored_bodies.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_body_count(&self) -> usize {
+        self.stored_bodies.len()
+    }
+
     fn expired_request_entries(
         &self,
         stager: &BlockStager,
         expired: Vec<PeerRequestEntry>,
         batch_limit: usize,
-        servable_floor: u32,
+        request_floor: u32,
         byte_capacity: &mut usize,
         refusals: &mut RefusalFilter,
     ) -> Vec<PeerRequestEntry> {
@@ -1377,9 +1714,10 @@ impl DownloadWindow {
             if !refusals.keep(entry.hash, entry.height) {
                 continue;
             }
-            if entry.height < servable_floor
+            if entry.height < request_floor
                 || stager.contains(&entry.hash)
                 || self.pending.contains_key(&entry.hash)
+                || self.stored_bodies.contains_key(&entry.hash)
             {
                 continue;
             }
@@ -1411,6 +1749,12 @@ impl DownloadWindow {
         let mut has_refused = false;
         for entry in &entries {
             has_refused |= !refusals.keep(entry.hash, entry.height);
+        }
+        if entries
+            .iter()
+            .any(|entry| self.stored_bodies.contains_key(&entry.hash))
+        {
+            return None;
         }
         if has_refused {
             return None;
@@ -1455,7 +1799,9 @@ impl DownloadWindow {
             return;
         };
         let owner = probe.owner;
-        self.cold_front = None;
+        if !self.has_confirmed_warm_race() {
+            self.cold_front = None;
+        }
         self.pending_timeout_observation = None;
         self.retain_peer_assignments(|peer| *peer == winner || !probe.racers.contains_key(peer));
         if winner != owner {
@@ -1472,20 +1818,32 @@ impl DownloadWindow {
         );
     }
 
-    fn resolve_cold_front_delivery(
+    fn finish_front_hedge(
         &mut self,
         hash: Hash256,
         delivery_peer: Option<PeerSource>,
-        now: Instant,
-    ) {
-        let Some(state) = self.cold_front else {
-            return;
-        };
-        match state {
+    ) -> Option<(PeerSource, PeerSource)> {
+        if let Some(hedge) = self
+            .stalled_front_hedge
+            .take_if(|hedge| hedge.front_hash == hash)
+            && let Some(since) = hedge.confirmed_since
+            && !hedge.front_answered
+            && delivery_peer != Some(hedge.owner)
+        {
+            let since = hedge.owner_answered_at.map_or(since, |at| at.max(since));
+            self.unanswered_stalls
+                .entry((hedge.owner, hash))
+                .or_insert(UnansweredStall {
+                    since,
+                    observed: false,
+                });
+        }
+        match self.cold_front? {
             ColdFrontState::Waiting {
                 hash: waiting_hash, ..
             } if waiting_hash == hash => {
                 self.cold_front = None;
+                None
             }
             ColdFrontState::Racing {
                 owner,
@@ -1493,22 +1851,36 @@ impl DownloadWindow {
                 hash: racing_hash,
             } if racing_hash == hash => {
                 self.cold_front = None;
-                if delivery_peer != Some(alternate) {
-                    return;
-                }
-                self.prefix_probe = None;
-                self.retain_peer_assignments(|peer| *peer != owner);
-                self.mark_peer_unresponsive(owner, now);
-                self.preferred_peer = Some(alternate);
-                tracing::info!(
-                    owner = ?owner.endpoint,
-                    winner = ?alternate.endpoint,
-                    %hash,
-                    "block sync: cold-front hedge elected alternate"
-                );
+                Some((owner, alternate))
             }
-            _ => {}
+            _ => None,
         }
+    }
+
+    fn resolve_cold_front_delivery(
+        &mut self,
+        hash: Hash256,
+        delivery_peer: Option<PeerSource>,
+        now: Instant,
+    ) {
+        let Some((owner, alternate)) = self.finish_front_hedge(hash, delivery_peer) else {
+            return;
+        };
+        if delivery_peer != Some(alternate) {
+            return;
+        }
+        self.prefix_probe = None;
+        self.retain_peer_assignments(|peer| *peer != owner);
+        self.mark_peer_unresponsive(owner, now);
+        if self.front_interval_ewma_ms.is_none() {
+            self.preferred_peer = Some(alternate);
+        }
+        tracing::info!(
+            owner = ?owner.endpoint,
+            winner = ?alternate.endpoint,
+            %hash,
+            "block sync: cold-front hedge elected alternate"
+        );
     }
 
     pub(crate) fn mark_requested(
@@ -1525,11 +1897,24 @@ impl DownloadWindow {
         for entry in &request.entries {
             debug_assert!(!self.pending.contains_key(&entry.hash));
             debug_assert!(!stager.contains(&entry.hash));
+            let request_order = match self.completed_elsewhere.get(&entry.hash) {
+                Some(completed) if completed.owner == owner => {
+                    let order = completed.order;
+                    self.completed_elsewhere.remove(&entry.hash);
+                    order
+                }
+                _ => {
+                    let order = self.next_request_order;
+                    self.next_request_order = order.saturating_add(1);
+                    order
+                }
+            };
             let previous = self.pending.insert(
                 entry.hash,
                 PendingBlock {
                     owner,
                     requested_at: now,
+                    request_order,
                     height: entry.height,
                     estimated_bytes,
                 },
@@ -1546,25 +1931,170 @@ impl DownloadWindow {
         self.has_request_capacity(stager)
     }
 
-    pub(crate) fn mark_received_from(
+    pub(crate) fn stage_delivery(
         &mut self,
-        hash: Hash256,
-        bytes: usize,
-        source_peer: Option<PeerSource>,
-        now: Instant,
-    ) -> Option<u32> {
-        let pending = self.remove_pending(&hash, now);
-        let pending_height = pending.map(|pending| pending.height);
-        if let Some(source) = source_peer {
-            self.credit_delivery_from(hash, source, pending_height, now);
+        stager: &mut BlockStager,
+        delivery: StagedDelivery,
+    ) -> StagedBlock {
+        if stager.contains(&delivery.hash) {
+            return StagedBlock::AlreadyStaged;
         }
+        let bytes = delivery.payload.bytes().len();
+        let is_frontier = Some(delivery.hash) == delivery.next_expected_hash;
+        let own_pending = self.pending.get(&delivery.hash).copied();
+        let own_estimated = own_pending.map_or(0, |pending| pending.estimated_bytes);
+        if !is_frontier {
+            let exceeds_bytes = bytes > own_estimated
+                && self.non_frontier_exceeds_byte_budget(stager, delivery.hash, own_pending, bytes);
+            let exceeds_count =
+                own_pending.is_none() && self.non_frontier_exceeds_count_budget(stager);
+            if exceeds_bytes || exceeds_count {
+                if exceeds_bytes && bytes <= self.budget.max_received_bytes {
+                    self.record_block_size_sample(bytes);
+                }
+                return StagedBlock::DroppedForRetry {
+                    hash: delivery.hash,
+                };
+            }
+        }
+        let staged = stager.insert_with_credit(
+            delivery.hash,
+            delivery.next_expected_hash,
+            delivery.payload,
+            delivery.source,
+            delivery.now,
+            delivery.credit,
+        );
+        if let StagedBlock::Memory { bytes, .. } = &staged {
+            let answered =
+                self.mark_received_from(delivery.hash, *bytes, delivery.source, delivery.now);
+            if *bytes > own_estimated || own_pending.is_none() {
+                if is_frontier {
+                    self.trim_overcommitted_pending(stager, None, delivery.now);
+                } else if let Some(answered) = answered {
+                    self.trim_overcommitted_pending(stager, Some(answered.height), delivery.now);
+                }
+            }
+        }
+        staged
+    }
+
+    fn protected_pending_bytes(&self, hash: Hash256, own_pending: Option<PendingBlock>) -> usize {
+        let Some(own) = own_pending else {
+            return self.pending_bytes;
+        };
+        self.pending
+            .iter()
+            .filter(|(pending_hash, pending)| {
+                **pending_hash != hash && pending.height <= own.height
+            })
+            .fold(0_usize, |total, (_, pending)| {
+                total.saturating_add(pending.estimated_bytes)
+            })
+    }
+
+    fn non_frontier_exceeds_byte_budget(
+        &self,
+        stager: &BlockStager,
+        hash: Hash256,
+        own_pending: Option<PendingBlock>,
+        bytes: usize,
+    ) -> bool {
+        stager
+            .received_bytes()
+            .saturating_add(bytes)
+            .saturating_add(self.protected_pending_bytes(hash, own_pending))
+            > self.budget.max_received_bytes
+    }
+
+    fn non_frontier_exceeds_count_budget(&self, stager: &BlockStager) -> bool {
+        self.budget.max_received_blocks == 0
+            || stager
+                .received_len()
+                .saturating_add(1)
+                .min(self.budget.max_received_blocks)
+                .saturating_add(self.pending.len())
+                > self.budget.max_received_blocks
+    }
+
+    fn trim_overcommitted_pending(
+        &mut self,
+        stager: &BlockStager,
+        protected_through_height: Option<u32>,
+        now: Instant,
+    ) {
+        let allowed_pending_bytes = self
+            .budget
+            .max_received_bytes
+            .saturating_sub(stager.received_bytes());
+        let allowed_pending_blocks = self
+            .budget
+            .max_received_blocks
+            .saturating_sub(stager.received_len());
+        if self.pending_bytes <= allowed_pending_bytes
+            && self.pending.len() <= allowed_pending_blocks
+        {
+            return;
+        }
+        let mut victims: Vec<(u32, u64, Hash256)> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                protected_through_height.is_none_or(|floor| pending.height > floor)
+            })
+            .map(|(hash, pending)| (pending.height, pending.request_order, *hash))
+            .collect();
+        victims.sort_by(|left, right| right.cmp(left));
+        for (height, _, hash) in victims {
+            if self.pending_bytes <= allowed_pending_bytes
+                && self.pending.len() <= allowed_pending_blocks
+            {
+                break;
+            }
+            self.release_overcommitted_pending(hash, height, now);
+        }
+    }
+
+    fn release_overcommitted_pending(&mut self, hash: Hash256, height: u32, now: Instant) {
+        if self
+            .pending_timeout_observation
+            .is_some_and(|observation| observation.hash == hash)
+        {
+            self.pending_timeout_observation = None;
+        }
+        if self.stall.is_some_and(|episode| episode.front_hash == hash) {
+            self.stall = None;
+            count_stall_episode_cleared("budget_trim");
+        }
+        if self.remove_pending(&hash, now).is_some() {
+            self.next_request_height = self.next_request_height.min(height);
+        }
+    }
+
+    fn record_block_size_sample(&mut self, bytes: usize) {
         self.ewma_block_bytes = self
             .ewma_block_bytes
             .saturating_mul(7)
             .saturating_add(bytes)
             / 8;
         self.ewma_block_bytes = self.ewma_block_bytes.max(80);
-        pending_height
+    }
+
+    pub(crate) fn mark_received_from(
+        &mut self,
+        hash: Hash256,
+        bytes: usize,
+        source_peer: Option<PeerSource>,
+        now: Instant,
+    ) -> Option<AnsweredRequest> {
+        let answered = self.take_pending_request(hash, now);
+        if let Some(source) = source_peer {
+            self.credit_delivery_from(hash, source, answered, now);
+        } else if self.stalled_front_hedge.is_some() {
+            let _ = self.finish_front_hedge(hash, None);
+        }
+        self.record_block_size_sample(bytes);
+        answered
     }
 
     pub(crate) fn requeue_for_retry(&mut self, hash: &Hash256, height: Option<u32>, now: Instant) {
@@ -1588,14 +2118,19 @@ impl DownloadWindow {
         self.owner_downloading_since.get(&owner).copied()
     }
 
+    #[cfg(test)]
+    pub(crate) fn completed_elsewhere_len_for_test(&self) -> usize {
+        self.completed_elsewhere.len()
+    }
+
     pub(crate) fn credit_delivery_from(
         &mut self,
         hash: Hash256,
         source: PeerSource,
-        pending_height: Option<u32>,
+        answered: Option<AnsweredRequest>,
         now: Instant,
     ) {
-        self.owner_last_body_at.insert(source, now);
+        self.credit_request_order(hash, source, answered, now);
         if self
             .pending_timeout_observation
             .is_some_and(|observation| observation.hash == hash && observation.owner == source)
@@ -1604,18 +2139,155 @@ impl DownloadWindow {
         }
         self.resolve_cold_front_delivery(hash, Some(source), now);
         self.record_prefix_probe_delivery(hash, Some(source), now);
-        if let Some(height) = pending_height {
-            self.record_delivery_progress(source, hash, height, now);
+        if let Some(answered) = answered {
+            self.record_delivery_progress(source, hash, answered.height, now);
         }
     }
 
-    pub(crate) fn credit_duplicate_delivery(&mut self, hash: Hash256, source: PeerSource) {
+    pub(crate) fn credit_duplicate_delivery(
+        &mut self,
+        hash: Hash256,
+        source: PeerSource,
+        now: Instant,
+    ) {
+        let answered = self.take_pending_request(hash, now);
+        self.credit_request_order(hash, source, answered, now);
         if self
             .pending_timeout_observation
             .is_some_and(|observation| observation.hash == hash && observation.owner == source)
         {
             self.pending_timeout_observation = None;
         }
+    }
+
+    pub(super) fn has_live_front_hedge(&self, hash: &Hash256) -> bool {
+        matches!(self.cold_front, Some(ColdFrontState::Racing { hash: front, .. }) if front == *hash)
+            || self.confirmed_warm_hedge(*hash).is_some()
+    }
+
+    fn confirmed_warm_hedge(&self, hash: Hash256) -> Option<&StalledFrontHedge> {
+        self.stalled_front_hedge
+            .as_ref()
+            .filter(|hedge| hedge.front_hash == hash && hedge.confirmed_since.is_some())
+    }
+
+    fn has_confirmed_warm_race(&self) -> bool {
+        matches!(
+            self.cold_front,
+            Some(ColdFrontState::Racing { owner, hash, .. })
+                if self.confirmed_warm_hedge(hash).is_some_and(|hedge| hedge.owner == owner)
+        )
+    }
+
+    pub(super) fn hedge_body_request(
+        &self,
+        source: PeerSource,
+        hash: Hash256,
+    ) -> Option<HedgeBodyRequest> {
+        let warm = self.confirmed_warm_hedge(hash);
+        if warm.is_some_and(|hedge| hedge.owner == source && !hedge.front_answered) {
+            return Some(HedgeBodyRequest::WarmRace);
+        }
+        if let Some(ColdFrontState::Racing {
+            owner,
+            alternate,
+            hash: front,
+        }) = self.cold_front
+            && front == hash
+            && (source == owner || source == alternate)
+        {
+            if !warm.is_some_and(|hedge| hedge.owner == owner) {
+                return Some(HedgeBodyRequest::ColdRace);
+            }
+            if source == alternate {
+                return Some(HedgeBodyRequest::WarmRace);
+            }
+        }
+        self.unanswered_stalls
+            .contains_key(&(source, hash))
+            .then_some(HedgeBodyRequest::WarmDebt)
+    }
+
+    pub(crate) fn note_request_answered(
+        &mut self,
+        source: PeerSource,
+        hash: Hash256,
+        now: Instant,
+    ) {
+        self.unanswered_stalls
+            .retain(|(owner, _), _| *owner != source);
+        if self.front_interval_ewma_ms.is_some()
+            && let Some(stall) = self.stall.as_mut().filter(|stall| stall.owner == source)
+        {
+            stall.silence_since = stall.silence_since.max(now);
+        }
+        if let Some(hedge) = self
+            .stalled_front_hedge
+            .as_mut()
+            .filter(|hedge| hedge.owner == source)
+        {
+            hedge.owner_answered_at = hedge.owner_answered_at.max(Some(now));
+            if hedge.front_hash == hash && hedge.confirmed_since.is_some() {
+                hedge.front_answered = true;
+            }
+        }
+    }
+
+    pub(super) fn has_completed_request(&self, source: PeerSource, hash: Hash256) -> bool {
+        self.completed_elsewhere
+            .get(&hash)
+            .is_some_and(|request| request.owner == source)
+    }
+
+    fn credit_request_order(
+        &mut self,
+        hash: Hash256,
+        source: PeerSource,
+        answered: Option<AnsweredRequest>,
+        now: Instant,
+    ) {
+        self.credit_completed_elsewhere(hash, source, now);
+        match answered {
+            Some(answered) if answered.owner == source => {
+                self.note_answered_order(source, answered.order, now);
+            }
+            Some(answered)
+                if self
+                    .owner_answers
+                    .get(&answered.owner)
+                    .is_none_or(|answer| answer.order < answered.order) =>
+            {
+                self.completed_elsewhere.insert(hash, answered);
+            }
+            _ => {}
+        }
+    }
+
+    fn credit_completed_elsewhere(&mut self, hash: Hash256, source: PeerSource, now: Instant) {
+        if let Some(completed) = self.completed_elsewhere.get(&hash).copied()
+            && completed.owner == source
+        {
+            self.completed_elsewhere.remove(&hash);
+            self.note_answered_order(source, completed.order, now);
+        }
+    }
+
+    fn note_answered_order(&mut self, owner: PeerSource, order: u64, now: Instant) {
+        let answered = self
+            .owner_answers
+            .entry(owner)
+            .and_modify(|answer| {
+                answer.order = answer.order.max(order);
+                answer.at = now;
+            })
+            .or_insert(OwnerAnswer {
+                order,
+                at: now,
+                quiet_release_at: None,
+            })
+            .order;
+        self.completed_elsewhere
+            .retain(|_, completed| completed.owner != owner || completed.order > answered);
     }
 
     fn record_delivery_progress(
@@ -1668,10 +2340,45 @@ impl DownloadWindow {
     pub(crate) fn backdate_stall_for_test(&mut self, elapsed: Duration) {
         if let Some(episode) = self.stall.as_mut() {
             episode.since = episode.since.checked_sub(elapsed).unwrap_or(episode.since);
+            episode.silence_since = episode
+                .silence_since
+                .checked_sub(elapsed)
+                .unwrap_or(episode.silence_since);
+        }
+        if let Some(ColdFrontState::Waiting { since, .. }) = self.cold_front.as_mut() {
+            *since = since.checked_sub(elapsed).unwrap_or(*since);
         }
         for since in self.owner_downloading_since.values_mut() {
             *since = since.checked_sub(elapsed).unwrap_or(*since);
         }
+        for stall in self.unanswered_stalls.values_mut() {
+            stall.since = stall.since.checked_sub(elapsed).unwrap_or(stall.since);
+        }
+    }
+
+    pub(super) fn release_locally_dropped_body(
+        &mut self,
+        source: PeerSource,
+        hash: Hash256,
+        now: Instant,
+    ) -> bool {
+        let cancelled_warm_hedge = self
+            .stalled_front_hedge
+            .as_mut()
+            .filter(|hedge| {
+                hedge.owner == source && hedge.front_hash == hash && !hedge.front_answered
+            })
+            .and_then(|hedge| hedge.confirmed_since.take())
+            .is_some();
+        let dropped_debt = self.unanswered_stalls.remove(&(source, hash)).is_some();
+        let released = cancelled_warm_hedge
+            || self.pending_owner(&hash) == Some(source)
+            || self.hedge_offered(source, &hash)
+            || dropped_debt;
+        if released {
+            self.reject_delivery(hash, Some(source), now);
+        }
+        released
     }
 
     pub(crate) fn reject_delivery(
@@ -1726,25 +2433,34 @@ impl DownloadWindow {
             .filter(|(_, since)| now.duration_since(**since) >= timeout)
             .map(|(owner, _)| *owner)
             .collect();
-        // INVARIANT: an item unanswered beyond the owner's backoff is
-        // re-eligible only with proof the owner skipped it: a body from
-        // the same owner delivered after this item was requested. A peer
-        // busy sending this very block has no later delivery, so its item
-        // stays; a peer that moved on while this one was outstanding gets
-        // the item re-queued.
         let backoff = self.stall_timeout;
-        let last_body_at = &self.owner_last_body_at;
+        let mut oldest_orders: HashMap<PeerSource, u64> = HashMap::new();
+        for pending in self.pending.values() {
+            oldest_orders
+                .entry(pending.owner)
+                .and_modify(|order| *order = (*order).min(pending.request_order))
+                .or_insert(pending.request_order);
+        }
+        let quiet_owner_fronts: SmallVec<[(PeerSource, u64); 8]> = self
+            .owner_answers
+            .iter()
+            .filter(|(_, answer)| now.saturating_duration_since(answer.quiet_since()) >= backoff)
+            .filter_map(|(owner, _)| oldest_orders.get(owner).map(|order| (*owner, *order)))
+            .collect();
+        let answers = &self.owner_answers;
         let skipped = |pending: &PendingBlock| {
             now.saturating_duration_since(pending.requested_at) >= backoff
-                && last_body_at
-                    .get(&pending.owner)
-                    .is_some_and(|last| *last > pending.requested_at)
+                && answers.get(&pending.owner).is_some_and(|answer| {
+                    answer.order > pending.request_order
+                        || (answer.at > pending.requested_at
+                            && quiet_owner_fronts.contains(&(pending.owner, pending.request_order)))
+                })
         };
         if expired_owners.is_empty() && !self.pending.values().any(&skipped) {
             return Vec::new();
         }
         let mut entries = Vec::new();
-        let mut removed: Vec<(PeerSource, Instant)> = Vec::new();
+        let mut removed: Vec<(PeerSource, Instant, u64)> = Vec::new();
         let armed_observation = &mut self.pending_timeout_observation;
         {
             let pending_bytes = &mut self.pending_bytes;
@@ -1764,11 +2480,20 @@ impl DownloadWindow {
                     hash,
                     height: pending.height,
                 });
-                removed.push((pending.owner, pending.requested_at));
+                removed.push((pending.owner, pending.requested_at, pending.request_order));
             }
         }
-        for (owner, requested_at) in removed {
+        for (owner, requested_at, order) in removed {
+            if quiet_owner_fronts.contains(&(owner, order))
+                && let Some(answer) = self.owner_answers.get_mut(&owner)
+            {
+                answer.quiet_release_at = Some(now);
+            }
             self.reset_owner_queue_start(owner, requested_at, now);
+        }
+        if !expired_owners.is_empty() {
+            self.completed_elsewhere
+                .retain(|_, completed| !expired_owners.contains(&completed.owner));
         }
         entries
     }
@@ -1806,6 +2531,35 @@ impl DownloadWindow {
 
     pub(crate) fn release_pending(&mut self, hash: &Hash256, now: Instant) {
         let _ = self.remove_pending(hash, now);
+    }
+
+    pub(super) fn retire_applied_delivery(
+        &mut self,
+        hash: Hash256,
+        source: Option<PeerSource>,
+        now: Instant,
+    ) {
+        if let Some(source) = source {
+            self.credit_duplicate_delivery(hash, source, now);
+        } else {
+            self.release_pending(&hash, now);
+        }
+        if self
+            .pending_timeout_observation
+            .is_some_and(|observation| observation.hash == hash)
+        {
+            self.pending_timeout_observation = None;
+        }
+        let _ = self.finish_front_hedge(hash, source);
+    }
+
+    fn take_pending_request(&mut self, hash: Hash256, now: Instant) -> Option<AnsweredRequest> {
+        self.remove_pending(&hash, now)
+            .map(|pending| AnsweredRequest {
+                owner: pending.owner,
+                height: pending.height,
+                order: pending.request_order,
+            })
     }
 
     fn remove_pending(&mut self, hash: &Hash256, now: Instant) -> Option<PendingBlock> {
@@ -2118,6 +2872,7 @@ mod tests {
                 super::PendingBlock {
                     owner,
                     requested_at: now,
+                    request_order: u64::from(height),
                     height,
                     estimated_bytes: 256 * 1024,
                 },
@@ -2145,6 +2900,7 @@ mod tests {
             super::PendingBlock {
                 owner,
                 requested_at,
+                request_order: 1,
                 height: 1,
                 estimated_bytes: 80,
             },
@@ -2205,6 +2961,7 @@ mod tests {
             super::PendingBlock {
                 owner: original_owner,
                 requested_at,
+                request_order: 1,
                 height: 1,
                 estimated_bytes: 80,
             },
@@ -2410,6 +3167,7 @@ mod tests {
                 super::PendingBlock {
                     owner,
                     requested_at,
+                    request_order: u64::from(height),
                     height,
                     estimated_bytes,
                 },
@@ -2457,6 +3215,7 @@ mod tests {
                 super::PendingBlock {
                     owner,
                     requested_at,
+                    request_order: u64::from(height),
                     height,
                     estimated_bytes,
                 },
@@ -2595,6 +3354,7 @@ mod tests {
             super::PendingBlock {
                 owner: test_source(peer_addr),
                 requested_at: now,
+                request_order: 2,
                 height: 2,
                 estimated_bytes: pending_bytes,
             },
@@ -2753,6 +3513,7 @@ mod tests {
                 super::PendingBlock {
                     owner,
                     requested_at: now,
+                    request_order: u64::from(height),
                     height,
                     estimated_bytes: 256 * 1024,
                 },
@@ -2822,6 +3583,7 @@ mod tests {
             super::PendingBlock {
                 owner,
                 requested_at: now,
+                request_order: u64::from(height),
                 height,
                 estimated_bytes: 80,
             },
@@ -2933,6 +3695,48 @@ mod tests {
             None
         );
         assert!(window.stalling_peer().is_none());
+    }
+
+    // SYNC-02, SYNC-04
+    #[test]
+    fn stall_clock_recovers_below_count_threshold_when_retained_bytes_fill_the_window() {
+        let now = Instant::now();
+        let mut window = DownloadWindow::new(SyncBudget {
+            max_received_blocks: 256,
+            max_retained_bytes: 3 * 1024 * 1024,
+            ..stall_budget()
+        });
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let staller = staller_addr();
+        insert_pending(&mut window, test_source(staller), hash(1), 1, now);
+        stage_body(&mut stager, hash(2), 2 * 1024 * 1024, None, now);
+        assert_eq!(stager.received_len(), 1);
+
+        assert_eq!(
+            stall_owner(&mut window, &stager, &tree, 1, false, now),
+            None
+        );
+        assert_eq!(
+            stall_owner(
+                &mut window,
+                &stager,
+                &tree,
+                1,
+                false,
+                now + Duration::from_secs(2)
+            ),
+            Some(staller)
+        );
+    }
+
+    // SYNC-04
+    #[test]
+    fn owner_timeout_is_bounded_with_thirty_two_downloading_peers() {
+        let window = DownloadWindow::new(fast_sync_budget(Network::Mainnet));
+        assert_eq!(window.effective_owner_timeout(1), Duration::from_mins(10));
+        assert_eq!(window.effective_owner_timeout(2), Duration::from_mins(15));
+        assert_eq!(window.effective_owner_timeout(32), Duration::from_mins(20));
     }
 
     #[test]
@@ -3695,6 +4499,7 @@ mod tests {
         bitcoin_rs_p2p::PeerEndpoint::Ip(std::net::SocketAddr::from(([10, 0, 0, idx], 8333)))
     }
 
+    // SYNC-04
     #[test]
     fn uniform_slow_streaming_saturated_fanout_never_fires() {
         let t0 = Instant::now();
@@ -4145,6 +4950,34 @@ mod tests {
         }
         assert_eq!(window.front_interval_ewma_ms(), Some(3239));
         (window, stager, front, at, silent)
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn cold_front_third_party_completion_neither_elects_nor_convicts() {
+        let t0 = Instant::now();
+        let delivered_at = t0 + Duration::from_secs(2);
+        let mut window = DownloadWindow::new(stall_budget());
+        let owner = test_source(staller_addr());
+        let alternate = test_source(healthy_addr());
+        let third = test_source(peer_addr(3));
+        let front = hash(0x01);
+        insert_pending(&mut window, owner, front, 1, t0);
+        assert_eq!(cold_front_owner(&mut window, 1, false, t0), None);
+        assert_eq!(
+            cold_front_owner(&mut window, 1, false, delivered_at),
+            Some((staller_addr(), front))
+        );
+        window.confirm_cold_front_hedge(owner, alternate, front);
+        window.mark_received_from(front, SMALL_BODY, Some(third), delivered_at);
+        assert_eq!(window.pending_owner(&front), None);
+        assert_eq!(window.preferred_peer(), None);
+        assert!(!window.peer_in_staller_cooldown(owner, delivered_at));
+        assert!(window.hedge_body_request(owner, front).is_none());
+        assert_eq!(
+            window.advance_unanswered_stall(t0 + Duration::from_secs(64)),
+            None
+        );
     }
 
     #[test]
@@ -4646,6 +5479,7 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-04
     #[test]
     fn anonymous_staller_cools_down_per_connection_not_globally() {
         let mut window = DownloadWindow::new(test_budget());
@@ -5212,6 +6046,418 @@ mod tests {
         assert!(window.contains_pending(&hash(0xd3)));
     }
 
+    // SYNC-04
+    #[test]
+    fn last_request_the_owner_left_unanswered_is_reissued_after_a_quiet_backoff() {
+        let mut window = DownloadWindow::new(test_budget());
+        let now = Instant::now();
+        let owner = test_source(healthy_addr());
+        let request = super::non_empty_request(
+            owner,
+            (1..=3)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            4,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        let answered_at = now + Duration::from_secs(1);
+        window.mark_received_from(hash(1), SMALL_BODY, Some(owner), answered_at);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(owner), answered_at);
+        assert!(
+            window
+                .expire_pending(answered_at + Duration::from_millis(1_500))
+                .is_empty(),
+            "the owner may still be sending its last block inside the backoff"
+        );
+        let quiet = answered_at + Duration::from_secs(2);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), quiet),
+            "the 30 s owner override must still hold the owner live"
+        );
+        let released = window
+            .expire_pending(quiet)
+            .into_iter()
+            .map(|entry| entry.height)
+            .collect::<Vec<_>>();
+        assert_eq!(released, vec![3]);
+    }
+
+    // SYNC-04
+    #[test]
+    fn trailing_requests_a_quiet_owner_skipped_are_reissued_one_backoff_apart() {
+        let mut window = DownloadWindow::new(test_budget());
+        let now = Instant::now();
+        let owner = test_source(healthy_addr());
+        let request = super::non_empty_request(
+            owner,
+            (1..=4)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        let answered_at = now + Duration::from_secs(1);
+        window.mark_received_from(hash(1), SMALL_BODY, Some(owner), answered_at);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(owner), answered_at);
+        let released_at = |window: &mut DownloadWindow, at: Instant| {
+            window
+                .expire_pending(at)
+                .into_iter()
+                .map(|entry| entry.height)
+                .collect::<Vec<_>>()
+        };
+        assert!(released_at(&mut window, answered_at + Duration::from_millis(1_500)).is_empty());
+        let first_quiet = answered_at + Duration::from_secs(2);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), first_quiet),
+            "the 30 s owner override must still hold the owner live"
+        );
+        assert_eq!(released_at(&mut window, first_quiet), vec![3]);
+        assert!(
+            released_at(&mut window, first_quiet + Duration::from_secs(1)).is_empty(),
+            "the next request waits one more backoff after the previous release"
+        );
+        assert_eq!(
+            released_at(&mut window, first_quiet + Duration::from_secs(2)),
+            vec![4]
+        );
+    }
+
+    // SYNC-04
+    #[test]
+    fn owner_answer_from_an_older_getdata_does_not_release_its_later_requests() {
+        let mut window = DownloadWindow::new(test_budget());
+        let owner = test_source(staller_addr());
+        let racer = test_source(healthy_addr());
+        let now = Instant::now();
+        let request = super::non_empty_request(
+            owner,
+            (1..=4)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(racer), now);
+        window.requeue_for_retry(&hash(2), Some(2), now);
+        let again = super::non_empty_request(
+            owner,
+            vec![super::PeerRequestEntry {
+                hash: hash(2),
+                height: 2,
+            }],
+            5,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &again, owner, now);
+        let answered_at = now + Duration::from_secs(2);
+        window.mark_received_from(hash(1), SMALL_BODY, Some(owner), answered_at);
+        window.mark_received_from(hash(2), SMALL_BODY, Some(owner), answered_at);
+        let past_backoff = now + Duration::from_secs(3);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), past_backoff),
+            "the 30 s owner override must still hold the owner live"
+        );
+        assert!(
+            window.expire_pending(past_backoff).is_empty(),
+            "the owner answered its first getdata for height 2 and has not reached heights 3 and 4"
+        );
+        assert_eq!(window.pending_owner(&hash(3)), Some(owner));
+        assert_eq!(window.pending_owner(&hash(4)), Some(owner));
+    }
+
+    fn tip_at(tree: &bitcoin_rs_chain::chain::BlockTree, height: u8) -> super::TipSnapshot {
+        super::TipSnapshot {
+            tip_id: tree
+                .lookup(hash(height))
+                .unwrap_or_else(|| panic!("test chain holds height {height}")),
+            hash: hash(height),
+            height: u32::from(height),
+            chainwork: bitcoin_rs_consensus::header_rules::ChainWork::from(u64::from(height) + 1),
+            chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::UNKNOWN,
+        }
+    }
+
+    // SYNC-04
+    #[test]
+    fn in_order_peer_behind_a_deep_queue_gets_each_block_requested_once() {
+        const TIP: u8 = 200;
+        let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, TIP);
+        let owner = test_source(healthy_addr());
+        let never_refused = |_: Hash256| false;
+        let mut requests = std::collections::HashMap::<Hash256, usize>::new();
+        let mut peer_queue = std::collections::VecDeque::new();
+        let mut applied = 0_u8;
+        let mut now = Instant::now();
+        while applied < TIP {
+            let mut refusals = super::RefusalFilter::new(&never_refused);
+            if let Some(request) = window.next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                u32::from(applied) + 1,
+                u32::from(TIP),
+                0,
+                &tree,
+                now,
+                &mut refusals,
+            ) {
+                for (_, requested) in request.entries() {
+                    *requests.entry(requested).or_default() += 1;
+                    peer_queue.push_back(requested);
+                }
+                window.mark_requested(&stager, &request, owner, now);
+            }
+            let served = peer_queue
+                .pop_front()
+                .unwrap_or_else(|| panic!("height {} was never requested", applied + 1));
+            now += Duration::from_millis(50);
+            window.mark_received_from(served, SMALL_BODY, Some(owner), now);
+            if served == hash(applied + 1) {
+                applied += 1;
+            }
+        }
+        let repeated = (1..=TIP)
+            .filter(|height| requests.get(&hash(*height)) != Some(&1))
+            .collect::<Vec<_>>();
+        assert!(
+            repeated.is_empty(),
+            "heights requested more than once: {repeated:?}"
+        );
+    }
+
+    // SYNC-06
+    #[test]
+    fn stored_prefix_is_skipped_so_the_missing_tail_is_requested() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 12);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies((1..=8u8).map(|height| (hash(height), None)));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                1,
+                12,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("the missing tail must be requested"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert!(
+            heights.iter().all(|height| *height >= 9),
+            "a stored prefix must not be requested again: {heights:?}"
+        );
+        assert!(
+            heights.contains(&9),
+            "the missing tail must be requested: {heights:?}"
+        );
+    }
+
+    // SYNC-06
+    #[test]
+    fn forgotten_stored_body_is_requested_again() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 9);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies([(hash(9), None)]);
+        window.forget_stored_body(hash(9));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                9,
+                9,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("a forgotten body must be requested"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![9]);
+    }
+
+    #[test]
+    fn retarget_drops_pins_off_the_request_branch() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let mut tree = test_tree();
+        let fork_parent = tree
+            .lookup(hash(100))
+            .unwrap_or_else(|| panic!("main chain holds height 100"));
+        let mut fork_header = TEST_CHAIN[101];
+        fork_header.merkle_root = Hash256::from_le_bytes(&[7u8; 32]);
+        let fork_id = tree
+            .insert_node(
+                Some(fork_parent),
+                fork_header,
+                bitcoin_rs_chain::chain::NodeStatus::HeaderValid,
+            )
+            .unwrap_or_else(|error| panic!("fork header: {error}"));
+        let fork_hash = Hash256::from(fork_header.compute_hash());
+        let tip_main = tip_at(&tree, 200);
+        let tip_fork = super::TipSnapshot {
+            tip_id: fork_id,
+            hash: fork_hash,
+            height: 101,
+            chainwork: bitcoin_rs_consensus::header_rules::ChainWork::from(102u64),
+            chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::UNKNOWN,
+        };
+        let now = Instant::now();
+        window.retarget_request_branch(&mut stager, &tip_main, 90, &tree, now);
+        window.note_stored_bodies([(hash(200), None), (fork_hash, None), (hash(95), None)]);
+        assert_eq!(window.stored_body_count(), 3);
+        window.retarget_request_branch(&mut stager, &tip_fork, 90, &tree, now);
+        assert_eq!(window.stored_body_count(), 2);
+    }
+
+    // SYNC-06
+    #[test]
+    fn scan_spans_past_stored_prefix_to_the_missing_tail() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 17);
+        let owner = test_source(healthy_addr());
+        window.note_stored_bodies((1..=16u8).map(|height| (hash(height), None)));
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let request = window
+            .next_peer_request(
+                &mut stager,
+                owner,
+                &tip,
+                1,
+                17,
+                0,
+                &tree,
+                Instant::now(),
+                &mut refusals,
+            )
+            .unwrap_or_else(|| panic!("the scan must span past the stored prefix"));
+        let heights: Vec<u32> = request.entries().map(|(height, _)| height).collect();
+        assert_eq!(heights, vec![17]);
+    }
+
+    // SYNC-04
+    #[test]
+    fn timed_out_request_below_the_request_start_is_not_reissued() {
+        let mut window = DownloadWindow::new(test_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 3);
+        let owner = test_source(staller_addr());
+        let alternate = test_source(healthy_addr());
+        let now = Instant::now();
+        let request = super::non_empty_request(
+            owner,
+            (1..=3)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            4,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&stager, &request, owner, now);
+        let never_refused = |_: Hash256| false;
+        let mut refusals = super::RefusalFilter::new(&never_refused);
+        let reissued = window
+            .next_peer_request(
+                &mut stager,
+                alternate,
+                &tip,
+                3,
+                3,
+                0,
+                &tree,
+                now + Duration::from_secs(31),
+                &mut refusals,
+            )
+            .map(|request| {
+                request
+                    .entries()
+                    .map(|(height, _)| height)
+                    .collect::<Vec<_>>()
+            });
+        assert_eq!(reissued, Some(vec![3]));
+    }
+
+    // SYNC-04
+    #[test]
+    fn owner_answer_to_a_block_another_peer_staged_releases_only_the_skipped_request() {
+        let mut window = DownloadWindow::new(test_budget());
+        let owner = test_source(staller_addr());
+        let racer = test_source(healthy_addr());
+        let now = Instant::now();
+        let request = super::non_empty_request(
+            owner,
+            (1..=3)
+                .map(|height| super::PeerRequestEntry {
+                    hash: hash(height),
+                    height: u32::from(height),
+                })
+                .collect(),
+            4,
+        )
+        .unwrap_or_else(|| panic!("non-empty request"));
+        window.mark_requested(&test_stager(&window), &request, owner, now);
+        let staged_at = now + Duration::from_secs(1);
+        let answered = window.mark_received_from(hash(2), SMALL_BODY, None, staged_at);
+        window.credit_delivery_from(hash(2), racer, answered, staged_at);
+        window.credit_duplicate_delivery(hash(2), racer, staged_at);
+        let past_backoff = now + Duration::from_secs(3);
+        assert!(
+            window.expire_pending(past_backoff).is_empty(),
+            "a body from the peer that staged the block proves nothing about the owner's queue"
+        );
+        window.credit_duplicate_delivery(hash(2), owner, past_backoff);
+        assert!(
+            !window.owner_download_expired(owner, window.active_downloading_peers(), past_backoff),
+            "the 30 s owner override must still hold the owner live"
+        );
+        let released = window
+            .expire_pending(past_backoff)
+            .into_iter()
+            .map(|entry| entry.height)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            released,
+            vec![1],
+            "the owner answered height 2, so it skipped height 1 and still queues height 3"
+        );
+        assert_eq!(window.pending_owner(&hash(3)), Some(owner));
+    }
+
     #[test]
     fn fanout_eligibility_requires_block_service_flags() {
         use bitcoin_rs_p2p::{PeerCounters, PeerEndpoint, PeerInfo, PeerRemote};
@@ -5277,5 +6523,1583 @@ mod tests {
             &peer(NETWORK, false),
             &policy(0)
         ));
+    }
+
+    // SYNC-04
+    #[test]
+    fn stalled_seeded_front_hedges_and_demotes_slow_owner_when_alternate_wins() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0),
+            super::BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        let delivered_at = t0 + Duration::from_secs(10);
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, delivered_at),
+            super::BlockedDecision::None
+        );
+
+        window.mark_received_from(hash(0x01), 80, Some(fast), delivered_at);
+        assert!(window.peer_in_staller_cooldown(slow, delivered_at));
+        assert_eq!(window.peer_priority_key(slow, delivered_at).0, 1);
+        assert_eq!(window.peer_priority_key(fast, delivered_at).0, 0);
+        assert_eq!(
+            window.preferred_peer(),
+            None,
+            "a warm hedge win must not pin request selection to one peer"
+        );
+    }
+
+    // SYNC-04
+    #[test]
+    fn locally_dropped_owner_late_body_clears_warm_debt_without_credit() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(5_000, t0);
+
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0),
+            super::BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        window.mark_received_from(hash(0x01), 80, Some(fast), t0 + Duration::from_secs(5));
+        assert!(
+            window.hedge_body_request(slow, hash(0x01)).is_some(),
+            "the alternate win must record the original owner's unanswered debt"
+        );
+        assert_eq!(window.pending_owner(&hash(0x01)), None);
+
+        let dropped_at = t0 + Duration::from_secs(6);
+        assert!(
+            window.release_locally_dropped_body(slow, hash(0x01), dropped_at),
+            "a locally shed late reply from the debtor must release the matching debt"
+        );
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_none());
+        assert!(
+            !window.owner_answers.contains_key(&slow),
+            "the shed body must not earn delivery credit"
+        );
+        assert!(window.completed_elsewhere.get(&hash(0x01)).is_none());
+
+        for secs in [10_u64, 11, 12] {
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)),
+                super::BlockedDecision::None,
+                "a shed reply must never convict its sender"
+            );
+        }
+        assert!(
+            window.peer_in_staller_cooldown(slow, dropped_at),
+            "the hedge loss cooldown must survive the shed reply"
+        );
+    }
+
+    // SYNC-04
+    #[test]
+    fn warm_hedge_win_convicts_silent_owner_at_the_stall_timeout() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(5_000, t0);
+
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0),
+            super::BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        window.mark_received_from(hash(0x01), 80, Some(fast), t0 + Duration::from_secs(5));
+
+        for secs in [5_u64, 9] {
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)),
+                super::BlockedDecision::None,
+                "the hedge win must not convict before the stall timeout elapses"
+            );
+        }
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(10)),
+            super::BlockedDecision::None,
+            "a due unanswered stall is observed once before it convicts"
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(11)),
+            super::BlockedDecision::Blame {
+                owner: slow,
+                reason: super::BlameReason::Staller,
+            }
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(12)),
+            super::BlockedDecision::None
+        );
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn warm_front_retarget_keeps_only_the_shared_request_and_its_current_offer()
+    -> crate::test_support::TestResult {
+        use super::TipSnapshot;
+        use bitcoin_rs_chain::chain::NodeStatus;
+        #[derive(Clone, Copy, Debug)]
+        enum Retarget {
+            Shared,
+            LeftBranch,
+            AlternateReplaced,
+            AlreadyApplied,
+        }
+
+        let t0 = Instant::now();
+        let front = hash(1);
+        let owner = test_source(staller_addr());
+        let alternate = test_source(healthy_addr());
+        let third = test_source(peer_addr(3));
+        for case in [
+            Retarget::Shared,
+            Retarget::LeftBranch,
+            Retarget::AlternateReplaced,
+            Retarget::AlreadyApplied,
+        ] {
+            let mut window = DownloadWindow::new(stall_budget());
+            let mut stager = test_stager(&window);
+            let mut tree = test_tree();
+            let old_id = tree.lookup(hash(4)).ok_or("missing old target")?;
+            let snapshot = |tree: &super::BlockTree,
+                            tip_id|
+             -> Result<TipSnapshot, crate::test_support::TestError> {
+                let node = tree.node(tip_id)?;
+                Ok(TipSnapshot {
+                    tip_id,
+                    hash: node.hash,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    chain_tx_count: node.chain_tx_count,
+                })
+            };
+            let old = snapshot(&tree, old_id)?;
+            window.retarget_request_branch(&mut stager, &old, 1, &tree, t0);
+            window.seed_front_cadence_for_test(5_000, t0);
+            insert_pending(&mut window, owner, front, 1, t0);
+            for height in 2..=4_u8 {
+                let body = hash(height);
+                insert_pending(&mut window, third, body, u32::from(height), t0);
+                receive_staged(&mut window, &mut stager, body, SMALL_BODY, t0);
+            }
+            let ctx = BlockedContext {
+                next_apply_height: Some(1),
+                frontier_hash: Some(front),
+                apply_side_busy: false,
+            };
+            let offered_at = t0 + Duration::from_secs(2);
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0),
+                BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, offered_at),
+                BlockedDecision::HedgeColdFront {
+                    owner,
+                    front_hash: front
+                }
+            );
+            window.confirm_cold_front_hedge(owner, alternate, front);
+            assert!(window.hedge_offered(alternate, &front));
+
+            let shared_height = if matches!(case, Retarget::LeftBranch) {
+                0_u8
+            } else {
+                1_u8
+            };
+            let mut parent = tree
+                .lookup(hash(shared_height))
+                .ok_or("missing fork point")?;
+            let mut header = TEST_CHAIN[usize::from(shared_height)];
+            for _ in shared_height..5 {
+                header.prev_blockhash = header.compute_hash();
+                header.time += 1;
+                header.nonce = header.nonce.wrapping_add(1);
+                parent = tree.insert_node(Some(parent), header, NodeStatus::HeaderValid)?;
+            }
+            let target = snapshot(&tree, parent)?;
+            assert!(target.chainwork > old.chainwork);
+            let replacement = if matches!(case, Retarget::AlternateReplaced) {
+                let replacement = test_source(healthy_addr());
+                window.retain_owned_by(|source| [owner, replacement, third].contains(source));
+                Some(replacement)
+            } else {
+                None
+            };
+
+            let applied = matches!(case, Retarget::AlreadyApplied);
+            let still_needed = !matches!(case, Retarget::LeftBranch | Retarget::AlreadyApplied);
+            let at = t0 + Duration::from_secs(4);
+            if applied {
+                let applied_front =
+                    snapshot(&tree, tree.lookup(front).ok_or("missing applied front")?)?;
+                window.reconcile_warm_hedge_branch(
+                    Some(&target),
+                    Some(&applied_front),
+                    &tree,
+                    None,
+                    at,
+                );
+            }
+            window.retarget_request_branch(
+                &mut stager,
+                &target,
+                if applied { 2 } else { 1 },
+                &tree,
+                at,
+            );
+            assert_eq!(window.pending_owner(&front), still_needed.then_some(owner));
+            assert_eq!(
+                window.hedge_offered(alternate, &front),
+                matches!(case, Retarget::Shared),
+                "a queued alternate offer must survive a retarget at a shared pending front ({case:?})"
+            );
+            if let Some(replacement) = replacement {
+                assert!(!window.hedge_offered(replacement, &front));
+            }
+            if !applied {
+                let sender = if matches!(case, Retarget::Shared) {
+                    alternate
+                } else {
+                    third
+                };
+                window.mark_received_from(front, SMALL_BODY, Some(sender), at);
+            }
+            let ctx = BlockedContext {
+                next_apply_height: None,
+                frontier_hash: None,
+                apply_side_busy: false,
+            };
+            let due = t0 + Duration::from_secs(12);
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, due),
+                BlockedDecision::None
+            );
+            let expected = if matches!(case, Retarget::LeftBranch) {
+                BlockedDecision::None
+            } else {
+                BlockedDecision::Blame {
+                    owner,
+                    reason: BlameReason::Staller,
+                }
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, due),
+                expected,
+                "retarget must preserve silence only for a confirmed front completed on the selected ancestry ({case:?})"
+            );
+        }
+        Ok(())
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn retarget_after_alternate_delivery_filters_debt_by_selected_ancestry()
+    -> crate::test_support::TestResult {
+        use super::TipSnapshot;
+        use bitcoin_rs_chain::chain::NodeStatus;
+
+        let t0 = Instant::now();
+        for shared in [true, false] {
+            let mut window = DownloadWindow::new(stall_budget());
+            let mut stager = test_stager(&window);
+            let mut tree = test_tree();
+            let front = hash(1);
+            let owner = test_source(staller_addr());
+            let alternate = test_source(healthy_addr());
+            let third = test_source(peer_addr(3));
+            let old_id = tree.lookup(hash(4)).ok_or("missing old target")?;
+            let snapshot = |tree: &super::BlockTree,
+                            tip_id|
+             -> Result<TipSnapshot, crate::test_support::TestError> {
+                let node = tree.node(tip_id)?;
+                Ok(TipSnapshot {
+                    tip_id,
+                    hash: node.hash,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    chain_tx_count: node.chain_tx_count,
+                })
+            };
+            let old = snapshot(&tree, old_id)?;
+            window.retarget_request_branch(&mut stager, &old, 1, &tree, t0);
+            window.seed_front_cadence_for_test(5_000, t0);
+            insert_pending(&mut window, owner, front, 1, t0);
+            for height in 2..=4_u8 {
+                let body = hash(height);
+                insert_pending(&mut window, third, body, u32::from(height), t0);
+                receive_staged(&mut window, &mut stager, body, SMALL_BODY, t0);
+            }
+            let ctx = BlockedContext {
+                next_apply_height: Some(1),
+                frontier_hash: Some(front),
+                apply_side_busy: false,
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0),
+                BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(2)),
+                BlockedDecision::HedgeColdFront {
+                    owner,
+                    front_hash: front
+                }
+            );
+            window.confirm_cold_front_hedge(owner, alternate, front);
+            let delivered_at = t0 + Duration::from_secs(4);
+            window.mark_received_from(front, SMALL_BODY, Some(alternate), delivered_at);
+            assert!(
+                window.hedge_body_request(owner, front).is_some(),
+                "the alternate win must record the debt before the retarget"
+            );
+
+            let shared_height = if shared { 1_u8 } else { 0_u8 };
+            let mut parent = tree
+                .lookup(hash(shared_height))
+                .ok_or("missing fork point")?;
+            let mut header = TEST_CHAIN[usize::from(shared_height)];
+            for _ in shared_height..5 {
+                header.prev_blockhash = header.compute_hash();
+                header.time += 1;
+                header.nonce = header.nonce.wrapping_add(1);
+                parent = tree.insert_node(Some(parent), header, NodeStatus::HeaderValid)?;
+            }
+            let target = snapshot(&tree, parent)?;
+            assert!(target.chainwork > old.chainwork);
+            let retarget_at = t0 + Duration::from_secs(5);
+            window.retarget_request_branch(&mut stager, &target, 1, &tree, retarget_at);
+            assert_eq!(
+                window.hedge_body_request(owner, front).is_some(),
+                shared,
+                "a retarget must keep debt only for a shared ancestor"
+            );
+
+            let idle = BlockedContext {
+                next_apply_height: None,
+                frontier_hash: None,
+                apply_side_busy: false,
+            };
+            let due = t0 + Duration::from_secs(12);
+            assert_eq!(
+                window.observe_blocked(idle, &stager, &tree, due),
+                BlockedDecision::None
+            );
+            let expected = if shared {
+                BlockedDecision::Blame {
+                    owner,
+                    reason: BlameReason::Staller,
+                }
+            } else {
+                BlockedDecision::None
+            };
+            assert_eq!(
+                window.observe_blocked(idle, &stager, &tree, due),
+                expected,
+                "a retarget must not convict the owner for a block off the selected branch"
+            );
+        }
+        Ok(())
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn every_due_warm_debt_survives_backoff_from_the_first_conviction() {
+        let t0 = Instant::now();
+        let at = t0 + Duration::from_secs(11);
+        let first = test_source(staller_addr());
+        let second = test_source(peer_addr(3));
+        for answered in [false, true] {
+            let mut budget = stall_budget();
+            budget.stall_timeout_max = Duration::from_secs(64);
+            let mut window = DownloadWindow::new(budget);
+            window.seed_front_cadence_for_test(5_000, t0);
+            window.unanswered_stalls.insert(
+                (first, hash(1)),
+                super::UnansweredStall {
+                    since: t0,
+                    observed: false,
+                },
+            );
+            window.unanswered_stalls.insert(
+                (second, hash(2)),
+                super::UnansweredStall {
+                    since: t0 + Duration::from_secs(1),
+                    observed: false,
+                },
+            );
+            let stager = test_stager(&window);
+            let tree = test_tree();
+            let ctx = super::BlockedContext {
+                next_apply_height: None,
+                frontier_hash: None,
+                apply_side_busy: false,
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, at),
+                super::BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, at),
+                super::BlockedDecision::Blame {
+                    owner: first,
+                    reason: super::BlameReason::Staller
+                }
+            );
+            assert!(window.stall_timeout() > at.duration_since(t0));
+            if answered {
+                window.note_request_answered(second, hash(2), at);
+            }
+            let expected = if answered {
+                super::BlockedDecision::None
+            } else {
+                super::BlockedDecision::Blame {
+                    owner: second,
+                    reason: super::BlameReason::Staller,
+                }
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, at),
+                expected,
+                "a backoff raised by the first conviction cannot reopen another due debt"
+            );
+        }
+    }
+
+    // P2P-05, SYNC-04
+    #[test]
+    fn warm_hedge_observed_debt_survives_unrelated_cadence_growth() {
+        let t0 = Instant::now();
+        let winner_at = t0 + Duration::from_secs(2);
+        let due_at = t0 + Duration::from_secs(10);
+        let next_at = due_at + Duration::from_millis(100);
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        let tree = test_tree();
+        let front = hash(0x01);
+        for answered in [false, true] {
+            let mut budget = stall_budget();
+            budget.stall_timeout_max = Duration::from_secs(64);
+            let mut window = DownloadWindow::new(budget);
+            let mut stager = test_stager(&window);
+            window.seed_front_cadence_for_test(5_000, t0);
+            insert_pending(&mut window, slow, front, 1, t0);
+            for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+                insert_pending(&mut window, fast, hash(byte), height, t0);
+                receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+            }
+            let ctx = super::BlockedContext {
+                next_apply_height: Some(1),
+                frontier_hash: Some(front),
+                apply_side_busy: false,
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, t0),
+                super::BlockedDecision::None
+            );
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, winner_at),
+                super::BlockedDecision::HedgeColdFront {
+                    owner: slow,
+                    front_hash: front
+                }
+            );
+            window.confirm_cold_front_hedge(slow, fast, front);
+            window.mark_received_from(front, 80, Some(fast), winner_at);
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, due_at),
+                super::BlockedDecision::None
+            );
+
+            let following = hash(0x05);
+            insert_pending(&mut window, fast, following, 5, winner_at);
+            window.mark_received_from(following, 80, Some(fast), next_at);
+            assert!(window.stall_decay_floor() > next_at.duration_since(t0));
+            assert!(window.hedge_body_request(slow, front).is_some());
+            if answered {
+                window.note_request_answered(slow, front, next_at);
+            }
+            let expected = if answered {
+                super::BlockedDecision::None
+            } else {
+                super::BlockedDecision::Blame {
+                    owner: slow,
+                    reason: super::BlameReason::Staller,
+                }
+            };
+            assert_eq!(
+                window.observe_blocked(ctx, &stager, &tree, next_at),
+                expected,
+                "only a qualifying answer cancels an armed debt"
+            );
+            assert!(window.hedge_body_request(slow, front).is_none());
+        }
+    }
+
+    // SYNC-04
+    #[test]
+    fn owed_hedge_body_matches_every_unanswered_hedge_and_the_live_race() {
+        let t0 = Instant::now();
+        let mut window = DownloadWindow::new(stall_budget());
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let front = |height| super::BlockedContext {
+            next_apply_height: Some(height),
+            frontier_hash: None,
+            apply_side_busy: false,
+        };
+
+        let _ = window.observe_blocked(front(1), &stager, &tree, t0);
+        assert_eq!(
+            window.observe_blocked(front(1), &stager, &tree, t0 + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x01),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x01));
+        window.mark_received_from(hash(0x01), 80, Some(fast), t0 + Duration::from_secs(5));
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_some());
+        assert!(window.hedge_body_request(fast, hash(0x01)).is_none());
+        assert!(window.hedge_body_request(slow, hash(0x05)).is_none());
+
+        let second = t0 + Duration::from_secs(6);
+        insert_pending(&mut window, slow, hash(0x05), 5, second);
+        insert_pending(&mut window, fast, hash(0x06), 6, second);
+        receive_staged(&mut window, &mut stager, hash(0x06), SMALL_BODY, second);
+        let _ = window.observe_blocked(front(5), &stager, &tree, second);
+        assert_eq!(
+            window.observe_blocked(front(5), &stager, &tree, second + Duration::from_secs(2)),
+            super::BlockedDecision::HedgeColdFront {
+                owner: slow,
+                front_hash: hash(0x05),
+            }
+        );
+        window.confirm_cold_front_hedge(slow, fast, hash(0x05));
+        assert_eq!(
+            window.hedge_body_request(slow, hash(0x05)),
+            Some(super::HedgeBodyRequest::WarmRace),
+            "a live race is owed beside an older unanswered hedge"
+        );
+        window.mark_received_from(hash(0x05), 80, Some(fast), second + Duration::from_secs(5));
+        assert!(window.hedge_body_request(slow, hash(0x05)).is_some());
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_some());
+
+        window.note_request_answered(slow, hash(0x01), second + Duration::from_secs(6));
+        assert!(window.hedge_body_request(slow, hash(0x01)).is_none());
+        assert!(window.hedge_body_request(slow, hash(0x05)).is_none());
+    }
+
+    #[test]
+    fn staller_strikes_expire_after_decay_window() {
+        let t0 = Instant::now();
+        let budget = stall_budget();
+        let mut window = DownloadWindow::new(budget);
+        let struck = test_source(staller_addr());
+        let clean = test_source(healthy_addr());
+        window.mark_peer_unresponsive(struck, t0);
+        assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(struck, t0));
+
+        let decay = budget
+            .staller_cooldown
+            .saturating_mul(super::STALLER_STRIKE_DECAY_COOLDOWNS);
+        let expired = t0 + decay;
+        assert_eq!(
+            window.peer_priority_key(struck, expired).0,
+            0,
+            "an old strike must not demote a peer for the whole process life"
+        );
+        window.mark_peer_unresponsive(clean, expired);
+        assert!(
+            !window
+                .staller_strikes
+                .contains_key(&super::StallerKey::from(struck)),
+            "expired strikes are pruned on the next record"
+        );
+    }
+
+    #[test]
+    fn full_strike_table_records_new_staller_by_evicting_weakest() {
+        let t0 = Instant::now();
+        let mut window = DownloadWindow::new(stall_budget());
+        let repeat = test_source(staller_addr());
+        window.mark_peer_unresponsive(repeat, t0);
+        window.mark_peer_unresponsive(repeat, t0);
+        for idx in 1..super::MAX_STALLER_STRIKES_TRACKED {
+            let port = u16::try_from(idx).unwrap_or(u16::MAX);
+            let filler = test_source(bitcoin_rs_p2p::PeerEndpoint::Ip(
+                std::net::SocketAddr::from(([10, 1, 0, 1], port)),
+            ));
+            window.mark_peer_unresponsive(filler, t0);
+        }
+        assert_eq!(
+            window.staller_strikes.len(),
+            super::MAX_STALLER_STRIKES_TRACKED
+        );
+
+        let newcomer = test_source(healthy_addr());
+        let clean = test_source(peer_addr(3));
+        window.mark_peer_unresponsive(newcomer, t0);
+        assert_eq!(
+            window.staller_strikes.len(),
+            super::MAX_STALLER_STRIKES_TRACKED
+        );
+        assert_eq!(window.peer_priority_key(newcomer, t0).0, 1);
+        assert_eq!(window.peer_priority_key(repeat, t0).0, 2);
+        assert!(window.peer_priority_key(clean, t0) < window.peer_priority_key(newcomer, t0));
+    }
+
+    #[test]
+    fn stalled_front_hedge_offers_stop_at_cap_without_confirmation() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        let hedge = super::BlockedDecision::HedgeColdFront {
+            owner: slow,
+            front_hash: hash(0x01),
+        };
+        let mut offers = 0_usize;
+        for secs in 0..=16_u64 {
+            if window.observe_blocked(ctx, &stager, &tree, t0 + Duration::from_secs(secs)) == hedge
+            {
+                offers += 1;
+            }
+        }
+        assert_eq!(
+            usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE),
+            offers,
+            "offers without an alternate must still count against the cap"
+        );
+    }
+
+    #[test]
+    fn new_stall_episode_on_same_front_rearms_hedge_budget() {
+        let t0 = Instant::now();
+        let mut budget = stall_budget();
+        budget.stall_timeout_max = Duration::from_secs(64);
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let slow = test_source(staller_addr());
+        let fast = test_source(healthy_addr());
+        window.seed_front_cadence_for_test(20_000, t0);
+        insert_pending(&mut window, slow, hash(0x01), 1, t0);
+        for (byte, height) in [(0x02_u8, 2_u32), (0x03, 3), (0x04, 4)] {
+            insert_pending(&mut window, fast, hash(byte), height, t0);
+            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, t0);
+        }
+        let ctx = super::BlockedContext {
+            next_apply_height: Some(1),
+            frontier_hash: Some(hash(0x01)),
+            apply_side_busy: false,
+        };
+        let busy = super::BlockedContext {
+            apply_side_busy: true,
+            ..ctx
+        };
+        let hedge = super::BlockedDecision::HedgeColdFront {
+            owner: slow,
+            front_hash: hash(0x01),
+        };
+        let count_offers = |window: &mut DownloadWindow, start: Instant| {
+            (0..=12_u64)
+                .filter(|secs| {
+                    window.observe_blocked(ctx, &stager, &tree, start + Duration::from_secs(*secs))
+                        == hedge
+                })
+                .count()
+        };
+        let cap = usize::from(super::MAX_STALLED_FRONT_HEDGES_PER_EPISODE);
+        assert_eq!(count_offers(&mut window, t0), cap);
+
+        let reset_at = t0 + Duration::from_secs(13);
+        let _ = window.observe_blocked(busy, &stager, &tree, reset_at);
+        assert_eq!(
+            count_offers(&mut window, reset_at + Duration::from_secs(1)),
+            cap,
+            "a fresh stall episode must not inherit the previous episode's attempts"
+        );
+    }
+
+    mod scripted {
+        use super::{healthy_addr, staller_addr, test_budget, test_source};
+        use crate::p2p::block_stager::StagedBlock;
+        use crate::p2p::download_window::{
+            BlockStager, BlockedContext, BlockedDecision, Clock, DownloadWindow, RefusalFilter,
+            StagedDelivery, SyncBudget,
+        };
+        use bitcoin_rs_chain::chain::{
+            BlockTree, NodeId, NodeStatus, TipSnapshot, regtest_fixture, validate_pow,
+        };
+        use bitcoin_rs_consensus::primitives::{
+            Block, BlockImage, Hash256, Header, Network, Script,
+        };
+        use bitcoin_rs_consensus::{BlockRuleContext, check_image_body_binding};
+        use bitcoin_rs_p2p::connection::PeerSource;
+        use std::time::{Duration, Instant};
+
+        const OWNER: usize = 0;
+        const ALTERNATE: usize = 1;
+        const TICK: Duration = Duration::from_secs(1);
+
+        #[derive(Clone, Copy)]
+        struct ManualClock(Instant);
+
+        impl Clock for ManualClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+
+        struct FakePeer {
+            source: PeerSource,
+            connected: bool,
+            requests: Vec<Hash256>,
+        }
+
+        struct DownloadScript {
+            clock: ManualClock,
+            window: DownloadWindow,
+            stager: BlockStager,
+            tree: BlockTree,
+            peers: [FakePeer; 2],
+        }
+
+        impl DownloadScript {
+            fn new(budget: SyncBudget) -> Self {
+                Self {
+                    clock: ManualClock(Instant::now()),
+                    window: DownloadWindow::new(budget),
+                    stager: BlockStager::new(budget),
+                    tree: BlockTree::new(),
+                    peers: [staller_addr(), healthy_addr()].map(|addr| FakePeer {
+                        source: test_source(addr),
+                        connected: true,
+                        requests: Vec::new(),
+                    }),
+                }
+            }
+
+            fn record_header(&mut self, parent: Option<NodeId>, header: Header) -> TipSnapshot {
+                let hash = Hash256::from(header.compute_hash());
+                validate_pow(&header, hash, Network::Regtest)
+                    .unwrap_or_else(|err| panic!("fixture header pow: {err}"));
+                let tip_id = self
+                    .tree
+                    .insert_node(parent, header, NodeStatus::HeaderValid)
+                    .unwrap_or_else(|err| panic!("fixture header: {err}"));
+                let node = self
+                    .tree
+                    .node(tip_id)
+                    .unwrap_or_else(|err| panic!("fixture node: {err}"));
+                TipSnapshot {
+                    tip_id,
+                    height: node.height,
+                    chainwork: node.chainwork,
+                    hash: node.hash,
+                    chain_tx_count: node.chain_tx_count,
+                }
+            }
+
+            fn append(&mut self, parent: &TipSnapshot, time_offset: u32) -> (TipSnapshot, Block) {
+                let height = parent.height + 1;
+                let block = regtest_fixture::mined_regtest_child_at_time(
+                    parent.hash.into(),
+                    regtest_fixture::genesis_time() + height + time_offset,
+                    height,
+                )
+                .unwrap_or_else(|err| panic!("fixture block: {err}"));
+                (self.record_header(Some(parent.tip_id), block.header), block)
+            }
+
+            fn append_padded(
+                &mut self,
+                parent: &TipSnapshot,
+                pad_bytes: usize,
+            ) -> (TipSnapshot, Block) {
+                let height = parent.height + 1;
+                let mut coinbase = regtest_fixture::coinbase(height);
+                if pad_bytes > 0 {
+                    coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; pad_bytes]);
+                }
+                let block = regtest_fixture::mined_block_with_prev_hash(
+                    parent.hash.into(),
+                    height,
+                    vec![coinbase],
+                )
+                .unwrap_or_else(|err| panic!("fixture block: {err}"));
+                (self.record_header(Some(parent.tip_id), block.header), block)
+            }
+
+            fn request(&mut self, peer: usize, tip: &TipSnapshot, frontier: u32, peer_height: u32) {
+                let peer = &mut self.peers[peer];
+                assert!(peer.connected);
+                let source = peer.source;
+                if let Some(request) = self.window.next_peer_request(
+                    &mut self.stager,
+                    source,
+                    tip,
+                    frontier,
+                    peer_height,
+                    frontier,
+                    &self.tree,
+                    self.clock,
+                    &mut RefusalFilter::new(&|_| false),
+                ) {
+                    self.window
+                        .mark_requested(&self.stager, &request, source, self.clock.now());
+                    peer.requests
+                        .extend(request.entries().map(|(_, hash)| hash));
+                }
+            }
+
+            fn answer(&mut self, peer: usize, hash: Hash256) -> PeerSource {
+                let peer = &self.peers[peer];
+                assert!(peer.connected);
+                assert!(peer.requests.contains(&hash), "no request for {hash}");
+                self.window
+                    .note_request_answered(peer.source, hash, self.clock.now());
+                peer.source
+            }
+
+            fn deliver(&mut self, peer: usize, block: Block, frontier: Hash256) {
+                match self.try_deliver(peer, block, frontier) {
+                    StagedBlock::Memory { dropped, .. } => {
+                        assert!(dropped.is_empty());
+                    }
+                    other => panic!("fixture delivery could not stage: {other:?}"),
+                }
+            }
+
+            fn try_deliver(&mut self, peer: usize, block: Block, frontier: Hash256) -> StagedBlock {
+                let hash = Hash256::from(block.block_hash());
+                let source = self.answer(peer, hash);
+                self.try_deliver_image(block, Some(source), frontier)
+            }
+
+            fn try_deliver_deferred(
+                &mut self,
+                peer: usize,
+                block: Block,
+                frontier: Hash256,
+            ) -> StagedBlock {
+                let peer = &self.peers[peer];
+                assert!(peer.connected);
+                let source = peer.source;
+                let hash = Hash256::from(block.block_hash());
+                self.window
+                    .note_request_answered(source, hash, self.clock.now());
+                self.try_deliver_image(block, Some(source), frontier)
+            }
+
+            fn try_deliver_image(
+                &mut self,
+                block: Block,
+                source: Option<PeerSource>,
+                frontier: Hash256,
+            ) -> StagedBlock {
+                let hash = Hash256::from(block.block_hash());
+                let payload = BlockImage::from_local(block);
+                check_image_body_binding(
+                    &payload,
+                    BlockRuleContext {
+                        segwit_active: true,
+                    },
+                )
+                .unwrap_or_else(|err| panic!("fixture body binding: {err}"));
+                let now = self.clock.now();
+                let staged = self.window.stage_delivery(
+                    &mut self.stager,
+                    StagedDelivery {
+                        hash,
+                        next_expected_hash: Some(frontier),
+                        payload,
+                        source,
+                        now,
+                        credit: None,
+                    },
+                );
+                if let StagedBlock::DroppedForRetry { hash } = staged {
+                    let height = self
+                        .tree
+                        .lookup(hash)
+                        .and_then(|node_id| self.tree.node(node_id).ok())
+                        .map(|node| node.height);
+                    self.window.requeue_for_retry(&hash, height, now);
+                }
+                staged
+            }
+
+            fn local_drop(&mut self, peer: usize, hash: Hash256) -> bool {
+                let peer = &self.peers[peer];
+                assert!(peer.connected && peer.requests.contains(&hash));
+                self.window
+                    .release_locally_dropped_body(peer.source, hash, self.clock.now())
+            }
+
+            fn disconnect(&mut self, peer: usize) {
+                self.peers[peer].connected = false;
+                self.window.retain_owned_by(|source| {
+                    self.peers
+                        .iter()
+                        .any(|peer| peer.connected && peer.source == *source)
+                });
+            }
+
+            fn tick(&mut self, frontier: Option<&TipSnapshot>) {
+                self.clock.0 += TICK;
+                let ctx = BlockedContext {
+                    next_apply_height: frontier.map(|tip| tip.height),
+                    frontier_hash: frontier.map(|tip| tip.hash),
+                    apply_side_busy: frontier.is_some_and(|tip| self.stager.contains(&tip.hash)),
+                };
+                match self
+                    .window
+                    .observe_blocked(ctx, &self.stager, &self.tree, self.clock)
+                {
+                    BlockedDecision::None => {}
+                    BlockedDecision::HedgeColdFront { owner, front_hash } => {
+                        if let Some(peer) = self
+                            .peers
+                            .iter_mut()
+                            .find(|peer| peer.connected && peer.source != owner)
+                        {
+                            self.window
+                                .confirm_cold_front_hedge(owner, peer.source, front_hash);
+                            peer.requests.push(front_hash);
+                        }
+                    }
+                    BlockedDecision::Blame { owner, .. } => {
+                        let peer = self
+                            .peers
+                            .iter()
+                            .position(|peer| peer.source == owner)
+                            .unwrap_or_else(|| panic!("blamed unregistered source: {owner:?}"));
+                        self.disconnect(peer);
+                    }
+                    other => panic!("unexpected recovery action: {other:?}"),
+                }
+            }
+        }
+
+        // P2P-05
+        #[test]
+        fn frontier_reaches_a_servable_peer_after_silence_expiry_or_disconnect() {
+            #[derive(Clone, Copy, Debug)]
+            enum MissingOwner {
+                Silent,
+                Expired,
+                Disconnected,
+            }
+
+            for case in [
+                MissingOwner::Silent,
+                MissingOwner::Expired,
+                MissingOwner::Disconnected,
+            ] {
+                let (budget, tick_limit) = if matches!(case, MissingOwner::Expired) {
+                    (test_budget().with_pending_timeout_override(2 * TICK), 2)
+                } else {
+                    (test_budget(), 4)
+                };
+                let mut script = DownloadScript::new(budget);
+                let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+                let (front, block) = script.append(&genesis, 0);
+                script.request(OWNER, &front, 1, 1);
+                assert!(script.peers[OWNER].requests.contains(&front.hash));
+                if matches!(case, MissingOwner::Disconnected) {
+                    script.disconnect(OWNER);
+                }
+                for _ in 0..tick_limit {
+                    script.tick(Some(&front));
+                    if !script.peers[ALTERNATE].requests.contains(&front.hash) {
+                        script.request(ALTERNATE, &front, 1, 1);
+                    }
+                    if script.peers[ALTERNATE].requests.contains(&front.hash) {
+                        break;
+                    }
+                }
+                assert!(
+                    script.peers[ALTERNATE].requests.contains(&front.hash),
+                    "{case:?} owner stranded the frontier for {tick_limit} ticks"
+                );
+                script.deliver(ALTERNATE, block, front.hash);
+                assert_eq!(
+                    script.stager.staged_source(&front.hash),
+                    Some(script.peers[ALTERNATE].source)
+                );
+            }
+        }
+
+        // P2P-05, SYNC-04
+        #[test]
+        fn local_drop_releases_an_owned_frontier_without_penalizing_the_peer() {
+            let mut script = DownloadScript::new(test_budget());
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (front, block) = script.append(&genesis, 0);
+            script.request(OWNER, &front, 1, 1);
+            let owner = script.peers[OWNER].source;
+            assert!(script.local_drop(OWNER, front.hash));
+            script.request(ALTERNATE, &front, 1, 1);
+            assert_eq!(
+                script.window.pending_owner(&front.hash),
+                Some(script.peers[ALTERNATE].source),
+                "node-local drop must make the body requestable again"
+            );
+            script.deliver(ALTERNATE, block, front.hash);
+            for _ in 0..35 {
+                script.tick(None);
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "node-local drop must not disconnect the source"
+            );
+            assert_eq!(
+                script.window.peer_priority_key(owner, script.clock.now()).0,
+                0
+            );
+            assert!(
+                script
+                    .window
+                    .hedge_body_request(owner, front.hash)
+                    .is_none()
+            );
+        }
+
+        struct WarmRace {
+            script: DownloadScript,
+            front: TipSnapshot,
+            front_body: Block,
+        }
+
+        fn warm_race() -> WarmRace {
+            let mut script = DownloadScript::new(SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            });
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (prefix, second_body) = script.append(&first, 0);
+            let (front, front_body) = script.append(&prefix, 0);
+            let (tip, tail_body) = script.append(&front, 0);
+            for (tip, body) in [(&first, first_body), (&prefix, second_body)] {
+                script.request(OWNER, tip, tip.height, tip.height);
+                script.deliver(OWNER, body, tip.hash);
+                assert!(script.stager.retire_applied(&tip.hash));
+                script.clock.0 += 3 * TICK;
+            }
+            script.request(OWNER, &tip, front.height, front.height);
+            script.request(ALTERNATE, &tip, front.height, tip.height);
+            script.deliver(ALTERNATE, tail_body, front.hash);
+            for _ in 0..3 {
+                script.tick(Some(&front));
+            }
+            assert!(script.peers[ALTERNATE].requests.contains(&front.hash));
+            WarmRace {
+                script,
+                front,
+                front_body,
+            }
+        }
+
+        // SYNC-04
+        #[test]
+        fn late_frontier_delivery_is_not_convicted_after_the_hedge_completes() {
+            let WarmRace {
+                mut script,
+                front,
+                front_body,
+            } = warm_race();
+            script.deliver(ALTERNATE, front_body, front.hash);
+            assert!(script.stager.retire_applied(&front.hash));
+            let source = script.peers[OWNER].source;
+            assert!(
+                script
+                    .window
+                    .hedge_body_request(source, front.hash)
+                    .is_some()
+            );
+            script.tick(None);
+            script.answer(OWNER, front.hash);
+            script
+                .window
+                .retire_applied_delivery(front.hash, Some(source), script.clock.now());
+            for _ in 0..12 {
+                script.tick(None);
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "valid late delivery was convicted"
+            );
+            assert!(
+                script
+                    .window
+                    .hedge_body_request(source, front.hash)
+                    .is_none()
+            );
+        }
+
+        // SYNC-03
+        #[test]
+        fn a_large_valid_delivery_does_not_overcommit_bytes_pinned_for_other_peers() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 512 * 1024,
+                max_received_bytes: 512 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let mut coinbase = regtest_fixture::coinbase(1);
+            coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; 384 * 1024]);
+            let first_body =
+                regtest_fixture::mined_block_with_prev_hash(genesis.hash.into(), 1, vec![coinbase])
+                    .unwrap_or_else(|err| panic!("fixture block: {err}"));
+            let first = script.record_header(Some(genesis.tip_id), first_body.header);
+            let (second, _) = script.append(&first, 0);
+            script.request(OWNER, &second, first.height, first.height);
+            script.request(ALTERNATE, &second, first.height, second.height);
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.contains(&first.hash));
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn oversized_frontier_sheds_tail_request_without_blaming_its_peer() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 512 * 1024,
+                max_received_bytes: 512 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append_padded(&genesis, 384 * 1024);
+            let (second, second_body) = script.append_padded(&first, 0);
+            script.request(OWNER, &second, first.height, first.height);
+            script.request(ALTERNATE, &second, first.height, second.height);
+            let alternate = script.peers[ALTERNATE].source;
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.contains(&first.hash));
+            assert_eq!(script.window.pending_owner(&second.hash), None);
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+            assert_eq!(
+                script
+                    .window
+                    .peer_priority_key(alternate, script.clock.now())
+                    .0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(alternate, script.clock.now())
+            );
+            for _ in 0..12 {
+                script.tick(Some(&first));
+            }
+            assert!(
+                script.peers[ALTERNATE].connected,
+                "a shed request must not convict its peer"
+            );
+            assert!(script.stager.retire_applied(&first.hash));
+            script.window.note_stored_bodies([(first.hash, None)]);
+            assert!(script.window.has_request_capacity(&script.stager));
+            script.request(ALTERNATE, &second, second.height, second.height);
+            assert_eq!(script.window.pending_owner(&second.hash), Some(alternate));
+            script.deliver(ALTERNATE, second_body, second.hash);
+            assert!(script.stager.contains(&second.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn oversized_non_frontier_refuses_staging_and_keeps_pinned_frontier() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 512 * 1024,
+                max_received_bytes: 512 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append_padded(&genesis, 0);
+            let (second, second_body) = script.append_padded(&first, 384 * 1024);
+            script.request(OWNER, &second, first.height, first.height);
+            script.request(ALTERNATE, &second, first.height, second.height);
+            let blocked = script.try_deliver(ALTERNATE, second_body.clone(), first.hash);
+            assert!(matches!(blocked, StagedBlock::DroppedForRetry { .. }));
+            assert!(!script.stager.contains(&second.hash));
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(script.window.pending_owner(&second.hash), None);
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+            let alternate = script.peers[ALTERNATE].source;
+            assert_eq!(
+                script
+                    .window
+                    .peer_priority_key(alternate, script.clock.now())
+                    .0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(alternate, script.clock.now())
+            );
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.contains(&first.hash));
+            assert!(script.stager.retire_applied(&first.hash));
+            script.request(ALTERNATE, &second, second.height, second.height);
+            assert_eq!(script.window.pending_owner(&second.hash), Some(alternate));
+            script.deliver(ALTERNATE, second_body, second.hash);
+            assert!(script.stager.contains(&second.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn oversized_middle_delivery_sheds_only_higher_pending_and_keeps_frontier() {
+            let budget = SyncBudget {
+                max_pending_blocks: 3,
+                max_received_blocks: 3,
+                max_pending_bytes: 768 * 1024,
+                max_received_bytes: 768 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, _) = script.append_padded(&genesis, 0);
+            let (second, second_body) = script.append_padded(&first, 384 * 1024);
+            let (third, _) = script.append_padded(&second, 0);
+            script.request(OWNER, &third, first.height, first.height);
+            script.request(ALTERNATE, &third, first.height, second.height);
+            script.request(ALTERNATE, &third, first.height, third.height);
+            script.deliver(ALTERNATE, second_body, first.hash);
+            assert!(script.stager.contains(&second.hash));
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+            let bytes = script.stager.received_bytes() + script.window.pending_bytes();
+            assert!(
+                bytes <= budget.max_received_bytes,
+                "{bytes} staged and pinned bytes exceed {}",
+                budget.max_received_bytes
+            );
+            assert!(script.window.request_cursor() <= third.height);
+        }
+
+        // SYNC-03
+        #[test]
+        fn staged_bodies_and_pinned_requests_fit_count_and_byte_budgets() {
+            for (count, bytes) in [(3, 2 * 1024 * 1024), (6, 512 * 1024)] {
+                let budget = SyncBudget {
+                    max_pending_blocks: count,
+                    max_received_blocks: count,
+                    max_pending_bytes: bytes,
+                    max_received_bytes: bytes,
+                    ..test_budget()
+                };
+                let mut script = DownloadScript::new(budget);
+                let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+                let mut coinbase = regtest_fixture::coinbase(1);
+                coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0; 96 * 1024]);
+                let first_body = regtest_fixture::mined_block_with_prev_hash(
+                    genesis.hash.into(),
+                    1,
+                    vec![coinbase],
+                )
+                .unwrap_or_else(|err| panic!("fixture block: {err}"));
+                let first = script.record_header(Some(genesis.tip_id), first_body.header);
+                let mut tip = first.clone();
+                for _ in 0..6 {
+                    (tip, _) = script.append(&tip, 0);
+                }
+                script.request(OWNER, &tip, 1, 1);
+                script.deliver(OWNER, first_body, first.hash);
+                for peer in [ALTERNATE, OWNER] {
+                    script.request(peer, &tip, 1, tip.height);
+                    let bodies = script.stager.received_len() + script.window.pending_len();
+                    let bytes_used = script.stager.received_bytes() + script.window.pending_bytes();
+                    assert!(
+                        bodies <= count,
+                        "{bodies} staged and pinned bodies exceed {count}"
+                    );
+                    assert!(
+                        bytes_used <= bytes,
+                        "{bytes_used} staged and pinned bytes exceed {bytes}"
+                    );
+                }
+                assert!(script.stager.contains(&first.hash));
+                assert!(
+                    script.peers[ALTERNATE]
+                        .requests
+                        .iter()
+                        .any(|hash| script.window.pending_owner(hash)
+                            == Some(script.peers[ALTERNATE].source))
+                );
+            }
+        }
+
+        // SYNC-03
+        #[test]
+        fn deferred_non_frontier_without_pending_respects_combined_count_cap() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (second, second_body) = script.append(&first, 0);
+            let (third, third_body) = script.append(&second, 0);
+            script.request(OWNER, &third, first.height, first.height);
+            script.request(ALTERNATE, &third, first.height, second.height);
+            assert_eq!(script.window.pending_len(), 2);
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+
+            let blocked_all_pending =
+                script.try_deliver_deferred(ALTERNATE, third_body.clone(), first.hash);
+            assert!(matches!(
+                blocked_all_pending,
+                StagedBlock::DroppedForRetry { hash } if hash == third.hash
+            ));
+            assert!(!script.stager.contains(&third.hash));
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                2
+            );
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+
+            script.deliver(ALTERNATE, second_body, first.hash);
+            assert_eq!(script.stager.received_len(), 1);
+            assert_eq!(script.window.pending_len(), 1);
+
+            let blocked_mixed =
+                script.try_deliver_deferred(ALTERNATE, third_body.clone(), first.hash);
+            assert!(matches!(
+                blocked_mixed,
+                StagedBlock::DroppedForRetry { hash } if hash == third.hash
+            ));
+            assert!(!script.stager.contains(&third.hash));
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                2
+            );
+            assert_eq!(
+                script.window.pending_owner(&first.hash),
+                Some(script.peers[OWNER].source)
+            );
+
+            script.deliver(OWNER, first_body, first.hash);
+            assert!(script.stager.retire_applied(&first.hash));
+            assert!(script.stager.retire_applied(&second.hash));
+            script.request(ALTERNATE, &third, third.height, third.height);
+            assert_eq!(
+                script.window.pending_owner(&third.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            script.deliver(ALTERNATE, third_body, third.hash);
+            assert!(script.stager.contains(&third.hash));
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn deferred_frontier_without_pending_sheds_tail_pending_for_count_cap() {
+            let budget = SyncBudget {
+                max_pending_blocks: 2,
+                max_received_blocks: 2,
+                max_pending_bytes: 2 * 1024 * 1024,
+                max_received_bytes: 2 * 1024 * 1024,
+                getdata_batch_limit: 1,
+                ..test_budget()
+            };
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (first, first_body) = script.append(&genesis, 0);
+            let (second, _) = script.append(&first, 0);
+            let (third, third_body) = script.append(&second, 0);
+            script.request(ALTERNATE, &third, second.height, second.height);
+            script.request(OWNER, &third, second.height, third.height);
+            assert_eq!(script.window.pending_owner(&first.hash), None);
+            assert_eq!(script.window.pending_len(), 2);
+
+            let owner = script.peers[OWNER].source;
+            let staged = script.try_deliver_deferred(OWNER, first_body, first.hash);
+            assert!(matches!(staged, StagedBlock::Memory { dropped, .. } if dropped.is_empty()));
+            assert!(script.stager.contains(&first.hash));
+            assert_eq!(
+                script.window.pending_owner(&second.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            assert_eq!(script.window.pending_owner(&third.hash), None);
+            assert!(
+                script.stager.received_len() + script.window.pending_len()
+                    <= budget.max_received_blocks
+            );
+            assert_eq!(
+                script.window.peer_priority_key(owner, script.clock.now()).0,
+                0
+            );
+            assert!(
+                !script
+                    .window
+                    .peer_in_staller_cooldown(owner, script.clock.now())
+            );
+            for _ in 0..12 {
+                script.tick(Some(&first));
+            }
+            assert!(
+                script.peers[OWNER].connected,
+                "shedding a tail request for a deferred frontier must not convict its peer"
+            );
+            assert!(script.stager.retire_applied(&first.hash));
+            script.request(OWNER, &third, second.height, third.height);
+            assert_eq!(script.window.pending_owner(&third.hash), Some(owner));
+            script.deliver(OWNER, third_body, third.hash);
+            assert!(script.stager.contains(&third.hash));
+        }
     }
 }

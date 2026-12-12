@@ -10,6 +10,12 @@ pub const MAX_FILE_BYTES: usize = 4096;
 const FORMAT: &str = "1";
 const WITNESS_FILE: &str = "applied-tip-witness.json";
 const MARKER_FILE: &str = "chain-rollback-event.json";
+const CONSENSUS_QUARANTINE_FILE: &str = "consensus-quarantine.json";
+const CONSENSUS_QUARANTINE_CLEARED_FILE: &str = "consensus-quarantine.cleared.json";
+pub const QUARANTINE_SOURCE_MAX_BYTES: usize = 64;
+pub const QUARANTINE_REASON_MAX_BYTES: usize = 512;
+pub const QUARANTINE_DETAIL_MAX_BYTES: usize = 1024;
+const QUARANTINE_UNSPECIFIED: &str = "unspecified";
 pub const FULL_REVALIDATION_MARKER: &str = "full-revalidation";
 
 pub fn mark_full_revalidation_at(data_dir: &Path) -> Result<(), EvidenceError> {
@@ -73,6 +79,10 @@ pub enum EvidenceError {
     },
     #[error("evidence payload fails its own read validation")]
     InvalidRecord,
+    #[error("consensus quarantine {0} is empty, too long, or not valid text")]
+    InvalidQuarantineField(&'static str),
+    #[error("a consensus quarantine record is already present")]
+    QuarantineRecordPresent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,10 +178,23 @@ impl ChainRollbackEvent {
     }
 }
 
-fn read_sidecar<T>(dir: &Path, name: &str, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
-    [name.to_owned(), format!("{name}.prev")]
-        .iter()
-        .find_map(|n| decode(&std::fs::read(dir.join(n)).ok()?))
+fn read_sidecar<T>(
+    dir: &Path,
+    name: &str,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Result<Option<T>, EvidenceError> {
+    for n in [name.to_owned(), format!("{name}.prev")] {
+        match std::fs::read(dir.join(&n)) {
+            Ok(data) => {
+                if let Some(value) = decode(&data) {
+                    return Ok(Some(value));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
 }
 
 fn write_sidecar(
@@ -179,6 +202,16 @@ fn write_sidecar(
     name: &str,
     payload: &str,
     valid: impl Fn(&[u8]) -> bool,
+) -> Result<(), EvidenceError> {
+    write_sidecar_with_sync(dir, name, payload, valid, crate::checkpoint::fs::sync_dir)
+}
+
+fn write_sidecar_with_sync(
+    dir: &Path,
+    name: &str,
+    payload: &str,
+    valid: impl Fn(&[u8]) -> bool,
+    sync_dir: impl Fn(&Dir) -> std::io::Result<()>,
 ) -> Result<(), EvidenceError> {
     use std::io::Write;
     let current = dir.join(name);
@@ -208,6 +241,9 @@ fn write_sidecar(
             Ok(data) if valid(&data) => {
                 let _ = std::fs::remove_file(&prev);
                 std::fs::rename(&current, &prev)?;
+                let capability =
+                    cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+                sync_dir(&capability)?;
             }
             Ok(_) => {
                 let _ = std::fs::remove_file(&current);
@@ -217,7 +253,7 @@ fn write_sidecar(
         }
         std::fs::rename(&tmp, &current)?;
         let capability = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-        crate::checkpoint::fs::sync_dir(&capability)?;
+        sync_dir(&capability)?;
         Ok(())
     })();
     if result.is_err() {
@@ -227,7 +263,15 @@ fn write_sidecar(
     result
 }
 
-pub fn read_witness(dir: &Path, genesis_hash: &str) -> Option<AppliedTipWitness> {
+#[must_use]
+pub fn witness_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(WITNESS_FILE)
+}
+
+pub fn read_witness(
+    dir: &Path,
+    genesis_hash: &str,
+) -> Result<Option<AppliedTipWitness>, EvidenceError> {
     read_sidecar(dir, WITNESS_FILE, |data| {
         AppliedTipWitness::decode(data, genesis_hash)
     })
@@ -243,6 +287,195 @@ pub(crate) fn write_marker(dir: &Path, event: &ChainRollbackEvent) -> Result<(),
     write_sidecar(dir, MARKER_FILE, &sonic_rs::to_string(event)?, |data| {
         ChainRollbackEvent::decode(data, &event.genesis_hash).is_some()
     })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsensusQuarantineRecord {
+    pub format: String,
+    pub genesis_hash: String,
+    pub set_at: u64,
+    pub source: String,
+    pub reason: String,
+    pub block_hash: Option<String>,
+    pub block_height: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsensusQuarantineEvidence {
+    pub source: String,
+    pub reason: String,
+    pub block_hash: Option<String>,
+    pub block_height: Option<u32>,
+    pub detail: String,
+}
+
+impl ConsensusQuarantineEvidence {
+    #[must_use]
+    pub fn cleaned(self) -> Self {
+        Self {
+            source: cleaned_text(&self.source, QUARANTINE_SOURCE_MAX_BYTES, true),
+            reason: cleaned_text(&self.reason, QUARANTINE_REASON_MAX_BYTES, true),
+            detail: cleaned_text(&self.detail, QUARANTINE_DETAIL_MAX_BYTES, false),
+            ..self
+        }
+    }
+}
+
+fn cleaned_text(text: &str, max_bytes: usize, required: bool) -> String {
+    let mut cleaned = String::new();
+    for character in text.chars() {
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        if cleaned.len() + character.len_utf8() > max_bytes {
+            break;
+        }
+        cleaned.push(character);
+    }
+    if required && cleaned.trim().is_empty() {
+        return QUARANTINE_UNSPECIFIED.to_owned();
+    }
+    cleaned
+}
+
+impl std::fmt::Display for ConsensusQuarantineRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "source={:?} reason={:?} block={:?} height={:?} detail={:?} set_at={}",
+            self.source, self.reason, self.block_hash, self.block_height, self.detail, self.set_at
+        )
+    }
+}
+
+impl ConsensusQuarantineRecord {
+    pub fn new(
+        genesis_hash: impl Into<String>,
+        set_at: u64,
+        evidence: ConsensusQuarantineEvidence,
+    ) -> Result<Self, EvidenceError> {
+        let record = Self {
+            format: FORMAT.to_owned(),
+            genesis_hash: genesis_hash.into(),
+            set_at,
+            source: evidence.source,
+            reason: evidence.reason,
+            block_hash: evidence.block_hash,
+            block_height: evidence.block_height,
+            detail: evidence.detail,
+        };
+        record.check_fields()?;
+        Ok(record)
+    }
+
+    fn check_fields(&self) -> Result<(), EvidenceError> {
+        let text = |value: &str, max: usize, empty_ok: bool| {
+            (empty_ok || !value.is_empty())
+                && value.len() <= max
+                && !value.chars().any(char::is_control)
+        };
+        if !text(&self.source, QUARANTINE_SOURCE_MAX_BYTES, false) {
+            return Err(EvidenceError::InvalidQuarantineField("source"));
+        }
+        if !text(&self.reason, QUARANTINE_REASON_MAX_BYTES, false) {
+            return Err(EvidenceError::InvalidQuarantineField("reason"));
+        }
+        if !text(&self.detail, QUARANTINE_DETAIL_MAX_BYTES, true) {
+            return Err(EvidenceError::InvalidQuarantineField("detail"));
+        }
+        if self.block_hash.as_deref().is_some_and(|hash| {
+            hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(EvidenceError::InvalidQuarantineField("block_hash"));
+        }
+        Ok(())
+    }
+
+    fn decode(data: &[u8], genesis_hash: &str) -> Option<Self> {
+        if data.len() > MAX_FILE_BYTES {
+            return None;
+        }
+        let record: Self = sonic_rs::from_slice(data.strip_suffix(b"\n").unwrap_or(data)).ok()?;
+        (record.format == FORMAT
+            && record.genesis_hash == genesis_hash
+            && record.check_fields().is_ok())
+        .then_some(record)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConsensusQuarantineRead {
+    Clear,
+    Set(ConsensusQuarantineRecord),
+    Unreadable(String),
+}
+
+pub fn read_consensus_quarantine(dir: &Path, genesis_hash: &str) -> ConsensusQuarantineRead {
+    let data = match std::fs::read(dir.join(CONSENSUS_QUARANTINE_FILE)) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConsensusQuarantineRead::Clear;
+        }
+        Err(error) => {
+            return ConsensusQuarantineRead::Unreadable(format!(
+                "the consensus quarantine record could not be read: {error}"
+            ));
+        }
+    };
+    match ConsensusQuarantineRecord::decode(&data, genesis_hash) {
+        Some(record) => ConsensusQuarantineRead::Set(record),
+        None => ConsensusQuarantineRead::Unreadable(format!(
+            "the consensus quarantine record ({} bytes) is corrupt, has an unknown format, \
+             or belongs to another network",
+            data.len()
+        )),
+    }
+}
+
+pub fn write_consensus_quarantine(
+    dir: &Path,
+    record: &ConsensusQuarantineRecord,
+) -> Result<(), EvidenceError> {
+    record.check_fields()?;
+    match std::fs::symlink_metadata(dir.join(CONSENSUS_QUARANTINE_FILE)) {
+        Ok(_) => {
+            return match read_consensus_quarantine(dir, &record.genesis_hash) {
+                ConsensusQuarantineRead::Set(on_disk) if on_disk == *record => {
+                    let capability =
+                        cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+                    crate::checkpoint::fs::sync_dir(&capability)?;
+                    Ok(())
+                }
+                _ => Err(EvidenceError::QuarantineRecordPresent),
+            };
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    write_sidecar(
+        dir,
+        CONSENSUS_QUARANTINE_FILE,
+        &sonic_rs::to_string(record)?,
+        |data| ConsensusQuarantineRecord::decode(data, &record.genesis_hash).is_some(),
+    )
+}
+
+pub fn clear_consensus_quarantine(dir: &Path) -> Result<(), EvidenceError> {
+    match std::fs::rename(
+        dir.join(CONSENSUS_QUARANTINE_FILE),
+        dir.join(CONSENSUS_QUARANTINE_CLEARED_FILE),
+    ) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let capability = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+    crate::checkpoint::fs::sync_dir(&capability)?;
+    Ok(())
 }
 
 pub fn checkpoint_fallback(
@@ -383,7 +616,10 @@ mod tests {
         dir.join(MARKER_FILE)
     }
 
-    fn read_marker(dir: &Path, genesis_hash: &str) -> Option<ChainRollbackEvent> {
+    fn read_marker(
+        dir: &Path,
+        genesis_hash: &str,
+    ) -> Result<Option<ChainRollbackEvent>, EvidenceError> {
         read_sidecar(dir, MARKER_FILE, |data| {
             ChainRollbackEvent::decode(data, genesis_hash)
         })
@@ -412,14 +648,20 @@ mod tests {
         let w2 = AppliedTipWitness::new(genesis, 2, 200, "bbb", 2000);
 
         write_witness(dir.path(), &w1).expect("write w1");
-        assert_eq!(read_witness(dir.path(), genesis), Some(w1.clone()));
+        assert_eq!(
+            read_witness(dir.path(), genesis).expect("witness read"),
+            Some(w1.clone())
+        );
 
         write_witness(dir.path(), &w2).expect("write w2");
-        assert_eq!(read_witness(dir.path(), genesis), Some(w2));
+        assert_eq!(
+            read_witness(dir.path(), genesis).expect("witness read"),
+            Some(w2)
+        );
 
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), genesis),
+            read_witness(dir.path(), genesis).expect("witness read"),
             Some(w1),
             "falls back to .prev when current is missing"
         );
@@ -434,10 +676,35 @@ mod tests {
         write_witness(dir.path(), &w2).expect("write w2 -> w1 to .prev");
         std::fs::write(witness_file(dir.path()), b"corrupt-garbage").expect("corrupt current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "malformed current falls back to valid .prev"
         );
+    }
+
+    // RCV-12
+    #[test]
+    fn unreadable_current_surfaces_an_error_instead_of_falling_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let w1 = AppliedTipWitness::new(G, 1, 100, "aaa", 1000);
+        let w2 = AppliedTipWitness::new(G, 2, 200, "bbb", 2000);
+        write_witness(dir.path(), &w1).expect("write w1");
+        write_witness(dir.path(), &w2).expect("write w2 -> w1 to .prev");
+
+        std::fs::remove_file(witness_file(dir.path())).expect("remove current");
+        std::fs::create_dir(witness_file(dir.path())).expect("replace current with directory");
+
+        let result = read_witness(dir.path(), G);
+        assert!(
+            matches!(result, Err(EvidenceError::Io(_))),
+            "an unreadable current must surface an error instead of falling back to .prev, \
+             got {result:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_marker_current_falls_back_to_valid_prev() {
+        let dir = tempfile::tempdir().expect("tempdir");
 
         let e1 = fallback_event(G, 1, 1000);
         let e2 = fallback_event(G, 2, 2000);
@@ -445,7 +712,7 @@ mod tests {
         write_marker(dir.path(), &e2).expect("write e2 -> e1 to .prev");
         std::fs::write(marker_file(dir.path()), b"corrupt-garbage").expect("corrupt current");
         assert_eq!(
-            read_marker(dir.path(), G),
+            read_marker(dir.path(), G).expect("marker read"),
             Some(e1),
             "malformed marker current falls back to valid .prev"
         );
@@ -458,7 +725,7 @@ mod tests {
         let w = AppliedTipWitness::new("bbbb", 1, 100, "aaa", 1000);
         write_witness(dir.path(), &w).expect("write");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             None,
             "foreign genesis witness is ignored"
         );
@@ -466,7 +733,10 @@ mod tests {
         let dir2 = tempfile::tempdir().expect("tempdir");
         let w2 = AppliedTipWitness::new(G, 10, 100, "aaa", 1000);
         write_witness(dir2.path(), &w2).expect("write");
-        assert_eq!(read_witness(dir2.path(), G), Some(w2.clone()));
+        assert_eq!(
+            read_witness(dir2.path(), G).expect("witness read"),
+            Some(w2.clone())
+        );
         assert!(
             !checkpoint_fallback(&w2, 5, 50),
             "future-epoch witness is not eligible for detection"
@@ -490,7 +760,7 @@ mod tests {
             "returned failure must remove staged temp"
         );
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "failed rotation keeps the current witness readable"
         );
@@ -508,7 +778,7 @@ mod tests {
         write_witness(dir.path(), &w2).expect("write w2 after stale temp");
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1.clone()),
             ".prev preserved after successful write"
         );
@@ -518,13 +788,56 @@ mod tests {
         std::fs::write(witness_file(dir.path()), b"corrupt-garbage").expect("corrupt current");
         let w3 = AppliedTipWitness::new(G, 3, 300, "ccc", 3000);
         write_witness(dir.path(), &w3).expect("write w3 over corrupt current");
-        assert_eq!(read_witness(dir.path(), G), Some(w3));
+        assert_eq!(read_witness(dir.path(), G).expect("witness read"), Some(w3));
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             ".prev preserves last valid .prev, not corrupt garbage"
         );
+    }
+
+    // RCV-04, RCV-12
+    #[test]
+    fn witness_rotation_syncs_the_directory_between_the_two_renames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let w1 = AppliedTipWitness::new(G, 1, 100, "aaa", 1000);
+        let w2 = AppliedTipWitness::new(G, 2, 200, "bbb", 2000);
+
+        write_sidecar_with_sync(
+            dir.path(),
+            WITNESS_FILE,
+            &sonic_rs::to_string(&w1).expect("encode"),
+            |data| AppliedTipWitness::decode(data, G).is_some(),
+            crate::checkpoint::fs::sync_dir,
+        )
+        .expect("write w1");
+
+        let recorded = std::cell::RefCell::new(Vec::new());
+        write_sidecar_with_sync(
+            dir.path(),
+            WITNESS_FILE,
+            &sonic_rs::to_string(&w2).expect("encode"),
+            |data| AppliedTipWitness::decode(data, G).is_some(),
+            |synced| {
+                recorded.borrow_mut().push((
+                    synced.read(WITNESS_FILE).ok(),
+                    synced.read(format!("{WITNESS_FILE}.prev")).ok(),
+                ));
+                Ok(())
+            },
+        )
+        .expect("write w2");
+
+        let w1_bytes = format!("{}\n", sonic_rs::to_string(&w1).expect("encode")).into_bytes();
+        let recorded = recorded.into_inner();
+        assert!(
+            recorded
+                .iter()
+                .any(|(current, prev)| current.is_none() && prev.as_ref() == Some(&w1_bytes)),
+            "rotation must sync the directory between the two renames, recorded: {recorded:?}"
+        );
+        assert_eq!(read_witness(dir.path(), G).expect("witness read"), Some(w2));
     }
 
     #[test]
@@ -620,11 +933,11 @@ mod tests {
 
         write_marker(dir.path(), &e1).expect("write e1");
         write_marker(dir.path(), &e2).expect("write e2");
-        assert_eq!(read_marker(dir.path(), G), Some(e2));
+        assert_eq!(read_marker(dir.path(), G).expect("marker read"), Some(e2));
 
         std::fs::remove_file(marker_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_marker(dir.path(), G),
+            read_marker(dir.path(), G).expect("marker read"),
             Some(e1),
             ".prev preserves prior event"
         );
@@ -637,7 +950,9 @@ mod tests {
 
         let witness = AppliedTipWitness::new(G, 1, 200, "bbb", 1000);
         write_witness(dir.path(), &witness).expect("write witness");
-        let read_back = read_witness(dir.path(), G).expect("witness loads");
+        let read_back = read_witness(dir.path(), G)
+            .expect("witness read")
+            .expect("witness loads");
         assert!(checkpoint_fallback(&read_back, 5, 100));
 
         let publisher = RecoveryEvidencePublisher::new(dir.path().to_path_buf(), G.to_owned(), 5);
@@ -652,7 +967,7 @@ mod tests {
         assert_eq!(warnings.len(), 2, "both warning classes present");
         assert!(warnings[0].contains("height 200"));
         assert!(warnings[1].contains("txindex"));
-        assert!(read_marker(dir.path(), G).is_some());
+        assert!(read_marker(dir.path(), G).expect("marker read").is_some());
     }
 
     // RCV-12
@@ -685,7 +1000,7 @@ mod tests {
         std::fs::write(witness_file(dir.path()), "x".repeat(MAX_FILE_BYTES + 1))
             .expect("overwrite");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             None,
             "oversized file is ignored"
         );
@@ -704,7 +1019,7 @@ mod tests {
             "oversized write is rejected, got {error:?}"
         );
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "rejected write leaves current untouched"
         );
@@ -735,7 +1050,7 @@ mod tests {
             "oversized marker is rejected"
         );
         assert_eq!(
-            read_marker(dir.path(), G),
+            read_marker(dir.path(), G).expect("marker read"),
             Some(event),
             "rejected marker leaves current untouched"
         );
@@ -755,7 +1070,7 @@ mod tests {
             "unwritable record is rejected, got {error:?}"
         );
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1),
             "rejected write leaves current untouched"
         );
@@ -773,7 +1088,10 @@ mod tests {
 
         write_witness(dir.path(), &w1).expect("write w1");
         write_witness(dir.path(), &w2).expect("write w2 -> w1 to .prev");
-        assert_eq!(read_witness(dir.path(), G), Some(w2.clone()));
+        assert_eq!(
+            read_witness(dir.path(), G).expect("witness read"),
+            Some(w2.clone())
+        );
 
         let foreign = AppliedTipWitness::new("bbbb", 3, 300, "ccc", 3000);
         let foreign_bytes = format!("{}\n", sonic_rs::to_string(&foreign).unwrap());
@@ -789,11 +1107,14 @@ mod tests {
 
         let w3 = AppliedTipWitness::new(G, 4, 400, "ddd", 4000);
         write_witness(dir.path(), &w3).expect("write w3 over foreign current");
-        assert_eq!(read_witness(dir.path(), G), Some(w3.clone()));
+        assert_eq!(
+            read_witness(dir.path(), G).expect("witness read"),
+            Some(w3.clone())
+        );
 
         std::fs::remove_file(witness_file(dir.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir.path(), G),
+            read_witness(dir.path(), G).expect("witness read"),
             Some(w1.clone()),
             "valid .prev survives; foreign current never displaced it"
         );
@@ -817,7 +1138,7 @@ mod tests {
         write_witness(dir2.path(), &w3).expect("write w3 over wrong-format current");
         std::fs::remove_file(witness_file(dir2.path())).expect("remove current");
         assert_eq!(
-            read_witness(dir2.path(), G),
+            read_witness(dir2.path(), G).expect("witness read"),
             Some(w1),
             "valid .prev survives a wrong-format current"
         );
@@ -1090,5 +1411,199 @@ mod tests {
             ),
             "creating a marker in a missing data dir must fail, not be skipped"
         );
+    }
+
+    fn quarantine_evidence() -> ConsensusQuarantineEvidence {
+        ConsensusQuarantineEvidence {
+            source: "monitor".to_owned(),
+            reason: "reference accepts a block this node rejects".to_owned(),
+            block_hash: Some("ab".repeat(32)),
+            block_height: Some(840_000),
+            detail: String::new(),
+        }
+    }
+
+    // RCV-16
+    #[test]
+    fn consensus_quarantine_record_survives_reopen_until_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        write_consensus_quarantine(dir.path(), &record).expect("write");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record.clone())
+        );
+        let second = ConsensusQuarantineRecord::new(G, 1_700_000_001, quarantine_evidence())
+            .expect("second record");
+        assert!(matches!(
+            write_consensus_quarantine(dir.path(), &second),
+            Err(EvidenceError::QuarantineRecordPresent)
+        ));
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record)
+        );
+        clear_consensus_quarantine(dir.path()).expect("clear");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        clear_consensus_quarantine(dir.path()).expect("clear when clear");
+    }
+
+    // RCV-16
+    #[test]
+    fn the_record_that_is_already_on_disk_can_be_written_again_and_a_different_one_cannot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        write_consensus_quarantine(dir.path(), &record).expect("first write");
+
+        write_consensus_quarantine(dir.path(), &record)
+            .expect("the same record on disk is written again");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record.clone())
+        );
+
+        let other = ConsensusQuarantineRecord::new(G, 1_700_000_001, quarantine_evidence())
+            .expect("other record");
+        assert!(matches!(
+            write_consensus_quarantine(dir.path(), &other),
+            Err(EvidenceError::QuarantineRecordPresent)
+        ));
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record)
+        );
+    }
+
+    // RCV-16
+    #[test]
+    fn cleaned_evidence_always_passes_the_record_check_and_valid_evidence_is_unchanged() {
+        assert_eq!(quarantine_evidence().cleaned(), quarantine_evidence());
+        for text in [
+            String::new(),
+            "\n\t\r".to_owned(),
+            "line\nbreak".to_owned(),
+            "\u{7f}\u{85}ok".to_owned(),
+            "x".repeat(4 * QUARANTINE_DETAIL_MAX_BYTES),
+            "€".repeat(QUARANTINE_DETAIL_MAX_BYTES),
+        ] {
+            let evidence = ConsensusQuarantineEvidence {
+                source: text.clone(),
+                reason: text.clone(),
+                detail: text,
+                ..quarantine_evidence()
+            };
+            assert!(
+                ConsensusQuarantineRecord::new(G, 1, evidence.clone().cleaned()).is_ok(),
+                "cleaned evidence must pass the record check: {evidence:?}"
+            );
+        }
+    }
+
+    // RCV-16
+    #[test]
+    fn unreadable_consensus_quarantine_record_never_reads_as_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CONSENSUS_QUARANTINE_FILE);
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        let valid = sonic_rs::to_string(&record).expect("encode");
+        let unknown_format = valid.replace("\"format\":\"1\"", "\"format\":\"9\"");
+        for bytes in [
+            b"{not json".to_vec(),
+            unknown_format.into_bytes(),
+            vec![b' '; MAX_FILE_BYTES + 1],
+        ] {
+            std::fs::write(&path, &bytes).expect("plant record");
+            assert!(
+                matches!(
+                    read_consensus_quarantine(dir.path(), G),
+                    ConsensusQuarantineRead::Unreadable(_)
+                ),
+                "{} planted bytes must not read as clear or set",
+                bytes.len()
+            );
+        }
+        std::fs::write(&path, valid.as_bytes()).expect("plant valid");
+        assert!(matches!(
+            read_consensus_quarantine(dir.path(), "bbbb"),
+            ConsensusQuarantineRead::Unreadable(_)
+        ));
+        std::fs::write(&path, b"{not json").expect("plant corrupt");
+        clear_consensus_quarantine(dir.path()).expect("clear");
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(CONSENSUS_QUARANTINE_CLEARED_FILE)).expect("set aside"),
+            b"{not json"
+        );
+    }
+
+    // RCV-16
+    #[test]
+    fn consensus_quarantine_evidence_is_bounded() {
+        let over = |max: usize| "x".repeat(max + 1);
+        for (evidence, field) in [
+            (
+                ConsensusQuarantineEvidence {
+                    source: String::new(),
+                    ..quarantine_evidence()
+                },
+                "source",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    source: over(QUARANTINE_SOURCE_MAX_BYTES),
+                    ..quarantine_evidence()
+                },
+                "source",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    reason: over(QUARANTINE_REASON_MAX_BYTES),
+                    ..quarantine_evidence()
+                },
+                "reason",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    reason: "line\nbreak".to_owned(),
+                    ..quarantine_evidence()
+                },
+                "reason",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    detail: over(QUARANTINE_DETAIL_MAX_BYTES),
+                    ..quarantine_evidence()
+                },
+                "detail",
+            ),
+            (
+                ConsensusQuarantineEvidence {
+                    block_hash: Some("AB".repeat(32)),
+                    ..quarantine_evidence()
+                },
+                "block_hash",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    ConsensusQuarantineRecord::new(G, 1, evidence),
+                    Err(EvidenceError::InvalidQuarantineField(name)) if name == field
+                ),
+                "{field} must be refused"
+            );
+        }
     }
 }

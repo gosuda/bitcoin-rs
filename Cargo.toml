@@ -16,7 +16,9 @@ members = [
     "tools/snapshot",
     "tools/contract-index",
     "tools/p2pk-scan",
+    "tools/exposure-census",
     "tools/storage-convert",
+    "tools/divergence-monitor",
 ]
 
 [workspace.package]
@@ -100,6 +102,11 @@ bitcoin_hashes = { version = ">=1.2.0, <1.3", default-features = false, features
 chacha20 = { version = ">=0.10.2, <0.11", default-features = false, features = ["cipher"] }
 chacha20poly1305 = { version = ">=0.11, <0.12", default-features = false }
 hkdf = { version = ">=0.13, <0.14", default-features = false }
+ml-dsa = { version = "=0.1.2", default-features = false }
+slh-dsa = { version = "=0.2.0", default-features = false }
+fn-dsa-vrfy = { version = "=0.3.0", default-features = false, features = ["no_avx2"] }
+fn-dsa-kgen = { version = "=0.3.0", default-features = false }
+fn-dsa-sign = { version = "=0.3.0", default-features = false }
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
 rustix = { version = "=1.1.6", features = ["fs"] }
@@ -112,7 +119,7 @@ windows-sys = { version = "=0.61.2", features = [
 
 # Miniscript supplies the key-free PSBT finalizer retained by the RPC crate.
 miniscript = { version = ">=13, <14", default-features = false, features = ["std"] }
-corepc-types = { version = "0.16.0", default-features = false, features = [
+corepc-types = { version = "0.17.0", default-features = false, features = [
     "std", "serde-deny-unknown-fields",
 ] }
 
@@ -157,15 +164,16 @@ rayon = { version = ">=1.12, <2" }
 # tinyvec: no default features; explicitly enable alloc.
 tinyvec     = { version = ">=1.11, <2", default-features = false, features = ["alloc"] }
 # smallvec 1.x stable (2.0 is alpha). No default features; enable union + const_*.
-smallvec    = { version = ">=1.15.1, <2", default-features = false, features = [
+smallvec    = { version = ">=1.15.2, <2", default-features = false, features = [
     "union", "const_generics", "const_new",
 ] }
 compact_str = { version = ">=0.9, <1", default-features = false, features = ["std"] }
 
 # --- Zero-copy / compression --------------------------------------------------
 bytemuck = { version = ">=1.25, <2", default-features = false, features = ["derive"] }
-bytes    = { version = ">=1.11, <2", default-features = false }
+bytes    = { version = ">=1.11.1, <2", default-features = false }
 zerocopy = { version = "0.8.57", default-features = false, features = ["derive", "std"] }
+zstd     = { version = ">=0.13.3, <0.14", default-features = false }
 
 # --- Storage backends ---------------------------------------------------------
 # rust-rocksdb 0.54 line.
@@ -183,7 +191,7 @@ rust-rocksdb = { version = ">=0.54, <0.55", default-features = false, features =
 fjall = { version = ">=3.1.4, <4", default-features = false, features = ["lz4"] }
 
 # redb: converter-only, same rule as fjall above.
-redb = { version = ">=4.1, <5", default-features = false }
+redb = { version = ">=5.0.1, <6", default-features = false, features = ["std"] }
 
 # Optional storage backends (R4): SurrealKV and libmdbx
 surrealkv      = { version = ">=1.2.0, <2", default-features = false }
@@ -196,7 +204,7 @@ serde      = { version = ">=1.0.225, <2",  default-features = false, features = 
 # they serialize in sorted key order, as serde_json's BTreeMap-backed `Map` did.
 # Parsed trees keep document order. Without it, mutated objects serialize in
 # ahash order, which varies per process and breaks deterministic output.
-sonic-rs   = { version = ">=0.5, <0.6", default-features = false, features = ["sort_keys"] }
+sonic-rs   = { version = ">=0.5.11, <0.6", default-features = false, features = ["sort_keys"] }
 # toml: the `serde` feature only exists in 1.x (0.8 uses serde unconditionally, so the
 # feature name is absent there). Floor must stay >=1 or publish picks 0.8 and fails.
 toml       = { version = ">=1, <2", default-features = false, features = ["parse", "display", "serde"] }
@@ -230,6 +238,7 @@ quanta                      = { version = ">=0.13.0, <0.14", default-features = 
 
 # --- Signals ------------------------------------------------------------------
 signal-hook = { version = ">=0.4.4, <0.5", default-features = false }
+getrandom = { version = ">=0.4.3, <0.5" }
 
 # --- Errors -------------------------------------------------------------------
 thiserror = { version = ">=2.0.18, <3",       default-features = false, features = ["std"] }

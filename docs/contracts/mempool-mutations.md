@@ -110,7 +110,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - `MempoolGateway` carries a `chain_generation` atomic counter.
 - Even values mean that the chain is stable and admission is open.
 - Odd values mean that a chain change is in progress and admission is closed.
-- Chain changes include connect, disconnect, reorg, or snapshot activation.
+- Chain changes include connect, disconnect, or reorg.
 - `stable_generation()` returns `Some(even)` when the chain is stable.
 - It returns `None` when a chain change is active.
 - `begin_chain_change` takes the pool write lock.
@@ -121,20 +121,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Admission therefore stays closed.
 - Only `finish` can compare-exchange the odd value to the reserved even value to reopen admission.
 - One `ChainChangeGuard` covers one externally coherent chain operation.
-- Snapshot activation requires empty membership under the node-owned generation fence.
-- The gateway refuses a populated pool.
-- It settles the fence without removing transactions or operator fee deltas.
-- Successful activation retains the existing pool, prioritisation overlays (including absent txids), fee history, and orphans.
-- The gateway's `snapshot_changed` event invalidates chain-bound reject entries.
-- It marks each resident witness identity ready once.
-- Existing orphan residency limits bound that pass.
-- The existing ready-identity set coalesces pending work.
-- No retry claim is consumed while the generation is odd.
-- After settlement, the normal retry driver checks current coins, policy, and announcer before admission.
-- Still-missing entries remain held without self-rescheduling.
-- This snapshot-wide wakeup is native policy (Core 31.1's tip notification only resets rejection filters).
-- Activation emits no fabricated transaction removals.
-- Neither snapshot activation nor ordinary reconnect/reorg recovery uses a wholesale reset.
+- Ordinary reconnect and reorganization recovery do not use a wholesale reset.
 - The reorg owner settles both sync branch switches and RPC invalidation.
 - A clean refusal finishes at the fully committed disconnect/connect prefix.
 - It finishes after reconsidering its disconnected transactions under the odd generation.
@@ -210,9 +197,12 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - RPC and node peer ingress use that same view.
 - They use it with no gateway ownership, shadow version, or copied chain-state model.
 - A provider can return no snapshot to request a transient retry.
-- The serving provider returns no snapshot when the coin store cannot read or decode a prevout row or the confirmation row.
+- The serving provider returns no snapshot when the coin store cannot read or decode a prevout row.
+- The serving provider reports confirmation unreadable, without withholding the snapshot, when the coin store cannot read the confirmation row.
+- Native package submission requires the confirmation answer. Unreadable confirmation aborts batch preparation.
+- Peer ingress requires the confirmation answer. Unreadable confirmation skips the transaction.
 - Peer and native package duplicate suppression uses positive live-coin evidence from `UtxoReader::has_live_outputs_for_txid`, answered from `CoinStore` in the engine `coins` keyspace.
-- The absence of live outputs leaves confirmation status unknown.
+- The absence of live outputs reports the transaction as unconfirmed.
 - RPC transaction-body cache membership supplies no such evidence.
 - The gateway identifies a resident orphan by its witness transaction hash, as Core 31.1's orphanage does.
 - It stores one body per wtxid, plus the set of exact connection tokens that announced it.

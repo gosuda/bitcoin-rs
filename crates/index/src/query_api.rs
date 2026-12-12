@@ -155,10 +155,6 @@ pub struct CapabilityCoverage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationState {
     ChainVerified,
-    AssumedHistory {
-        verified_height: u32,
-        verified_hash: Hash256,
-    },
 }
 
 /// Why a request cannot produce a value (`QRY-05`, `QRY-06`).
@@ -232,6 +228,9 @@ pub struct TransactionBlock {
     pub hash: Hash256,
 }
 
+/// The index admits transaction reads and decoding against its query budget.
+/// `transaction` and `transaction_block` transfer the decoded transaction to
+/// the caller. The query budget does not account for caller-held results.
 pub trait DerivedIndexQuery: Send + Sync {
     fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError>;
     fn outpoint_value(&self, outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError>;
@@ -520,7 +519,6 @@ mod tests {
                 QueryEngineLive {
                     enabled: IndexCapabilities::TX_AND_SCRIPTS,
                     generation: std::sync::Arc::new(crate::runtime::Generation::new(1)),
-                    historical_verified: None,
                     chain_transition: None,
                 },
             );

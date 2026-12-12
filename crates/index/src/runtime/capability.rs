@@ -1,7 +1,8 @@
 use super::{
     Arc, ArcSwap, CapabilityState, CapabilityStatus, DerivedIndexCapabilitySource,
-    DerivedIndexLifecycle, DerivedIndexQueryEngine, DerivedIndexRuntime, IndexCapabilities,
-    IndexCapability, IndexProgress, TxQueryError, derived_index_status,
+    DerivedIndexLifecycle, DerivedIndexQueryEngine, DerivedIndexRuntime, Hash256,
+    IndexCapabilities, IndexCapability, IndexProgress, IndexWatermark, TxQueryError,
+    derived_index_status,
 };
 
 const PROGRESS_READ_ATTEMPTS: usize = 4;
@@ -47,84 +48,38 @@ impl DerivedIndexCapability {
             DerivedIndexLifecycle::Serving(engine) => engine,
         };
         let phase = runtime.phase();
-        let tx_lookup_outage = runtime.tx_lookup_failure.read().clone();
-        let compact_filter_outage = runtime.compact_filter_failure.read().clone();
-        let script_live_outage = runtime.script_live_failure.read().clone();
-        let script_history_outage = runtime.script_history_failure.read().clone();
-        let unavailable = [
-            (IndexCapability::TxLookup, tx_lookup_outage.is_some()),
-            (
-                IndexCapability::CompactFilters,
-                compact_filter_outage.is_some(),
-            ),
-            (IndexCapability::ScriptLive, script_live_outage.is_some()),
-            (
-                IndexCapability::ScriptHistory,
-                script_history_outage.is_some(),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(capability, down)| {
-            (down && enabled.contains(capability)).then_some(capability)
-        })
-        .collect::<IndexCapabilities>();
-        let observed = if unavailable.is_empty() {
-            phase
-        } else {
-            phase.with_leg(unavailable, super::ReconcileLeg::Forward)
-        };
+        let outages = runtime.capability_outages();
+        let own_outages = enabled
+            .iter()
+            .filter(|&capability| outages.has_own_outage(capability))
+            .collect::<IndexCapabilities>();
+        let observed = phase.with_leg(own_outages, super::ReconcileLeg::Forward);
         if let Some((from_height, to_height)) = observed.rolling_back() {
             return CapabilityState::RollingBack {
                 from_height,
                 to_height,
             };
         }
-        let reason = enabled.iter().find_map(|capability| match capability {
-            IndexCapability::TxLookup => tx_lookup_outage.clone(),
-            IndexCapability::CompactFilters => compact_filter_outage.clone(),
-            IndexCapability::ScriptLive => {
-                script_live_outage.as_ref().map(|outage| outage.reason())
-            }
-            IndexCapability::ScriptHistory => script_history_outage.clone(),
-        });
-        if let Some(reason) = reason {
-            let servable = enabled
+        let servable = enabled
+            .iter()
+            .filter(|&capability| {
+                !own_outages.contains(capability) && outages.forward_gap_for(capability).is_none()
+            })
+            .collect::<IndexCapabilities>();
+        if servable.is_empty()
+            && let Some(reason) = enabled
                 .iter()
-                .filter(|capability| !unavailable.contains(*capability))
-                .collect::<IndexCapabilities>();
-            if servable.is_empty() {
-                return CapabilityState::Failed {
-                    reason: reason.to_string(),
-                };
-            }
-            let rebuilding = phase
-                .rebuilding()
-                .iter()
-                .filter(|capability| !unavailable.contains(*capability))
-                .collect::<IndexCapabilities>();
-            if rebuilding != IndexCapabilities::NONE {
-                return match Self::progress(engine, rebuilding) {
-                    Ok(progress) => CapabilityState::Rebuilding {
-                        processed_height: progress.processed_height,
-                        target_height: progress.target_height,
-                    },
-                    Err(error) => CapabilityState::Failed {
-                        reason: error.to_string(),
-                    },
-                };
-            }
-            return match Self::progress(engine, servable) {
-                Ok(progress) if progress.synced => CapabilityState::Ready,
-                Ok(progress) => CapabilityState::CatchingUp {
-                    processed_height: progress.processed_height,
-                    target_height: progress.target_height,
-                },
-                Err(error) => CapabilityState::Failed {
-                    reason: error.to_string(),
-                },
+                .find_map(|capability| outages.serving_block_reason(capability))
+        {
+            return CapabilityState::Failed {
+                reason: reason.to_string(),
             };
         }
-        let rebuilding = phase.rebuilding();
+        let tail_held = enabled
+            .iter()
+            .any(|capability| outages.forward_gap_for(capability).is_some());
+        drop(outages);
+        let rebuilding = observed.rebuilding();
         if rebuilding != IndexCapabilities::NONE {
             return match Self::progress(engine, rebuilding) {
                 Ok(progress) => CapabilityState::Rebuilding {
@@ -136,7 +91,8 @@ impl DerivedIndexCapability {
                 },
             };
         }
-        match Self::progress(engine, enabled) {
+        let required = if tail_held { enabled } else { servable };
+        match Self::progress(engine, required) {
             Ok(progress) if progress.synced => CapabilityState::Ready,
             Ok(progress) => CapabilityState::CatchingUp {
                 processed_height: progress.processed_height,
@@ -162,7 +118,28 @@ impl DerivedIndexCapability {
         }
     }
 
-    /// SNP-09: one independent coverage value per enabled projection.
+    #[must_use]
+    pub fn ready_at(&self, expected_height: u32, expected_hash: Hash256) -> bool {
+        if self.enabled.is_empty() {
+            return true;
+        }
+        let Some(lifecycle) = &self.lifecycle else {
+            return false;
+        };
+        let current = lifecycle.load();
+        let DerivedIndexLifecycle::Serving(engine) = &**current else {
+            return false;
+        };
+        engine.required_ready_at(
+            self.enabled,
+            IndexWatermark {
+                height: expected_height,
+                hash: expected_hash.to_le_bytes(),
+            },
+        )
+    }
+
+    /// One independent coverage value per enabled projection.
     #[must_use]
     pub fn capability_coverage(&self) -> [Option<u32>; 4] {
         let mut coverage = [None; 4];
@@ -248,7 +225,6 @@ mod tests {
             QueryEngineLive {
                 enabled: IndexCapabilities::ALL,
                 generation: Arc::new(crate::runtime::Generation::new(1)),
-                historical_verified: None,
                 chain_transition: None,
             },
         ));
@@ -261,6 +237,17 @@ mod tests {
             IndexCapabilities::ALL,
         );
         assert_eq!(status.capability_coverage(), [None; 4]);
+        let readiness = DerivedIndexCapability::new(
+            Some(Arc::clone(&lifecycle)),
+            Some(Arc::clone(&runtime)),
+            IndexCapabilities::TX_AND_SCRIPTS,
+        );
+        let genesis_hash = Hash256::from_le_bytes(&mark.hash);
+        assert!(!readiness.ready_at(0, genesis_hash));
+        assert!(
+            DerivedIndexCapability::new(None, None, IndexCapabilities::NONE)
+                .ready_at(0, genesis_hash)
+        );
         struct NoSpends;
         impl crate::SpentCoins for NoSpends {
             fn spent_coin(&self, _: &[u8; 32], _: u32) -> Option<crate::SpentCoin<'_>> {
@@ -282,6 +269,8 @@ mod tests {
         writer.commit_forward(batch)?;
         assert_eq!(status.capability_coverage(), [Some(0); 4]);
         assert_eq!(status.capability().state, CapabilityState::Ready);
+        assert!(readiness.ready_at(0, genesis_hash));
+        assert!(!readiness.ready_at(0, Hash256::from_le_bytes(&[0x55; 32])));
         for capability in [IndexCapability::TxLookup, IndexCapability::CompactFilters] {
             let failure = match capability {
                 IndexCapability::TxLookup => &runtime.tx_lookup_failure,
@@ -292,6 +281,10 @@ mod tests {
             expected[capability.index()] = None;
             assert_eq!(status.capability_coverage(), expected);
             assert_eq!(status.capability().state, CapabilityState::Ready);
+            assert_eq!(
+                readiness.ready_at(0, genesis_hash),
+                capability == IndexCapability::CompactFilters
+            );
             let single = DerivedIndexCapability::new(
                 Some(Arc::clone(&lifecycle)),
                 Some(Arc::clone(&runtime)),
@@ -308,6 +301,7 @@ mod tests {
             status.capability().state,
             CapabilityState::Rebuilding { .. }
         ));
+        assert!(readiness.ready_at(0, genesis_hash));
         runtime.publish_leg(
             IndexCapabilities::COMPACT_FILTERS,
             ReconcileLeg::RollingBack {
@@ -319,6 +313,7 @@ mod tests {
             status.capability().state,
             CapabilityState::RollingBack { .. }
         ));
+        assert!(readiness.ready_at(0, genesis_hash));
         Ok(())
     }
 }

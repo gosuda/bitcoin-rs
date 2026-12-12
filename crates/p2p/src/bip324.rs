@@ -92,7 +92,7 @@ mod vector_tests {
     fn block_admission_runs_before_v2_typed_decode() -> TestResult {
         let mut sender = super::packet::SendCipher::new([1; 32], [2; 32]);
         let command = crate::Message::BlockBytes(bytes::Bytes::new()).command();
-        let contents = super::msg_type::encode(&command, &bytes::Bytes::from(vec![0; 80]));
+        let contents = super::msg_type::encode(&command, &[0; 80], None);
         let frame = sender.seal(&contents, &[], false)?;
         let reader =
             super::PacketReader::new(super::packet::RecvCipher::new([1; 32], [2; 32]), Vec::new());

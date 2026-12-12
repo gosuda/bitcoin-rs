@@ -6,14 +6,12 @@ use super::generations::{
     step_missing_deep_reorg_guard,
 };
 use super::handoff::{
-    HandoffAction, HandoffState, MAX_HEIGHT, MAX_VERIFIED, QUEUE_BUDGET, WakeMessage,
-    safety as handoff_safety, step as handoff_step, step_mutant_wake_with_payload,
-    step_unbounded_queue,
+    HandoffAction, HandoffState, MAX_HEIGHT, QUEUE_BUDGET, WakeMessage, safety as handoff_safety,
+    step as handoff_step, step_mutant_wake_with_payload, step_unbounded_queue,
 };
 
 fn any_handoff_state() -> HandoffState {
     let applied_height: u32 = kani::any();
-    let verified_height: u32 = kani::any();
     let coverage_height: u32 = kani::any();
     let queue_len_raw: u8 = kani::any();
     let queue_bytes_raw: u8 = kani::any();
@@ -24,7 +22,6 @@ fn any_handoff_state() -> HandoffState {
     let reorg_count: u32 = kani::any();
 
     kani::assume(applied_height <= MAX_HEIGHT);
-    kani::assume(verified_height <= MAX_VERIFIED);
     kani::assume(coverage_height <= MAX_HEIGHT);
     let queue_bytes = usize::from(queue_bytes_raw);
     let queue_len = usize::from(queue_len_raw);
@@ -36,7 +33,6 @@ fn any_handoff_state() -> HandoffState {
 
     HandoffState {
         applied_height,
-        verified_height,
         coverage_height,
         queue_len,
         queue_bytes,
@@ -51,13 +47,12 @@ fn any_handoff_state() -> HandoffState {
 
 fn any_handoff_action() -> HandoffAction {
     let disc: u8 = kani::any();
-    kani::assume(disc < 6);
+    kani::assume(disc < 5);
     match disc {
         0 => HandoffAction::CommitBlock,
-        1 => HandoffAction::VerifyHistorical,
-        2 => HandoffAction::WorkerLiveStep,
-        3 => HandoffAction::WorkerRecoveryStep,
-        4 => {
+        1 => HandoffAction::WorkerLiveStep,
+        2 => HandoffAction::WorkerRecoveryStep,
+        3 => {
             let fork: u32 = kani::any();
             kani::assume(fork <= MAX_HEIGHT);
             HandoffAction::Reorganize { fork }
@@ -68,12 +63,11 @@ fn any_handoff_action() -> HandoffAction {
 
 fn any_non_reorg_handoff_action() -> HandoffAction {
     let disc: u8 = kani::any();
-    kani::assume(disc < 5);
+    kani::assume(disc < 4);
     match disc {
         0 => HandoffAction::CommitBlock,
-        1 => HandoffAction::VerifyHistorical,
-        2 => HandoffAction::WorkerLiveStep,
-        3 => HandoffAction::WorkerRecoveryStep,
+        1 => HandoffAction::WorkerLiveStep,
+        2 => HandoffAction::WorkerRecoveryStep,
         _ => HandoffAction::Stutter,
     }
 }
@@ -166,13 +160,12 @@ fn harness_recovery_path_reads_bodies_until_caught_up() {
 
 // PRJ-13
 #[kani::proof]
-fn harness_three_positions_independent_and_monotonic() {
+fn harness_two_positions_independent_and_monotonic() {
     let s = any_handoff_state();
     kani::assume(handoff_safety(&s));
     let action = any_non_reorg_handoff_action();
     let next = handoff_step(&s, action);
     assert!(next.applied_height >= s.applied_height);
-    assert!(next.verified_height >= s.verified_height);
     assert!(next.coverage_height >= s.coverage_height);
 }
 

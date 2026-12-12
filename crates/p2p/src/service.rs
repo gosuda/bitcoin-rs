@@ -1,4 +1,5 @@
 use bitcoin_rs_consensus::primitives::PeerEndpoint;
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::io;
 #[cfg(test)]
@@ -31,7 +32,11 @@ const OUTBOUND_TICK: Duration = Duration::from_secs(1);
 
 const INACTIVE_TICK: Duration = Duration::from_millis(100);
 
+const WORKER_TEARDOWN_JOIN_BUDGET: Duration = Duration::from_secs(5);
+
 const EXTRA_PEER_CHECK_INTERVAL: Duration = Duration::from_secs(45);
+
+const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[expect(
     clippy::cast_precision_loss,
@@ -137,6 +142,8 @@ impl P2pServiceConfig {
 pub enum P2pServiceError {
     #[error("p2p service is already started")]
     AlreadyStarted,
+    #[error("p2p service start rollback left a worker running; the service cannot start again")]
+    StartRollbackDetached,
     #[error("spawn p2p worker: {0}")]
     Spawn(#[from] io::Error),
     #[error(transparent)]
@@ -155,6 +162,30 @@ pub enum P2pJoinError {
     OutboundPanic,
     #[error("p2p bootstrap worker panicked")]
     BootstrapPanic,
+    #[error("timed out joining {worker} within the shutdown deadline")]
+    JoinTimeout { worker: &'static str },
+}
+
+pub enum JoinOutcome<T> {
+    Joined(std::thread::Result<T>),
+    TimedOut,
+}
+
+pub fn join_with_deadline<T>(
+    handle: JoinHandle<T>,
+    deadline: Instant,
+    worker: &'static str,
+) -> JoinOutcome<T> {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            log::warn!(
+                "worker {worker} did not exit within the shutdown deadline; detaching its join handle"
+            );
+            return JoinOutcome::TimedOut;
+        }
+        std::thread::sleep(JOIN_POLL_INTERVAL);
+    }
+    JoinOutcome::Joined(handle.join())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -167,6 +198,8 @@ pub enum P2pControlError {
     QueueFull,
     #[error("p2p outbound queue is closed")]
     Closed,
+    #[error("node already added")]
+    AlreadyAdded,
 }
 
 struct Workers {
@@ -224,28 +257,43 @@ impl Workers {
         addresses.lock().clear();
     }
 
-    fn join_all(&mut self) {
+    fn join_all(&mut self, deadline: Instant) -> bool {
+        let mut joined = true;
         for handle in self.overlay_threads.drain(..) {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p overlay worker"),
+                JoinOutcome::Joined(_)
+            );
         }
         for handle in self.listeners.drain(..) {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p listener"),
+                JoinOutcome::Joined(_)
+            );
         }
         if let Some(handle) = self.outbound.take() {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p outbound drain"),
+                JoinOutcome::Joined(_)
+            );
         }
         if let Some(handle) = self.bootstrap.take() {
-            let _ = handle.join();
+            joined &= matches!(
+                join_with_deadline(handle, deadline, "p2p bootstrap worker"),
+                JoinOutcome::Joined(_)
+            );
         }
+        joined
     }
 
     fn teardown(
         &mut self,
         peer_table: &crate::PeerTable,
         addresses: &Mutex<Vec<crate::PeerEndpoint>>,
-    ) {
+        deadline: Instant,
+    ) -> bool {
         self.cancel(peer_table, addresses);
-        self.join_all();
+        self.join_all(deadline)
     }
 }
 
@@ -378,16 +426,35 @@ impl From<Arc<RwLock<Vec<crate::BannedSubnet>>>> for BannedReader {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedNodeRecord {
+    pub endpoint: PeerEndpoint,
+    pub name: String,
+}
+
+impl Borrow<PeerEndpoint> for AddedNodeRecord {
+    fn borrow(&self) -> &PeerEndpoint {
+        &self.endpoint
+    }
+}
+
+impl AddedNodeRecord {
+    fn shares_identity(&self, other: &Self) -> bool {
+        self.name == other.name || self.endpoint.to_canonical() == other.endpoint.to_canonical()
+    }
+}
+
 pub struct P2pService {
     overlay: Arc<crate::overlay::OverlayTransport>,
     config: P2pServiceConfig,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     worker_shutdown: Mutex<Arc<bitcoin_rs_consensus::latch::LatchWriter>>,
     network_active: Arc<AtomicBool>,
+    start_rollback_detached: AtomicBool,
     peer_table: Arc<crate::PeerTable>,
     banned: BannedReader,
     address_book: Arc<crate::addrman::AddressBook>,
-    added_nodes: Arc<RwLock<Vec<PeerEndpoint>>>,
+    added_nodes: Arc<RwLock<Vec<AddedNodeRecord>>>,
     fixed_destinations: Arc<RwLock<Vec<PeerEndpoint>>>,
     outbound_tx: Sender<OutboundDial>,
     outbound_rx: Arc<Mutex<Receiver<OutboundDial>>>,
@@ -442,6 +509,7 @@ impl P2pService {
             shutdown,
             worker_shutdown: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             network_active: Arc::new(AtomicBool::new(true)),
+            start_rollback_detached: AtomicBool::new(false),
             peer_table: Arc::new(crate::PeerTable::new()),
             session_cancel: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             banned,
@@ -495,6 +563,9 @@ impl P2pService {
         extras: crate::listener::ListenerExtras,
     ) -> Result<(), P2pServiceError> {
         let mut slot = self.workers.lock();
+        if self.start_rollback_detached.load(Ordering::Acquire) {
+            return Err(P2pServiceError::StartRollbackDetached);
+        }
         if slot.is_some() {
             return Err(P2pServiceError::AlreadyStarted);
         }
@@ -516,10 +587,21 @@ impl P2pService {
                 Ok(())
             }
             Err(error) => {
-                workers.teardown(&self.peer_table, &self.overlay_addresses);
+                self.roll_back_failed_start(
+                    &mut workers,
+                    Instant::now() + WORKER_TEARDOWN_JOIN_BUDGET,
+                );
                 Err(error)
             }
         }
+    }
+
+    fn roll_back_failed_start(&self, workers: &mut Workers, deadline: Instant) -> bool {
+        let detached = !workers.teardown(&self.peer_table, &self.overlay_addresses, deadline);
+        if detached {
+            self.start_rollback_detached.store(true, Ordering::Release);
+        }
+        detached
     }
 
     fn start_workers(
@@ -684,7 +766,7 @@ impl P2pService {
                     {
                         let manual = manual_nodes.read();
                         let fixed = fixed_destinations.read();
-                        let mut configured = manual.clone();
+                        let mut configured: Vec<PeerEndpoint> = manual.iter().map(|node| node.endpoint).collect();
                         configured.extend_from_slice(&fixed);
                         for endpoint in pinned.due(&configured, &active, &peer_table, now) {
                             spawn_outbound_dial(&OutboundDial::pinned(endpoint), &shared, &mut active, &mut handles,
@@ -825,7 +907,7 @@ impl P2pService {
         &self.shutdown
     }
 
-    pub fn join_core_workers(&self) -> Result<(), P2pJoinError> {
+    pub fn join_core_workers(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let (listeners, outbound, overlay_threads) = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -839,36 +921,70 @@ impl P2pService {
             }
             (listeners, outbound, overlay_threads)
         };
+        let mut first_error = None;
+        let mut detached = false;
         for handle in overlay_threads {
-            if handle.join().is_err() {
-                tracing::error!("p2p overlay worker panicked");
+            match join_with_deadline(handle, deadline, "p2p overlay worker") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p overlay worker panicked");
+                }
+                JoinOutcome::TimedOut => {
+                    detached = true;
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p overlay worker",
+                        });
+                    }
+                }
             }
         }
-        let mut first_error = None;
         for handle in listeners {
-            match handle.join() {
-                Ok(Ok(())) => tracing::info!("p2p listener exited cleanly"),
-                Ok(Err(error)) => {
+            match join_with_deadline(handle, deadline, "p2p listener") {
+                JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("p2p listener exited cleanly"),
+                JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "p2p listener exited with error");
                     if first_error.is_none() {
                         first_error = Some(P2pJoinError::Listener(error));
                     }
                 }
-                Err(_) => {
+                JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("p2p listener panicked");
                     if first_error.is_none() {
                         first_error = Some(P2pJoinError::ListenerPanic);
                     }
                 }
+                JoinOutcome::TimedOut => {
+                    detached = true;
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p listener",
+                        });
+                    }
+                }
             }
         }
-        if let Some(handle) = outbound
-            && handle.join().is_err()
-        {
-            tracing::error!("p2p outbound drain panicked");
-            if first_error.is_none() {
-                first_error = Some(P2pJoinError::OutboundPanic);
+        if let Some(handle) = outbound {
+            match join_with_deadline(handle, deadline, "p2p outbound drain") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p outbound drain panicked");
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::OutboundPanic);
+                    }
+                }
+                JoinOutcome::TimedOut => {
+                    detached = true;
+                    if first_error.is_none() {
+                        first_error = Some(P2pJoinError::JoinTimeout {
+                            worker: "p2p outbound drain",
+                        });
+                    }
+                }
             }
+        }
+        if detached {
+            self.start_rollback_detached.store(true, Ordering::Release);
         }
         match first_error {
             Some(error) => Err(error),
@@ -876,7 +992,7 @@ impl P2pService {
         }
     }
 
-    pub fn join_bootstrap_worker(&self) -> Result<(), P2pJoinError> {
+    pub fn join_bootstrap_worker(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let bootstrap = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -888,19 +1004,28 @@ impl P2pService {
             }
             bootstrap
         };
-        if let Some(handle) = bootstrap
-            && handle.join().is_err()
-        {
-            tracing::error!("p2p bootstrap worker panicked");
-            return Err(P2pJoinError::BootstrapPanic);
+        if let Some(handle) = bootstrap {
+            match join_with_deadline(handle, deadline, "p2p bootstrap worker") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    tracing::error!("p2p bootstrap worker panicked");
+                    return Err(P2pJoinError::BootstrapPanic);
+                }
+                JoinOutcome::TimedOut => {
+                    self.start_rollback_detached.store(true, Ordering::Release);
+                    return Err(P2pJoinError::JoinTimeout {
+                        worker: "p2p bootstrap worker",
+                    });
+                }
+            }
         }
         self.address_book.save();
         Ok(())
     }
 
-    pub fn join(&self) -> Result<(), P2pJoinError> {
-        let core = self.join_core_workers();
-        let bootstrap = self.join_bootstrap_worker();
+    pub fn join(&self, deadline: Instant) -> Result<(), P2pJoinError> {
+        let core = self.join_core_workers(deadline);
+        let bootstrap = self.join_bootstrap_worker(deadline);
         core.and(bootstrap)
     }
 
@@ -920,6 +1045,13 @@ impl P2pService {
             .lock()
             .get_or_insert_with(Workers::default)
             .bootstrap = Some(handle);
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_workers_started(&self) -> bool {
+        self.workers.lock().is_some()
     }
 
     #[must_use]
@@ -980,23 +1112,34 @@ impl P2pService {
     }
 
     #[must_use]
-    pub fn added_nodes(&self) -> Vec<PeerEndpoint> {
+    pub fn added_nodes(&self) -> Vec<AddedNodeRecord> {
         self.added_nodes.read().clone()
     }
 
-    pub fn add_node(&self, addr: PeerEndpoint) -> Result<(), P2pControlError> {
-        self.add_node_with_persistence(addr, true)
+    pub fn add_node(&self, addr: PeerEndpoint, name: &str) -> Result<(), P2pControlError> {
+        self.add_node_with_persistence(addr, name, true)
     }
 
-    pub fn add_node_onetry(&self, addr: PeerEndpoint) -> Result<(), P2pControlError> {
-        self.add_node_with_persistence(addr, false)
+    pub fn add_node_onetry(&self, addr: PeerEndpoint, name: &str) -> Result<(), P2pControlError> {
+        self.add_node_with_persistence(addr, name, false)
     }
 
     fn add_node_with_persistence(
         &self,
         addr: PeerEndpoint,
+        name: &str,
         persist: bool,
     ) -> Result<(), P2pControlError> {
+        let record = AddedNodeRecord {
+            endpoint: addr,
+            name: name.to_owned(),
+        };
+        if persist {
+            let added = self.added_nodes.read();
+            if added.iter().any(|current| current.shares_identity(&record)) {
+                return Err(P2pControlError::AlreadyAdded);
+            }
+        }
         if !self.overlay.config.allows(addr.address().network()) {
             return Err(P2pControlError::NetworkDisabled);
         }
@@ -1005,9 +1148,10 @@ impl P2pService {
         }
         if persist {
             let mut added = self.added_nodes.write();
-            if !added.contains(&addr) {
-                added.push(addr);
+            if added.iter().any(|current| current.shares_identity(&record)) {
+                return Err(P2pControlError::AlreadyAdded);
             }
+            added.push(record);
         }
         if !self.network_active() {
             return Ok(());
@@ -1020,8 +1164,14 @@ impl P2pService {
         }
     }
 
-    pub fn remove_node(&self, addr: PeerEndpoint) {
-        self.added_nodes.write().retain(|current| *current != addr);
+    pub fn remove_node(&self, name: &str, addr: Option<PeerEndpoint>) -> bool {
+        let mut added = self.added_nodes.write();
+        let before = added.len();
+        added.retain(|node| {
+            node.name != name
+                && addr.is_none_or(|addr| node.endpoint.to_canonical() != addr.to_canonical())
+        });
+        added.len() != before
     }
 
     pub fn disconnect(&self, addr: impl Into<crate::PeerRemote>) -> bool {
@@ -1140,7 +1290,7 @@ fn reap_finished_outbound_connections(
 fn spawn_feeler(
     shared: &crate::listener::ConnectionShared,
     book: &crate::addrman::AddressBook,
-    manual: &[PeerEndpoint],
+    manual: &[AddedNodeRecord],
     active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
     handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     max_peer_connections: usize,
@@ -1188,11 +1338,11 @@ fn spawn_feeler(
     );
 }
 
-fn is_manual_endpoint(manual: &[PeerEndpoint], addr: PeerEndpoint) -> bool {
+fn is_manual_endpoint(manual: &[impl Borrow<PeerEndpoint>], addr: PeerEndpoint) -> bool {
     let addr = crate::addrman::canonical(addr);
     manual
         .iter()
-        .any(|pin| crate::addrman::canonical(*pin) == addr)
+        .any(|pin| crate::addrman::canonical(*pin.borrow()) == addr)
 }
 
 fn wait_for_shutdown(shutdown: &bitcoin_rs_consensus::latch::LatchReader, delay: Duration) -> bool {
@@ -1620,7 +1770,7 @@ struct AddressMaintenance {
     chain_query: Option<Arc<dyn crate::ChainQuery>>,
     address_book: Arc<crate::addrman::AddressBook>,
     banned: BannedReader,
-    manual_nodes: Arc<RwLock<Vec<crate::PeerEndpoint>>>,
+    manual_nodes: Arc<RwLock<Vec<crate::AddedNodeRecord>>>,
     routes: crate::RouteTable,
 }
 
@@ -1823,7 +1973,7 @@ fn run_address_maintenance(maintenance: &AddressMaintenance) {
                 &mut next_dns,
             ) {
                 for seed in &maintenance.seeds {
-                    match crate::peer::DnsResolver::resolve(&resolver, seed) {
+                    match resolver.resolve(seed) {
                         Ok(addresses) => maintenance.address_book.learn_dns(seed, &addresses, now),
                         Err(error) => tracing::warn!(seed, %error, "DNS bootstrap unavailable"),
                     }
@@ -2074,9 +2224,84 @@ mod tests {
         );
         service.shutdown();
         service
-            .join()
+            .join(Instant::now() + Duration::from_secs(10))
             .expect("failed start must leave the service joinable");
         drop(occupied);
+    }
+
+    #[test]
+    fn detached_start_rollback_refuses_a_later_start() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let wedged = std::thread::Builder::new()
+            .name("bitcoin-rs-p2p-bootstrap".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .expect("spawn wedged bootstrap worker");
+        let mut workers = Workers {
+            bootstrap: Some(wedged),
+            ..Workers::default()
+        };
+        assert!(
+            service.roll_back_failed_start(&mut workers, Instant::now()),
+            "an expired rollback deadline must detach the wedged worker"
+        );
+        let error = service
+            .start(
+                None,
+                None,
+                &idle_ready(),
+                crate::listener::ListenerExtras::default(),
+            )
+            .expect_err("a detached rollback must refuse a later start");
+        assert!(
+            matches!(error, P2pServiceError::StartRollbackDetached),
+            "start must report the detached rollback, got {error:?}"
+        );
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn detached_normal_join_refuses_a_later_start() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let wedged = std::thread::Builder::new()
+            .name("bitcoin-rs-p2p-outbound-drain".to_owned())
+            .spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .expect("spawn wedged outbound worker");
+        *service.workers.lock() = Some(Workers {
+            outbound: Some(wedged),
+            ..Workers::default()
+        });
+        let error = service
+            .join_core_workers(Instant::now())
+            .expect_err("an expired join deadline must detach the wedged worker");
+        assert!(
+            matches!(error, P2pJoinError::JoinTimeout { .. }),
+            "join must report the timeout, got {error:?}"
+        );
+        let error = service
+            .start(
+                None,
+                None,
+                &idle_ready(),
+                crate::listener::ListenerExtras::default(),
+            )
+            .expect_err("a detached normal join must refuse a later start");
+        assert!(
+            matches!(error, P2pServiceError::StartRollbackDetached),
+            "start must report the detached join, got {error:?}"
+        );
+        let _ = release_tx.send(());
     }
 
     #[test]
@@ -2114,7 +2339,9 @@ mod tests {
             )
             .expect("empty listen set starts");
         service.shutdown();
-        service.join().expect("clean join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("clean join");
     }
 
     #[test]
@@ -2137,7 +2364,9 @@ mod tests {
             )
             .expect("overlay start succeeds");
         service.shutdown();
-        service.join().expect("join waits for overlay teardown");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("join waits for overlay teardown");
     }
 
     #[test]
@@ -2535,8 +2764,14 @@ mod tests {
         let addr1: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
         let addr2: PeerEndpoint = "127.0.0.2:8333".parse().expect("addr");
 
-        assert!(service.add_node(addr1).is_ok());
-        assert_eq!(service.added_nodes().as_slice(), &[addr1]);
+        assert!(service.add_node(addr1, "127.0.0.1:8333").is_ok());
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[AddedNodeRecord {
+                endpoint: addr1,
+                name: "127.0.0.1:8333".to_owned()
+            }]
+        );
         let dial = service.outbound_rx.lock().try_recv().expect("recv");
         assert_eq!(dial, OutboundDial::pinned(addr1));
 
@@ -2546,12 +2781,24 @@ mod tests {
             .expect("send");
 
         assert_eq!(
-            service.add_node_onetry(addr2),
+            service.add_node_onetry(addr2, "127.0.0.2:8333"),
             Err(P2pControlError::QueueFull)
         );
 
-        assert!(service.add_node(addr2).is_ok());
-        assert_eq!(service.added_nodes().as_slice(), &[addr1, addr2]);
+        assert!(service.add_node(addr2, "127.0.0.2:8333").is_ok());
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[
+                AddedNodeRecord {
+                    endpoint: addr1,
+                    name: "127.0.0.1:8333".to_owned()
+                },
+                AddedNodeRecord {
+                    endpoint: addr2,
+                    name: "127.0.0.2:8333".to_owned()
+                }
+            ]
+        );
     }
 
     #[test]
@@ -2562,8 +2809,14 @@ mod tests {
         );
         service.set_network_active(false);
         let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
-        assert!(service.add_node(addr).is_ok());
-        assert_eq!(service.added_nodes().as_slice(), &[addr]);
+        assert!(service.add_node(addr, "127.0.0.1:8333").is_ok());
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[AddedNodeRecord {
+                endpoint: addr,
+                name: "127.0.0.1:8333".to_owned()
+            }]
+        );
         assert!(service.outbound_rx.lock().try_recv().is_err());
     }
 
@@ -2581,10 +2834,97 @@ mod tests {
             reason: String::new(),
         });
         let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
-        assert_eq!(service.add_node(addr), Err(P2pControlError::Banned));
+        assert_eq!(
+            service.add_node(addr, "127.0.0.1:8333"),
+            Err(P2pControlError::Banned)
+        );
         assert_eq!(service.added_nodes().as_slice(), &[]);
         assert!(service.outbound_rx.lock().try_recv().is_err());
     }
+    #[test]
+    fn added_node_duplicate_outranks_ban() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let addr: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
+        service.add_node(addr, "127.0.0.1:8333").expect("add");
+        let subnet: crate::IpSubnet = "127.0.0.0/24".parse().expect("subnet");
+        service.set_ban(crate::BannedSubnet {
+            subnet,
+            ban_created: SystemTime::now(),
+            banned_until: None,
+            reason: String::new(),
+        });
+        assert_eq!(
+            service.add_node(addr, "127.0.0.1:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(
+            service.add_node(addr, "other-name:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(service.added_nodes().len(), 1);
+    }
+    #[test]
+    fn add_node_retains_the_accepted_name_beside_the_endpoint() {
+        let service = P2pService::new(
+            P2pServiceConfig {
+                overlay: crate::overlay::OverlayConfig {
+                    i2p_sam: Some("127.0.0.1:7656".parse().expect("loopback SAM endpoint")),
+                    ..crate::overlay::OverlayConfig::default()
+                },
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let endpoint = PeerEndpoint::new(crate::PeerAddress::I2p([7; 32]), 8333);
+        service
+            .add_node(endpoint, "peername.i2p:8333")
+            .expect("named addnode");
+        assert_eq!(
+            service.added_nodes().as_slice(),
+            &[AddedNodeRecord {
+                endpoint,
+                name: "peername.i2p:8333".to_owned(),
+            }]
+        );
+        assert_eq!(
+            service.add_node(endpoint, "peername.i2p:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(
+            service.add_node(endpoint, "other.i2p:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(service.added_nodes().len(), 1);
+        assert!(service.remove_node("peername.i2p:8333", Some(endpoint)));
+        assert!(!service.remove_node("peername.i2p:8333", Some(endpoint)));
+        assert!(service.added_nodes().is_empty());
+    }
+
+    #[test]
+    fn added_node_alias_spellings_share_one_identity() {
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let native: PeerEndpoint = "127.0.0.1:8333".parse().expect("addr");
+        let mapped: PeerEndpoint = "[::ffff:127.0.0.1]:8333".parse().expect("alias");
+        service.add_node(native, "127.0.0.1:8333").expect("add");
+        assert_eq!(
+            service.add_node(mapped, "[::ffff:127.0.0.1]:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(
+            service.add_node(native, "other-name.i2p:8333"),
+            Err(P2pControlError::AlreadyAdded)
+        );
+        assert_eq!(service.added_nodes().as_slice()[0].name, "127.0.0.1:8333");
+        assert!(service.remove_node("[::ffff:127.0.0.1]:8333", Some(mapped)));
+        assert!(service.added_nodes().is_empty());
+    }
+
     #[test]
     fn parked_overflow_releases_the_address_for_another_selection() {
         let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
@@ -3119,7 +3459,9 @@ mod tests {
         );
         assert_eq!(service.address_book.pending_count_excluding(&[]), 1);
         service.shutdown();
-        service.join().expect("join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("join");
         assert_eq!(service.address_book.pending_count_excluding(&[]), 0);
         assert_eq!(
             service
@@ -3137,7 +3479,9 @@ mod tests {
             )
             .expect("restart");
         service.shutdown();
-        service.join().expect("restarted join");
+        service
+            .join(Instant::now() + Duration::from_secs(10))
+            .expect("restarted join");
     }
 
     #[test]
@@ -3358,7 +3702,10 @@ mod tests {
         book.defer_anchor(other);
         book.return_restart_anchors(10_004);
         assert_eq!(book.take_restart_anchors(10_004), vec![other]);
-        maintenance.manual_nodes.write().push(other);
+        maintenance.manual_nodes.write().push(AddedNodeRecord {
+            endpoint: other,
+            name: other.to_string(),
+        });
         let mut pinned = VecDeque::from(vec![other]);
         queue_restart_anchors(
             &maintenance,
@@ -3447,10 +3794,14 @@ mod tests {
             "unproven probe candidates exist"
         );
         for n in 1..100 {
-            maintenance.manual_nodes.write().push(PeerEndpoint::new(
+            let endpoint = PeerEndpoint::new(
                 std::net::IpAddr::V6(Ipv4Addr::new(8, n, 1, 1).to_ipv6_mapped()),
                 8333,
-            ));
+            );
+            maintenance.manual_nodes.write().push(AddedNodeRecord {
+                endpoint,
+                name: endpoint.to_string(),
+            });
         }
         queue_address_candidates(&maintenance, now, SystemTime::now(), 0);
         assert!(
@@ -3504,7 +3855,7 @@ mod tests {
                 .manual_nodes
                 .read()
                 .iter()
-                .all(PeerEndpoint::is_ipv6),
+                .all(|node: &AddedNodeRecord| node.endpoint.is_ipv6()),
             "operator spelling is retained"
         );
         assert!(
@@ -4222,7 +4573,11 @@ mod tests {
         assert!(!overlay_shutdown.reader().is_triggered());
         assert!(!addresses.lock().is_empty());
 
-        workers.teardown(&peer_table, &addresses);
+        workers.teardown(
+            &peer_table,
+            &addresses,
+            Instant::now() + Duration::from_secs(10),
+        );
 
         assert!(shutdown.is_triggered());
         assert!(session_cancel.reader().is_triggered());

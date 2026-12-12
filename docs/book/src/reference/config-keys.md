@@ -26,7 +26,6 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | --- | --- | --- | --- |
 | `network` | `BITCOIN_RS_NETWORK` | no | `mainnet` |
 | `data_dir` | `BITCOIN_RS_DATA_DIR` | no | `.bitcoin-rs` |
-| `assumeutxo_manifest` | `BITCOIN_RS_ASSUMEUTXO_MANIFEST` | no | unset |
 | `persist_mempool` | `BITCOIN_RS_PERSIST_MEMPOOL` | no | `true` |
 | `mempool_snapshot_max_mb` | `BITCOIN_RS_MEMPOOL_SNAPSHOT_MAX_MB` | no | `64` |
 | `mempool_snapshot_restore_timeout_secs` | `BITCOIN_RS_MEMPOOL_SNAPSHOT_RESTORE_TIMEOUT_SECS` | no | `max(60, max_mb)` |
@@ -36,7 +35,6 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 
 `storage_backend` selects the underlying key-value engine. It accepts `rocksdb` (the default, always compiled), `surrealkv`, and `mdbx`. Build the binary with dependency-qualified Cargo feature `bitcoin-rs-node/surrealkv` or `bitcoin-rs-node/mdbx` to enable the corresponding optional engine; the binary does not expose bare `surrealkv` or `mdbx` forwarding features.
 
-`assumeutxo_manifest` takes a snapshot manifest file path for startup admission. Relative paths resolve under `data_dir`; absolute paths are used as given. Its CLI form is `--assumeutxo-manifest`.
 
 ### Peer-to-peer
 
@@ -61,19 +59,25 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `fast_sync` | `BITCOIN_RS_FAST_SYNC` | no | `false` |
 | `v2_transport` | `BITCOIN_RS_V2_TRANSPORT` | `v2transport` | `true` |
 | `p2p_package_relay` | `BITCOIN_RS_P2P_PACKAGE_RELAY` | no | `false` |
+| `p2p_bip333_aliases` | `BITCOIN_RS_P2P_BIP333_ALIASES` | no | `false` |
 | `p2p_stale_tip_relay` | `BITCOIN_RS_P2P_STALE_TIP_RELAY` | no | `false` |
 | `p2p_stale_tip_prefers_blocks` | `BITCOIN_RS_P2P_STALE_TIP_PREFERS_BLOCKS` | no | `false` |
 
-`p2p_noban`, `connect`, and `onlynet` take TOML arrays of strings, and their environment form accepts a comma-separated list. `ua_comments` takes one comment per array entry or repeated `uacomment=` line and has no environment form.
+`p2p_noban`, `connect`, and `onlynet` take TOML arrays of strings, and their environment form accepts a comma-separated list. A blank `BITCOIN_RS_ONLYNET` value is an error; unset it to keep the file value. `ua_comments` takes one comment per array entry or repeated `uacomment=` line and has no environment form.
 
 ### RPC, REST, and features
 
 | TOML key | Environment | `bitcoin.conf` | Default |
 | --- | --- | --- | --- |
 | `silent_payments` | `BITCOIN_RS_SILENT_PAYMENTS` | no | `false` |
+| `deprecated_rpc` | `BITCOIN_RS_DEPRECATED_RPC` | `deprecatedrpc` | unset |
 | `compressed_transactions` | `BITCOIN_RS_COMPRESSED_TRANSACTIONS` | no | `false` |
 | `rpc_bind` | `BITCOIN_RS_RPC_BIND` | no | `127.0.0.1:<rpc port>` |
 | `public_bind` | `BITCOIN_RS_PUBLIC_BIND` | no | unset |
+| `esplora_enabled` | `BITCOIN_RS_ESPLORA_ENABLED` | no | `true` |
+| `esplora_broadcast_enabled` | `BITCOIN_RS_ESPLORA_BROADCAST_ENABLED` | no | `true` |
+| `public_allowed_hosts` | `BITCOIN_RS_PUBLIC_ALLOWED_HOSTS` | no | empty (all) |
+| `public_allowed_origins` | `BITCOIN_RS_PUBLIC_ALLOWED_ORIGINS` | no | empty (`*`) |
 | `rpc_max_connections` | `BITCOIN_RS_RPC_MAX_CONNECTIONS` | no | `128` |
 | `public_max_connections` | `BITCOIN_RS_PUBLIC_MAX_CONNECTIONS` | no | `128` |
 | `esplora_max_queries` | `BITCOIN_RS_ESPLORA_MAX_QUERIES` | no | `2` |
@@ -81,6 +85,10 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `rpc_user` | `BITCOIN_RS_RPC_USER` | `rpcuser` | unset |
 | `rpc_password` | `BITCOIN_RS_RPC_PASSWORD` | `rpcpassword` | unset |
 | `rpc_cookie` | `BITCOIN_RS_RPC_COOKIE` | `rpccookiefile` | unset |
+
+`deprecated_rpc` accepts only the value `bip125`. The command-line forms are `--deprecatedrpc=bip125` and `-deprecatedrpc=bip125`; do not use `1` or `true`, which are refused.
+
+`public_allowed_hosts` and `public_allowed_origins` take TOML arrays of strings; CLI and environment values take comma-separated lists. A blank environment value is an error; unset the variable to keep the file value.
 
 ### Indexes
 
@@ -104,9 +112,15 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `assume_valid_height` | `BITCOIN_RS_ASSUME_VALID_HEIGHT` | no | `938343` mainnet, `0` elsewhere |
 | `validation_mode` | `BITCOIN_RS_VALIDATION_MODE` | no | `assume-valid` |
 | `validation_engine` | `BITCOIN_RS_VALIDATION_ENGINE` | no | `native` |
+| `bip360_p2mr_experiment` | `BITCOIN_RS_BIP360_P2MR_EXPERIMENT` | no | `false` |
 | `mining_payout_address` | `BITCOIN_RS_MINING_PAYOUT_ADDRESS` | no | unset |
+| `block_reserved_weight` | `BITCOIN_RS_BLOCK_RESERVED_WEIGHT` | no | `8000` |
 
-`mining_payout_address` is required when `pool` is true. It sets the pool payout script; solo generation takes its address in the RPC call.
+`bip360_p2mr_experiment` enforces the proposed BIP360 P2MR rule from the genesis block. It also enforces post-quantum signature checks in P2MR leaves from a third-party draft. The node refuses it on any network other than regtest, with the `kernel` engine, in a binary built without the `p2mr-pqsig` feature, and on a data directory that was created without it. The `RULE_PROFILE` file records `bip360-p2mr-v0.13.0-pqsig`. BIP360 version 0.13.0 checks leaf scripts even when the tree has only one leaf. With or without this key, the node refuses directories marked `bip360-p2mr` or `bip360-p2mr-pqsig`. Keep those directories unchanged. Start with an empty directory. See [getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md#bip360-p2mr-regtest-experiment).
+
+`mining_payout_address` is optional when `pool` is true. When present with `pool` enabled, its scriptPubKey MUST equal `pool_reward_script`; resolution refuses a mismatch. A reward script with no address form runs without this key. Solo generation takes its address in the RPC call.
+
+`block_reserved_weight` reserves weight units for the block header, transaction count, and external coinbase. The CLI flag is `--block-reserved-weight`. Values are clamped to 2,000 through 4,000,000 weight units. Ordinary templates also reserve at least 400 sigop cost for the coinbase. An explicit typed coinbase budget uses its own size and sigop limits.
 
 ### Pool
 
@@ -145,6 +159,8 @@ endpoint = "tcp://127.0.0.1:55555"
 topics = ["hashblock", "hashtx", "rawblock", "rawtx", "sequence"]
 hwm = 1000
 ```
+
+`hwm` defaults to 1,000; a `rawblock` endpoint without an explicit `hwm` uses 16 messages, and `getzmqnotifications` reports 16 for every topic on that socket.
 
 ## A complete regtest file
 

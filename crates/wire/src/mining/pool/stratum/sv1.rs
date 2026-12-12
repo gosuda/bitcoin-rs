@@ -18,6 +18,7 @@ pub use session::{
     ServerConfig, ServerDeps, ServerEvent, SessionEnd, ShutdownReport,
 };
 
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_ID_LEN: usize = 128;
 pub const MAX_METHOD_LEN: usize = 64;
 pub const MAX_PARAMS: usize = 8;

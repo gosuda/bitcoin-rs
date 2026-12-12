@@ -255,8 +255,8 @@ fn verifychain_reports_damaged_native_frames_without_repairing_them() {
         .position(|bytes| bytes == original_body)
         .expect("tip body in file");
     let frame_start = body_start
-        .checked_sub(4 + 4 + 4 + 32)
-        .expect("frame header");
+        .checked_sub(4 + 4 + 4 + 32 + 4 + 4)
+        .expect("frame header and one raw chunk entry");
     let tip = node
         .rpc("getbestblockhash", &json!([]))
         .expect("applied tip");
@@ -448,7 +448,7 @@ fn named_rpc_arguments_follow_core() {
         let reference = core.rpc_raw(&request).expect("Core arity control");
         let candidate = node.rpc_raw(&request).expect("candidate arity control");
         assert_eq!(reference["error"]["code"], json!(-1));
-        assert_eq!(candidate["error"]["code"], json!(-32602));
+        assert_eq!(candidate["error"]["code"], json!(-1));
     }
     for body in [
         r#"{"jsonrpc":"2.0","id":"duplicate","method":"createrawtransaction","params":{"inputs":[],"inputs":[],"outputs":{}}}"#,
@@ -471,11 +471,61 @@ fn named_rpc_arguments_follow_core() {
     node.stop().expect("node stop");
 }
 
+// API-02
+#[test]
+fn deprecated_bip125_switch_controls_raw_transaction_sequences() {
+    for (extra_args, deprecated_bip125) in [
+        (&[][..], false),
+        (&["-deprecatedrpc=bip125"][..], true),
+        (&["--deprecatedrpc=bip125"][..], true),
+    ] {
+        let mut node = ProcessNode::spawn_with(
+            Kind::BitcoinRs,
+            &SpawnOptions {
+                binary: Some(self_binary()),
+                extra_args,
+                ..Default::default()
+            },
+        )
+        .expect("node with deprecated bip125 switch must start");
+        let pid = node.pid();
+        for replaceable in [json!(null), json!(false), json!(true)] {
+            let request = json!({"jsonrpc": "2.0", "id": "bip125-sequence", "method": "createrawtransaction", "params": [[{"txid": "11".repeat(32), "vout": 0}], {"data":"00"}, 0, replaceable.clone()]});
+            let response = node
+                .rpc_raw(&request)
+                .expect("createrawtransaction bip125 sequence request");
+            if !deprecated_bip125 && !replaceable.is_null() {
+                assert_eq!(
+                    response["error"]["code"],
+                    json!(-32),
+                    "{extra_args:?} replaceable={replaceable}: {response}"
+                );
+                continue;
+            }
+            let decoded = node
+                .rpc("decoderawtransaction", &json!([response["result"].clone()]))
+                .expect("decode createrawtransaction result");
+            let expected_sequence = if replaceable.as_bool() == Some(true) {
+                0xffff_fffd_u32
+            } else {
+                u32::MAX
+            };
+            assert_eq!(
+                decoded["vin"][0]["sequence"],
+                json!(expected_sequence),
+                "{extra_args:?} replaceable={replaceable}: {decoded}"
+            );
+        }
+        node.stop().expect("node stop");
+        assert_reaped(pid);
+    }
+}
+
 #[test]
 fn named_rpc_review_boundaries_are_explicit() {
     let mut core = start(Kind::Core);
     let mut node = start(Kind::BitcoinRs);
-    let request = json!({"jsonrpc": "2.0", "id": "default-version", "method": "createrawtransaction", "params": [[], {}, 0, false]});
+    let request = json!({"jsonrpc": "2.0", "id": "default-version", "method": "createrawtransaction", "params": [[], {}, 0, null]});
     let reference = core.rpc_raw(&request).expect("Core default creation");
     let candidate = node.rpc_raw(&request).expect("native default creation");
     assert_eq!(reference["result"], json!("02000000000000000000"));
@@ -483,15 +533,11 @@ fn named_rpc_review_boundaries_are_explicit() {
         .expect("supported four-argument creation matches Core");
 
     for (params, code, message) in [
-        (
-            json!([[], {}, 0, false, 1]),
-            -32602,
-            "invalid params: too many parameters",
-        ),
+        (json!([[], {}, 0, false, 1]), -1, "too many parameters"),
         (
             json!({"args": [[], {}, 0, false, 1]}),
-            -32602,
-            "invalid params: too many parameters",
+            -1,
+            "too many parameters",
         ),
         (
             json!({"inputs": [], "outputs": {}, "locktime": 0, "replaceable": false, "version": 1}),
