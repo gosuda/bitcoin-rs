@@ -35,7 +35,6 @@ pub struct ChainAdmissionSnapshot {
     pub locktime_cutoff: u32,
     pub csv_active: bool,
     pub next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags,
-    pub confirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +46,9 @@ pub struct PrevoutMeta {
 
 pub trait AdmissionChain: Send + Sync {
     fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot>;
+
+    /// Reports whether the chain still holds live outputs for `txid`; `None` means the chain cannot answer.
+    fn is_confirmed(&self, txid: Txid) -> Option<bool>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,8 +77,13 @@ pub struct OrphanRetry {
     pub result: Result<SubmitOutcome, SubmitError>,
 }
 
-pub(crate) fn can_hold_orphan(pool: &crate::Mempool, tx: &Tx, policy: &StandardnessPolicy) -> bool {
-    !has_unspendable_input(pool, tx) && is_standard_tx(tx, policy).is_ok()
+pub(crate) fn can_hold_orphan(
+    tx: &Tx,
+    unspendable_input: bool,
+    policy: &StandardnessPolicy,
+    next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags,
+) -> bool {
+    !unspendable_input && is_standard_tx(tx, policy, next_block_script_flags).is_ok()
 }
 
 pub(crate) fn has_unspendable_input(pool: &crate::Mempool, tx: &Tx) -> bool {
@@ -257,12 +264,16 @@ fn batch_requests_impl(
     let mut requests = Vec::with_capacity(txs.len());
     let mut package_output_clones = 0_u64;
     for (tx, mempool_inputs) in txs.iter().zip(mempool_inputs) {
-        let snapshot = if mempool_inputs.is_some() {
+        let chain_facts = mempool_inputs.is_some();
+        let snapshot = if chain_facts {
             chain.snapshot(tx)?
         } else {
             ChainAdmissionSnapshot::default()
         };
-        if mode == crate::gateway::AdmissionMode::PackageSubmit && snapshot.confirmed {
+        if mode == crate::gateway::AdmissionMode::PackageSubmit
+            && chain_facts
+            && chain.is_confirmed(tx.txid())?
+        {
             continue;
         }
         let mut available = snapshot.prevouts.into_iter().collect::<HashMap<_, _>>();
@@ -530,7 +541,7 @@ impl MempoolGateway {
             let Some(generation) = fence.current(self) else {
                 continue;
             };
-            let (sequence, mempool_prevouts, holdable) = {
+            let (sequence, mempool_prevouts, unspendable_input, standardness) = {
                 let pool = self.pool.read();
                 let sequence = pool.sequence_number();
                 if self
@@ -554,7 +565,8 @@ impl MempoolGateway {
                 (
                     sequence,
                     prevouts,
-                    peer && can_hold_orphan(&pool, &tx, &pool.policy_snapshot().standardness),
+                    peer && has_unspendable_input(&pool, &tx),
+                    pool.policy_snapshot().standardness,
                 )
             };
             let snapshot = if mempool_prevouts.is_some() {
@@ -565,7 +577,15 @@ impl MempoolGateway {
             } else {
                 None
             };
-            if peer && snapshot.as_ref().is_some_and(|snapshot| snapshot.confirmed) {
+            let confirmed = if peer && snapshot.is_some() {
+                let Some(confirmed) = chain.is_confirmed(txid) else {
+                    continue;
+                };
+                confirmed
+            } else {
+                false
+            };
+            if peer && confirmed {
                 let pool = self.pool.read();
                 if self
                     .check_admission_state(&pool, generation, sequence, fence, None)
@@ -601,7 +621,15 @@ impl MempoolGateway {
                 Err(AdmitError::GenerationChanged | AdmitError::MempoolChanged) => {
                     tx = request.tx;
                 }
-                Err(AdmitError::Policy(AcceptanceRejectReason::MissingInputs)) if holdable => {
+                Err(AdmitError::Policy(AcceptanceRejectReason::MissingInputs))
+                    if peer
+                        && can_hold_orphan(
+                            &request.tx,
+                            unspendable_input,
+                            &standardness,
+                            request.next_block_script_flags,
+                        ) =>
+                {
                     return Ok(SubmitOutcome::Held { missing_parents });
                 }
                 Err(AdmitError::Policy(reason)) => return Err(SubmitError::Policy(reason)),
@@ -692,13 +720,6 @@ impl MempoolGateway {
         }
     }
 
-    pub fn snapshot_changed(&self) {
-        let _pool = self.pool.read();
-        let mut lifecycle = self.lifecycle.lock();
-        lifecycle.clear_rejects();
-        lifecycle.orphans.mark_all_ready();
-    }
-
     #[must_use]
     pub fn have_tx(&self, hash: Hash256, wtxid: bool) -> bool {
         let pool = self.pool.read();
@@ -725,6 +746,21 @@ impl MempoolGateway {
     pub fn get_tx_by_wtxid(&self, wtxid: Wtxid) -> Option<Tx> {
         let pool = self.pool.read();
         pool.entry_by_wtxid(&wtxid).map(|entry| (*entry.tx).clone())
+    }
+
+    #[must_use]
+    pub fn get_tx_for_relay(&self, txid: Txid, last_inv_sequence: u64) -> Option<Tx> {
+        let pool = self.read();
+        pool.entry_by_txid_for_relay(&txid, last_inv_sequence)
+            .map(|entry| (*entry.tx).clone())
+    }
+
+    #[must_use]
+    pub fn get_tx_by_wtxid_for_relay(&self, wtxid: Wtxid, last_inv_sequence: u64) -> Option<Tx> {
+        let pool = self.read();
+        let entry = pool.entry_by_wtxid(&wtxid)?;
+        pool.entry_by_txid_for_relay(&entry.txid, last_inv_sequence)
+            .map(|entry| (*entry.tx).clone())
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -766,6 +802,9 @@ mod tests {
 
     struct Coins(Vec<(OutPoint, TxOut)>);
     impl AdmissionChain for Coins {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             Some(ChainAdmissionSnapshot {
                 prevouts: self.0.clone(),
@@ -774,13 +813,15 @@ mod tests {
                 prevout_meta: HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }
 
     struct Unavailable;
     impl AdmissionChain for Unavailable {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             None
         }
@@ -981,6 +1022,152 @@ mod tests {
             },
         )]);
         (coin, chain)
+    }
+
+    // POL-07
+    #[test]
+    fn a_peer_orphan_that_creates_a_p2mr_output_is_held_only_under_the_p2mr_rule() {
+        use bitcoin_rs_consensus::script::VerifyFlags;
+        struct NextBlock(VerifyFlags);
+        impl AdmissionChain for NextBlock {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
+            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+                Some(ChainAdmissionSnapshot {
+                    prevouts: Vec::new(),
+                    height: 1,
+                    locktime_cutoff: 0,
+                    prevout_meta: HashMap::new(),
+                    csv_active: false,
+                    next_block_script_flags: self.0,
+                })
+            }
+        }
+        let (parent, child) = parent_and_child();
+        let mut child = (*child).clone();
+        let mut p2mr = vec![0x52, 0x20];
+        p2mr.extend_from_slice(&[7; 32]);
+        child.outputs[0].script_pubkey = Script::from_bytes(p2mr);
+        let child = Arc::new(child);
+        assert_eq!(
+            gateway().submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &NextBlock(VerifyFlags::MANDATORY),
+            ),
+            Err(SubmitError::Policy(AcceptanceRejectReason::NonStandard(
+                crate::standardness::StandardnessError::NonStandardOutput
+            )))
+        );
+        assert_eq!(
+            gateway().submit_transaction(
+                child,
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &NextBlock(
+                    VerifyFlags::MANDATORY
+                        .union(VerifyFlags::P2MR)
+                        .union(VerifyFlags::P2MR_PQSIG)
+                ),
+            ),
+            Ok(SubmitOutcome::Held {
+                missing_parents: vec![parent.txid()]
+            })
+        );
+    }
+
+    // POL-07
+    #[test]
+    fn the_standard_script_pass_refuses_an_unknown_p2mr_leaf_version_and_an_empty_p2mr_witness() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+        use bitcoin_rs_consensus::script::VerifyFlags;
+        const RULES: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+        const UNKNOWN_LEAF_VERSION: u8 = 0xc2;
+        struct P2mrCoin(OutPoint, TxOut);
+        impl AdmissionChain for P2mrCoin {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
+            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+                Some(ChainAdmissionSnapshot {
+                    prevouts: vec![(self.0, self.1.clone())],
+                    height: 1,
+                    locktime_cutoff: 0,
+                    prevout_meta: HashMap::new(),
+                    csv_active: false,
+                    next_block_script_flags: RULES,
+                })
+            }
+        }
+        impl bitcoin_rs_consensus::UtxoView for P2mrCoin {
+            fn lookup(&self, outpoint: &OutPoint) -> Option<TxOut> {
+                (*outpoint == self.0).then(|| self.1.clone())
+            }
+        }
+        let Ok(version) = LeafVersion::from_consensus(UNKNOWN_LEAF_VERSION) else {
+            panic!("0xc2 is an even leaf version that is not the annex tag");
+        };
+        let leaf = [0x51];
+        let sibling =
+            TapLeafHash::from_script(bitcoin::Script::from_bytes(&[0x52]), LeafVersion::TapScript);
+        let root = TapNodeHash::from_node_hashes(
+            TapLeafHash::from_script(bitcoin::Script::from_bytes(&leaf), version).into(),
+            sibling.into(),
+        );
+        let mut program = vec![0x52, 0x20];
+        program.extend_from_slice(&root.to_byte_array());
+        let coin = P2mrCoin(
+            OutPoint::new(Txid(Hash256::from_le_bytes(&[9; 32])), 0),
+            TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: Script::from_bytes(program),
+            },
+        );
+        let mut control = vec![UNKNOWN_LEAF_VERSION | 1];
+        control.extend_from_slice(&sibling.to_byte_array());
+        let mut tx = standard_spend(coin.0, 1);
+        tx.inputs[0].script_sig = Script::new();
+        tx.inputs[0].witness = Witness::from(vec![leaf.to_vec(), control]);
+        let mut known_control = vec![0xc1];
+        known_control.extend_from_slice(
+            &TapLeafHash::from_script(bitcoin::Script::from_bytes(&leaf), version).to_byte_array(),
+        );
+        let mut empty = standard_spend(coin.0, 3);
+        empty.inputs[0].script_sig = Script::new();
+        let mut known = standard_spend(coin.0, 2);
+        known.inputs[0].script_sig = Script::new();
+        known.inputs[0].witness = Witness::from(vec![vec![0x52], known_control]);
+        let gateway = gateway();
+
+        assert_eq!(
+            bitcoin_rs_consensus::verify_transaction(
+                &tx,
+                &coin,
+                2,
+                0,
+                RULES,
+                ValidationEngine::Native,
+                None,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            gateway.submit_transaction(Arc::new(tx), AdmissionOrigin::Rpc, None, 1, &coin),
+            Err(SubmitError::Consensus)
+        );
+        assert_eq!(
+            gateway.submit_transaction(Arc::new(empty), AdmissionOrigin::Rpc, None, 1, &coin),
+            Err(SubmitError::Consensus)
+        );
+        assert!(matches!(
+            gateway.submit_transaction(Arc::new(known), AdmissionOrigin::Rpc, None, 1, &coin),
+            Ok(SubmitOutcome::Committed(_))
+        ));
     }
 
     #[test]
@@ -1433,6 +1620,9 @@ mod tests {
     ) -> Result<(), crate::test_error::TestError> {
         struct MutableCoins(Mutex<Coins>, AtomicUsize);
         impl AdmissionChain for MutableCoins {
+            fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+                self.0.lock().is_confirmed(txid)
+            }
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 self.0.lock().snapshot(tx)
@@ -1813,6 +2003,9 @@ mod tests {
         reads: AtomicUsize,
     }
     impl AdmissionChain for ParentArrivesDuringPreparation {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             let parent = self.parent.lock().take();
@@ -1856,6 +2049,9 @@ mod tests {
         reads: AtomicUsize,
     }
     impl AdmissionChain for TipChangesDuringPreparation {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             let first = self.reads.fetch_add(1, Ordering::Relaxed) == 0;
             let mut coin = self.coin.clone();
@@ -1876,7 +2072,6 @@ mod tests {
                 prevout_meta: HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }
@@ -1902,12 +2097,14 @@ mod tests {
     struct Confirmed(Coins);
     impl AdmissionChain for Confirmed {
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
-            let mut snapshot = self.0.snapshot(tx)?;
-            snapshot.confirmed = true;
-            Some(snapshot)
+            self.0.snapshot(tx)
+        }
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(true)
         }
     }
 
+    // MPL-04
     #[test]
     fn confirmed_lookup_suppresses_peers_but_is_not_rpc_membership() {
         let gateway = gateway();
@@ -1927,6 +2124,42 @@ mod tests {
             Ok(SubmitOutcome::AlreadyConfirmed)
         );
         assert_eq!(gateway.read().sequence_number(), 0);
+        let now = unix_time_secs();
+        assert!(matches!(
+            gateway.submit_transaction(child, AdmissionOrigin::Rpc, None, now, &chain),
+            Ok(SubmitOutcome::Committed(_))
+        ));
+    }
+
+    struct UnreadableConfirmation(Coins);
+    impl AdmissionChain for UnreadableConfirmation {
+        fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+            self.0.snapshot(tx)
+        }
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            None
+        }
+    }
+
+    // MPL-04
+    #[test]
+    fn unreadable_confirmation_blocks_peers_but_not_rpc() {
+        let gateway = gateway();
+        let (parent, child) = parent_and_child();
+        let chain = UnreadableConfirmation(Coins(vec![(
+            child.inputs[0].previous_output,
+            parent.outputs[0].clone(),
+        )]));
+        assert_eq!(
+            gateway.submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &chain
+            ),
+            Err(SubmitError::RetryExhausted)
+        );
         let now = unix_time_secs();
         assert!(matches!(
             gateway.submit_transaction(child, AdmissionOrigin::Rpc, None, now, &chain),
@@ -2002,6 +2235,9 @@ mod tests {
     }
 
     impl AdmissionChain for ReplaceOrphanDuringSnapshot {
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            Some(false)
+        }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
             let replacement = self.replacement.lock().take();
             if let Some(replacement) = replacement {
@@ -2028,7 +2264,6 @@ mod tests {
                 prevout_meta: HashMap::new(),
                 csv_active: false,
                 next_block_script_flags: bitcoin_rs_consensus::script::VerifyFlags::STANDARD,
-                confirmed: false,
             })
         }
     }
@@ -2448,6 +2683,9 @@ mod tests {
             every_time: bool,
         }
         impl AdmissionChain for ChangingRead {
+            fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+                Some(false)
+            }
             fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
                 let read = self.reads.fetch_add(1, Ordering::SeqCst);
                 if read == 0 || self.every_time {
@@ -2769,6 +3007,9 @@ mod tests {
     }
 
     impl AdmissionChain for InputStructureChain {
+        fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+            self.coins.is_confirmed(txid)
+        }
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3369,6 +3610,29 @@ mod tests {
         );
         assert!(gateway.read().contains_txid(&valid_txid));
         assert_eq!(gateway.read().len(), 1);
+    }
+
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn remove_for_reorg_reports_an_unavailable_snapshot() {
+        let gateway = gateway();
+        let (parent, _child) = parent_and_child();
+        let parent_txid = parent.txid();
+        gateway
+            .insert_entry(
+                AdmissionOrigin::Rpc,
+                MempoolEntry::new(Arc::new(parent), 100, 1_000, 1, 1, 0),
+            )
+            .expect("fixture entry");
+        let change = gateway.begin_chain_change().expect("fence");
+
+        assert_eq!(
+            gateway.remove_for_reorg(&change, &Unavailable, 7),
+            Err(crate::ChainChangeError::SnapshotUnavailable)
+        );
+        assert!(gateway.read().contains_txid(&parent_txid));
+        assert_eq!(gateway.settled_at_commit(), 0);
+        change.finish().expect("finish");
     }
 
     #[test]

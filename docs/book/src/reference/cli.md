@@ -22,7 +22,6 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | --- | --- | --- | --- |
 | `--network` | `mainnet`, `main`, `bitcoin`, `testnet3`, `test`, `testnet`, `testnet4`, `signet`, `regtest`, `drynet4` | `mainnet` | Selects chain parameters, default ports, and magic. |
 | `--data-dir` | path | `.bitcoin-rs` | Holds chainstate, indexes, cookie, and mempool snapshot. |
-| `--assumeutxo-manifest` | manifest file path | unset | Admits an AssumeUTXO snapshot manifest at startup; relative paths resolve under `--data-dir`, and absolute paths are used as given. |
 | `--persist-mempool` | `true` or `false` | `true` | Saves the pool on clean shutdown and restores it at startup. |
 | `--mempool-snapshot-max-mb` | MiB | `64` | Caps the snapshot file and restore work. |
 | `--mempool-snapshot-restore-timeout-secs` | seconds | `max(60, max-mb)` | Deadline for restoring and revalidating the snapshot. |
@@ -58,6 +57,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--fast-sync` | `[bool]` | `false` | Enables the fast-sync path. |
 | `--v2transport` | `[bool]` | `true` | Negotiates BIP324 v2 transport; `--v2transport=false` keeps v1. |
 | `--p2p-package-relay` | `[bool]` | `false` | Offers package relay. |
+| `--p2p-bip333-aliases` | `[bool]` | `false` | Enables experimental BIP333 message aliases on encrypted v2 connections only. |
 | `--p2p-stale-tip-relay` | `[bool]` | `false` | Offers stale-tip relay. |
 | `--p2p-stale-tip-prefers-blocks` | `[bool]` | `false` | Prefers block announcements for stale tips; requires stale-tip relay. |
 
@@ -67,6 +67,10 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | --- | --- | --- | --- |
 | `--rpc-bind` | socket address | `127.0.0.1:<rpc port>` | Binds the management JSON-RPC listener. |
 | `--public-bind` | socket address | unset | Splits REST and Esplora onto a second listener. |
+| `--esplora-enabled` | `[bool]` | `true` | Serves Esplora `/api` and `/esplora` routes. `false` answers 404. |
+| `--esplora-broadcast-enabled` | `[bool]` | `true` | Serves Esplora broadcast `POST /api/tx`. `false` answers 404. |
+| `--public-allowed-hosts` | list | empty | Allows only these `Host` values on the public listener. Empty allows all. |
+| `--public-allowed-origins` | list | empty | Echoes only these `Origin` values in CORS. Empty emits `*`. |
 | `--rpc-max-connections` | count | `128` | Caps management listener connections. |
 | `--public-max-connections` | count | `128` | Caps public listener connections. |
 | `--esplora-max-queries` | count | `2` | Caps concurrent expensive Esplora reads. |
@@ -75,6 +79,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--rpc-password` | text | unset | Sets the basic-auth password; the legacy default `bitcoin-rs` is refused. |
 | `--rpc-cookie` | path | unset | Reads basic-auth credentials from a `user:password` file. |
 | `--silent-payments` | `[bool]` | `false` | Enables the experimental BIP352 `getblocktweaks` extension when compiled. |
+| `--deprecatedrpc` | `bip125` | unset | Enables the deprecated `replaceable` argument of `createrawtransaction`; also accepts `-deprecatedrpc=bip125`. |
 | `--compressed-transactions` | `[bool]` | `false` | Enables the BIP337 compress and decompress RPCs. |
 
 ## Indexes
@@ -92,17 +97,19 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--log-level` | level | `info` | Sets the tracing filter. |
+| `--log-level` | level | `info` | Sets the tracing filter from a level or comma-separated `target=level` pairs. A bare target name is rejected; append `=trace` to trace one target. |
 | `--metrics-bind` | socket address | unset | Exposes the metrics listener. |
-| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. |
+| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. Only the network anchor height is accepted; any other nonzero height fails startup, and any explicit height fails with --validation-mode full. Omit the option in full mode; it resolves to `0`. |
 | `--validation-mode` | `full`, `assume-valid` | `assume-valid` | Chooses full or assume-valid validation. |
 | `--validation-engine` | `native`, `kernel` | `native` | Selects the engine; `kernel` needs a build with the `kernel` feature, and the default binary is kernel-free. |
+| `--bip360-p2mr-experiment` | bare, `true`, or `false` | `false` | Enforces the proposed BIP360 P2MR rule and draft post-quantum signature checks on regtest only; needs the native engine, a build with the `p2mr-pqsig` feature, and a new data directory. |
 
 ## Mining
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--mining-payout-address` | address | unset | Sets the pool payout script; required with `--pool`. Generated blocks take their address from the call. |
+| `--mining-payout-address` | address | unset | Optional with `--pool`; when present its scriptPubKey MUST equal `--pool-reward-script`, and startup refuses a mismatch. A reward script with no address form runs without this option. Generated blocks take their address from the call. |
+| `--block-reserved-weight` | weight units | `8000` | Reserves template weight for the header, transaction count, and external coinbase. Clamped to 2,000 through 4,000,000 WU. |
 
 ## Native pool
 

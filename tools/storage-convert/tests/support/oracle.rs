@@ -204,10 +204,7 @@ pub(crate) fn read_rocksdb_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
 
 pub(crate) fn write_independent_files(dir: &Path) -> TestResult<Vec<(String, Vec<u8>)>> {
     let files = vec![
-        (
-            "blocks/blk00000.dat",
-            b"BRSB\x01\x02\x03\x04test_block_data".to_vec(),
-        ),
+        ("blocks/blk00000.dat", legacy_block_record()),
         (
             "chainstate-checkpoints/gen-001/manifest-v1.json",
             b"{\"version\":1,\"height\":100}".to_vec(),
@@ -237,6 +234,7 @@ pub(crate) fn write_independent_files(dir: &Path) -> TestResult<Vec<(String, Vec
             "fee-estimator-history.dat",
             b"test_fee_estimator_history_payload".to_vec(),
         ),
+        ("RULE_PROFILE", b"bip360-p2mr\n".to_vec()),
     ];
 
     for (rel_path, content) in &files {
@@ -255,6 +253,91 @@ pub(crate) fn write_ignored_files(dir: &Path) -> TestResult<()> {
     fs::write(dir.join(".lock"), b"lock")?;
     fs::write(dir.join("process-epoch"), b"12345")?;
     fs::write(dir.join(".CURRENT_SCHEMA.tmp"), b"temp")?;
+    Ok(())
+}
+
+const LEGACY_BLOCK_HEIGHT: u32 = 7;
+const LEGACY_BLOCK_HASH: [u8; 32] = [0x11; 32];
+const LEGACY_BLOCK_BODY: &[u8] = b"test_block_data";
+
+fn legacy_block_record() -> Vec<u8> {
+    encode_legacy_block_record(LEGACY_BLOCK_HEIGHT, LEGACY_BLOCK_HASH, LEGACY_BLOCK_BODY)
+}
+
+pub(crate) fn encode_legacy_block_record(height: u32, hash: [u8; 32], body: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    let mut record = b"BRSB".to_vec();
+    record.extend_from_slice(&len.to_le_bytes());
+    record.extend_from_slice(&height.to_le_bytes());
+    record.extend_from_slice(&hash);
+    record.extend_from_slice(body);
+    record
+}
+
+pub(crate) fn append_legacy_block_record(
+    root: &Path,
+    height: u32,
+    hash: [u8; 32],
+    body: &[u8],
+) -> TestResult<bitcoin_rs_storage::BlockFilePosition> {
+    use std::io::Write as _;
+    let blocks_dir = root.join("blocks");
+    fs::create_dir_all(&blocks_dir)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(blocks_dir.join("blk00000.dat"))?;
+    let offset = file.metadata()?.len();
+    file.write_all(&encode_legacy_block_record(height, hash, body))?;
+    file.sync_all()?;
+    Ok(bitcoin_rs_storage::BlockFilePosition {
+        file_no: 0,
+        offset,
+        len: u32::try_from(body.len()).unwrap_or(u32::MAX),
+    })
+}
+
+#[cfg(any(feature = "mdbx", feature = "surrealkv"))]
+pub(crate) fn with_current_block_file(
+    dir: &Path,
+    mut files: Vec<(String, Vec<u8>)>,
+) -> TestResult<Vec<(String, Vec<u8>)>> {
+    let record = bitcoin_rs_storage::encode_block_record(
+        LEGACY_BLOCK_HEIGHT,
+        LEGACY_BLOCK_HASH,
+        LEGACY_BLOCK_BODY,
+    )?;
+    for (path, bytes) in &mut files {
+        if path == "blocks/blk00000.dat" {
+            fs::write(dir.join(&*path), &record)?;
+            bytes.clone_from(&record);
+        }
+    }
+    Ok(files)
+}
+
+pub(crate) fn without_block_files(files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    files
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with("blocks/"))
+        .collect()
+}
+
+pub(crate) fn assert_block_reads_in_current_format(dest_dir: &Path) -> TestResult<()> {
+    let body = bitcoin_rs_storage::read_block_record(
+        &dest_dir.join("blocks/blk00000.dat"),
+        0,
+        15,
+        LEGACY_BLOCK_HEIGHT,
+        LEGACY_BLOCK_HASH,
+        None,
+    )?;
+    if body.as_deref() != Some(LEGACY_BLOCK_BODY) {
+        return Err(TestError::Assertion(
+            "the target block file does not hold the source block body in the current format"
+                .into(),
+        ));
+    }
     Ok(())
 }
 

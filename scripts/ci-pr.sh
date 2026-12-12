@@ -37,8 +37,7 @@ finish() {
   fi
 }
 
-# CI test lanes install cargo-nextest (.github/workflows/ci.yml,
-# .github/actions/test-deps): its pooled scheduler runs test binaries
+# CI test lanes install cargo-nextest via `bash scripts/ci-setup.sh apt nextest`: its pooled scheduler runs test binaries
 # concurrently instead of serially, which removes the long tail of
 # process-harness binaries on the 4-vCPU runners. There are no doctests in
 # the tree, so the two runners execute the same tests. Environments without
@@ -64,17 +63,22 @@ clippy_lane_services() {
 clippy_lane_node_runtime() {
   profile "clippy: node runtime and p2p" \
     cargo clippy --locked -p bitcoin-rs -p bitcoin-rs-e2e -p bitcoin-rs-p2p \
-      --features bitcoin-rs/silent-payments,bitcoin-rs-p2p/test-seam \
+      --features bitcoin-rs/silent-payments,bitcoin-rs/p2mr-pqsig,bitcoin-rs-p2p/test-seam \
       --all-targets -- -D warnings
+  profile "clippy: bitcoin-rs process suite (default features)" \
+    cargo clippy --locked -p bitcoin-rs --test suite -- -D warnings
   profile "clippy: bitcoin-rs-consensus (native)" \
     cargo clippy --locked -p bitcoin-rs-consensus \
       --no-default-features --all-targets -- -D warnings
+  profile "clippy: bitcoin-rs-consensus (p2mr-pqsig)" \
+    cargo clippy --locked -p bitcoin-rs-consensus \
+      --no-default-features --features p2mr-pqsig --all-targets -- -D warnings
   profile "clippy: bitcoin-rs-chain (native)" \
     cargo clippy --locked -p bitcoin-rs-chain \
       --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-node (zmq,silent-payments)" \
+  profile "clippy: bitcoin-rs-node (zmq,silent-payments,p2mr-pqsig; opt-in benches: ci-ibd check)" \
     cargo clippy --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq,silent-payments --all-targets -- -D warnings
+      --no-default-features --features zmq,silent-payments,p2mr-pqsig --all-targets -- -D warnings
   # All-target builds unify test-seam features through dev-dependencies. Check
   # the operator build separately so test-only capabilities cannot hide here.
   profile "check: bitcoin-rs (production silent-payments)" \
@@ -130,6 +134,12 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib incompatible_populated_index_reopens_without_writing_obsolete_rows
   profile "test: bitcoin-rs-index (worker failure isolation)" \
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib unusable_worker_makes_queries_unavailable
+  profile "test: bitcoin-rs-index (integration suite)" \
+    cargo_test -p bitcoin-rs-index --test suite
+  profile "test: bitcoin-rs-index (parse-once)" \
+    cargo_test -p bitcoin-rs-index --test parse_once
+  profile "test: bitcoin-rs-index (bulk script allocation)" \
+    cargo test --locked -p bitcoin-rs-index --test bulk_script_allocation
 }
 
 test_crates_consensus_chain() {
@@ -140,6 +150,8 @@ test_crates_consensus_chain() {
   # it must run in the PR lane, not only the merge-only workspace lane.
   profile "test: bitcoin-rs-consensus" \
     cargo_test -p bitcoin-rs-consensus
+  profile "test: bitcoin-rs-consensus (p2mr-pqsig)" \
+    cargo_test -p bitcoin-rs-consensus --features p2mr-pqsig -- p2mr script::pq
   # The offline CLI uses the checked-in Core snapshot, not a running daemon.
   profile "test: bitcoin-rs-snapshot" \
     cargo_test -p bitcoin-rs-snapshot
@@ -153,11 +165,22 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
+  profile "test: bitcoin-rs-node (bip360, p2mr-pqsig)" \
+    cargo_test -p bitcoin-rs-node \
+      --no-default-features --features zmq,p2mr-pqsig --lib bip360
+  profile "test: bitcoin-rs-node (pool-sv2)" \
+    cargo_test -p bitcoin-rs-node \
+      --no-default-features --features pool-sv2
+  profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
+    cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
+      --bin bitcoin-rs bip360
   # Isolated so node's default zmq feature cannot unify this package on.
   profile "test: bitcoin-rs-wire (no default features)" \
     cargo_test -p bitcoin-rs-wire --no-default-features
   profile "test: bitcoin-rs-wire (pool, pool-sv2)" \
     cargo_test -p bitcoin-rs-wire --features pool,pool-sv2
+  profile "test: bitcoin-rs-divergence-monitor (unit)" \
+    cargo_test -p bitcoin-rs-divergence-monitor --bin divergence-monitor
 }
 
 test_crates_profiles() {
@@ -192,6 +215,8 @@ test_binary_profiles() {
   # Requires the pinned Core fixture. Formal checks have their own workflow.
   profile "test: bitcoin-rs binary" \
     cargo_test -p bitcoin-rs
+  profile "test: bitcoin-rs (bip360-p2mr-pqsig Core differential, p2mr-pqsig)" \
+    cargo_test -p bitcoin-rs --features p2mr-pqsig --test suite bip360_p2mr::
 }
 
 test_workspace_profiles() {
@@ -246,10 +271,18 @@ proofs_stage() {
   if (( default_jobs < 1 )); then
     default_jobs=1
   fi
-  local kani_jobs
-  kani_jobs="${PROOFS_JOBS:-$default_jobs}"
-  if ! [[ "$kani_jobs" =~ ^[0-9]+$ ]] || (( kani_jobs < 1 )); then
-    kani_jobs=1
+  local proof_jobs
+  proof_jobs="${PROOFS_JOBS-$default_jobs}"
+  if ! [[ "$proof_jobs" =~ ^[0-9]+$ ]]; then
+    echo "PROOFS_JOBS must be a decimal integer in 1..9223372036854775807" >&2
+    return 2
+  fi
+  proof_jobs="${proof_jobs#"${proof_jobs%%[!0]*}"}"
+  proof_jobs="${proof_jobs:-0}"
+  if [[ "$proof_jobs" == 0 || ${#proof_jobs} -gt 19 ||
+        ( ${#proof_jobs} -eq 19 && "$proof_jobs" > 9223372036854775807 ) ]]; then
+    echo "PROOFS_JOBS must be a decimal integer in 1..9223372036854775807" >&2
+    return 2
   fi
 
   local -a pending_pids=()
@@ -357,7 +390,7 @@ proofs_stage() {
       local models_start
       models_start=$SECONDS
       echo "==> models: check_models"
-      python3 scripts/check_models.py > "$models_log" 2>&1 &
+      python3 scripts/check_models.py --jobs "$proof_jobs" > "$models_log" 2>&1 &
       local models_pid
       models_pid=$!
       pending_pids+=("$models_pid")
@@ -405,7 +438,7 @@ proofs_stage() {
     job_logs[$kani_pid]="$kani_log"
     job_starts[$kani_pid]=$kani_start
 
-    if (( ${#running_kani[@]} >= kani_jobs )); then
+    if (( ${#running_kani[@]} >= proof_jobs )); then
       reap running_kani 0
     fi
   done
@@ -452,10 +485,24 @@ case "$1" in
 
   deny)
     # Full dependency graph: every storage backend plus the kernel engine.
-    # cargo-deny 0.20 takes the cargo metadata flags before the subcommand.
+    # cargo-deny 0.22 takes the cargo metadata flags before the subcommand.
     cargo deny \
       --workspace --features "kernel" \
       check
+    # template-provider and compact-filter-interop keep their own lockfiles outside the root graph, so a
+    # yanked or advisory-hit crate there would go unchecked. Each of those two
+    # carries a scoped config: advisories is enforced, and its
+    # bans/sources sections document the forced-external splits only.
+    cargo deny \
+      --locked \
+      --manifest-path tools/stratum-sv2/template-provider/Cargo.toml \
+      --config tools/stratum-sv2/template-provider/deny.toml \
+      check advisories
+    cargo deny \
+      --locked \
+      --manifest-path tools/compact-filter-interop/Cargo.toml \
+      --config tools/compact-filter-interop/deny.toml \
+      check advisories
     ;;
 
   contracts)

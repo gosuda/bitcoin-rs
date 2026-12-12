@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
 use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::segment::Coverage;
 use bitcoin_rs_index::segment::bulk_builder::BulkSegmentBuilder;
@@ -16,6 +17,7 @@ use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
+use bitcoin_rs_storage::pruning::ExecutedFrontier;
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
 use bitcoin_rs_storage::{ColumnFamily, KvStore, StorageBackend, block_undo_key};
 use bytes::Bytes;
@@ -28,9 +30,9 @@ use crate::target::open_destination_store;
 
 use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
 const CURRENT_SCHEMA_MAX_BYTES: u64 = 16;
-const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSB";
-const RECORD_HEADER_LEN: usize = 44;
-const RECORD_HEADER_LEN_U64: u64 = 44;
+const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSZ";
+const RECORD_HEADER_LEN: usize = 48;
+const RECORD_HEADER_LEN_U64: u64 = 48;
 const BLOCK_HEADER_LEN: usize = 80;
 const MAX_BLOCK_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOCK_RECORD_BYTES_U64: u64 = 4 * 1024 * 1024;
@@ -129,17 +131,18 @@ impl Drop for ScratchGuard {
     }
 }
 
-struct RecordRef {
+pub(crate) struct RecordRef {
+    hash: [u8; 32],
     parent: [u8; 32],
-    height: u32,
+    pub(crate) height: u32,
     file: usize,
     offset: u64,
     len: u32,
 }
 
-struct BlockArchive {
+pub(crate) struct BlockArchive {
     files: Vec<PathBuf>,
-    records: HashMap<[u8; 32], RecordRef>,
+    pub(crate) records: HashMap<[u8; 32], RecordRef>,
 }
 
 struct Frame {
@@ -211,8 +214,12 @@ pub(crate) fn run_rebuild_index(
         None
     };
     let head = load_durable_head(chainstate_store.as_deref())?;
+    let floor = match chainstate_store.as_deref() {
+        Some(store) => ExecutedFrontier::reconstruct(store)?.height(),
+        None => 0,
+    };
     let archive = scan_archive(&datadir.join("blocks"))?;
-    let canonical = canonical_chain(&archive, head)?;
+    let canonical = canonical_chain(&archive, head, floor)?;
     for hash in &canonical {
         let _block = committed_block(chainstate_store.as_deref(), &archive, hash)?;
     }
@@ -279,7 +286,7 @@ pub(crate) fn run_rebuild_index(
     })
 }
 
-fn detect_engine(
+pub(crate) fn detect_engine(
     txindex_dir: &Path,
     chainstate_dir: &Path,
     datadir: &Path,
@@ -296,7 +303,7 @@ fn detect_engine(
     )))
 }
 
-fn read_datadir_epoch(datadir: &Path) -> Result<(), ConvertError> {
+pub(crate) fn read_datadir_epoch(datadir: &Path) -> Result<(), ConvertError> {
     let path = datadir.join("CURRENT_SCHEMA");
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -333,7 +340,7 @@ fn load_durable_head(store: Option<&dyn KvStore>) -> Result<Option<DurableHead>,
     })
 }
 
-fn scan_archive(blocks_dir: &Path) -> Result<BlockArchive, ConvertError> {
+pub(crate) fn scan_archive(blocks_dir: &Path) -> Result<BlockArchive, ConvertError> {
     let mut files = Vec::new();
     if blocks_dir.is_dir() {
         let mut entries = std::fs::read_dir(blocks_dir)?
@@ -369,7 +376,7 @@ fn scan_block_file(
     let mut offset = 0u64;
     let mut index = 0u64;
     while offset < file_len {
-        let frame = read_frame(&mut reader, &file_name, index, offset, file_len)?;
+        let frame = read_frame(&mut reader, path, &file_name, index, offset, file_len)?;
         index_record(records, file_no, offset, &frame)?;
         offset = frame.record_end;
         index += 1;
@@ -379,6 +386,7 @@ fn scan_block_file(
 
 fn read_frame(
     reader: &mut BufReader<File>,
+    path: &Path,
     file_name: &str,
     index: u64,
     offset: u64,
@@ -423,16 +431,22 @@ fn read_frame(
             reason: "record body is shorter than a block header".to_owned(),
         });
     }
+    let stored_len = u32::from_le_bytes([header[44], header[45], header[46], header[47]]);
     let record_end = offset
         .checked_add(RECORD_HEADER_LEN_U64)
-        .and_then(|header_end| header_end.checked_add(u64::from(len)))
+        .and_then(|header_end| header_end.checked_add(u64::from(stored_len)))
         .filter(|end| *end <= file_len)
         .ok_or_else(|| ConvertError::TruncatedBlockRecord {
             file: file_name.to_owned(),
             index,
         })?;
-    let mut body_header = [0u8; BLOCK_HEADER_LEN];
-    reader.read_exact(&mut body_header)?;
+    let body_header: [u8; BLOCK_HEADER_LEN] =
+        bitcoin_rs_storage::read_block_record(path, offset, len, height, hash, Some(80))?
+            .and_then(|prefix| prefix.try_into().ok())
+            .ok_or_else(|| ConvertError::TruncatedBlockRecord {
+                file: file_name.to_owned(),
+                index,
+            })?;
     let computed = double_sha256(&body_header);
     if computed != hash {
         return Err(ConvertError::BlockHashMismatch {
@@ -475,6 +489,7 @@ fn index_record(
         }
         Entry::Vacant(slot) => {
             slot.insert(RecordRef {
+                hash: frame.hash,
                 parent: frame.parent,
                 height: frame.height,
                 file,
@@ -489,6 +504,7 @@ fn index_record(
 fn canonical_chain(
     archive: &BlockArchive,
     head: Option<DurableHead>,
+    floor: u32,
 ) -> Result<Vec<[u8; 32]>, ConvertError> {
     let Some(head) = head else {
         if archive.records.is_empty() {
@@ -496,6 +512,12 @@ fn canonical_chain(
         }
         return Err(ConvertError::MissingDurableHead);
     };
+    if floor > head.height {
+        return Err(ConvertError::PruneFrontierAboveHead {
+            frontier: floor,
+            height: head.height,
+        });
+    }
     if head.height == 0 {
         return Ok(Vec::new());
     }
@@ -504,20 +526,11 @@ fn canonical_chain(
     let mut height = head.height;
     loop {
         let Some(record) = archive.records.get(&cursor) else {
-            if chain.is_empty() {
-                return Err(ConvertError::MissingTipRecord {
-                    height,
-                    hash: hex(&cursor),
-                });
-            }
-            if archive.records.values().any(|other| other.height <= height) {
-                return Err(ConvertError::CanonicalChainBroken {
-                    height,
-                    hash: hex(&cursor),
-                    reason: "the archived parent is missing while earlier blocks remain",
-                });
-            }
-            break;
+            return Err(ConvertError::MissingCanonicalBlock {
+                height,
+                hash: hex(&cursor),
+                frontier: floor,
+            });
         };
         if record.height != height {
             return Err(ConvertError::BlockHeightMismatch {
@@ -543,6 +556,9 @@ fn canonical_chain(
                 hash: hex(&cursor),
                 reason: "the record claims a parent below height zero",
             });
+        }
+        if height == floor {
+            break;
         }
         height -= 1;
         cursor = record.parent;
@@ -577,7 +593,14 @@ fn committed_block(
             computed: hex(&computed),
         });
     }
-    let mut prevouts = load_undo_prevouts(store, record.height, *hash)?;
+    check_image_transaction_commitment(&image).map_err(|source| {
+        ConvertError::BlockTransactionCommitment {
+            height: record.height,
+            hash: hex(hash),
+            source,
+        }
+    })?;
+    let mut prevouts = load_undo_prevouts(store, record.height, *hash, &image)?;
     let txs = (0..image.tx_count())
         .map(|index| tx_facts(&image, index, record.height, hash, &mut prevouts))
         .collect::<Result<Vec<_>, _>>()?;
@@ -672,30 +695,29 @@ fn span_overflow() -> ConvertError {
     ConvertError::IncompatibleData("transaction span exceeds u32".to_owned())
 }
 
-fn read_record_body(archive: &BlockArchive, record: &RecordRef) -> Result<Vec<u8>, ConvertError> {
+pub(crate) fn read_record_body(
+    archive: &BlockArchive,
+    record: &RecordRef,
+) -> Result<Vec<u8>, ConvertError> {
     let path = archive.files.get(record.file).ok_or_else(|| {
         ConvertError::IncompatibleData("archive record names an absent block file".to_owned())
     })?;
-    let mut file = File::open(path)?;
-    let body_offset = record
-        .offset
-        .checked_add(RECORD_HEADER_LEN_U64)
-        .ok_or_else(|| ConvertError::IncompatibleData("archive offset overflow".to_owned()))?;
-    file.seek(SeekFrom::Start(body_offset))?;
-    let mut body = vec![
-        0u8;
-        usize::try_from(record.len).map_err(|_| {
-            ConvertError::IncompatibleData("archive record length exceeds usize".to_owned())
-        })?
-    ];
-    file.read_exact(&mut body)?;
-    Ok(body)
+    bitcoin_rs_storage::read_block_record(
+        path,
+        record.offset,
+        record.len,
+        record.height,
+        record.hash,
+        None,
+    )?
+    .ok_or_else(|| ConvertError::IncompatibleData("archive block file is absent".to_owned()))
 }
 
 fn load_undo_prevouts(
     store: Option<&dyn KvStore>,
     height: u32,
     hash: [u8; 32],
+    image: &BlockImage,
 ) -> Result<PrevoutMap, ConvertError> {
     let mut prevouts = PrevoutMap::new();
     let Some(store) = store else {
@@ -706,7 +728,8 @@ fn load_undo_prevouts(
     else {
         return Ok(prevouts);
     };
-    let batch = decode_undo_record(&bytes, block_hash).map_err(|source| {
+    let inputs = bitcoin_rs_storage::utxo::contract::block_image_input_outpoints(image);
+    let batch = decode_undo_record(&bytes, block_hash, &inputs).map_err(|source| {
         ConvertError::UnreadableUndoRow {
             height,
             hash: hex(&hash),
@@ -751,7 +774,10 @@ mod tests {
     fn pending_startup_reset_refuses_offline_rebuild_without_mutation() -> Result<(), ConvertError>
     {
         let root = tempfile::tempdir()?;
-        std::fs::write(root.path().join("CURRENT_SCHEMA"), b"6\n")?;
+        std::fs::write(
+            root.path().join("CURRENT_SCHEMA"),
+            format!("{CURRENT_SCHEMA_VERSION}\n"),
+        )?;
         let namespace = root.path().join("txindex");
         std::fs::create_dir(&namespace)?;
         std::fs::write(namespace.join("keep"), b"offline index bytes")?;
@@ -773,13 +799,66 @@ mod tests {
         Ok(())
     }
 
+    // IDX-05
     #[test]
-    fn rebuild_accepts_current_epoch_datadir() -> Result<(), String> {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let marker = dir.path().join("CURRENT_SCHEMA");
-        let contents = format!("{CURRENT_SCHEMA_VERSION}\n");
-        std::fs::write(&marker, contents.as_bytes()).map_err(|e| e.to_string())?;
-        read_datadir_epoch(dir.path()).map_err(|e| e.to_string())?;
-        Ok(())
+    fn missing_canonical_block_names_its_height_and_the_frontier() {
+        let chain: [([u8; 32], [u8; 32], u32); 4] = [
+            ([1; 32], ZERO_HASH, 0),
+            ([2; 32], [1; 32], 1),
+            ([3; 32], [2; 32], 2),
+            ([4; 32], [3; 32], 3),
+        ];
+        let archive_without = |missing: Option<u32>| BlockArchive {
+            files: Vec::new(),
+            records: chain
+                .iter()
+                .filter(|(_, _, height)| Some(*height) != missing)
+                .map(|&(hash, parent, height)| {
+                    (
+                        hash,
+                        RecordRef {
+                            hash,
+                            parent,
+                            height,
+                            file: 0,
+                            offset: 0,
+                            len: 0,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let head = DurableHead {
+            commit_id: 1,
+            height: 3,
+            tip: Hash256::from_le_bytes(&chain[3].0),
+            chain_tx_count: 4,
+            body_extent: None,
+            undo_extent: None,
+        };
+        for (missing, floor) in [(1u32, 0u32), (2, 2), (3, 0)] {
+            let refused = canonical_chain(&archive_without(Some(missing)), Some(head), floor);
+            let missing_hash = chain
+                .iter()
+                .find(|(_, _, height)| *height == missing)
+                .map(|(hash, _, _)| hex(hash));
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConvertError::MissingCanonicalBlock { height, ref hash, frontier })
+                        if height == missing && Some(hash) == missing_hash.as_ref() && frontier == floor
+                ),
+                "block {missing} missing with frontier {floor}: {refused:?}"
+            );
+            let expected = chain
+                .iter()
+                .filter(|(_, _, height)| *height >= floor)
+                .map(|(hash, _, _)| *hash)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                canonical_chain(&archive_without(None), Some(head), floor).ok(),
+                Some(expected)
+            );
+        }
     }
 }

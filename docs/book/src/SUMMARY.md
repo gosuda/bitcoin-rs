@@ -13,6 +13,9 @@
 - [Sync, recovery, and pruning](run/sync-and-recovery.md)
 - [Shutdown and upgrades](run/shutdown-and-upgrade.md)
 - [Logs, metrics, and stalls](run/observability.md)
+- [Run with Docker Compose](run/docker-compose.md)
+- [Run on Kubernetes with Helm](run/kubernetes.md)
+- [Consensus divergence monitor](run/divergence-monitor.md)
 
 # Use the node
 
@@ -39,7 +42,7 @@
 - [Chain state and storage](how/state-and-storage.md)
 - [Atomic durability](how/durability-and-commit.md)
 - [Checkpoints and recovery](how/checkpoints-and-recovery.md)
-- [Snapshots and assumeutxo](how/snapshots-and-assumeutxo.md)
+- [UTXO snapshot export and offline block replay](how/snapshots-and-assumeutxo.md)
 - [Pruning](how/pruning.md)
 - [Peer-to-peer networking](how/p2p.md)
 - [BIP324 and peer management](how/bip324-and-peer-management.md)

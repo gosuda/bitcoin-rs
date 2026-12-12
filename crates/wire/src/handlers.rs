@@ -15,6 +15,7 @@ pub(crate) mod mining;
 pub(crate) mod network;
 #[cfg(feature = "pool")]
 pub(crate) mod pool;
+pub(crate) mod quarantine;
 #[cfg(feature = "silent-payments")]
 pub(crate) mod silent_payments;
 pub(crate) mod tx;
@@ -33,8 +34,10 @@ pub fn live_registry() -> impl Iterator<Item = &'static str> {
 #[derive(Debug)]
 pub struct Handler {
     ctx: Arc<Context>,
+    pub(crate) http_body_budget: crate::server::HttpBodyBudget,
     stop: bitcoin_rs_consensus::latch::LatchWriter,
     blocking_requests: parking_lot::Mutex<(usize, usize)>,
+    blocking_requests_changed: parking_lot::Condvar,
 }
 
 impl Handler {
@@ -42,8 +45,10 @@ impl Handler {
     pub fn new(ctx: Arc<Context>) -> Self {
         Self {
             ctx,
+            http_body_budget: crate::server::HttpBodyBudget::default(),
             stop: bitcoin_rs_consensus::latch::LatchWriter::new(),
             blocking_requests: parking_lot::Mutex::new((0, 16)),
+            blocking_requests_changed: parking_lot::Condvar::new(),
         }
     }
 
@@ -59,11 +64,16 @@ impl Handler {
             ));
         }
         budget.0 += 1;
+        self.blocking_requests_changed.notify_all();
         Ok(BlockingRequest(self))
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
         self.stop.reader().is_triggered()
+    }
+
+    pub(crate) fn stop_reader(&self) -> bitcoin_rs_consensus::latch::LatchReader {
+        self.stop.reader()
     }
 
     pub(crate) fn stop(&self) {
@@ -79,6 +89,19 @@ impl Handler {
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.dispatch_with_cancel(
+            method,
+            params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        )
+    }
+
+    pub(crate) fn dispatch_with_cancel(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<Value, RpcError> {
         let row = crate::registry::REGISTRY
             .iter()
             .find(|row| row.entry.name == method);
@@ -115,6 +138,7 @@ impl Handler {
             crate::registry::Dispatch::Cancellable(handler) => {
                 handler(&self.ctx, params, &cancellation)
             }
+            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, cancel),
         }
     }
 }
@@ -133,7 +157,7 @@ pub(crate) fn ensure_at_most_params(params: &Value, max: usize) -> Result<(), Rp
     }
     let array = params_array(params)?;
     if array.len() > max {
-        return Err(RpcError::InvalidParams("too many parameters"));
+        return Err(RpcError::Misc("too many parameters".to_owned()));
     }
     Ok(())
 }
@@ -142,13 +166,13 @@ pub(crate) fn ensure_no_params(params: &Value) -> Result<(), RpcError> {
     if params.is_null() {
         return Ok(());
     }
-    let Some(array) = params.as_array() else {
-        return Err(RpcError::InvalidParams("params must be an array"));
-    };
+    let array = params_array(params)?;
     if array.is_empty() {
         Ok(())
     } else {
-        Err(RpcError::InvalidParams("method does not accept parameters"))
+        Err(RpcError::Misc(
+            "method does not accept parameters".to_owned(),
+        ))
     }
 }
 
@@ -175,19 +199,20 @@ pub(crate) fn bind_named_params<'a>(
 
     let mut values = Vec::new();
     let mut first_named = None;
-    for (index, name) in names.iter().enumerate() {
-        if let Some(value) = params.get(*name) {
-            first_named.get_or_insert((index, *name));
+    for (index, group) in names.iter().enumerate() {
+        if let Some(value) = named_argument(params, group)? {
+            first_named.get_or_insert((index, *group));
             values.resize(index, Value::new_null());
             values.push(value.clone());
         }
     }
     if let Some(args) = params.get("args").and_then(|value| value.as_array()) {
-        if let Some((index, name)) = first_named
+        if let Some((index, group)) = first_named
             && args.len() > index
         {
             return Err(RpcError::InvalidParameter(format!(
-                "Parameter {name} specified twice both as positional and named argument"
+                "Parameter {} specified twice both as positional and named argument",
+                primary_name(group)
             )));
         }
         let mut prefixed = args.to_vec();
@@ -197,7 +222,12 @@ pub(crate) fn bind_named_params<'a>(
     if let Some(key) = object
         .iter()
         .map(|(key, _)| key)
-        .filter(|key| *key != "args" && !names.contains(key))
+        .filter(|key| {
+            *key != "args"
+                && !names
+                    .iter()
+                    .any(|group| group.split('|').any(|alias| alias == *key))
+        })
         .min()
     {
         return Err(RpcError::InvalidParameter(format!(
@@ -205,6 +235,25 @@ pub(crate) fn bind_named_params<'a>(
         )));
     }
     Ok(Cow::Owned(Value::from(values)))
+}
+
+fn named_argument<'a>(params: &'a Value, group: &str) -> Result<Option<&'a Value>, RpcError> {
+    let mut found = None;
+    for alias in group.split('|') {
+        if let Some(value) = params.get(alias) {
+            if found.replace(value).is_some() {
+                return Err(RpcError::InvalidParameter(format!(
+                    "Parameter {} specified multiple times",
+                    primary_name(group)
+                )));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn primary_name(group: &str) -> &str {
+    group.split('|').next().unwrap_or(group)
 }
 
 pub(crate) fn ensure_unique_named_params(object: &sonic_rs::Object) -> Result<(), RpcError> {
@@ -339,6 +388,7 @@ mod registry_tests {
 
     use alloc::collections::BTreeSet;
     use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use sonic_rs::{JsonValueTrait as _, json};
 
@@ -531,14 +581,36 @@ mod registry_tests {
             let error = handler
                 .dispatch("createrawtransaction", &params)
                 .expect_err("unsupported fifth argument must not produce version 2");
-            assert_eq!(error.code(), -32602);
+            assert_eq!(error.code(), -1);
         }
         assert_eq!(
             handler
-                .dispatch("createrawtransaction", &json!([[], {}, 0, false]))
-                .expect("supported four-argument creation"),
+                .dispatch("createrawtransaction", &json!([[], {}, 0, null]))
+                .expect("null replaceable is omitted"),
             json!("02000000000000000000")
         );
+    }
+
+    // API-02
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn replaceable_requires_bip125_opt_in() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        for params in [
+            json!([[], {}, 0, true]),
+            json!([[], {}, 0, false]),
+            json!({"inputs": [], "outputs": {}, "replaceable": true}),
+            json!({"args": [[], {}, 0, false]}),
+        ] {
+            let error = handler
+                .dispatch("createrawtransaction", &params)
+                .expect_err("replaceable requires operator opt-in");
+            assert_eq!(error.code(), -32);
+        }
+        let error = handler
+            .dispatch("createrawtransaction", &json!([[], {}, 0, "false"]))
+            .expect_err("type check precedes deprecation");
+        assert_eq!(error.code(), -3);
     }
 
     #[test]
@@ -677,7 +749,7 @@ mod registry_tests {
         }
         assert_eq!(
             observed(handler.dispatch("getrawmempool", &json!({"mempool_sequence": true}))),
-            Ok(json!({"txids": [], "mempool_sequence": 0}))
+            Ok(json!({"txids": [], "mempool_sequence": 1}))
         );
         let error = handler
             .dispatch("gettxoutsetinfo", &json!({"hash_or_height": 0}))
@@ -742,19 +814,27 @@ mod registry_tests {
         (Arc::new(ctx), chainstate)
     }
 
-    fn await_waiter(handler: &Handler) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            let active = handler.blocking_requests.lock().0;
-            if active != 0 {
-                return;
+    const ADMISSION_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn await_admission(handler: &Handler, worker_done: &AtomicBool) {
+        let deadline = std::time::Instant::now() + ADMISSION_WATCHDOG;
+        let mut budget = handler.blocking_requests.lock();
+        let timed_out = loop {
+            if budget.0 > 0 || worker_done.load(Ordering::SeqCst) {
+                break false;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "request must enter the bounded wait quota"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+            if handler
+                .blocking_requests_changed
+                .wait_until(&mut budget, deadline)
+                .timed_out()
+            {
+                break budget.0 == 0 && !worker_done.load(Ordering::SeqCst);
+            }
+        };
+        assert!(
+            !timed_out,
+            "worker neither reserved a blocking slot nor finished within {ADMISSION_WATCHDOG:?}"
+        );
     }
 
     #[test]
@@ -776,8 +856,24 @@ mod registry_tests {
         );
         handler.configure_blocking_admission(2);
         let waiter = Arc::clone(&handler);
-        let task = std::thread::spawn(move || waiter.dispatch("waitforblockheight", &json!([1])));
-        await_waiter(&handler);
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&worker_done);
+        let task = std::thread::spawn(move || {
+            let outcome = waiter.dispatch("waitforblockheight", &json!([1]));
+            {
+                let _budget = waiter.blocking_requests.lock();
+                finished.store(true, Ordering::SeqCst);
+                waiter.blocking_requests_changed.notify_all();
+            }
+            outcome
+        });
+        await_admission(&handler, &worker_done);
+        if handler.blocking_requests.lock().0 == 0 {
+            panic!(
+                "waitforblockheight finished without reserving a blocking slot: {:?}",
+                task.join()
+            );
+        }
         assert!(handler.dispatch("waitfornewblock", &json!([1])).is_err());
         assert_eq!(
             handler
@@ -791,5 +887,166 @@ mod registry_tests {
             task.join().expect("waiter").expect("cancel returns tip")["height"].as_u64(),
             Some(0)
         );
+    }
+    // API-02
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn excess_arguments_return_core_misc_error_across_core_methods() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        let genesis = bitcoin_rs_consensus::primitives::Network::Mainnet
+            .genesis_block_hash()
+            .to_string();
+        let txid = "00".repeat(32);
+
+        assert_eq!(
+            handler
+                .dispatch("getblockhash", &json!([0]))
+                .expect("matched positional getblockhash control"),
+            json!(genesis.as_str())
+        );
+        assert_eq!(
+            handler
+                .dispatch("getblockhash", &json!({"height": 0}))
+                .expect("matched named getblockhash control"),
+            json!(genesis.as_str())
+        );
+        assert!(handler.dispatch("estimaterawfee", &json!([2])).is_ok());
+        assert!(
+            handler
+                .dispatch("estimaterawfee", &json!([2, 0.95]))
+                .is_ok()
+        );
+
+        for method in [
+            "getblockcount",
+            "getbestblockhash",
+            "getblockchaininfo",
+            "getdifficulty",
+            "getchaintips",
+            "getmempoolinfo",
+            "uptime",
+            "ping",
+            "getnetworkinfo",
+            "getpeerinfo",
+            "getconnectioncount",
+            "getnettotals",
+            "listbanned",
+            "clearbanned",
+            "getprioritisedtransactions",
+            "syncwithvalidationinterfacequeue",
+        ] {
+            let error = handler
+                .dispatch(method, &json!([1]))
+                .expect_err("zero-arg method must reject excess argument");
+            assert_eq!(error.code(), -1, "{method} [1]: {error:?}");
+        }
+
+        let named_bound_excess = [
+            ("getblockhash", json!([0, 1])),
+            ("getblock", json!([genesis.as_str(), 1, "extra"])),
+            ("getblockheader", json!([genesis.as_str(), true, "extra"])),
+            (
+                "getrawtransaction",
+                json!([txid.as_str(), 0, null, "extra"]),
+            ),
+            ("gettxout", json!([txid.as_str(), 0, true, "extra"])),
+            ("gettxoutproof", json!([[txid.as_str()], null, "extra"])),
+            ("verifytxoutproof", json!(["00", "extra"])),
+            ("sendrawtransaction", json!(["00", 0, 0, "extra"])),
+            ("testmempoolaccept", json!([[], 0, "extra"])),
+            ("decoderawtransaction", json!(["00", "extra"])),
+            ("createrawtransaction", json!([[], {}, 0, false, 1])),
+            ("finalizepsbt", json!(["zz", true, "extra"])),
+            ("submitpackage", json!([[], 0, 0, "extra"])),
+            ("gettxspendingprevout", json!([[], {}, false])),
+            ("getrawmempool", json!([false, false, "extra"])),
+            (
+                "getmempoolancestors",
+                json!([txid.as_str(), false, "extra"]),
+            ),
+            (
+                "getmempooldescendants",
+                json!([txid.as_str(), false, "extra"]),
+            ),
+            ("estimatesmartfee", json!([2, "conservative", 1])),
+            (
+                "getdescriptorinfo",
+                json!(["addr(1111111111111111111114oLvT2)", "extra"]),
+            ),
+            (
+                "deriveaddresses",
+                json!(["addr(1111111111111111111114oLvT2)", null, "extra"]),
+            ),
+            ("addnode", json!(["127.0.0.1:8333", "add", false, "extra"])),
+            ("disconnectnode", json!(["127.0.0.1:8333", null, "extra"])),
+            ("getaddednodeinfo", json!([null, "extra"])),
+            ("setban", json!(["127.0.0.1", "add", 0, false, "extra"])),
+            ("setnetworkactive", json!([true, "extra"])),
+            ("getnodeaddresses", json!([1, null, "extra"])),
+            ("dumptxoutset", json!(["out.dat", "latest", {}])),
+            ("gettxoutsetinfo", json!(["muhash", null, false, true])),
+            (
+                "getblockfilter",
+                json!([genesis.as_str(), "basic", "extra"]),
+            ),
+            ("getdeploymentinfo", json!([null, "extra"])),
+            ("scantxoutset", json!(["status", [], "extra"])),
+            ("decodescript", json!(["51", "extra"])),
+            ("waitforblock", json!([genesis.as_str(), 1, "extra"])),
+            ("waitforblockheight", json!([0, 1, "extra"])),
+            ("waitfornewblock", json!([1, genesis.as_str(), "extra"])),
+            (
+                "prioritisetransaction",
+                json!([txid.as_str(), 0, 0, "extra"]),
+            ),
+        ];
+        for (method, positional) in named_bound_excess {
+            let pos_err = handler
+                .dispatch(method, &positional)
+                .expect_err("excess positional arguments must fail");
+            assert_eq!(pos_err.code(), -1, "{method} {positional}: {pos_err:?}");
+
+            let named_args = json!({"args": positional});
+            let named_err = handler
+                .dispatch(method, &named_args)
+                .expect_err("excess args-prefix arguments must fail");
+            assert_eq!(named_err.code(), -1, "{method} {named_args}: {named_err:?}");
+        }
+
+        for (method, positional) in [
+            ("estimaterawfee", json!([2, 0.95, 1])),
+            ("getmemoryinfo", json!(["stats", "extra"])),
+            ("verifychain", json!([0, 0, 0])),
+            ("getchaintxstats", json!([10, null, "extra"])),
+            ("getblockstats", json!([0, null, "extra"])),
+            ("getindexinfo", json!([null, "extra"])),
+            ("pruneblockchain", json!([0, "extra"])),
+            ("invalidateblock", json!([genesis.as_str(), "extra"])),
+            ("combinepsbt", json!([[], "extra"])),
+            ("getmempoolentry", json!([txid.as_str(), "extra"])),
+            (
+                "validateaddress",
+                json!(["1111111111111111111114oLvT2", "extra"]),
+            ),
+        ] {
+            let err = handler
+                .dispatch(method, &positional)
+                .expect_err("excess positional arguments must fail");
+            assert_eq!(err.code(), -1, "{method} {positional}: {err:?}");
+        }
+
+        for (method, params) in [
+            ("getblockhash", json!({"args": [0, 1], "height": 0})),
+            ("getblockhash", json!({"args": [0, 1], "bogus": 1})),
+            (
+                "getblock",
+                json!({"args": [genesis.as_str(), 1, "extra"], "verbosity": 1}),
+            ),
+        ] {
+            let err = handler
+                .dispatch(method, &params)
+                .expect_err("named binding error must precede excess arity");
+            assert_eq!(err.code(), -8, "{method} {params}: {err:?}");
+        }
     }
 }

@@ -1,3 +1,4 @@
+use super::prepared::PreparedFacts;
 use super::tail_writes::{RollbackStep, planned_tail_bytes};
 use super::{
     block::BodyFacts, block::NoSpentScripts, block::SpentCoins, block::committed_block_from_image,
@@ -13,7 +14,7 @@ use super::{
     state::resume_capability_reset,
 };
 use crate::segment::tail::{PreparedTail, TailWriterState};
-use bitcoin_rs_consensus::primitives::{OutPoint, encode};
+use bitcoin_rs_consensus::primitives::{BlockImage, OutPoint, encode};
 use bitcoin_rs_storage::{BatchOp, BufferedWriteBatch, ColumnFamily, KvStore, PrefixScanLimit};
 use std::collections::VecDeque;
 pub struct IndexWriter<S: KvStore> {
@@ -51,14 +52,11 @@ impl<S: KvStore> IndexWriter<S> {
         crate::segment::recover_segments(indexer.store.as_ref())?;
         crate::segment::import::clear_unpublished_segment_rows(indexer.store.as_ref())?;
         resume_capability_reset(indexer.store.as_ref(), generation, 0)?;
-        let tail = {
-            let snapshot = indexer.store.snapshot()?;
-            crate::segment::tail::load(snapshot.as_ref())?
-        };
+        crate::segment::tail::validate_latest_log(indexer.store.snapshot()?.as_ref())?;
         Ok(Self {
             indexer,
             generation,
-            tail: Some(tail),
+            tail: None,
             seal_scratch: None,
         })
     }
@@ -156,7 +154,7 @@ impl<S: KvStore> IndexWriter<S> {
         commit_ordinary(self.indexer.store.as_ref(), self.generation, &fence, batch)
     }
 
-    pub(crate) fn reset_interrupted_script_live_seed(&self) -> Result<bool, IndexError> {
+    pub(crate) fn reset_unpublished_script_live(&self) -> Result<bool, IndexError> {
         if self.watermarks()?.script_live.is_some() {
             return Ok(false);
         }
@@ -475,7 +473,92 @@ impl<S: KvStore> IndexWriter<S> {
         crate::index::capability::put_selected_floors(&mut batch, capabilities, floor);
         commit_ordinary(self.indexer.store.as_ref(), self.generation, &fence, batch)
     }
+}
 
+impl PreparedBlock {
+    pub(crate) fn from_facts(
+        capabilities: IndexCapabilities,
+        block: PreparedFacts,
+    ) -> Result<Self, IndexError> {
+        let tail = PreparedTail::for_capabilities(&block, capabilities);
+        let mut rows = pending_rows_for_facts(&block, capabilities, &tail)?;
+        rows.sort();
+        let row_count = rows.total();
+        let family_bytes = rows
+            .encoded_bytes_by_family()?
+            .checked_add(&planned_tail_bytes(&block, &tail)?)?;
+        let encoded_bytes = family_bytes.total()?;
+        Ok(Self {
+            height: block.height,
+            hash: block.hash,
+            parent_hash: block.parent_hash,
+            row_count,
+            encoded_bytes,
+            family_bytes,
+            capabilities,
+            rows,
+            committed: block,
+            tail,
+            build_credit: None,
+        })
+    }
+
+    pub(crate) fn from_image(
+        capabilities: IndexCapabilities,
+        height: u32,
+        hash: [u8; 32],
+        image: &BlockImage,
+        spent_scripts: &dyn SpentCoins,
+    ) -> Result<Self, IndexError> {
+        let actual = *image.block_hash().as_bytes();
+        if actual != hash {
+            return Err(IndexError::BlockIdentityMismatch {
+                height,
+                expected: hash,
+                actual,
+            });
+        }
+        spent_scripts
+            .bind_block(image)
+            .map_err(|source| IndexError::BlockTransactionCommitment { height, source })?;
+        let parent_hash = image.header().prev_blockhash.0.to_le_bytes();
+        let needs_scripts = capabilities.contains(IndexCapability::ScriptHistory)
+            || capabilities.contains(IndexCapability::CompactFilters);
+        let committed = Box::new(committed_block_from_image(
+            image,
+            hash,
+            parent_hash,
+            &BodyFacts {
+                height,
+                needs_scripts,
+                spent_coins: spent_scripts,
+            },
+        )?);
+        let tail = PreparedTail::for_capabilities(&committed, capabilities);
+        let mut rows = pending_rows_for_image(image, height, capabilities, spent_scripts, &tail)?;
+        rows.sort();
+        let row_count = rows.total();
+        let family_bytes = rows
+            .encoded_bytes_by_family()?
+            .checked_add(&planned_tail_bytes(&committed, &tail)?)?;
+        let encoded_bytes = family_bytes.total()?;
+        Ok(Self {
+            height,
+            hash,
+            parent_hash,
+            row_count,
+            encoded_bytes,
+            family_bytes,
+            capabilities,
+            rows,
+            committed: PreparedFacts::Owned(committed),
+            tail,
+            build_credit: None,
+        })
+    }
+}
+
+impl<S: KvStore> IndexWriter<S> {
     pub fn prepare_block(
         &self,
         height: u32,
@@ -514,50 +597,7 @@ impl<S: KvStore> IndexWriter<S> {
             });
         }
         let image = parse_body(body)?;
-        let header = image.header_bytes();
-        let mut rows = pending_rows_for_image(&image, height, capabilities, spent_scripts)?;
-        let actual_hash = encode::double_sha256(header.as_slice()).to_le_bytes();
-        if actual_hash != hash {
-            return Err(IndexError::BlockIdentityMismatch {
-                height,
-                expected: hash,
-                actual: actual_hash,
-            });
-        }
-        let mut parent_hash = [0_u8; 32];
-        parent_hash.copy_from_slice(&header[4..36]);
-        rows.sort();
-        let row_count = rows.total();
-        let needs_scripts = capabilities.contains(IndexCapability::ScriptHistory)
-            || capabilities.contains(IndexCapability::CompactFilters);
-        let committed = Box::new(committed_block_from_image(
-            &image,
-            hash,
-            parent_hash,
-            &BodyFacts {
-                height,
-                needs_scripts,
-                spent_coins: spent_scripts,
-            },
-        )?);
-
-        let tail = PreparedTail::for_capabilities(&committed, capabilities);
-        let family_bytes = rows
-            .encoded_bytes_by_family()?
-            .checked_add(&planned_tail_bytes(&committed, &tail)?)?;
-        let encoded_bytes = family_bytes.total()?;
-        Ok(PreparedBlock {
-            height,
-            hash,
-            parent_hash,
-            row_count,
-            encoded_bytes,
-            family_bytes,
-            capabilities,
-            rows,
-            committed,
-            tail,
-        })
+        PreparedBlock::from_image(capabilities, height, hash, &image, spent_scripts)
     }
 
     pub fn prepare_block_from_facts(
@@ -570,27 +610,7 @@ impl<S: KvStore> IndexWriter<S> {
                 watermark: self.watermark()?,
             });
         }
-        let mut rows = pending_rows_for_facts(&block, capabilities)?;
-        rows.sort();
-        let row_count = rows.total();
-
-        let tail = PreparedTail::for_capabilities(&block, capabilities);
-        let family_bytes = rows
-            .encoded_bytes_by_family()?
-            .checked_add(&planned_tail_bytes(&block, &tail)?)?;
-        let encoded_bytes = family_bytes.total()?;
-        Ok(PreparedBlock {
-            height: block.height,
-            hash: block.hash,
-            parent_hash: block.parent_hash,
-            row_count,
-            encoded_bytes,
-            family_bytes,
-            capabilities,
-            rows,
-            committed: Box::new(block),
-            tail,
-        })
+        PreparedBlock::from_facts(capabilities, PreparedFacts::Owned(Box::new(block)))
     }
 
     pub fn commit_block(&mut self, height: u32, body: &[u8]) -> Result<IndexWatermark, IndexError> {
@@ -657,6 +677,15 @@ impl<S: KvStore> IndexWriter<S> {
         pending: &mut VecDeque<PreparedBlock>,
         cursor: ConsumerCursorUpdate<'_>,
     ) -> Result<Option<IndexWatermark>, IndexError> {
+        if capabilities.without(IndexCapability::ScriptLive).is_empty() {
+            let run: Vec<PreparedBlock> = pending.drain(..).collect();
+            if run.is_empty() {
+                return Ok(None);
+            }
+            let watermark = self.forward_run(*fence, capabilities, run, cursor)?;
+            *fence = self.fenced_watermarks()?.0;
+            return Ok(Some(watermark));
+        }
         let current = fence.watermarks.selected(capabilities)?;
         let state = self.tail_for(current)?;
         let take = Self::admitted_prefix(&state, pending);
@@ -678,7 +707,7 @@ impl<S: KvStore> IndexWriter<S> {
         else {
             return Ok(None);
         };
-        if head_bytes > Self::tail_byte_limit() {
+        if head_bytes > u64::try_from(crate::segment::format::TAIL_MAX_BYTES).unwrap_or(u64::MAX) {
             let Some(block) = pending.pop_front() else {
                 return Ok(None);
             };
@@ -731,10 +760,6 @@ impl<S: KvStore> IndexWriter<S> {
         take
     }
 
-    fn tail_byte_limit() -> u64 {
-        u64::try_from(crate::segment::format::TAIL_MAX_BYTES).unwrap_or(u64::MAX)
-    }
-
     fn forward_run(
         &mut self,
         fence: IndexWriteFence,
@@ -761,9 +786,9 @@ impl<S: KvStore> IndexWriter<S> {
                 .map_err(|_| IndexError::NonContiguousPrepared { watermark: current })?;
         }
         let batch_family_bytes = batch.family_bytes();
+        let tail_capabilities = capabilities.without(IndexCapability::ScriptLive);
         let (merged, final_watermark, blocks) =
             chain_forward_blocks(batch, current, expected_height, expected_parent)?;
-        let mut tail = self.tail_for(current)?;
         let mut store_batch = self.indexer.store.new_batch();
         put_rows(&mut store_batch, &merged)?;
         store_batch.put(
@@ -772,12 +797,18 @@ impl<S: KvStore> IndexWriter<S> {
             &FORMAT_VERSION_VALUE,
         );
         put_selected_watermarks(&mut store_batch, capabilities, Some(final_watermark));
-        self.append_forward_tail(&mut tail, &blocks, &mut store_batch)?;
-        crate::segment::tail::put_generation_descriptors(
-            &mut store_batch,
-            capabilities.iter(),
-            tail.bounds(),
-        );
+        let next_tail = if tail_capabilities.is_empty() {
+            None
+        } else {
+            let mut tail = self.tail_for(current)?;
+            self.append_forward_tail(&mut tail, &blocks, &mut store_batch)?;
+            crate::segment::tail::put_generation_descriptors(
+                &mut store_batch,
+                tail_capabilities.iter(),
+                tail.bounds(),
+            );
+            Some(tail)
+        };
         apply_cursor_update(&mut store_batch, cursor);
         commit_ordinary(
             self.indexer.store.as_ref(),
@@ -786,7 +817,9 @@ impl<S: KvStore> IndexWriter<S> {
             store_batch,
         )?;
         record_family_byte_histograms(&batch_family_bytes);
-        self.tail = Some(tail);
+        if let Some(tail) = next_tail {
+            self.tail = Some(tail);
+        }
         Ok(final_watermark)
     }
 
@@ -955,21 +988,17 @@ fn has_any_index_row<S: KvStore>(store: &S) -> Result<bool, IndexError> {
     Ok(false)
 }
 
-pub(crate) const FAMILY_PLANNED_WRITE_BYTES_HISTOGRAM: &str = "index.family_planned_write_bytes";
-pub(crate) const FAMILY_LABEL: &str = "family";
+const FAMILY_PLANNED_WRITE_BYTES_HISTOGRAM: &str = "index.family_planned_write_bytes";
+const FAMILY_LABEL: &str = "family";
 
-pub(crate) const FAMILY_TX_LOOKUP: &str = "tx_lookup";
-pub(crate) const FAMILY_SCRIPT_HISTORY: &str = "script_history";
-pub(crate) const FAMILY_SCRIPT_LIVE: &str = "script_live";
-pub(crate) const FAMILY_HEADERS: &str = "headers";
-pub(crate) const FAMILY_TAIL_LOG: &str = "tail_log";
-pub(crate) const FAMILY_FILTERS: &str = "filters";
+const FAMILY_TX_LOOKUP: &str = "tx_lookup";
+const FAMILY_SCRIPT_HISTORY: &str = "script_history";
+const FAMILY_SCRIPT_LIVE: &str = "script_live";
+const FAMILY_HEADERS: &str = "headers";
+const FAMILY_TAIL_LOG: &str = "tail_log";
+const FAMILY_FILTERS: &str = "filters";
 
 #[expect(clippy::expect_used, reason = "usize metric value fits in u64")]
-fn metric_f64_from_usize(val: usize) -> f64 {
-    bitcoin_rs_consensus::primitives::u64_to_f64(u64::try_from(val).expect("usize fits in u64"))
-}
-
 pub(crate) fn record_family_byte_histograms(family_bytes: &IndexRowBytes) {
     for (label, bytes) in [
         (FAMILY_TX_LOOKUP, family_bytes.tx_lookup),
@@ -981,7 +1010,9 @@ pub(crate) fn record_family_byte_histograms(family_bytes: &IndexRowBytes) {
     ] {
         if bytes > 0 {
             metrics::histogram!(FAMILY_PLANNED_WRITE_BYTES_HISTOGRAM, FAMILY_LABEL => label)
-                .record(metric_f64_from_usize(bytes));
+                .record(bitcoin_rs_consensus::primitives::u64_to_f64(
+                    u64::try_from(bytes).expect("usize fits in u64"),
+                ));
         }
     }
 }
@@ -1042,10 +1073,9 @@ pub(crate) fn tail_rollback_group(
     watermarks: IndexWatermarks,
     requested: IndexCapabilities,
 ) -> IndexCapabilities {
-    let tail_bound = |capability: &IndexCapability| *capability != IndexCapability::ScriptLive;
-    let requested_height = IndexCapability::ALL
-        .into_iter()
-        .filter(tail_bound)
+    let tail_bound = IndexCapabilities::ALL.without(IndexCapability::ScriptLive);
+    let requested_height = tail_bound
+        .iter()
         .find(|capability| requested.contains(*capability))
         .and_then(|capability| watermarks.get(capability))
         .map(|watermark| watermark.height);
@@ -1053,9 +1083,8 @@ pub(crate) fn tail_rollback_group(
     let Some(height) = requested_height else {
         return requested;
     };
-    IndexCapability::ALL
-        .into_iter()
-        .filter(tail_bound)
+    tail_bound
+        .iter()
         .filter(|capability| watermarks.get(*capability).map(|w| w.height) == Some(height))
         .fold(requested, IndexCapabilities::insert)
 }
@@ -1128,11 +1157,7 @@ fn refuse_compact_filters_populated<S: KvStore>(
 
 /// The merged rows, final watermark, and per-block committed facts with their
 /// prepared tail rows, in height order.
-type ChainedForward = (
-    PendingRows,
-    IndexWatermark,
-    Vec<(bitcoin_rs_storage::CommittedBlock, PreparedTail)>,
-);
+type ChainedForward = (PendingRows, IndexWatermark, Vec<PreparedBlock>);
 
 fn chain_forward_blocks(
     batch: PreparedBatch,
@@ -1142,9 +1167,9 @@ fn chain_forward_blocks(
 ) -> Result<ChainedForward, IndexError> {
     let mut merged = PendingRows::default();
     let mut last = None;
-    let block_count = batch.len();
-    let mut blocks = Vec::with_capacity(block_count);
-    for (block_index, block) in batch.into_blocks().into_iter().enumerate() {
+    let mut blocks = batch.into_blocks();
+    let block_count = blocks.len();
+    for (block_index, block) in blocks.iter_mut().enumerate() {
         if block.height != expected_height {
             return Err(IndexError::NonContiguousPrepared { watermark: current });
         }
@@ -1153,8 +1178,7 @@ fn chain_forward_blocks(
                 return Err(IndexError::NonContiguousPrepared { watermark: current });
             }
         }
-        blocks.push((*block.committed, block.tail));
-        merged.append(block.rows);
+        merged.append(std::mem::take(&mut block.rows));
         if block_index + 1 < block_count {
             expected_height = expected_height
                 .checked_add(1)

@@ -26,6 +26,7 @@ bitcoin-rs-storage.workspace = true
 bitcoin-rs-consensus.workspace = true
 bitcoin-rs-chain.workspace = true
 bitcoin-rs-p2p.workspace = true
+sonic-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 parking_lot.workspace = true
@@ -35,15 +36,19 @@ tempfile.workspace = true
 bitcoin.workspace = true
 bitcoin-rs-wire = { workspace = true }
 bitcoin-rs-e2e.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true
 
 [features]
+ibd-bench = ["bitcoin-rs-node/ibd-identity", "dep:sonic-rs"]
 usdt = ["bitcoin-rs-consensus/usdt"]
 
 default = ["zmq"]
 kernel = ["bitcoin-rs-node/kernel"]
+p2mr-pqsig = ["bitcoin-rs-node/p2mr-pqsig"]
 zmq = ["bitcoin-rs-node/zmq"]
 silent-payments = ["bitcoin-rs-node/silent-payments"]
 pool = ["bitcoin-rs-node/pool"]

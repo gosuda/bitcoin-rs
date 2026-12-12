@@ -33,6 +33,8 @@ exceptions = [
     # The supported fjall backend pulls xxhash-rust through lsm-tree/sfa. Keep
     # BSL-1.0 scoped to the audited resolved version instead of dropping G7.
     { crate = "xxhash-rust@0.8.19", allow = ["BSL-1.0"] },
+    { crate = "fn-dsa-vrfy@0.3.0", allow = ["Unlicense"] },
+    { crate = "fn-dsa-comm@0.3.0", allow = ["Unlicense"] },
 ]
 
 [bans]
@@ -117,12 +119,13 @@ deny = [
 # duplicate anchor, so a new version or a change to a skipped copy fails.
 skip = [
     # bitcoin 0.32 and metrics-exporter-prometheus 0.18 require disjoint base64 lines.
-    { crate = "base64@0.21.7", reason = "bitcoin 0.32 via corepc-types 0.16.0" },
+    { crate = "base64@0.21.7", reason = "bitcoin 0.32 via corepc-types 0.17.0" },
     { crate = "base64@0.22.1", reason = "metrics-exporter-prometheus 0.18 requires base64 0.22" },
     { crate = "bitcoin_hashes@0.14.101", reason = "bitcoin 0.32.102 reference implementation" },
     { crate = "bitcoin-internals@0.6.0", reason = "bitcoin_hashes 1.2.0 requires 0.6 beside bitcoin-consensus-encoding 1.3.0 requiring 0.7" },
-    { crate = "secp256k1@0.29.1", reason = "bitcoin 0.32.102 reference implementation" },
-    { crate = "secp256k1-sys@0.10.1", reason = "secp256k1 0.29.1 via bitcoin 0.32.102" },
+    { crate = "bitcoin-internals@0.3.0", reason = "bitcoin 0.32.9 minimal floor" },
+    { crate = "secp256k1@0.29.100", reason = "bitcoin 0.32.102 reference implementation" },
+    { crate = "secp256k1-sys@0.10.1", reason = "secp256k1 0.29.100 via bitcoin 0.32.102" },
     # zmq 0.10 (zmq-sys build chain) pins the bitflags 1.x line.
     { crate = "bitflags@1.3.2", reason = "zmq 0.10" },
     # rand 0.8 (secp256k1 0.29 rand-std, also via bitcoin rand-std) vs 0.9 ecosystem.
@@ -130,7 +133,7 @@ skip = [
     { crate = "getrandom@0.3.4", reason = "wasi/fjall chain" },
     { crate = "rand@0.8.8", reason = "secp256k1 0.29 rand-std" },
     { crate = "rand_chacha@0.3.1", reason = "rand 0.8 chain" },
-    { crate = "rand_core@0.6.4", reason = "rand 0.8 chain" },
+    { crate = "rand_core@0.6.4", reason = "rand 0.8 chain, and fn-dsa-comm 0.3.0 via fn-dsa-vrfy 0.3.0 (p2mr-pqsig)" },
     { crate = "rand_core@0.9.5", reason = "rand 0.9.5 via metrics-util 0.20.4/metrics-exporter-prometheus 0.18.3 and surrealkv 1.4.0" },
     # SV2's audited upstream Noise_NX chain (noise_sv2 2.1.0) carries the
     # older RustCrypto/secp256k1 line. These skips are intentionally scoped to
@@ -142,13 +145,13 @@ skip = [
     { crate = "chacha20@0.9.1", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
     { crate = "chacha20poly1305@0.10.1", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
     { crate = "cipher@0.4.4", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
-    { crate = "cpufeatures@0.2.17", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
     { crate = "crypto-common@0.1.7", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
     { crate = "inout@0.1.4", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
     { crate = "poly1305@0.8.0", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
     { crate = "secp256k1@0.28.2", reason = "noise_sv2 2.1.0 upstream SV2 authority-key chain" },
     { crate = "secp256k1-sys@0.9.2", reason = "noise_sv2 2.1.0 upstream SV2 authority-key chain" },
     { crate = "universal-hash@0.5.1", reason = "noise_sv2 2.1.0 upstream SV2 transport chain" },
+    { crate = "cpufeatures@0.2.17", reason = "chacha20 0.9.1 and poly1305 0.8.0 via noise_sv2 2.1.0, and fn-dsa-comm 0.3.0 via fn-dsa-vrfy 0.3.0 (p2mr-pqsig)" },
     { crate = "r-efi@5.3.0", reason = "getrandom 0.3 UEFI backend" },
     # dashmap 6.2 pins 0.14; metrics-util/quick_cache pin 0.16; the workspace uses 0.17.
     { crate = "hashbrown@0.14.5", reason = "dashmap 6.2 pin" },
@@ -160,13 +163,14 @@ skip = [
     { crate = "parking_lot_core@0.9.12", reason = "dashmap 6.2 and parking_lot 0.12" },
     { crate = "redox_syscall@0.5.18", reason = "parking_lot_core 0.9" },
     # bitcoin 0.32 pins hex-conservative 0.2; miniscript uses 1.x.
-    # surrealkv 1.x pins lz4_flex 0.12 while workspace pins 0.13.
-    { crate = "lz4_flex@0.12.2", reason = "surrealkv 1.x pins lz4_flex 0.12" },
+    { crate = "lz4_flex@0.12.3", reason = "surrealkv 1.x pins lz4_flex 0.12" },
     { crate = "hex-conservative@0.2.3", reason = "bitcoin 0.32 pin" },
     # metrics-util 0.20 (via metrics-exporter-prometheus 0.18) pins quanta 0.12
     # for internal recency timing; the workspace moved to 0.13. quanta is not
     # exposed in metrics-util's public API, so the copies never cross.
     { crate = "quanta@0.12.6", reason = "metrics-util 0.20 via metrics-exporter-prometheus 0.18" },
+    # tokio's backtrace and the usdt probe chain's ar_archive_writer pin disjoint object lines in the minimal all-features graph.
+    { crate = "object@0.39.1", reason = "ar_archive_writer 0.5.5 via psm in the usdt probe chain" },
     # cap-std 4 stack: fs-set-times 0.20 pins io-lifetimes 2, cap-std uses 3.
     { crate = "io-lifetimes@2.0.4", reason = "fs-set-times 0.20" },
     # system-deps 6 (zmq/rocksdb build chain) pins the toml 0.8 stack.
@@ -174,8 +178,8 @@ skip = [
     { crate = "toml@0.8.23", reason = "system-deps 6 build dep" },
     { crate = "toml_datetime@0.6.11", reason = "toml 0.8 via system-deps" },
     { crate = "winnow@0.7.15", reason = "toml_edit 0.22 via toml 0.8" },
-    # syn 3.0 pulled by newer proc-macro crates; workspace pins syn 2.0.
-    { crate = "syn@3.0.9", reason = "proc-macro crate chain" },
+    # Transitive proc-macro split: syn 3.0 via bytemuck_derive, clap_derive, ref-cast-impl, serde_derive, thiserror-impl, wasm-bindgen-macro-support; syn 2.0 via bindgen, enum_dispatch, tracing-attributes, windows-implement, windows-interface, zerocopy-derive.
+    { crate = "syn@3.0.10", reason = "transitive proc-macro split; syn 3 via bytemuck_derive, clap_derive, ref-cast-impl, serde_derive, thiserror-impl, wasm-bindgen-macro-support" },
     # windows-only metadata targets; multiple versions pinned by different win crates.
     { crate = "windows-sys@0.59.0", reason = "windows-only split" },
     { crate = "windows-sys@0.60.2", reason = "windows-only split" },
@@ -188,6 +192,7 @@ skip = [
     { crate = "windows_x86_64_gnu@0.52.6", reason = "windows-only split" },
     { crate = "windows_x86_64_gnullvm@0.52.6", reason = "windows-only split" },
     { crate = "windows_x86_64_msvc@0.52.6", reason = "windows-only split" },
+    { crate = "windows-link@0.100.0", reason = "generator 0.8.12 via loom pulls the windows 0.100 line" },
 ]
 
 [sources]

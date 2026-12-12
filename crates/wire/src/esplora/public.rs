@@ -18,7 +18,7 @@ use super::model::{
     AddressTransactionSummary, BlockStatus, MempoolSummary, MerkleProof, Outspend,
     RecentTransaction, ScriptSummary, TransactionValue,
 };
-use super::projection::{Confirmation, ParentSource, Projection, TxSource};
+use super::projection::{Confirmation, Projection, TxSource};
 use crate::context::Context;
 use crate::convert;
 use crate::decimal::parse_ascii_decimal;
@@ -293,6 +293,7 @@ fn confirmed_block(
     let bytes = ctx
         .chain
         .block_body_bytes(&record)
+        .map_err(|_| internal_error("stored block body could not be read"))?
         .ok_or_else(|| service_unavailable("confirming block body unavailable"))?;
     Ok((record, bytes, txid, render))
 }
@@ -355,6 +356,7 @@ pub(super) fn outspends_for_transaction(
     projection: &Projection<'_>,
     transaction: &Tx,
 ) -> Result<Vec<Outspend>, Response> {
+    let txid = transaction.txid();
     transaction
         .outputs
         .iter()
@@ -362,7 +364,7 @@ pub(super) fn outspends_for_transaction(
         .map(|(vout, _)| {
             let vout =
                 u32::try_from(vout).map_err(|_| internal_error("output index is too large"))?;
-            outspend(projection, OutPoint::new(transaction.txid(), vout))
+            outspend(projection, OutPoint::new(txid, vout))
         })
         .collect()
 }
@@ -456,8 +458,10 @@ fn block_raw(ctx: &Context, text_hash: &str) -> Response {
     let Some(_render) = ctx.try_acquire_block_render() else {
         return service_unavailable("too many concurrent full-block reads; retry");
     };
-    let Some(bytes) = ctx.chain.block_body_bytes(&record) else {
-        return service_unavailable("block body unavailable");
+    let bytes = match ctx.chain.block_body_bytes(&record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return service_unavailable("block body unavailable"),
+        Err(_) => return internal_error("stored block body could not be read"),
     };
     Response {
         status: 200,
@@ -492,38 +496,65 @@ pub(super) fn block_transaction_values(
 ) -> Result<(Vec<TransactionValue>, TxSource), Response> {
     let projection = Projection::new(ctx);
     let view = projection.capture_chain_view();
-    let block_status = (ctx.chain.active_hash_in_view(&view, record.height)
+    let mut values = Vec::new();
+    let source = visit_block_transactions(
+        ctx,
+        record,
+        block,
+        start..start.saturating_add(limit),
+        &view,
+        |value| {
+            values.push(value);
+            Ok(())
+        },
+    )?;
+    Ok((values, source))
+}
+
+pub(super) fn visit_block_transactions(
+    ctx: &Context,
+    record: &bitcoin_rs_index::block_log::BlockRecord,
+    block: &Block,
+    range: core::ops::Range<usize>,
+    view: &crate::context::AppliedView,
+    mut emit: impl FnMut(TransactionValue) -> Result<(), Response>,
+) -> Result<TxSource, Response> {
+    let projection = Projection::new(ctx);
+    let block_status = (ctx.chain.active_hash_in_view(view, record.height)
         == Some(Hash256::from(record.hash)))
     .then_some(Confirmation {
         height: record.height,
         hash: record.hash,
         time: record.time,
     });
-    let transactions = block
-        .txs
-        .iter()
-        .skip(start)
-        .take(limit)
-        .map(|tx| {
-            let state = match block_status {
-                Some(state) => Some(state),
-                None => projection.confirmation(&tx.txid())?,
-            };
-            Ok((tx, state))
-        })
-        .collect::<Result<Vec<_>, Response>>()?;
-    let values = projection.transaction_values(
-        transactions,
-        Some(ParentSource::Block(if block_status.is_some() {
-            block.txs.as_slice()
-        } else {
-            &[]
-        })),
-    )?;
-    if block_status.is_none() {
-        projection.ensure_chain_view(&view)?;
+    let selected = &block.txs[range.start.min(block.txs.len())..range.end.min(block.txs.len())];
+    let parents = if block_status.is_some() {
+        projection.block_parents(&block.txs, selected)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut source = TxSource::Confirmed;
+    for chunk in selected.chunks(CHAIN_PAGE) {
+        let transactions = chunk
+            .iter()
+            .map(|tx| {
+                let state = match block_status {
+                    Some(state) => Some(state),
+                    None => projection.confirmation(&tx.txid())?,
+                };
+                Ok((tx, state))
+            })
+            .collect::<Result<Vec<_>, Response>>()?;
+        let chunk_source =
+            projection.visit_transaction_values(transactions, Some(&parents), &mut emit)?;
+        if matches!(chunk_source, TxSource::Joined) {
+            source = TxSource::Joined;
+        }
     }
-    Ok(values)
+    if block_status.is_none() {
+        projection.ensure_chain_view(view)?;
+    }
+    Ok(source)
 }
 fn block_txids(ctx: &Context, h: &str) -> Response {
     let projection = Projection::new(ctx);

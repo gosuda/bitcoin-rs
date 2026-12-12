@@ -1,6 +1,6 @@
 # REST and Esplora
 
-Turn on REST with `--rest=true`. Esplora-compatible routes are always served on the JSON-RPC listener under `/api` and `/esplora`. REST is off by default; those Esplora routes answer even when it is off.
+Turn on REST with `--rest=true`. Esplora-compatible routes are served on the JSON-RPC listener under `/api` and `/esplora` while `--esplora-enabled` is true. REST is off by default; those Esplora routes answer even when REST is off.
 
 > **Warning**: REST and Esplora are unauthenticated, as in Core. Anyone who can reach the listener can read chain and mempool data and can POST a transaction. Keep the listener on loopback or behind your own access control.
 
@@ -15,7 +15,7 @@ BITCOIN_RS_REST=true bitcoin-rs ...
 
 In TOML set `rest = true`; in `bitcoin.conf` set `rest=1`.
 
-Without `--public-bind`, one listener serves JSON-RPC, REST, and Esplora. With `--public-bind`, that second listener serves REST and Esplora, and the `--rpc-bind` listener serves management JSON-RPC only. A JSON-RPC request sent to the public listener gets 404.
+Without `--public-bind`, one listener serves JSON-RPC, REST, and Esplora; the Esplora routes answer only while `--esplora-enabled` stays true. With `--public-bind`, that second listener serves REST and Esplora, and the `--rpc-bind` listener serves management JSON-RPC only. A JSON-RPC request sent to the public listener gets 404. `--esplora-enabled=false` turns off both Esplora namespaces on every listener with 404. `--esplora-broadcast-enabled=false` turns off broadcast `POST /api/tx` and backend `POST /esplora/tx` with 404 while reads keep working. When `--public-allowed-hosts` is set, the listener serving public routes checks `Host` before the toggles: an unknown or missing `Host` gets 403 even when a toggle would answer 404. Without `--public-bind`, when `--public-allowed-hosts` is set, this shared listener also applies the same 403 check to JSON-RPC before authentication. With `--public-bind` and `--public-allowed-hosts` set, the public listener refuses other `Host` values with 403. `--public-allowed-origins` echoes only a matching `Origin` in CORS; an empty list emits `*`.
 
 REST disabled means `/rest/*` returns 404. It does not fall through to JSON-RPC:
 
@@ -126,13 +126,13 @@ $ curl -s http://127.0.0.1:45869/api/fee-estimates
 
 Chain history is paginated at 25 transactions per page. Cursors are exact lowercase txids. A malformed, uppercase, prefixed, unknown, or missing cursor restarts from the beginning; a valid cursor excludes itself and earlier entries. A lagging, rebuilding, or disabled capability returns the declared unavailable response instead of an empty success. Index lag and reorg map to 503; a storage failure maps to 500.
 
-The backend dialect adds `/esplora/internal/mempool/txs`, `/esplora/internal/block/{hash}/txs`, `/esplora/internal/txs`, and the batched outspend POST routes. Only declared backend routes exist.
+The backend dialect adds `/esplora/internal/mempool/txs`, `/esplora/internal/block/{hash}/txs`, `/esplora/internal/txs`, and the batched outspend POST routes. Only declared backend routes exist. Mempool GET uses 25 transactions by default and accepts no value above 25. Each backend bulk POST accepts at most 25 entries, including duplicates. Transaction POST retains at most 16 MiB of distinct source transactions. Use the last transaction ID as the mempool cursor for the next page. An invalid or excessive limit returns 400. A source or response limit returns 503. On both Esplora namespaces, projecting transactions also returns 503 if the previous outputs need more than 16 MiB of working memory. Bulk responses stop at 16 MiB. If the full block exceeds this limit, read `/esplora/block/{hash}/txs/{start_index}` at offsets 0, 25, 50, and so on until the last page. All bulk routes share the expensive-query admission limit through response transmission.
 
 ## Listener behavior and limits
 
-The listener routes by HTTP method and path. It does not inspect the `Host` header, so a reverse proxy must enforce host rules. Other methods on REST paths return 404; `HEAD /rest/chaininfo.json` is 404.
+The public listener checks `Host` against `--public-allowed-hosts` and refuses others with 403. Other methods on REST paths return 404; `HEAD /rest/chaininfo.json` is 404.
 
-Only the public Esplora surface sends CORS headers. REST and the backend Esplora surface send none. `--esplora-max-queries` limits concurrent expensive reads and defaults to 2. Shared materialization permits for full blocks and spent outputs can refuse a read with 503 under load.
+Only the public Esplora surface sends CORS headers. REST and the backend Esplora surface send none. `--public-allowed-origins` controls the echoed origin; an empty list sends `*`. `--esplora-max-queries` limits concurrent expensive reads and defaults to 2. Shared materialization permits for full blocks and spent outputs can refuse a read with 503 under load.
 
 The owner of every rule is [docs/rest-interface.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rest-interface.md). Clause [API-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-03-rest-dialect) governs REST status codes, and [API-09](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-09-esplora-dialects) governs the two Esplora dialects. The wallet-facing projection is described in [docs/contracts/wallet-facing.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/wallet-facing.md).
 

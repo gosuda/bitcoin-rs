@@ -11,14 +11,16 @@ mod tail_writes;
 mod write;
 
 pub(crate) use block::NoSpentScripts;
+pub(crate) use block::PROJECTION_LAYOUT_BYTES_PER_ELEMENT;
 #[cfg(test)]
 pub(crate) use block::{BodyFacts, committed_block_from_image, parse_body};
-pub use block::{MAX_LIVE_SCRIPT_SIZE, SpentCoin, SpentCoins};
+pub use block::{MAX_LIVE_SCRIPT_SIZE, SpentCoin, SpentCoins, live_admission};
 pub(crate) use capability::put_bulk_publish_marks;
 pub(crate) use capability::read_coverage_floor;
 pub use capability::{IndexCapabilities, IndexCapability, IndexWatermark, IndexWatermarks};
 pub use error::IndexError;
 pub use filters::BasicFilter;
+pub(crate) use prepared::{BuildCredit, PreparedFacts, QueuedFacts};
 pub use prepared::{PreparedBatch, PreparedBatchLimits, PreparedBlock};
 pub use reader::Indexer;
 pub use snapshot::{
@@ -28,7 +30,7 @@ pub use snapshot::{
 pub use state::{ConsumerCursorUpdate, IndexWriteFence};
 pub use write::IndexWriter;
 pub use write::index_format_version;
-pub(crate) use write::{rollback_prepare_capabilities, tail_rollback_group};
+pub(crate) use write::tail_rollback_group;
 
 #[cfg(test)]
 mod filter_build_tests {
@@ -206,20 +208,8 @@ mod tail_gate_tests {
         let prepared = writer.prepare_block_from_facts(caps, block.clone())?;
         assert_eq!(FILTER_BUILDS.with(std::cell::Cell::get), 1);
         assert_eq!(SCRIPT_HASH_BUILDS.with(std::cell::Cell::get), 0);
-        assert!(
-            prepared
-                .tail
-                .inputs
-                .iter()
-                .all(|tx| tx.iter().all(|hash| hash.is_none()))
-        );
-        assert!(
-            prepared
-                .tail
-                .outputs
-                .iter()
-                .all(|tx| tx.iter().all(|hash| hash.is_none()))
-        );
+        assert_eq!(prepared.tail.inputs.capacity(), 0);
+        assert_eq!(prepared.tail.outputs.capacity(), 0);
         Ok(())
     }
 
@@ -233,13 +223,8 @@ mod tail_gate_tests {
             writer.prepare_block_from_facts(IndexCapabilities::COMPACT_FILTERS, block.clone())?;
         assert_eq!(FILTER_BUILDS.with(std::cell::Cell::get), 1);
         assert_eq!(SCRIPT_HASH_BUILDS.with(std::cell::Cell::get), 0);
-        assert!(
-            prepared
-                .tail
-                .inputs
-                .iter()
-                .all(|tx| tx.iter().all(|hash| hash.is_none()))
-        );
+        assert_eq!(prepared.tail.inputs.capacity(), 0);
+        assert_eq!(prepared.tail.outputs.capacity(), 0);
         Ok(())
     }
 
@@ -547,18 +532,29 @@ mod tail_gate_tests {
             crate::segment::format::tx_dir_kind_prefix(0, crate::segment::format::TX_KIND_TXID);
         for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::TxDir, &prefix)? {
             let (key, value) = item?;
-            let Some((_, txid, height)) = crate::segment::format::decode_tx_dir_key(&key) else {
+            let Some((_, txid_prefix, ordinal)) = crate::segment::format::decode_tx_dir_key(&key)
+            else {
                 continue;
             };
-            let Some((block_hash, ordinal, offset, len)) =
-                crate::segment::format::decode_tx_dir_value(&value)
+            let Some((height, offset, len)) = crate::segment::format::decode_tx_dir_value(&value)
             else {
                 return Err("tx dir value".into());
             };
+            let row = snapshot
+                .get_bounded(
+                    bitcoin_rs_storage::ColumnFamily::TxDir,
+                    &crate::segment::format::encode_tx_ordinal_key(0, ordinal),
+                    crate::segment::format::TX_ORDINAL_VALUE_LEN,
+                )
+                .map_err(bitcoin_rs_storage::StorageError::backend)?
+                .and_then(|value| crate::segment::format::decode_tx_ordinal_value(&value))
+                .ok_or("tx ordinal row")?;
+            assert_eq!(row.txid[..8], txid_prefix);
+            assert_eq!((row.height, row.offset, row.len), (height, offset, len));
             found.push(TxDirEntry {
-                txid,
+                txid: row.txid,
                 height,
-                block_hash,
+                block_hash: row.block_hash,
                 ordinal,
                 offset,
                 len,
@@ -585,7 +581,8 @@ mod tail_gate_tests {
     }
     // PRJ-03
     #[test]
-    fn script_live_only_seals_cuts_and_reopens() -> Result<(), crate::portable::TestError> {
+    fn script_live_only_commits_write_no_disabled_rows_or_tail()
+    -> Result<(), crate::portable::TestError> {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(RocksDbStore::open(dir.path())?);
         let caps = IndexCapabilities::SCRIPT_LIVE;
@@ -603,7 +600,7 @@ mod tail_gate_tests {
             let prepared = writer.prepare_block_from_facts(caps, block.clone())?;
             batch
                 .try_push(prepared)
-                .map_err(|_| "seal batch must admit the block")?;
+                .map_err(|_| "the batch must admit the block")?;
         }
         writer.commit_forward(batch)?;
         let snapshot = store.snapshot()?;
@@ -619,48 +616,35 @@ mod tail_gate_tests {
             filter_rows += 1;
         }
         assert_eq!(filter_rows, 0);
+        assert!(
+            snapshot
+                .iter_prefix(
+                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                    crate::segment::tail::LOG_PREFIX,
+                )?
+                .next()
+                .transpose()?
+                .is_none(),
+            "ScriptLive-only commits must not create undo logs before restart"
+        );
         drop(snapshot);
         drop(writer);
-        let scratch = tempfile::tempdir()?;
-        crate::segment::seal_tail_generation(store.as_ref(), 1, 0, caps, scratch.path())?;
-        let snapshot = store.snapshot()?;
-        let mut tx_rows = 0;
-        for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::TxDir, &[])? {
-            let _ = item?;
-            tx_rows += 1;
-        }
-        assert_eq!(tx_rows, 0);
-        let mut filter_rows = 0;
-        for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::Filters, &[])? {
-            let _ = item?;
-            filter_rows += 1;
-        }
-        assert_eq!(filter_rows, 0);
-        drop(snapshot);
-        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let mut writer = IndexWriter::open(Arc::clone(&store), 2)?;
+        writer.restore_tail_bounds()?;
+        assert_eq!(
+            writer.watermarks()?.script_live,
+            Some(crate::IndexWatermark {
+                height: 2,
+                hash: blocks[2].hash,
+            })
+        );
         let snapshot = store.snapshot()?;
         let state = crate::segment::tail::load(snapshot.as_ref())?;
-        assert_eq!(state.at, Some((2, blocks[2].hash)));
-        drop(snapshot);
-        drop(writer);
-        let snapshot = store.snapshot()?;
-        let mut batch = store.new_batch();
-        let removed = crate::segment::tail::unwind_tail_block(&mut batch, snapshot.as_ref(), 2)?;
-        assert!(removed);
-        drop(snapshot);
-        store.write_durable(batch)?;
-        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
-        let snapshot = store.snapshot()?;
-        let state = crate::segment::tail::load(snapshot.as_ref())?;
-        assert_eq!(state.at, Some((1, blocks[1].hash)));
-        drop(snapshot);
-        drop(writer);
-        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
-        let snapshot = store.snapshot()?;
-        let state = crate::segment::tail::load(snapshot.as_ref())?;
-        assert_eq!(state.at, Some((1, blocks[1].hash)));
-        drop(snapshot);
-        drop(writer);
+        assert_eq!(
+            (state.tail_blocks(), state.at),
+            (0, None),
+            "ScriptLive-only commits leave no mutable tail for a later history backfill"
+        );
         Ok(())
     }
     #[test]
@@ -699,6 +683,10 @@ mod tail_gate_tests {
         let mut batch = store.new_batch();
         batch.put(bitcoin_rs_storage::ColumnFamily::IdxMeta, &key, &stripped);
         store.write_durable(batch)?;
+        assert!(matches!(
+            IndexWriter::open(Arc::clone(&store), 2),
+            Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
         let snapshot = store.snapshot()?;
         let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0);
         let Err(crate::IndexError::CorruptTailLog { height }) = result else {
@@ -861,7 +849,6 @@ mod tests {
     use super::{
         IndexCapability, IndexError, IndexReader, IndexWatermark, IndexWriter, Indexer, SpentCoins,
     };
-    use crate::segment::tail::PreparedTail;
     use crate::{ScriptHash, ScriptLiveRow};
 
     type StoredRows = Vec<(ColumnFamily, Vec<u8>)>;
@@ -944,7 +931,7 @@ mod tests {
         let store = Arc::new(RocksDbStore::open(dir.path())?);
         let writer = IndexWriter::open(Arc::clone(&store), 1)?;
 
-        let outpoint = spent_outpoint(5, 0);
+        let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&[5; 32])), 0);
         let row = crate::types::ScriptLiveRow::new(scripthash, &outpoint);
         let coin = crate::types::ScriptLiveCoin::new(scripthash, 1_000, 1, false);
         let mut bytes = row.as_bytes().to_vec();
@@ -1346,10 +1333,6 @@ mod tests {
         }
     }
 
-    fn spent_outpoint(label: u8, vout: u32) -> OutPoint {
-        OutPoint::new(Txid(Hash256::from_le_bytes(&[label; 32])), vout)
-    }
-
     fn tx_occurrences(first: u8, count: u8) -> Vec<crate::segment::import::TxOccurrence> {
         (0..count)
             .map(|i| crate::segment::import::TxOccurrence {
@@ -1452,7 +1435,7 @@ mod tests {
     #[test]
     fn a_spend_of_an_output_sealed_under_the_other_capability_preserves_its_identity()
     -> Result<(), crate::portable::TestError> {
-        use crate::segment::format::{decode_spend_dir_key, decode_spend_dir_value};
+        use crate::segment::format::{SpendDirKey, decode_spend_dir_key};
         use bitcoin_rs_storage::committed_facts::{
             CommittedBlock, CreatedOutput, SpentPrevout, TxFacts,
         };
@@ -1519,11 +1502,11 @@ mod tests {
         let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
         let mut tail = writer.tail_for(None)?;
         let mut batch = store.new_batch();
-        let prepared = PreparedTail::for_capabilities(
-            &spending,
+        let prepared = writer.prepare_block_from_facts(
             crate::IndexCapabilities::HISTORICAL.with_compact_filters(true),
-        );
-        writer.append_forward_tail(&mut tail, &[(spending, prepared)], &mut batch)?;
+            spending,
+        )?;
+        writer.append_forward_tail(&mut tail, &[prepared], &mut batch)?;
         store.write_durable(batch)?;
 
         let snapshot = store.snapshot()?;
@@ -1537,42 +1520,57 @@ mod tests {
         );
         assert_eq!(
             decode_spend_dir_key(&spends[0].0),
-            Some((0, [0xA1; 32], 0, 2))
-        );
-        assert_eq!(
-            decode_spend_dir_value(&spends[0].1),
-            Some(spending_ordinal),
+            Some(SpendDirKey {
+                gen_id: 0,
+                txid_prefix: [0xA1; 8],
+                vout: 0,
+                spending_height: 2,
+                spending_ordinal,
+            }),
             "the spender follows every transaction in the sealed creation block"
         );
+        assert!(spends[0].1.is_empty());
         Ok(())
     }
 
     // IDX-02
     #[test]
-    fn spend_event_codec_preserves_full_identity_and_rejects_noncanonical_lengths() {
+    fn spend_event_codec_keeps_the_outpoint_prefix_and_rejects_noncanonical_lengths() {
         use crate::segment::format::{
-            decode_spend_dir_key, decode_spend_dir_value, encode_spend_dir_key,
-            encode_spend_dir_value, spend_dir_outpoint_prefix,
+            SpendDirKey, decode_spend_dir_key, encode_spend_dir_key, spend_dir_outpoint_prefix,
+            spend_txid_prefix,
         };
 
-        let key = encode_spend_dir_key(7, &[0xA5; 32], u32::MAX, 42);
-        assert_eq!(
-            decode_spend_dir_key(&key),
-            Some((7, [0xA5; 32], u32::MAX, 42))
+        let mut txid = [0xA5; 32];
+        txid[8..].fill(0x5A);
+        let spend = SpendDirKey {
+            gen_id: 7,
+            txid_prefix: spend_txid_prefix(&txid),
+            vout: u32::MAX,
+            spending_height: 42,
+            spending_ordinal: 0x0102_0304,
+        };
+        let key = encode_spend_dir_key(&spend);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&7_u64.to_be_bytes());
+        expected.extend_from_slice(&[0xA5; 8]);
+        expected.extend_from_slice(&[0xFF; 4]);
+        expected.extend_from_slice(&[0, 0, 0, 42]);
+        expected.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(key.as_slice(), expected.as_slice());
+        assert_eq!(decode_spend_dir_key(&key), Some(spend));
+        assert_eq!(&key[..20], &spend_dir_outpoint_prefix(7, &txid, u32::MAX));
+        assert_ne!(
+            key,
+            encode_spend_dir_key(&SpendDirKey {
+                spending_ordinal: 0x0102_0305,
+                ..spend
+            }),
+            "two spending transactions at one height keep one row each"
         );
-        assert_eq!(
-            &key[..44],
-            &spend_dir_outpoint_prefix(7, &[0xA5; 32], u32::MAX)
-        );
-        assert_ne!(key, encode_spend_dir_key(7, &[0xA5; 32], u32::MAX, 43));
-        assert_eq!(decode_spend_dir_key(&key[..47]), None);
+        assert_eq!(decode_spend_dir_key(&key[..27]), None);
         let mut extended = key.to_vec();
         extended.push(0);
         assert_eq!(decode_spend_dir_key(&extended), None);
-
-        let value = encode_spend_dir_value(u32::MAX);
-        assert_eq!(decode_spend_dir_value(&value), Some(u32::MAX));
-        assert_eq!(decode_spend_dir_value(&value[..3]), None);
-        assert_eq!(decode_spend_dir_value(&[0; 5]), None);
     }
 }

@@ -8,7 +8,7 @@ use bitcoin_rs_consensus::{LocktimeRule, locktime_cutoff};
 use bitcoin_rs_mempool::{MempoolMiningSnapshot, MutationResult, RemovalReason};
 
 use super::control::{AvailableMiningRule, GenerateSelection, MiningControlError};
-use super::template::{CandidateContext, CoinbaseBudget, SelectedBody};
+use super::template::{Candidate, CandidateContext, CoinbaseBudget, SelectedBody};
 
 #[derive(Debug)]
 pub struct PreparedTemplateBody {
@@ -60,6 +60,8 @@ pub trait MempoolSnapshotSource: Send + Sync {
 }
 
 pub trait ChainContextSource: Send + Sync {
+    fn validate_candidate(&self, candidate: &Candidate) -> Result<(), MiningControlError>;
+
     fn resolve_mining_context(
         &self,
         tip: &TipSnapshot,
@@ -169,9 +171,12 @@ mod tests {
         assert_eq!(context.bits, CompactTarget::from_consensus(chain_bits));
         assert_eq!(context.prev_median_time_past, 1_000_000 + 6 * 600);
         assert_eq!(context.min_time, 1_000_000 + 6 * 600 + 1);
-        assert!(!context.csv_active);
+        assert!(context.csv_active);
         assert!(context.segwit_active);
-        assert_eq!(context.locktime_cutoff(tip_time + 600), tip_time + 600);
+        assert_eq!(
+            context.locktime_cutoff(tip_time + 600),
+            context.prev_median_time_past
+        );
 
         let recovered = MiningChainContext::resolve(&tree, Network::Regtest, tip, tip_time + 1201)?;
         assert_eq!(recovered.bits, CompactTarget::from_consensus(0x207f_ffff));

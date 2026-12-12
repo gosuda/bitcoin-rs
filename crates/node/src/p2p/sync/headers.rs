@@ -34,6 +34,8 @@ const MAX_UNRESOLVED_DEMONSTRATED_TIPS: usize = 8;
 
 const NEAR_TIP_WORK_BLOCKS: u64 = 144;
 
+const MAX_OFF_BEST_HEADERS: usize = bitcoin_rs_p2p::wire::MAX_HEADERS_MESSAGE_COUNT;
+
 pub(super) const MAX_HEADER_BATCHES_PER_TICK: usize = 32;
 /// Stop between whole batches, never in a download-twice response page.
 /// A final protocol-bounded batch can exceed this by at most 1,999 headers.
@@ -581,9 +583,15 @@ impl BlockSync {
             sessions
                 .into_iter()
                 .filter_map(|session| {
+                    let pending = self
+                        .peer_table
+                        .take_pending_tips(session.lease.source(session.endpoint));
+                    let drained = !pending.is_empty();
+                    let mut candidates = session.demonstrated_tips;
+                    candidates.extend(pending);
                     let mut argmax: Option<(u32, Hash256)> = None;
                     let mut unresolved: Vec<(NodeId, u32, Hash256)> = Vec::new();
-                    for hash in &session.demonstrated_tips {
+                    for hash in &candidates {
                         let Some(node_id) = tree.lookup(*hash) else {
                             continue;
                         };
@@ -603,8 +611,10 @@ impl BlockSync {
                     let mut branch_kept: Vec<NodeId> = Vec::new();
                     let mut keep = Vec::with_capacity(unresolved.len() + 1);
                     let mut best_shared = argmax.map_or(0, |(height, _)| height);
+                    let unresolved_cap = MAX_UNRESOLVED_DEMONSTRATED_TIPS
+                        .saturating_sub(usize::from(argmax.is_some()));
                     for (node_id, height, hash) in unresolved {
-                        if keep.len() >= MAX_UNRESOLVED_DEMONSTRATED_TIPS {
+                        if keep.len() >= unresolved_cap {
                             break;
                         }
                         if branch_kept.iter().any(|&kept_id| {
@@ -620,13 +630,13 @@ impl BlockSync {
                     if let Some((_, hash)) = argmax {
                         keep.push(hash);
                     }
-                    let needs_prune = keep.len() < session.demonstrated_tips.len();
+                    let needs_prune = keep.len() < candidates.len();
                     let credit = i32::try_from(best_shared).ok().filter(|height| {
                         session
                             .info
                             .is_some_and(|info| *height > info.best_known_height)
                     });
-                    (needs_prune || credit.is_some())
+                    (needs_prune || credit.is_some() || drained)
                         .then(|| (session.lease.source(session.endpoint), credit, keep))
                 })
                 .collect()
@@ -918,15 +928,10 @@ impl BlockSync {
             return Some(self.chain.admit_headers(headers));
         }
         let Some(source) = source else {
-            return Some(self.chain.admit_headers(headers));
+            return self.route_staged_page(headers);
         };
         if !wire_response {
-            if self.presync_anchor(headers).is_none()
-                || self.body_carried_header_needs_admission(headers)
-            {
-                return Some(self.chain.admit_headers(headers));
-            }
-            return None;
+            return self.route_staged_page(headers);
         }
         let outcome = {
             let parked = {
@@ -939,8 +944,14 @@ impl BlockSync {
             let mut state = if let Some(state) = parked {
                 state
             } else {
-                let Some((anchor, minimum_work)) = self.presync_anchor(headers) else {
-                    return Some(self.chain.admit_headers(headers));
+                let (fork_id, minimum_work) = match self.presync_fork(headers) {
+                    Err(error) => return Some(HeaderAdmission::Rejected(error)),
+                    Ok(None) => return Some(self.chain.admit_headers(headers)),
+                    Ok(Some(fork)) => fork,
+                };
+                let anchor = match self.header_anchor(fork_id) {
+                    Ok(anchor) => anchor,
+                    Err(error) => return Some(HeaderAdmission::Rejected(error)),
                 };
                 let params = anchor.network.headers_sync_params();
                 HeadersSyncState::new(anchor, minimum_work, params, presync_salt())
@@ -987,66 +998,33 @@ impl BlockSync {
         }
         None
     }
-    fn body_carried_header_needs_admission(&self, headers: &[Header]) -> bool {
-        let [header] = headers else {
-            return self.stale_tip_page_needs_admission(headers);
-        };
-        let tree = self.chain.block_tree();
-        let Some(parent_id) = tree.lookup(Hash256::from(header.prev_blockhash)) else {
-            return true;
-        };
-        let network = self.chain.network();
-        let hash = Hash256::from(header.compute_hash());
-        validate_pow(header, hash, network)
-            .and_then(|()| {
-                bitcoin_rs_chain::chain::validate_contextual_header(
-                    &tree,
-                    parent_id,
-                    header,
-                    network,
-                    bitcoin_rs_chain::chain::current_unix_seconds(),
-                    bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
-                )
-            })
-            .is_err()
+    fn route_staged_page(&self, headers: &[Header]) -> Option<HeaderAdmission> {
+        match self.presync_fork(headers) {
+            Err(error) => Some(HeaderAdmission::Rejected(error)),
+            Ok(Some(_)) => self
+                .first_header_in_context(headers)
+                .err()
+                .map(HeaderAdmission::Rejected),
+            Ok(None) => Some(self.chain.admit_headers(headers)),
+        }
     }
-
-    fn stale_tip_page_needs_admission(&self, headers: &[Header]) -> bool {
-        if headers.len() <= 1 {
-            return true;
-        }
-        let tree = self.chain.block_tree();
-        let network = self.chain.network();
-        let Some(first_parent) = tree.lookup(Hash256::from(headers[0].prev_blockhash)) else {
-            return true;
+    fn first_header_in_context(&self, headers: &[Header]) -> Result<(), ChainError> {
+        let Some(first) = headers.first() else {
+            return Ok(());
         };
-        if tree
-            .node(first_parent)
-            .is_ok_and(|node| node.status == NodeStatus::Invalid)
-        {
-            return true;
-        }
-        if headers.iter().any(|header| {
-            let hash = Hash256::from(header.compute_hash());
-            validate_pow(header, hash, network).is_err()
-        }) || headers.windows(2).any(|pair| {
-            Hash256::from(pair[1].prev_blockhash) != Hash256::from(pair[0].compute_hash())
-        }) {
-            return true;
-        }
-        let hash = Hash256::from(headers[0].compute_hash());
-        validate_pow(&headers[0], hash, network)
-            .and_then(|()| {
-                bitcoin_rs_chain::chain::validate_contextual_header(
-                    &tree,
-                    first_parent,
-                    &headers[0],
-                    network,
-                    bitcoin_rs_chain::chain::current_unix_seconds(),
-                    bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
-                )
-            })
-            .is_err()
+        let tree = self.chain.block_tree();
+        let prev_hash = Hash256::from(first.prev_blockhash);
+        let parent_id = tree
+            .lookup(prev_hash)
+            .ok_or(ChainError::MissingParent { prev_hash })?;
+        bitcoin_rs_chain::chain::validate_contextual_header(
+            &tree,
+            parent_id,
+            first,
+            self.chain.network(),
+            bitcoin_rs_chain::chain::current_unix_seconds(),
+            bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
+        )
     }
 
     fn advance_presync_state(
@@ -1077,8 +1055,25 @@ impl BlockSync {
     }
 
     fn anti_dos_work_threshold(&self, tree: &BlockTree) -> ChainWork {
+        static CAP_REACHED: std::sync::Once = std::sync::Once::new();
+        let near_tip = self.near_tip_work_threshold(tree);
+        let off_best = tree.off_best_node_count();
+        if off_best < MAX_OFF_BEST_HEADERS {
+            return near_tip;
+        }
+        let best = tree.tip().map_or(ChainWork::ZERO, |tip| tip.chainwork);
+        let threshold = near_tip.max(best.saturating_add(ChainWork::from(1_u64)));
+        CAP_REACHED.call_once(|| {
+            log::warn!(
+                "block sync: {off_best} retained side-branch headers reached the cap of {MAX_OFF_BEST_HEADERS}; new side-branch headers now need work above the best header tip (threshold {threshold:?})"
+            );
+        });
+        threshold
+    }
+
+    fn near_tip_work_threshold(&self, tree: &BlockTree) -> ChainWork {
         let minimum_work = self.chain.minimum_chain_work();
-        let Some(tip) = self.chain.applied_tip() else {
+        let Some(tip) = self.chain.connected_tip() else {
             return minimum_work;
         };
         let Ok(node) = tree.node(tip.tip_id) else {
@@ -1093,41 +1088,58 @@ impl BlockSync {
         minimum_work.max(tip.chainwork.saturating_sub(buffer))
     }
 
-    fn presync_anchor(&self, headers: &[Header]) -> Option<(HeaderAnchor, ChainWork)> {
-        let first = headers.first()?;
+    fn presync_fork(&self, headers: &[Header]) -> Result<Option<(NodeId, ChainWork)>, ChainError> {
+        let Some(first) = headers.first() else {
+            return Ok(None);
+        };
         let network = self.chain.network();
         let tree = self.chain.block_tree();
-        let fork_id = tree.lookup(Hash256::from(first.prev_blockhash))?;
-        let fork = tree.node(fork_id).ok()?;
+        let prev_hash = Hash256::from(first.prev_blockhash);
+        let Some(fork_id) = tree.lookup(prev_hash) else {
+            validate_pow(first, Hash256::from(first.compute_hash()), network)?;
+            return Err(ChainError::MissingParent { prev_hash });
+        };
+        let fork = tree.node(fork_id)?;
         if fork.status == NodeStatus::Invalid {
-            return None;
+            return Ok(None);
+        }
+        let mut claimed = fork.chainwork;
+        let mut expected_prev = fork.hash;
+        for header in headers {
+            let actual_prev = Hash256::from(header.prev_blockhash);
+            if actual_prev != expected_prev {
+                return Err(ChainError::NonContinuousHeader {
+                    expected_prev,
+                    actual_prev,
+                });
+            }
+            let hash = Hash256::from(header.compute_hash());
+            validate_pow(header, hash, network)?;
+            claimed = claimed.saturating_add(bitcoin_rs_chain::chain::block_work(header));
+            expected_prev = hash;
         }
         let minimum_work = self.anti_dos_work_threshold(&tree);
-        let page_self_valid = headers.iter().all(|header| {
-            let hash = Hash256::from(header.compute_hash());
-            validate_pow(header, hash, network).is_ok()
-        }) && headers.windows(2).all(|pair| {
-            Hash256::from(pair[1].prev_blockhash) == Hash256::from(pair[0].compute_hash())
-        });
-        if page_self_valid {
-            let claimed = headers.iter().fold(fork.chainwork, |sum, header| {
-                sum.saturating_add(bitcoin_rs_chain::chain::block_work(header))
-            });
-            if claimed >= minimum_work {
-                return None;
-            }
+        if claimed >= minimum_work {
+            return Ok(None);
         }
-        let median_time_past = tree.median_time_past_at(fork_id)?;
-        let anchor = HeaderAnchor {
-            network,
+        Ok(Some((fork_id, minimum_work)))
+    }
+
+    fn header_anchor(&self, fork_id: NodeId) -> Result<HeaderAnchor, ChainError> {
+        let tree = self.chain.block_tree();
+        let fork = tree.node(fork_id)?;
+        let median_time_past = tree
+            .median_time_past_at(fork_id)
+            .ok_or(ChainError::UnknownNode { id: fork_id })?;
+        Ok(HeaderAnchor {
+            network: self.chain.network(),
             height: fork.height,
             hash: fork.hash,
             header: fork.header,
             chain_work: fork.chainwork,
             median_time_past,
             locator: tree.block_locator(fork_id, LOCATOR_MAX_ENTRIES),
-        };
-        Some((anchor, minimum_work))
+        })
     }
 
     fn send_presync_getheaders(
@@ -1209,119 +1221,11 @@ fn presync_salt() -> [u8; 16] {
 #[cfg(test)]
 mod stale_tip_routing_tests {
     use super::super::BlockSync;
-    use super::super::chain::HeaderAdmission;
-    use super::super::chain::SyncChain;
-    use super::super::chain::SyncChainError;
-    use super::super::chain::WindowCommitError;
-    use bitcoin_rs_chain::chain::TipSnapshot;
+    use super::super::test_support::fixture_endpoint;
     use bitcoin_rs_chain::chain::{BlockTree, NodeStatus};
     use bitcoin_rs_consensus::header_rules::ChainWork;
-    use bitcoin_rs_consensus::primitives::{Hash256, Header, Network};
-    use parking_lot::RwLockReadGuard;
+    use bitcoin_rs_consensus::primitives::{Hash256, Network};
     use std::sync::Arc;
-
-    struct RoutingStubChain {
-        tree: parking_lot::RwLock<BlockTree>,
-        network: Network,
-        floor: ChainWork,
-        applied: parking_lot::RwLock<Option<Arc<TipSnapshot>>>,
-    }
-
-    impl RoutingStubChain {
-        fn with_floor(tree: BlockTree, floor: ChainWork) -> Self {
-            let applied = tree.tip();
-            Self {
-                tree: parking_lot::RwLock::new(tree),
-                network: Network::Regtest,
-                floor,
-                applied: parking_lot::RwLock::new(applied),
-            }
-        }
-    }
-
-    impl SyncChain for RoutingStubChain {
-        fn network(&self) -> Network {
-            self.network
-        }
-
-        fn block_tree(&self) -> RwLockReadGuard<'_, BlockTree> {
-            self.tree.read()
-        }
-
-        fn chain_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.tree.read().tip()
-        }
-
-        fn applied_tip(&self) -> Option<Arc<TipSnapshot>> {
-            self.applied.read().clone()
-        }
-
-        fn bootstrap_genesis(&self) {}
-
-        fn admit_headers(&self, headers: &[Header]) -> HeaderAdmission {
-            let mut tree = self.tree.write();
-            match bitcoin_rs_chain::chain::accept_headers(
-                &mut tree,
-                headers,
-                self.network,
-                bitcoin_rs_chain::chain::current_unix_seconds(),
-                bitcoin_rs_chain::chain::HeaderValidationMode::LiveAdmission,
-            ) {
-                Ok(admitted) => {
-                    let announced_tip = admitted
-                        .ids
-                        .last()
-                        .and_then(|id| tree.node(*id).ok())
-                        .map(|node| node.hash);
-                    let active_height = tree.tip().zip(announced_tip).and_then(|(tip, hash)| {
-                        tree.active_height_of(tip.tip_id, hash)
-                            .and_then(|h| i32::try_from(h).ok())
-                    });
-                    HeaderAdmission::Accepted {
-                        accepted: admitted.ids.len(),
-                        announced_tip,
-                        active_height,
-                        demoted_tip: admitted.demoted_tip,
-                    }
-                }
-                Err(error) => HeaderAdmission::Rejected(error),
-            }
-        }
-
-        fn minimum_chain_work(&self) -> ChainWork {
-            self.floor
-        }
-
-        fn check_body_binding(
-            &self,
-            _block: &bitcoin_rs_consensus::primitives::BlockImage,
-        ) -> Result<(), SyncChainError> {
-            Ok(())
-        }
-
-        fn window_len(&self, _serialized_sizes: &mut dyn Iterator<Item = usize>) -> usize {
-            0
-        }
-
-        fn commit_window(
-            &self,
-            _payloads: &[&bitcoin_rs_consensus::primitives::BlockImage],
-        ) -> Result<usize, WindowCommitError> {
-            Ok(0)
-        }
-
-        fn switch_to_branch(
-            &self,
-            _target: bitcoin_rs_chain::chain::NodeId,
-            _staged_body: &mut dyn FnMut(
-                Hash256,
-            )
-                -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
-            _connected_body: &mut dyn FnMut(Hash256),
-        ) -> Result<(), bitcoin_rs_chain::reorg::ReorgError> {
-            Ok(())
-        }
-    }
 
     fn routing_sync(
         tree: BlockTree,
@@ -1334,7 +1238,17 @@ mod stale_tip_routing_tests {
         let peers = Arc::new(bitcoin_rs_p2p::PeerTable::new());
         let (headers_tx, headers_rx) = crossbeam_channel::unbounded();
         let (_blocks_tx, blocks_rx) = crossbeam_channel::unbounded();
-        let chain: Arc<dyn SyncChain> = Arc::new(RoutingStubChain::with_floor(tree, floor));
+        let mut tree = tree;
+        let applied = Arc::new(arc_swap::ArcSwapOption::new(tree.tip()));
+        let header_tip = tree.tip_handle();
+        let chain = Arc::new(
+            fixture_endpoint(
+                header_tip,
+                applied,
+                Arc::new(parking_lot::RwLock::new(tree)),
+            )
+            .with_minimum_chain_work(floor),
+        );
         let sync = BlockSync::new(
             chain,
             Arc::clone(&peers),
@@ -1404,8 +1318,9 @@ mod stale_tip_routing_tests {
         tree
     }
 
+    // P2P-10
     #[test]
-    fn low_work_stale_tip_page_defers_while_broken_page_admits() {
+    fn low_work_stale_tip_page_defers_while_broken_page_is_refused() {
         let tree = regtest_tree_with_main();
         let floor = ChainWork::from_be_bytes([0xFF_u8; 32]);
         let (sync, _peers, _headers_tx) = routing_sync(tree, floor);
@@ -1420,11 +1335,11 @@ mod stale_tip_routing_tests {
         .unwrap_or_else(|error| panic!("fixture mines: {error}"));
         let valid_page = [first, second];
         assert!(
-            sync.presync_anchor(&valid_page).is_some(),
+            matches!(sync.presync_fork(&valid_page), Ok(Some(_))),
             "the fixture page must sit below the raised floor"
         );
         assert!(
-            !sync.body_carried_header_needs_admission(&valid_page),
+            sync.first_header_in_context(&valid_page).is_ok(),
             "a valid low-work stale-tip page must defer, not admit past the hold"
         );
         let mut broken = valid_page;
@@ -1440,8 +1355,9 @@ mod stale_tip_routing_tests {
                 bitcoin_rs_consensus::primitives::CompactTarget::from_consensus(0x1d00_ffff);
         }
         assert!(
-            sync.body_carried_header_needs_admission(&broken),
-            "a broken stale-tip page must admit so the fault is reported"
+            sync.presync_fork(&broken)
+                .is_err_and(|error| super::super::peers::is_peer_fault(&error)),
+            "a broken stale-tip page is refused whole with a peer fault"
         );
     }
 
@@ -1466,13 +1382,13 @@ mod stale_tip_routing_tests {
             prev = header.compute_hash();
             batch.push(header);
         }
-        let garbage = bitcoin_rs_consensus::primitives::BlockHash::from(
-            bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[0xFF_u8; 32]),
-        );
-        batch.push(
-            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_header(garbage, 104)
-                .unwrap_or_else(|error| panic!("fixture mines: {error}")),
-        );
+        let mut too_early =
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_header(prev, 104)
+                .unwrap_or_else(|error| panic!("fixture mines: {error}"));
+        too_early.time = 1;
+        bitcoin_rs_chain::chain::regtest_fixture::mine_header_to_declared_target(&mut too_early)
+            .unwrap_or_else(|error| panic!("fixture mines: {error}"));
+        batch.push(too_early);
         headers_tx
             .send(bitcoin_rs_p2p::InboundHeaders {
                 headers: batch,

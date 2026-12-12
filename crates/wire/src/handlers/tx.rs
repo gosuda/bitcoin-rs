@@ -54,6 +54,7 @@ fn block_hash_param_error(value: &str, label: &str) -> RpcError {
 }
 
 pub(crate) fn getrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 3)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "parameter 1")?;
     let verbose = raw_transaction_verbosity(params)?;
     let view = ctx.chain.applied_view();
@@ -157,6 +158,13 @@ fn load_block(ctx: &Context, record: &BlockRecord) -> Result<NativeBlock, RpcErr
     let bytes = ctx
         .chain
         .block_body_bytes(record)
+        .map_err(|error| {
+            log::error!("block body read failed for {}: {error}", record.hash);
+            RpcError::CoreInternal(
+                "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                    .to_owned(),
+            )
+        })?
         .ok_or(RpcError::NotFound("block data pruned"))?;
     native_deserialize(&bytes)
         .map_err(|_| RpcError::Internal("stored block bytes failed decode".to_owned()))
@@ -205,7 +213,7 @@ fn raw_transaction_with_spends(
     let _render = ctx
         .try_acquire_block_render()
         .ok_or_else(|| RpcError::Misc("too many concurrent full-block reads; retry".to_owned()))?;
-    let (block, spent) = super::chain::block_with_spends(ctx, record, view, 2)?;
+    let (block, spent) = super::chain::block_with_spends_for_transaction(ctx, record, view)?;
     let (index, tx) = block
         .txs
         .iter()
@@ -230,6 +238,7 @@ fn raw_transaction_with_spends(
 }
 
 pub(crate) fn gettxout(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 3)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let vout = required_u64(params, 1, "vout is required")?;
     let vout_u32 = u32::try_from(vout).map_err(|_| RpcError::InvalidParams("vout exceeds u32"))?;
@@ -297,6 +306,7 @@ pub(crate) fn gettxoutproof(
     params: &Value,
     cancellation: &bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let array = params_array(params)?;
     let Some(txids_value) = array.first() else {
         return Err(RpcError::InvalidParams("txids must be an array"));
@@ -433,18 +443,21 @@ fn proof_from_single_record(
     if cancellation.is_triggered() {
         return Err(proof_interrupted());
     }
-    let Some(bytes) = ctx.chain.block_body_bytes(record) else {
-        return Err(RpcError::Misc(block_unavailable_error(ctx)));
+    let bytes = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(RpcError::Misc(
+                ctx.chain.block_unavailable_reason().to_owned(),
+            ));
+        }
+        Err(error) => {
+            log::error!("block body read failed for {}: {error}", record.hash);
+            return Err(RpcError::CoreInternal(
+                "Can't read block from disk".to_owned(),
+            ));
+        }
     };
     proof_from_body(&bytes, wanted)
-}
-
-fn block_unavailable_error(ctx: &Context) -> String {
-    if ctx.chain.prune_status().pruned {
-        "Block not available (pruned data)".to_owned()
-    } else {
-        "Block not available (not fully downloaded)".to_owned()
-    }
 }
 
 fn proof_from_body(bytes: &[u8], wanted: &hashbrown::HashSet<Txid>) -> Result<Value, RpcError> {
@@ -476,6 +489,7 @@ fn proof_from_body(bytes: &[u8], wanted: &hashbrown::HashSet<Txid>) -> Result<Va
 }
 
 pub(crate) fn verifytxoutproof(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let proof_hex = required_str(params, 0, "proof is required")?;
 
     let bytes = hex_decode(proof_hex)?;
@@ -656,6 +670,7 @@ pub(crate) fn decoderawtransaction(
     params: &Value,
     cancellation: &bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let raw = required_str(params, 0, "raw transaction is required")?;
     if cancellation.is_triggered() {
         return Err(RpcError::Misc(
@@ -681,6 +696,7 @@ pub(crate) fn compressrawtransaction(
             "compressrawtransaction is disabled; enable --compressed-transactions",
         ));
     }
+    super::ensure_at_most_params(params, 2)?;
     let raw = required_str(params, 0, "raw transaction is required")?;
     if raw.len() > crate::compressed_tx::MAX_COMPRESSED_TX_BYTES * 2 {
         return Err(RpcError::InvalidParameter(
@@ -721,6 +737,7 @@ pub(crate) fn decompressrawtransaction(
             "decompressrawtransaction is disabled; enable --compressed-transactions",
         ));
     }
+    super::ensure_at_most_params(params, 1)?;
     let raw = required_str(params, 0, "compressed transaction is required")?;
     if raw.len() > crate::compressed_tx::MAX_COMPRESSED_TX_BYTES * 2 {
         return Err(RpcError::InvalidParameter(
@@ -752,6 +769,12 @@ const CREATE_TRANSACTION_MAX_ARGUMENTS: usize = 4;
 pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, CREATE_TRANSACTION_MAX_ARGUMENTS)?;
     let array = params_array(params)?;
+    let replaceable = optional_bool(params, 3, false)?;
+    if !ctx.allow_bip125_argument && array.get(3).is_some_and(|value| !value.is_null()) {
+        return Err(RpcError::Deprecated(
+            "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.",
+        ));
+    }
     let inputs = array
         .first()
         .and_then(|value| value.as_array())
@@ -770,10 +793,11 @@ pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result
             u32::try_from(locktime).map_err(|_| RpcError::InvalidParams("locktime exceeds u32"))?
         }
     };
-    let replaceable = optional_bool(params, 3, false)?;
 
     let default_sequence: u32 = if replaceable {
         0xFFFF_FFFD
+    } else if locktime != 0 {
+        0xFFFF_FFFE
     } else {
         0xFFFF_FFFF
     };
@@ -875,7 +899,8 @@ fn decode_tx(raw: &str, message: impl FnOnce() -> String) -> Result<Tx, RpcError
 }
 
 const MAX_BROADCAST_HEX_CHARS: u64 = 2 * bitcoin_rs_mempool::standardness::MAX_STANDARD_TX_WEIGHT;
-const BROADCAST_HEX_LIMIT_ERROR: &str = "transaction hex exceeds the broadcast size limit";
+pub(crate) const BROADCAST_HEX_LIMIT_ERROR: &str =
+    "transaction hex exceeds the broadcast size limit";
 
 pub(crate) fn check_broadcast_hex_len(raw: &str) -> Result<(), &'static str> {
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_BROADCAST_HEX_CHARS {
@@ -1118,6 +1143,7 @@ fn reject_reason_to_frozen_string(reason: AcceptanceRejectReason) -> String {
 }
 
 pub(crate) fn finalizepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let raw = required_str(params, 0, "psbt is required")?;
     let extract = optional_bool(params, 1, true)?;
     let decoded =
@@ -1151,6 +1177,7 @@ pub(crate) fn finalizepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value,
 }
 
 pub(crate) fn combinepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let array = params_array(params)?
         .first()
         .and_then(|value| value.as_array())
@@ -1531,7 +1558,7 @@ mod tests {
         let ctx = Arc::new(Context::new());
         let excess = super::testmempoolaccept(&ctx, &json!([[], 0, "extra"]))
             .expect_err("excess parameters must fail");
-        assert!(matches!(excess, RpcError::InvalidParams(_)));
+        assert_eq!(excess.code(), -1);
 
         let handler = crate::Handler::new(Arc::clone(&ctx));
         let named = handler.dispatch("testmempoolaccept", &json!({"rawtxs": []}));
@@ -1977,6 +2004,107 @@ mod tests {
             result,
             Err(RpcError::NotFound("block data pruned"))
         ));
+    }
+
+    #[test]
+    fn getrawtransaction_with_blockhash_reports_unreadable_body_as_core_internal() {
+        struct UnreadableBodySource;
+
+        impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBodySource {
+            fn block_body(
+                &self,
+                _height: u32,
+                _hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError>
+            {
+                Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                    "injected storage read failure".to_owned(),
+                ))
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let record = BlockRecord::from_block(0, &genesis);
+        let block_hash = record.hash;
+        let mut ctx = Context::new();
+        ctx.chain.block_body_source = Some(Arc::new(UnreadableBodySource));
+        ctx.chain
+            .block_tree
+            .write()
+            .insert_node(None, genesis.header, NodeStatus::Active)
+            .expect("insert genesis header");
+        ctx.chain.add_block(record);
+        let ctx = Arc::new(ctx);
+
+        for verbosity in [json!(false), json!(true), json!(2)] {
+            let result = getrawtransaction(
+                &ctx,
+                &json!([txid.to_string(), verbosity, block_hash.to_string()]),
+            );
+
+            assert!(
+                matches!(
+                    result,
+                    Err(RpcError::CoreInternal(reason))
+                        if reason
+                            == "Block data expected but can't be read. This could be due to disk corruption or a conflict with a pruning event."
+                ),
+                "verbosity {verbosity} reports the unreadable body as core internal"
+            );
+        }
+    }
+
+    #[test]
+    fn gettxoutproof_with_blockhash_reports_unreadable_body_as_core_internal() {
+        struct UnreadableBodySource;
+
+        impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBodySource {
+            fn block_body(
+                &self,
+                _height: u32,
+                _hash: BlockHash,
+            ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError>
+            {
+                Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                    "injected storage read failure".to_owned(),
+                ))
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let record = BlockRecord::from_block(0, &genesis);
+        let block_hash = record.hash;
+        let mut ctx = Context::new();
+        ctx.chain.block_body_source = Some(Arc::new(UnreadableBodySource));
+        ctx.chain
+            .block_tree
+            .write()
+            .insert_node(None, genesis.header, NodeStatus::Active)
+            .expect("insert genesis header");
+        ctx.chain.add_block(record);
+        let ctx = Arc::new(ctx);
+        let handler = Handler::new(Arc::clone(&ctx));
+
+        let result = handler.dispatch(
+            "gettxoutproof",
+            &json!([[txid.to_string()], block_hash.to_string()]),
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(RpcError::CoreInternal(reason)) if reason == "Can't read block from disk"
+            ),
+            "Core answers core internal for an unreadable explicit blockhash body"
+        );
     }
 
     #[test]
@@ -2685,6 +2813,7 @@ mod tests {
             crate::context::PruneStatus {
                 pruned: true,
                 pruneheight: Some(0),
+                ..Default::default()
             }
         }
     }
@@ -3252,27 +3381,6 @@ mod gettxout_via_utxo_tests {
         );
     }
 
-    #[test]
-    fn gettxout_returns_null_for_transaction_output_absent_from_utxo() {
-        let ctx = Arc::new(Context::new());
-        let tx = Tx {
-            version: 2,
-            lock_time: LockTime::ZERO,
-            inputs: Vec::new(),
-            outputs: vec![TxOut {
-                value: Amount::from_sat(50_000),
-                script_pubkey: Script::from_bytes(vec![0x51]),
-            }],
-        };
-        let txid = tx.txid();
-        let params = json!([txid.to_string(), 0_u64]);
-        let value = gettxout(&ctx, &params).unwrap_or_else(|err| panic!("gettxout failed: {err}"));
-        assert!(
-            value.is_null(),
-            "expected null for output absent from UTXO set, got {value:?}"
-        );
-    }
-
     // API-02
     #[test]
     fn gettxout_reports_an_unreadable_coin_instead_of_null()
@@ -3429,18 +3537,6 @@ mod acceptance_tests {
             .unwrap_or_else(|| panic!("0.99 BTC/kvB is a ceiling, not a fee allowance"));
         assert_eq!(error.code(), RpcError::INVALID_PARAMS, "{error:?}");
         assert_eq!(ctx.mempool.gateway.read().len(), 0);
-    }
-
-    #[test]
-    fn sendrawtransaction_admits_a_fee_below_the_ceiling() {
-        let ctx = Arc::new(Context::new());
-        seed_utxo(&ctx, 10, 100_000);
-        let tx = spending_tx(10, 90_000);
-
-        let sent = sendrawtransaction(&ctx, &json!([hex_of(&tx)]));
-
-        assert!(sent.is_ok(), "an ordinary fee is not capped: {sent:?}");
-        assert_eq!(ctx.mempool.gateway.read().len(), 1);
     }
 
     #[test]

@@ -69,7 +69,7 @@ excluded. Ordinary hostname peers are rejected with a general proxy; use
 numeric IP endpoints there. Onion destinations never use local DNS.
 Human-readable `.i2p` names from `--connect` or `addnode` use IVNP's SAM naming
 resolver when available; Bitcoin peer identity is the resulting Destination
-hash. Use canonical `*.b32.i2p:port` addresses for deterministic removal.
+hash. Removal matches the name given at add time (or the same numeric endpoint under another spelling).
 
 For Tor-only outbound operation, start external Tor with a SOCKS port and run:
 
@@ -111,7 +111,7 @@ bindings. `getnetworkinfo` reports configured routes, effective restrictions,
 live reachability observations and active inbound service addresses. A live
 control service is not evidence of end-to-end Bitcoin interoperability, and
 fresh SOCKS credentials alone do not establish anonymity. The manually run
-[overlay interoperability workflow](../.github/workflows/scheduled.yml) (select the `overlay` lane when dispatching)
+[overlay interoperability workflow](../.depot/workflows/scheduled.yml) (in the Depot dashboard, select the Scheduled workflow and dispatch it with `lane=overlay`)
 records external-backend Bitcoin exchange and restart evidence separately
 from deterministic local protocol fixtures.
 
@@ -206,6 +206,9 @@ The Docker image also keeps RPC on loopback. To serve RPC outside the
 container, explicitly set `BITCOIN_RS_RPC_BIND=0.0.0.0:8332` together
 with operator-specific credentials. Publish the port only to trusted
 clients; Basic auth is not encrypted without a TLS-terminating proxy.
+The book chapters [Run with Docker Compose](book/src/run/docker-compose.md)
+and [Run on Kubernetes with Helm](book/src/run/kubernetes.md) give complete
+deployments with these settings.
 
 `--txindex` is the explicit Core-compatible txindex promise. `--scriptindex=utxo` enables the live script view; `--scriptindex=full` also enables confirmed script history. `--rest=true` enables the unauthenticated Core REST routes on the RPC listener.
 
@@ -224,7 +227,7 @@ The optional `silent-payments` build feature plus `--silent-payments` enables
 the authenticated, experimental `getblocktweaks` RPC. It needs retained certified
 block inputs rather than txindex; see [Silent Payments usage and limits](silent-payments.md).
 
-`--fast-sync` (also `BITCOIN_RS_FAST_SYNC` or `fast_sync` in TOML) relaxes the block-download policy. The node targets 32 full-relay outbound peers instead of 8 (its two block-relay-only slots are unchanged). It fans block requests out as soon as two eligible outbound peers are connected instead of eight. It divides the 256-block download window across the eligible peers with a floor of 8 blocks per peer instead of 16; two peers get 128 each. The 8-block floor is reached at 32 peers. Consensus validation is unchanged. The mode is opt-in and its throughput has not been measured against the default.
+`--fast-sync` (also `BITCOIN_RS_FAST_SYNC` or `fast_sync` in TOML) relaxes the block-download policy. The node targets 32 full-relay outbound peers instead of 8 (its two block-relay-only slots are unchanged). It fans block requests out as soon as two eligible outbound peers are connected instead of eight. It divides the 256-block download window across the eligible peers with a floor of 8 blocks per peer instead of 16; two peers get 128 each. The 8-block floor is reached at 32 peers. Fast sync raises the shared receive allowance from 64 MiB to 320 MiB and the shared block-image ingress allowance from 384 MiB to 2,176 MiB. The node uses this allowance in addition to the database cache. Consensus validation is unchanged. The mode is opt-in and its throughput has not been measured against the default.
 
 ## Check progress
 
@@ -338,7 +341,7 @@ See [contracts/storage-footprint.md](contracts/storage-footprint.md).
 `--validation-mode` (also `BITCOIN_RS_VALIDATION_MODE` or `validation_mode` in TOML) selects which historical script verification the apply path may skip. Non-script consensus checks always run.
 
 - `assume-valid` (default): Bitcoin Core `-assumevalid` semantics. Scripts are skipped through `--assume-valid-height` only while the active chain contains the pinned network anchor.
-- `full`: every script executes; `--assume-valid-height` is ignored. Every committed block must have executed its scripts. When the stored chain was committed with scripts skipped, or its attestation is missing, the next `full` start rebuilds the chainstate from the stored blocks. It executes every script; this needs an unpruned datadir. A datadir that was pruned stops with `full validation requires an unpruned datadir; restart with --validation-mode assume-valid or resync`.
+- `full`: every script executes; an explicit `--assume-valid-height` fails startup, so omit it and the height resolves to `0`. Every committed block must have executed its scripts. When the stored chain was committed with scripts skipped, or its attestation is missing, the next `full` start rebuilds the chainstate from the stored blocks. It executes every script; this needs an unpruned datadir. A datadir that was pruned stops with `full validation requires an unpruned datadir; restart with --validation-mode assume-valid or resync`.
 
 Startup replay distinguishes cold revalidation from recovery after an accepted checkpoint; [the recovery contract](contracts/recovery.md#rcv-02-ordered-commit-protocol) defines that trust boundary.
 
@@ -361,6 +364,25 @@ cargo build --release -p bitcoin-rs --features kernel
 ```
 
 Direct `bitcoin-rs-consensus` library callers have no config file, environment, or CLI to set. `kernel::BlockParse::parse(raw, engine)` takes a `bitcoin_rs_consensus::ValidationEngine` value. `kernel::verify_tx_scripts(tx, spent, flags, engine, signature_cache)` and `verify_transaction(..., engine, signature_cache)` take both the engine and a trailing `Option<&bitcoin_rs_consensus::script::SignatureCache>`. Pass `None` for uncached calls. Pass `Some(&cache)` for serial native reuse across multiple passes over the same transaction. When `ValidationEngine::Kernel` is selected, kernel verification ignores the signature cache while running all standard checks, and its behavior is unchanged. Lower-level callers using `PreparedTransaction::verify_input(input_index, flags, signature_cache)` also pass the optional cache reference per call without storing it inside the prepared transaction. That keeps `PreparedTransaction` shareable across parallel input checks during block verification. A binary embedder that wants one setting should resolve `ValidationEngine` itself and pass it down exactly as `bitcoin-rs-node` does.
+
+## BIP360 P2MR regtest experiment
+
+`--bip360-p2mr-experiment` (also `BITCOIN_RS_BIP360_P2MR_EXPERIMENT=true` or `bip360_p2mr_experiment = true` in TOML) makes a regtest node enforce the BIP360 Pay-to-Merkle-Root script-path rule from the genesis block. It is off by default. BIP360 is a proposed soft fork that no public network has activated, so this setting is only for tests on your own regtest network.
+
+The experiment follows BIP360 version 0.13.0. For a single-leaf tree, the control block is one byte. The node checks the commitment and applies the same script rules as for a deeper tree. A failing depth-zero script, such as one with a missing required signature, now invalidates a block. The mempool still rejects these depth-zero spends as a relay policy.
+
+- It works only with `--network regtest`. With mainnet, testnet3, testnet4, or signet the node refuses to start.
+- It needs the native engine. With `--validation-engine kernel` the node refuses to start, because libbitcoinkernel does not check this rule.
+- It needs a new, empty data directory. On the first start the node writes a `RULE_PROFILE` file there. From then on that data directory starts only with the experiment on, and a data directory created without the experiment starts only with it off. In both cases startup stops with an error that names both settings; nothing is converted or deleted. Keep a separate data directory for each setting. Do not delete the `RULE_PROFILE` file: without it the node opens the data directory under the default rules with no error.
+- Relay and mining follow the experiment. The mempool accepts new P2MR outputs and P2MR spends, checks their scripts under the experiment rules, and block templates can include them. Leaf arguments may be up to 80 bytes. In a leaf that uses the post-quantum opcodes, each signature opcode allows one argument of up to 8,000 bytes, so put large public keys in the leaf script. The mempool rejects an annex, a P2MR tree with no path node, and an unknown leaf version. Without the experiment, the mempool still rejects version 2 outputs and spends as non-standard.
+- The experiment also runs post-quantum signature checks (ML-DSA-44, SLH-DSA-SHA2-128s, and round-3 Falcon-512 with padded 666-byte signatures, not FIPS 206) in P2MR leaves. These rules come from a third-party draft that is not a BIP, so a spend that uses them can be invalid on any other implementation.
+- It needs a binary built with the `p2mr-pqsig` feature. Other builds refuse to start with the experiment on.
+- The `RULE_PROFILE` file records `bip360-p2mr-v0.13.0-pqsig`. Earlier builds recorded `bip360-p2mr` or `bip360-p2mr-pqsig`. This build refuses both old markers, with or without the experiment. Keep your old directory unchanged. Do not edit the marker. Start the new experiment in a separate, empty directory.
+
+```sh
+cargo build --release -p bitcoin-rs --features p2mr-pqsig
+./target/release/bitcoin-rs --network regtest --data-dir .bitcoin-rs-p2mr-0.13.0 --bip360-p2mr-experiment
+```
 
 ## Operator migration: validation engine
 

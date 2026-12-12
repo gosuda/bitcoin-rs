@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -8,9 +8,50 @@ use crate::wire::PeerError;
 pub const BLOCK_INGRESS_BYTES: usize = 512 * 1024 * 1024;
 pub const RECEIVE_INGRESS_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, thiserror::Error)]
-#[error("receive or decode ingress budget unavailable")]
-struct ResourceRefusal;
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum IngressRefusal {
+    #[error("receive request exceeds ingress budget")]
+    ReceiveTooLarge,
+    #[error("receive ingress budget temporarily unavailable")]
+    ReceivePressure,
+    #[error("receive ingress budget stayed saturated")]
+    ReceiveStalled,
+    #[error("decoder ingress budget stayed saturated")]
+    DecodePressure,
+}
+
+impl IngressRefusal {
+    pub(crate) fn is_cause_of(&self, error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            == Some(self)
+    }
+}
+
+impl From<IngressRefusal> for std::io::Error {
+    fn from(refusal: IngressRefusal) -> Self {
+        use std::io::ErrorKind;
+
+        let kind = match refusal {
+            IngressRefusal::ReceiveTooLarge => ErrorKind::Other,
+            IngressRefusal::ReceivePressure | IngressRefusal::DecodePressure => {
+                ErrorKind::WouldBlock
+            }
+            IngressRefusal::ReceiveStalled => ErrorKind::TimedOut,
+        };
+        Self::new(kind, refusal)
+    }
+}
+
+pub(crate) const RECEIVE_PRESSURE_POLL: Duration = Duration::from_millis(100);
+
+pub(crate) fn wait_receive_release(memory: &BlockMemory, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    memory
+        .ledger()
+        .wait_released(remaining.min(RECEIVE_PRESSURE_POLL));
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Allocation {
@@ -152,8 +193,11 @@ impl BlockMemory {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<BlockMemoryCredit, std::io::Error> {
-        if bytes > self.ledger.receive_capacity() || !self.ledger.try_take_receive(bytes) {
-            return Err(std::io::Error::other(ResourceRefusal));
+        if bytes > self.ledger.receive_capacity() {
+            return Err(IngressRefusal::ReceiveTooLarge.into());
+        }
+        if !self.ledger.try_take_receive(bytes) {
+            return Err(IngressRefusal::ReceivePressure.into());
         }
         Ok(BlockMemoryCredit {
             owner: Arc::clone(self),
@@ -162,34 +206,47 @@ impl BlockMemory {
         })
     }
 
-    pub(crate) fn try_reserve_decode(
+    pub(crate) fn reserve_peer_decode(
         self: &Arc<Self>,
         bytes: usize,
+        cancelled: impl Fn() -> bool,
     ) -> Result<BlockMemoryCredit, PeerError> {
-        if bytes > self.ledger.capacity() || !self.ledger.try_take(bytes) {
-            return Err(std::io::Error::other(ResourceRefusal).into());
+        let started = Instant::now();
+        let limit = Duration::from_millis(250);
+        loop {
+            if cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "decode cancelled",
+                )
+                .into());
+            }
+            match self.try_reserve(bytes) {
+                Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        metrics::counter!("p2p.ingress_dropped_frames", "reason" => "decode")
+                            .increment(1);
+                        return Err(std::io::Error::from(IngressRefusal::DecodePressure).into());
+                    }
+                    self.ledger
+                        .wait_released(remaining.min(Duration::from_millis(100)));
+                }
+                result => return result,
+            }
         }
-        Ok(BlockMemoryCredit {
-            owner: Arc::clone(self),
-            bytes,
-            allocation: Allocation::Image,
-        })
     }
 
-    pub(crate) fn try_reserve(
-        self: &Arc<Self>,
-        bytes: usize,
-    ) -> Result<BlockMemoryCredit, PeerError> {
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<BlockMemoryCredit, PeerError> {
         if bytes > self.ledger.capacity() {
-            return Err(std::io::Error::other(
-                "compact reconstruction reservation exceeds ingress budget",
-            )
-            .into());
+            return Err(
+                std::io::Error::other("retained block reservation exceeds ingress budget").into(),
+            );
         }
         if !self.ledger.try_take(bytes) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "compact reconstruction ingress budget unavailable",
+                "retained block ingress budget unavailable",
             )
             .into());
         }
@@ -262,6 +319,24 @@ impl BlockMemoryCredit {
             Allocation::Image => self.owner.ledger.give_back(bytes),
             Allocation::Receive => self.owner.ledger.give_back_receive(bytes),
         }
+    }
+
+    /// Split the existing charge without acquiring or releasing ledger capacity.
+    ///
+    /// Both credits retain the original allocation lane. A refused split leaves
+    /// the original credit and ledger unchanged.
+    pub fn split_off(&mut self, bytes: usize) -> Result<Self, PeerError> {
+        if bytes > self.bytes {
+            return Err(
+                std::io::Error::other("block allocation split exceeded its reservation").into(),
+            );
+        }
+        self.bytes -= bytes;
+        Ok(Self {
+            owner: Arc::clone(&self.owner),
+            bytes,
+            allocation: self.allocation,
+        })
     }
 
     pub fn retain(&mut self, bytes: usize) -> Result<(), PeerError> {
@@ -354,6 +429,95 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(*memory.used.lock(), BLOCK_INGRESS_BYTES);
+        Ok(())
+    }
+
+    // BUD-01, BUD-06
+    #[test]
+    fn split_credit_conserves_usage_and_releases_each_piece_once() -> TestResult {
+        let memory = Arc::new(BlockMemory::default());
+        let mut credit = memory.try_reserve(64)?;
+        let mut split = credit.split_off(17)?;
+        assert_eq!(credit.bytes, 47);
+        assert_eq!(split.bytes, 17);
+        assert!(Arc::ptr_eq(&credit.owner, &split.owner));
+        assert!(matches!(split.allocation, Allocation::Image));
+        assert_eq!(*memory.used.lock(), 64);
+        split.retain(10)?;
+        assert_eq!(*memory.used.lock(), 57);
+        drop(credit);
+        assert_eq!(*memory.used.lock(), 10);
+        drop(split);
+        assert_eq!(*memory.used.lock(), 0);
+        Ok(())
+    }
+
+    // BUD-01, BUD-06
+    #[test]
+    fn split_credit_refuses_before_mutation_and_allows_empty_and_complete_splits() -> TestResult {
+        let memory = Arc::new(BlockMemory::default());
+        let mut credit = memory.try_reserve(64)?;
+        let error = credit
+            .split_off(65)
+            .err()
+            .ok_or(TestError::Missing("oversized split must be refused"))?;
+        assert!(matches!(PeerError::inbound(error), PeerError::Io(_)));
+        assert_eq!(credit.bytes, 64);
+        assert_eq!(*memory.used.lock(), 64);
+        let empty = credit.split_off(0)?;
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(credit.bytes, 64);
+        drop(empty);
+        assert_eq!(*memory.used.lock(), 64);
+        let complete = credit.split_off(64)?;
+        assert_eq!(credit.bytes, 0);
+        assert_eq!(complete.bytes, 64);
+        drop(credit);
+        assert_eq!(*memory.used.lock(), 64);
+        drop(complete);
+        assert_eq!(*memory.used.lock(), 0);
+        Ok(())
+    }
+
+    // BUD-01, BUD-06
+    #[test]
+    fn split_receive_credit_keeps_its_lane_through_refused_and_successful_transfers() -> TestResult
+    {
+        let used = Arc::new(Mutex::new(0));
+        let ledger = Arc::new(FixedIngressLedger {
+            capacity: 32,
+            used: Arc::clone(&used),
+            released: Condvar::new(),
+            receive_used: Mutex::new(0),
+        });
+        let memory = Arc::new(BlockMemory::new(ledger.clone()));
+        let mut receive = memory.reserve_receive(40)?;
+        let mut split = receive.split_off(24)?;
+        assert!(matches!(receive.allocation, Allocation::Receive));
+        assert!(matches!(split.allocation, Allocation::Receive));
+        assert_eq!(*used.lock(), 40);
+        assert_eq!(*ledger.receive_used.lock(), 40);
+
+        let image = memory.try_reserve(32)?;
+        assert!(!split.transfer_to_image());
+        assert!(matches!(split.allocation, Allocation::Receive));
+        assert_eq!(split.bytes, 24);
+        assert_eq!(*used.lock(), 72);
+        assert_eq!(*ledger.receive_used.lock(), 40);
+        drop(image);
+        assert!(split.transfer_to_image());
+        assert!(matches!(split.allocation, Allocation::Image));
+        assert_eq!(*used.lock(), 40);
+        assert_eq!(*ledger.receive_used.lock(), 16);
+        split.retain(20)?;
+        assert_eq!(*used.lock(), 36);
+        assert_eq!(*ledger.receive_used.lock(), 16);
+        drop(receive);
+        assert_eq!(*used.lock(), 20);
+        assert_eq!(*ledger.receive_used.lock(), 0);
+        drop(split);
+        assert_eq!(*used.lock(), 0);
+        assert_eq!(*ledger.receive_used.lock(), 0);
         Ok(())
     }
 
@@ -595,7 +759,7 @@ mod tests {
         let command = "block"
             .parse::<bitcoin::p2p::message::CommandString>()
             .map_err(std::io::Error::other)?;
-        let contents = crate::bip324::msg_type::encode(&command, block.bytes());
+        let contents = crate::bip324::msg_type::encode(&command, block.bytes(), None);
         let mut sender = crate::bip324::SendCipher::new([1; 32], [2; 32]);
         let bytes = sender
             .seal(&contents, &[], false)
@@ -609,7 +773,10 @@ mod tests {
                         Vec::new(),
                     ),
                 )),
-                send: crate::transport::SendTransport::V2(Box::new(sender)),
+                send: crate::transport::SendTransport::V2 {
+                    cipher: Box::new(sender),
+                    aliases: None,
+                },
                 protocol: crate::transport::TransportProtocol::V2 {
                     session_id: [0; 32],
                 },
@@ -660,7 +827,7 @@ mod tests {
                 let capacity = memory.ledger().receive_capacity();
                 let competing = memory.reserve_receive(capacity);
                 assert!(
-                    matches!(&competing, Err(error) if error.kind() == std::io::ErrorKind::Other),
+                    matches!(&competing, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
                     "partial receive must own quota before {terminal:?}"
                 );
                 drop(memory.try_reserve(memory.ledger().capacity())?);
@@ -842,6 +1009,7 @@ mod tests {
         used: Mutex<(usize, usize, usize)>,
         released: Condvar,
         refusals: AtomicUsize,
+        release_image_on_wait: AtomicUsize,
         cancel_on_retry: Option<crate::PeerLease>,
     }
 
@@ -852,6 +1020,7 @@ mod tests {
                 used: Mutex::new((0, 0, 0)),
                 released: Condvar::new(),
                 refusals: AtomicUsize::new(0),
+                release_image_on_wait: AtomicUsize::new(0),
                 cancel_on_retry: None,
             }
         }
@@ -877,7 +1046,12 @@ mod tests {
         }
 
         fn wait_released(&self, timeout: Duration) {
-            self.released.wait_for(&mut self.used.lock(), timeout);
+            let release = self.release_image_on_wait.swap(0, Ordering::Relaxed);
+            if release > 0 {
+                self.give_back(release);
+            } else {
+                self.released.wait_for(&mut self.used.lock(), timeout);
+            }
         }
 
         fn receive_capacity(&self) -> usize {
@@ -914,16 +1088,18 @@ mod tests {
 
     // BUD-03, BUD-07, SYNC-03, SYNC-04
     #[test]
-    fn message_loop_refuses_receive_pressure_once_and_releases_partial_backing() -> TestResult {
+    fn message_loop_retries_receive_pressure_and_releases_backing_on_cancellation() -> TestResult {
         let image = BlockImage::from_raw(bytes::Bytes::from(lean_big_block_bytes()))
             .map_err(|_| TestError::Missing("large block"))?;
         for make_peer in [legacy_receive_block, encrypted_receive_block] {
             let (outbound, _receiver) = crossbeam_channel::unbounded();
             let lease = crate::PeerLease::new(outbound);
-            let mut probe = ReceiveProbe::new(crate::recv::RECEIVE_CHUNK * 2);
+            let mut probe = ReceiveProbe::new(RECEIVE_INGRESS_BYTES);
             probe.cancel_on_retry = Some(lease.clone());
             let ledger = Arc::new(probe);
             let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            let held =
+                memory.reserve_receive(RECEIVE_INGRESS_BYTES - crate::recv::RECEIVE_CHUNK)?;
             let shared = crate::listener::ConnectionShared::new(
                 Arc::new(crate::PeerTable::new()),
                 crate::BannedReader::fixture_empty(),
@@ -951,14 +1127,94 @@ mod tests {
                 &shared,
                 None,
             );
-            assert!(
-                matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other)
-            );
-            assert!(!result.as_ref().err().is_some_and(PeerError::is_misbehavior));
-            assert_eq!(ledger.refusals.load(Ordering::Relaxed), 1);
+            result?;
+            assert_eq!(ledger.refusals.load(Ordering::Relaxed), 2);
+            assert!(lease.is_cancelled());
+            drop(held);
+            drop(peer);
             assert_eq!(ledger.used.lock().1, 0);
-            assert!(!lease.is_cancelled());
         }
+        Ok(())
+    }
+
+    fn saturated_receive_lane()
+    -> Result<(Arc<ReceiveProbe>, Arc<BlockMemory>, BlockMemoryCredit), TestError> {
+        let ledger = Arc::new(ReceiveProbe::new(crate::recv::RECEIVE_CHUNK * 2));
+        let memory = Arc::new(BlockMemory::new(ledger.clone()));
+        let held = memory.reserve_receive(crate::recv::RECEIVE_CHUNK * 2)?;
+        ledger.refusals.store(0, Ordering::Relaxed);
+        Ok((ledger, memory, held))
+    }
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn v1_handshake_waits_on_receive_pressure_instead_of_spinning() -> TestResult {
+        let (ledger, memory, held) = saturated_receive_lane()?;
+        let mut transport = crate::transport::Negotiated::v1(Magic::REGTEST);
+        transport.recv.bind_memory(&memory)?;
+        let block = BlockImage::from_local(Network::Regtest.genesis_block());
+        let mut peer = receive_peer(framed(block.bytes().to_vec())?, transport);
+        let lease = crate::PeerLease::new(crossbeam_channel::unbounded().0);
+        let deadline = Instant::now() + Duration::from_millis(350);
+
+        let result = crate::handshake::next_handshake_step(&mut peer, &lease, deadline);
+
+        assert!(
+            matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        let attempts = ledger.refusals.load(Ordering::Relaxed);
+        assert!(
+            (1..=8).contains(&attempts),
+            "receive pressure must pace retries on the ledger, saw {attempts} attempts"
+        );
+        drop(held);
+        drop(peer);
+        assert_eq!(ledger.used.lock().1, 0);
+        Ok(())
+    }
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn bip324_handshake_waits_on_receive_pressure_instead_of_spinning() -> TestResult {
+        use bitcoin::secp256k1::rand::SeedableRng as _;
+
+        let (ledger, memory, held) = saturated_receive_lane()?;
+        let mut rng = bitcoin::secp256k1::rand::rngs::StdRng::seed_from_u64(1897);
+        let mut initiator = crate::bip324::Handshake::initiator(Magic::REGTEST, &mut rng);
+        let mut responder = crate::bip324::Handshake::responder(Magic::REGTEST, &mut rng);
+        responder.bind_memory(&memory)?;
+        let outbound = initiator.take_outbound();
+        let mut stream = ReceiveFrame {
+            pause_at: outbound.len(),
+            bytes: Cursor::new(outbound),
+            terminal: None,
+            max_read: usize::MAX,
+        };
+        let lease = crate::PeerLease::new(crossbeam_channel::unbounded().0);
+        let deadline = Instant::now() + Duration::from_millis(350);
+
+        let result = crate::transport::establish(
+            &mut stream,
+            &mut responder,
+            Magic::REGTEST,
+            &lease,
+            deadline,
+        );
+
+        assert!(
+            matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut),
+            "{:?}",
+            result.as_ref().err()
+        );
+        let attempts = ledger.refusals.load(Ordering::Relaxed);
+        assert!(
+            (1..=8).contains(&attempts),
+            "receive pressure must pace retries on the ledger, saw {attempts} attempts"
+        );
+        drop(held);
+        drop(responder);
+        assert_eq!(ledger.used.lock().1, 0);
         Ok(())
     }
 
@@ -1039,7 +1295,7 @@ mod tests {
 
     // BUD-01, BUD-07
     #[test]
-    fn raw_admission_refuses_before_reading_body_and_recovers_after_release() -> TestResult {
+    fn raw_admission_pauses_before_reading_body_and_resumes_same_frame() -> TestResult {
         for (index, make_peer) in [legacy_receive_peer, encrypted_receive_peer]
             .into_iter()
             .enumerate()
@@ -1049,7 +1305,7 @@ mod tests {
             let mut peer = make_peer()?;
             let result = peer.read_message_bounded(&memory, || false);
             assert!(
-                matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other)
+                matches!(&result, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
             );
             assert_eq!(
                 peer.stream.bytes.position(),
@@ -1057,8 +1313,6 @@ mod tests {
             );
             assert_eq!(*memory.used.lock(), memory.ledger().receive_capacity());
             drop(held);
-            drop(peer);
-            let mut peer = make_peer()?;
             drop(
                 peer.read_message_bounded(&memory, || false)?
                     .ok_or(TestError::Missing("block after release"))?,
@@ -1097,7 +1351,39 @@ mod tests {
 
     // BUD-07
     #[test]
-    fn decode_admission_refuses_without_waiting_on_retained_raw_memory() -> TestResult {
+    fn decode_admission_resumes_after_image_credit_is_released() -> TestResult {
+        for make_peer in [legacy_receive_peer, encrypted_receive_peer] {
+            let ledger = Arc::new(ReceiveProbe::new(RECEIVE_INGRESS_BYTES));
+            let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            let mut peer = make_peer()?;
+            let end = peer.stream.pause_at;
+            peer.stream.max_read = 17;
+            peer.stream.pause_at = end - 1;
+            assert!(matches!(
+                peer.read_message_bounded(&memory, || false),
+                Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+            ));
+            let raw_charge = ledger.used.lock().1;
+            assert!(raw_charge >= end);
+            let held = ledger.capacity() - raw_charge;
+            assert!(ledger.try_take(held));
+            ledger.release_image_on_wait.store(held, Ordering::Relaxed);
+
+            peer.stream.pause_at = end;
+            let decoded = peer
+                .read_message_bounded(&memory, || false)?
+                .ok_or(TestError::Missing("block after decoder wait"))?;
+            assert!(matches!(decoded.0, Message::Block(_)));
+            drop(decoded);
+            assert_eq!(ledger.used.lock().0, 0);
+            assert_eq!(ledger.used.lock().1, 0);
+        }
+        Ok(())
+    }
+
+    // BUD-07
+    #[test]
+    fn decode_admission_yields_after_bounded_wait_on_retained_raw_memory() -> TestResult {
         for make_peer in [legacy_receive_peer, encrypted_receive_peer] {
             let memory = Arc::new(BlockMemory::default());
             let mut peer = make_peer()?;
@@ -1117,23 +1403,26 @@ mod tests {
                 let worker = scope.spawn(move || {
                     let mut peer = peer;
                     let result = peer.read_message_bounded(&memory, || false);
-                    let _ = sender.send(result);
+                    let dropped = peer.dropped_block.take();
+                    let _ = sender.send((result, dropped));
                 });
                 let result = receiver.recv_timeout(Duration::from_secs(5));
                 drop(held);
                 worker
                     .join()
                     .map_err(|_| TestError::Panicked("decoder waiter"))?;
-                let refused = result?;
-                assert!(
-                    matches!(&refused, Err(PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other),
-                    "{refused:?}",
-                );
-                assert!(
-                    !refused
-                        .as_ref()
-                        .err()
-                        .is_some_and(PeerError::is_misbehavior)
+                let (result, dropped) = result?;
+                assert!(result?.is_none());
+                use bitcoin::hashes::Hash as _;
+                let genesis = Network::Regtest.genesis_block().block_hash();
+                assert_eq!(
+                    dropped,
+                    Some(crate::peer::DroppedBlock::Body(
+                        bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(
+                            bitcoin::BlockHash::from_byte_array(genesis.0.to_le_bytes()),
+                        )
+                    )),
+                    "the dropped block names its hash so block sync can release the request"
                 );
                 Ok(())
             })?;
@@ -1158,6 +1447,207 @@ mod tests {
             assert_eq!(peer.stream.bytes.position(), position);
             assert_eq!(*memory.used.lock(), 0);
         }
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn raw_image_transfer_refusal_drops_block_with_inventory_and_keeps_connection() -> TestResult {
+        use bitcoin::hashes::Hash as _;
+
+        let genesis = Network::Regtest.genesis_block().block_hash();
+        let expected_inv = bitcoin::p2p::message_blockdata::Inventory::WitnessBlock(
+            bitcoin::BlockHash::from_byte_array(genesis.0.to_le_bytes()),
+        );
+        for make_peer in [legacy_receive_peer, encrypted_receive_peer] {
+            let ledger = Arc::new(ReceiveProbe::new(RECEIVE_INGRESS_BYTES));
+            let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            assert!(ledger.try_take(ledger.capacity()));
+            let mut peer = make_peer()?;
+            let ping = Message::Ping(1);
+            let mut sender = peer
+                .take_send_transport()
+                .ok_or(TestError::Missing("test frame sender"))?;
+            crate::wire::write_frame(peer.stream.bytes.get_mut(), &sender.encode(&ping)?)?;
+            peer.stream.pause_at = peer.stream.bytes.get_ref().len();
+            let result = peer.read_message_bounded(&memory, || false)?;
+            assert!(
+                result.is_none(),
+                "image-lane refusal must drop the block frame without closing the connection"
+            );
+            assert_eq!(
+                peer.dropped_block.take(),
+                Some(crate::peer::DroppedBlock::Body(expected_inv)),
+                "raw image-lane refusal must record the block inventory for sync release"
+            );
+            assert!(matches!(
+                peer.read_message_bounded(&memory, || false)?,
+                Some((Message::Ping(1), _, None))
+            ));
+            assert_eq!(ledger.used.lock().0, ledger.capacity());
+            assert_eq!(ledger.used.lock().1, 0);
+        }
+        Ok(())
+    }
+
+    // BUD-07, P2P-01
+    #[test]
+    fn compact_responses_dropped_at_decode_admission_report_their_block() -> TestResult {
+        use crate::peer::DroppedBlock;
+        use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds};
+        use bitcoin::p2p::message_blockdata::Inventory;
+        use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock};
+
+        let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let hash = block.block_hash();
+        let cases = [
+            (
+                Message::CmpctBlock(CmpctBlock {
+                    compact_block: HeaderAndShortIds::from_block(&block, 7, 2, &[0])
+                        .map_err(std::io::Error::other)?,
+                }),
+                DroppedBlock::Body(Inventory::CompactBlock(hash)),
+            ),
+            (
+                Message::BlockTxn(BlockTxn {
+                    transactions: BlockTransactions {
+                        block_hash: hash,
+                        transactions: block.txdata,
+                    },
+                }),
+                DroppedBlock::Transactions(hash),
+            ),
+        ];
+        for (message, expected) in cases {
+            let memory = Arc::new(BlockMemory::default());
+            let held = memory.reserve(memory.ledger().capacity(), || false)?;
+            let mut frame = Vec::new();
+            crate::wire::write_message(&mut frame, Magic::REGTEST, &message)?;
+            let mut peer = receive_peer(frame, crate::transport::Negotiated::v1(Magic::REGTEST));
+            assert!(peer.read_message_bounded(&memory, || false)?.is_none());
+            assert_eq!(peer.dropped_block.take(), Some(expected));
+            drop(held);
+            assert_eq!(*memory.used.lock(), 0);
+        }
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn ingress_dropped_frames_metric_distinguishes_raw_transfer_from_decode() -> TestResult {
+        use std::collections::BTreeMap;
+
+        struct DropRecorder {
+            counts: Arc<Mutex<BTreeMap<String, u64>>>,
+        }
+
+        struct DropCounter {
+            counts: Arc<Mutex<BTreeMap<String, u64>>>,
+            reason: String,
+        }
+
+        impl metrics::CounterFn for DropCounter {
+            fn increment(&self, value: u64) {
+                *self.counts.lock().entry(self.reason.clone()).or_insert(0) += value;
+            }
+
+            fn absolute(&self, value: u64) {
+                self.counts.lock().insert(self.reason.clone(), value);
+            }
+        }
+
+        impl metrics::Recorder for DropRecorder {
+            fn describe_counter(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let reason = if key.name() == "p2p.ingress_dropped_frames" {
+                    key.labels()
+                        .find(|label| label.key() == "reason")
+                        .map_or_else(String::new, |label| label.value().to_owned())
+                } else {
+                    String::from("other")
+                };
+                metrics::Counter::from_arc(Arc::new(DropCounter {
+                    counts: Arc::clone(&self.counts),
+                    reason,
+                }))
+            }
+            fn register_gauge(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let counts = Arc::new(Mutex::new(BTreeMap::new()));
+        let recorder = DropRecorder {
+            counts: Arc::clone(&counts),
+        };
+        metrics::with_local_recorder(&recorder, || -> TestResult {
+            let ledger = Arc::new(ReceiveProbe::new(RECEIVE_INGRESS_BYTES));
+            let memory = Arc::new(BlockMemory::new(ledger.clone()));
+            assert!(ledger.try_take(ledger.capacity()));
+            let mut raw_peer = encrypted_receive_peer()?;
+            assert!(raw_peer.read_message_bounded(&memory, || false)?.is_none());
+
+            let decode_memory = Arc::new(BlockMemory::default());
+            let mut decode_peer = encrypted_receive_peer()?;
+            let end = decode_peer.stream.pause_at;
+            decode_peer.stream.max_read = 17;
+            decode_peer.stream.pause_at = end - 1;
+            assert!(
+                decode_peer
+                    .read_message_bounded(&decode_memory, || false)
+                    .is_err()
+            );
+            let raw_charge = *decode_memory.used.lock();
+            let held =
+                decode_memory.reserve(decode_memory.ledger().capacity() - raw_charge, || false)?;
+            decode_peer.stream.pause_at = end;
+            assert!(
+                decode_peer
+                    .read_message_bounded(&decode_memory, || false)?
+                    .is_none()
+            );
+            drop(held);
+            Ok(())
+        })?;
+
+        let recorded = counts.lock();
+        assert_eq!(recorded.get("raw_transfer").copied(), Some(1));
+        assert_eq!(recorded.get("decode").copied(), Some(1));
         Ok(())
     }
 }

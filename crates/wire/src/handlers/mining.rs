@@ -37,7 +37,11 @@ const PRIORITISE_DUMMY_ERROR: &str =
 const PRIORITISE_DUST_ERROR: &str = "Priority is not supported for transactions with dust outputs.";
 const GENERATE_INVALID_ADDRESS: &str = "Error: Invalid address";
 
-pub(crate) fn getblocktemplate(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+pub(crate) fn getblocktemplate(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> Result<Value, RpcError> {
     let control = ctx
         .mining
         .mining_control
@@ -49,7 +53,7 @@ pub(crate) fn getblocktemplate(ctx: &Arc<Context>, params: &Value) -> Result<Val
         ensure_client_rules_for_template(ctx.chain.chain_network, &request.rules)?;
     }
     let client_rules = request.rules.clone();
-    match control.get_block_template(request) {
+    match control.get_block_template_cancel(request, cancel) {
         Ok(BlockTemplateResult::Template(template)) => {
             ensure_client_supports_mandatory_rules(&template, &client_rules)?;
             render_block_template(&template)
@@ -132,32 +136,17 @@ pub(crate) fn submitheader(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
         Err(error) => Err(map_mining_control_error(error)),
     }
 }
+const PRIORITISE_TRANSACTION_ARGUMENTS: &[&str] = &["txid", "dummy", "fee_delta"];
 pub(crate) fn prioritisetransaction(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    let (txid_str, fee_delta, dummy) = if let Some(array) = params.as_array() {
-        if array.len() > 3 {
-            return Err(RpcError::InvalidParams("too many parameters"));
-        }
-        let fee_delta = array
-            .get(2)
-            .and_then(JsonValueTrait::as_i64)
-            .ok_or_else(|| RpcError::InvalidType("parameter must be an integer".to_owned()))?;
-        (
-            array.first().and_then(JsonValueTrait::as_str),
-            fee_delta,
-            array.get(1),
-        )
-    } else if params.is_object() {
-        (
-            params.get("txid").and_then(JsonValueTrait::as_str),
-            params
-                .get("fee_delta")
-                .and_then(JsonValueTrait::as_i64)
-                .ok_or_else(|| RpcError::InvalidType("parameter must be an integer".to_owned()))?,
-            params.get("dummy"),
-        )
-    } else {
-        return Err(RpcError::InvalidParams("params must be an array or object"));
-    };
+    let bound = super::bind_named_params(params, PRIORITISE_TRANSACTION_ARGUMENTS)?;
+    let params = bound.as_ref();
+    ensure_at_most_params(params, PRIORITISE_TRANSACTION_ARGUMENTS.len())?;
+    let array = params_array(params)?;
+    let fee_delta = array
+        .get(2)
+        .and_then(JsonValueTrait::as_i64)
+        .ok_or_else(|| RpcError::InvalidType("parameter must be an integer".to_owned()))?;
+    let (txid_str, dummy) = (array.first().and_then(JsonValueTrait::as_str), array.get(1));
     let txid_str = txid_str.ok_or(RpcError::InvalidParams("txid is required"))?;
     let txid = super::parse_txid(txid_str, "txid")?;
     if let Some(dummy) = dummy
@@ -430,6 +419,7 @@ fn generateblock_tx_decode_failed(text: &str) -> RpcError {
 }
 
 fn parse_block_template_request(params: &Value) -> Result<BlockTemplateRequest, RpcError> {
+    ensure_at_most_params(params, 1)?;
     if params.is_null() {
         return Ok(BlockTemplateRequest {
             mode: BlockTemplateMode::Template,
@@ -747,6 +737,7 @@ fn map_mining_control_error(error: MiningControlError) -> RpcError {
         MiningControlError::InvalidRequest(message)
         | MiningControlError::Unavailable(message)
         | MiningControlError::Failed(message) => RpcError::Internal(message.to_string()),
+        MiningControlError::Quarantined => RpcError::Internal(error.to_string()),
         MiningControlError::Rejected(message) => RpcError::TxVerifyError(message.to_string()),
     }
 }
@@ -774,6 +765,14 @@ mod tests {
         GENERATEBLOCK_INVALID_OUTPUT, GENERATEBLOCK_MULTIPATH, GENERATEBLOCK_NEEDS_PRIVATE_KEYS,
         GENERATEBLOCK_RANGED, descriptor_checksum,
     };
+
+    fn getblocktemplate(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+        super::getblocktemplate(
+            ctx,
+            params,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        )
+    }
 
     fn sample_candidate() -> Candidate {
         let previous = Hash256::from_le_bytes(&[0x11; 32]);
@@ -1270,8 +1269,8 @@ mod tests {
         assert_eq!(control.submit_calls.load(Ordering::Relaxed), 1);
         let extra = submitblock(&ctx, &json!([hex.as_str(), "ignored", "too-many"]))
             .expect_err("a third submitblock argument must fail");
-        assert!(matches!(extra, RpcError::InvalidParams(_)));
-        assert_eq!(extra.code(), RpcError::INVALID_PARAMS);
+        assert!(matches!(extra, RpcError::Misc(_)));
+        assert_eq!(extra.code(), -1);
     }
 
     #[test]
@@ -1430,10 +1429,7 @@ mod tests {
         assert_eq!(result.as_bool(), Some(true));
         let error = prioritisetransaction(&ctx, &json!([txid_hex.as_str(), 0, 500, "unexpected"]))
             .expect_err("extra parameters must fail");
-        assert!(matches!(
-            error,
-            RpcError::InvalidParams("too many parameters")
-        ));
+        assert_eq!(error.code(), -1);
         prioritisetransaction(&ctx, &json!({"txid": txid_hex, "fee_delta": 600}))
             .unwrap_or_else(|err| panic!("named fee_delta must be accepted: {err}"));
         prioritisetransaction(&ctx, &json!([txid_hex.as_str(), 0.0, 0]))
@@ -1469,6 +1465,26 @@ mod tests {
             .expect_err("two-arg form must not treat dummy as fee_delta");
         assert!(matches!(two_args, RpcError::InvalidType(_)));
         assert_eq!(two_args.code(), RpcError::CORE_INVALID_TYPE);
+    }
+
+    // API-02
+    #[test]
+    fn prioritisetransaction_rejects_unknown_named_parameters_like_core() {
+        let ctx = Arc::new(Context::new());
+        let txid = "11".repeat(32);
+        let unknown = prioritisetransaction(
+            &ctx,
+            &json!({"txid": txid.as_str(), "dummy": 0, "fee_delta": 500, "extra": 1}),
+        )
+        .expect_err("unknown named parameter must fail");
+        assert!(matches!(unknown, RpcError::InvalidParameter(_)));
+        assert_eq!(unknown.code(), RpcError::CORE_INVALID_PARAMETER);
+        let too_many_args = prioritisetransaction(
+            &ctx,
+            &json!({"args": [txid.as_str(), 0, 500, "unexpected"]}),
+        )
+        .expect_err("too many args must fail");
+        assert_eq!(too_many_args.code(), -1);
     }
 
     fn dust_priority_tx() -> Tx {
@@ -1705,7 +1721,7 @@ mod tests {
 
         let extra = getnetworkhashps(&ctx, &json!([120, -1, 1]))
             .expect_err("trailing getnetworkhashps arguments must fail");
-        assert!(matches!(extra, RpcError::InvalidParams(_)));
+        assert_eq!(extra.code(), -1);
         assert!(control.last_hash_ps.lock().is_none());
 
         let nblocks = getnetworkhashps(&ctx, &json!([0])).expect_err("nblocks 0 must fail");
@@ -1730,6 +1746,18 @@ mod tests {
         let error = getnetworkhashps(&ctx, &json!([120, 99]))
             .expect_err("out-of-range height from control must fail");
         assert!(matches!(error, RpcError::InvalidParameter(_)));
+    }
+
+    // API-30, API-39
+    #[test]
+    fn a_quarantine_refusal_is_an_operational_error() {
+        let control = FakeMiningControl::with_template(sample_template(), sample_mining_info());
+        *control.fail.lock() = Some(MiningControlError::Quarantined);
+        let ctx = ctx_with_control(control);
+        let error = generatetoaddress(&ctx, &json!([1, REGTEST_ADDRESS]))
+            .expect_err("a quarantined coordinator refuses generation");
+        assert!(matches!(error, RpcError::Internal(_)));
+        assert_eq!(error.code(), RpcError::INTERNAL_ERROR);
     }
 
     // API-28
@@ -2217,10 +2245,7 @@ mod tests {
         let extra = generateblock(&ctx, &json!([REGTEST_ADDRESS, [], true, "unexpected"]))
             .err()
             .unwrap_or_else(|| panic!("trailing generateblock arguments must fail"));
-        assert!(matches!(
-            extra,
-            RpcError::InvalidParams("too many parameters")
-        ));
+        assert_eq!(extra.code(), -1);
     }
 
     // API-29

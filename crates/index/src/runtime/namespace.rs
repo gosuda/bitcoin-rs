@@ -5,7 +5,7 @@ use hashbrown::HashMap;
 #[derive(Debug)]
 enum NamespaceEntry {
     Active(u64),
-    Poisoned,
+    Poisoned(u64),
 }
 
 pub(super) struct NamespaceRegistry {
@@ -42,16 +42,20 @@ impl NamespaceRegistry {
                 entries.insert(key, NamespaceEntry::Active(owner));
                 true
             }
-            Some(NamespaceEntry::Active(_) | NamespaceEntry::Poisoned) => false,
+            Some(NamespaceEntry::Active(_) | NamespaceEntry::Poisoned(_)) => false,
         }
     }
 
     pub(super) fn release(&self, key: &Path, owner: u64) {
         let mut entries = self.entries.lock();
-        if let Some(NamespaceEntry::Active(current)) = entries.get(key) {
-            if *current == owner {
-                entries.remove(key);
-            }
+        if entries.get(key).is_some_and(|entry| {
+            matches!(
+                entry,
+                NamespaceEntry::Active(current) | NamespaceEntry::Poisoned(current)
+                    if *current == owner
+            )
+        }) {
+            entries.remove(key);
         }
     }
 
@@ -59,13 +63,16 @@ impl NamespaceRegistry {
         let mut entries = self.entries.lock();
         if let Some(NamespaceEntry::Active(current)) = entries.get(key) {
             if *current == owner {
-                entries.insert(key.to_path_buf(), NamespaceEntry::Poisoned);
+                entries.insert(key.to_path_buf(), NamespaceEntry::Poisoned(owner));
             }
         }
     }
 
     pub(super) fn is_poisoned(&self, key: &Path) -> bool {
-        matches!(self.entries.lock().get(key), Some(NamespaceEntry::Poisoned))
+        matches!(
+            self.entries.lock().get(key),
+            Some(NamespaceEntry::Poisoned(_))
+        )
     }
 }
 
@@ -115,6 +122,48 @@ mod tests {
             registry.entries.lock().get(&key),
             Some(NamespaceEntry::Active(1))
         ));
+    }
+
+    // EMB-01
+    #[test]
+    fn namespace_registry_reclaims_poison_only_after_proven_owner_exit() {
+        let registry = NamespaceRegistry::new();
+        let key = PathBuf::from("/tmp/test-namespace-reclaim");
+
+        assert!(registry.claim(key.clone(), 1));
+        registry.poison(&key, 1);
+        assert!(registry.is_poisoned(&key));
+        assert!(!registry.claim(key.clone(), 2));
+        registry.release(&key, 2);
+        assert!(registry.is_poisoned(&key));
+        registry.release(&key, 1);
+        assert!(!registry.is_poisoned(&key));
+        assert!(registry.claim(key.clone(), 2));
+        registry.release(&key, 2);
+        assert!(registry.claim(key.clone(), 3));
+        registry.release(&key, 3);
+        assert!(registry.entries.lock().get(&key).is_none());
+    }
+
+    // EMB-01
+    #[test]
+    fn namespace_registry_release_clears_matching_owner_in_active_or_poisoned_state() {
+        let registry = NamespaceRegistry::new();
+        let key = PathBuf::from("/tmp/test-namespace-release-either-state");
+
+        assert!(registry.claim(key.clone(), 1));
+        registry.release(&key, 2);
+        assert!(!registry.claim(key.clone(), 2));
+        registry.release(&key, 1);
+        assert!(registry.claim(key.clone(), 2));
+
+        registry.poison(&key, 2);
+        assert!(registry.is_poisoned(&key));
+        registry.release(&key, 1);
+        assert!(registry.is_poisoned(&key));
+        registry.release(&key, 2);
+        assert!(!registry.is_poisoned(&key));
+        assert!(registry.claim(key, 3));
     }
 
     #[test]

@@ -1,0 +1,581 @@
+mod pq_signing;
+
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+use bitcoin_rs_consensus::kernel::BlockParse;
+use bitcoin_rs_consensus::primitives::{
+    Amount, Block, DecodeError, Hash256, LockTime, Network, OutPoint, Script, Sequence, Tx, TxIn,
+    TxOut, Txid, Witness, consensus_bytes, deserialize,
+};
+use bitcoin_rs_consensus::script::{ScriptErrCode, ScriptError, VerifyFlags};
+use bitcoin_rs_consensus::verify_tx::BlockScriptCache;
+use bitcoin_rs_consensus::{
+    BlockView, ConsensusError, ScriptStageTimings, ValidationEngine, verify_block_input_scripts,
+};
+use pq_signing::{Falcon512, SigningError, p2mr_leaf_sighash};
+
+const FLAGS: VerifyFlags = VerifyFlags::MANDATORY
+    .union(VerifyFlags::P2MR)
+    .union(VerifyFlags::P2MR_PQSIG);
+const MAX_CHECKS_PER_INPUT: usize = 999;
+const SPEND_WEIGHT_LIMIT: usize = 4_000_000 - 2_000;
+const DEFAULT_ROUNDS: NonZeroUsize = match NonZeroUsize::new(7) {
+    Some(rounds) => rounds,
+    None => NonZeroUsize::MIN,
+};
+
+#[derive(Debug, thiserror::Error)]
+enum BenchError {
+    #[error(transparent)]
+    Signing(#[from] SigningError),
+    #[error("ML-DSA-44 or SLH-DSA signing failed")]
+    Sign(#[source] ml_dsa::signature::Error),
+    #[error("the Schnorr fixture key is invalid")]
+    Secp(#[source] bitcoin::secp256k1::Error),
+    #[error("cannot access {path}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("a measured block or its prevouts do not decode")]
+    Decode(#[source] DecodeError),
+    #[error("block script validation failed")]
+    Consensus(#[source] ConsensusError),
+    #[error("the {scheme:?} block must {expected}")]
+    Unexpected {
+        scheme: Scheme,
+        expected: &'static str,
+    },
+    #[error("a count does not fit in u32")]
+    Count(#[source] std::num::TryFromIntError),
+    #[error("/proc/self/status has no readable {0} line")]
+    ProcStatus(&'static str),
+    #[error("the measurement process failed: {0}")]
+    Child(std::process::ExitStatus),
+    #[error(
+        "unknown argument {0:?}; use rounds=N, max-inputs=N, ml-dsa-44, slh-dsa-sha2-128s, falcon-512, or schnorr"
+    )]
+    Usage(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scheme {
+    MlDsa44,
+    SlhDsaSha2_128s,
+    Falcon512,
+    Schnorr,
+}
+
+impl Scheme {
+    const ALL: [Self; 4] = [
+        Self::MlDsa44,
+        Self::SlhDsaSha2_128s,
+        Self::Falcon512,
+        Self::Schnorr,
+    ];
+
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "ml-dsa-44" => Some(Self::MlDsa44),
+            "slh-dsa-sha2-128s" => Some(Self::SlhDsaSha2_128s),
+            "falcon-512" => Some(Self::Falcon512),
+            "schnorr" => Some(Self::Schnorr),
+            _ => None,
+        }
+    }
+
+    const fn verify_opcode(self) -> u8 {
+        match self {
+            Self::MlDsa44 => 0xd1,
+            Self::SlhDsaSha2_128s => 0xd4,
+            Self::Falcon512 => 0xd7,
+            Self::Schnorr => 0xad,
+        }
+    }
+
+    const fn key_version(self) -> u8 {
+        match self {
+            Self::MlDsa44 => 1,
+            Self::SlhDsaSha2_128s => 2,
+            Self::Falcon512 => 3,
+            Self::Schnorr => 0,
+        }
+    }
+
+    const fn forged_signature_code(self) -> ScriptErrCode {
+        match self {
+            Self::MlDsa44 | Self::SlhDsaSha2_128s | Self::Falcon512 => ScriptErrCode::PqSig,
+            Self::Schnorr => ScriptErrCode::SchnorrSig,
+        }
+    }
+
+    const fn signature_len(self) -> usize {
+        match self {
+            Self::MlDsa44 => 2_420,
+            Self::SlhDsaSha2_128s => 7_856,
+            Self::Falcon512 => 666,
+            Self::Schnorr => 64,
+        }
+    }
+}
+
+enum Key {
+    MlDsa44(Box<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>>),
+    SlhDsaSha2_128s(Box<slh_dsa::SigningKey<slh_dsa::Sha2_128s>>),
+    Falcon512(Box<Falcon512>),
+    Schnorr(Keypair),
+}
+
+struct Signer {
+    scheme: Scheme,
+    pubkey: Vec<u8>,
+    key: Key,
+}
+
+impl Signer {
+    fn new(scheme: Scheme) -> Result<Self, BenchError> {
+        let (pubkey, key) = match scheme {
+            Scheme::MlDsa44 => {
+                let key = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                    &ml_dsa::Seed::from([0x24; 32]),
+                );
+                (
+                    key.verifying_key().encode().to_vec(),
+                    Key::MlDsa44(Box::new(key)),
+                )
+            }
+            Scheme::SlhDsaSha2_128s => {
+                let key = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::slh_keygen_internal(
+                    &[1; 16], &[2; 16], &[3; 16],
+                );
+                let verifying: &slh_dsa::VerifyingKey<slh_dsa::Sha2_128s> = key.as_ref();
+                (
+                    verifying.to_bytes().to_vec(),
+                    Key::SlhDsaSha2_128s(Box::new(key)),
+                )
+            }
+            Scheme::Falcon512 => {
+                let key = Falcon512::from_seed([0x35; 32])?;
+                (key.pubkey.clone(), Key::Falcon512(Box::new(key)))
+            }
+            Scheme::Schnorr => {
+                let secret = SecretKey::from_slice(&[0x11; 32]).map_err(BenchError::Secp)?;
+                let key = Keypair::from_secret_key(&Secp256k1::new(), &secret);
+                (
+                    key.x_only_public_key().0.serialize().to_vec(),
+                    Key::Schnorr(key),
+                )
+            }
+        };
+        Ok(Self {
+            scheme,
+            pubkey,
+            key,
+        })
+    }
+
+    fn sign(&mut self, digest: &[u8; 32], nonce: u64) -> Result<Vec<u8>, BenchError> {
+        Ok(match &mut self.key {
+            Key::MlDsa44(key) => key
+                .sign_deterministic(digest, &[])
+                .map_err(BenchError::Sign)?
+                .encode()
+                .to_vec(),
+            Key::SlhDsaSha2_128s(key) => key
+                .try_sign_with_context(digest, &[], None)
+                .map_err(BenchError::Sign)?
+                .to_bytes()
+                .to_vec(),
+            Key::Falcon512(key) => key.sign(digest),
+            Key::Schnorr(key) => {
+                let mut aux = [0_u8; 32];
+                aux[..8].copy_from_slice(&nonce.to_le_bytes());
+                Secp256k1::new()
+                    .sign_schnorr_with_aux_rand(&Message::from_digest(*digest), key, &aux)
+                    .serialize()
+                    .to_vec()
+            }
+        })
+    }
+}
+
+fn push(data: &[u8]) -> Vec<u8> {
+    let mut script = match u8::try_from(data.len()) {
+        Ok(len @ 0..=75) => vec![len],
+        Ok(len) => vec![0x4c, len],
+        Err(_) => {
+            let len = u16::try_from(data.len()).unwrap_or(u16::MAX).to_le_bytes();
+            vec![0x4d, len[0], len[1]]
+        }
+    };
+    script.extend_from_slice(data);
+    script
+}
+
+fn leaf_for(signer: &Signer, checks: usize) -> Vec<u8> {
+    let check = [push(&signer.pubkey), vec![signer.scheme.verify_opcode()]].concat();
+    let mut leaf = check.repeat(checks);
+    leaf.push(0x51);
+    leaf
+}
+
+fn p2mr_output(leaf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+
+    let sibling = [0x5a; 32];
+    let leaf_hash =
+        TapLeafHash::from_script(bitcoin::Script::from_bytes(leaf), LeafVersion::TapScript);
+    let root =
+        TapNodeHash::from_node_hashes(leaf_hash.into(), TapNodeHash::from_byte_array(sibling));
+    let mut script_pubkey = vec![0x52, 0x20];
+    script_pubkey.extend_from_slice(&root.to_byte_array());
+    let mut control = vec![0xc1];
+    control.extend_from_slice(&sibling);
+    (script_pubkey, control)
+}
+
+struct Built {
+    tx: Tx,
+    prevouts: Vec<TxOut>,
+}
+
+fn weight(tx: &Tx) -> usize {
+    let total = consensus_bytes(tx).len();
+    let mut stripped = tx.clone();
+    for input in &mut stripped.inputs {
+        input.witness = Witness::new();
+    }
+    consensus_bytes(&stripped).len() * 3 + total
+}
+
+fn shape(signer: &mut Signer, layout: &[usize], sign: bool) -> Result<Built, BenchError> {
+    let mut inputs = Vec::new();
+    let mut prevouts = Vec::new();
+    let mut leaves = Vec::new();
+    for (index, &checks) in (0_u64..).zip(layout) {
+        let leaf = leaf_for(signer, checks);
+        let (script_pubkey, control) = p2mr_output(&leaf);
+        let mut txid = [0_u8; 32];
+        txid[..8].copy_from_slice(&(index + 1).to_le_bytes());
+        inputs.push(TxIn {
+            previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&txid)), 0),
+            script_sig: Script::new(),
+            sequence: Sequence::from_consensus(0xffff_fffd),
+            witness: Witness::new(),
+        });
+        prevouts.push(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: Script::from_bytes(script_pubkey),
+        });
+        leaves.push((leaf, control));
+    }
+    let mut tx = Tx {
+        version: 2,
+        inputs,
+        outputs: vec![TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: Script::from_bytes(vec![0x51]),
+        }],
+        lock_time: LockTime::ZERO,
+    };
+    let mut stacks = Vec::with_capacity(layout.len());
+    for (input, (&checks, (leaf, _))) in layout.iter().zip(&leaves).enumerate() {
+        let stack = if !sign {
+            vec![vec![0; signer.scheme.signature_len()]; checks]
+        } else {
+            let digest = p2mr_leaf_sighash(
+                &tx,
+                &prevouts,
+                input,
+                leaf,
+                signer.scheme.key_version(),
+                None,
+                u32::MAX,
+            )?;
+            if signer.scheme == Scheme::Schnorr {
+                (0_u64..)
+                    .take(checks)
+                    .map(|nonce| signer.sign(&digest, nonce))
+                    .collect::<Result<_, _>>()?
+            } else {
+                vec![signer.sign(&digest, 0)?; checks]
+            }
+        };
+        stacks.push(stack);
+    }
+    for ((txin, mut stack), (leaf, control)) in tx.inputs.iter_mut().zip(stacks).zip(leaves) {
+        stack.push(leaf);
+        stack.push(control);
+        txin.witness = Witness::from_stack(stack);
+    }
+    Ok(Built { tx, prevouts })
+}
+
+fn fits(signer: &mut Signer, layout: &[usize]) -> Result<bool, BenchError> {
+    Ok(weight(&shape(signer, layout, false)?.tx) <= SPEND_WEIGHT_LIMIT)
+}
+
+fn packed_layout(signer: &mut Signer, max_inputs: usize) -> Result<Vec<usize>, BenchError> {
+    let mut layout = Vec::new();
+    while layout.len() < max_inputs {
+        layout.push(MAX_CHECKS_PER_INPUT);
+        if fits(signer, &layout)? {
+            continue;
+        }
+        let (mut low, mut high) = (0, MAX_CHECKS_PER_INPUT);
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            if let Some(last) = layout.last_mut() {
+                *last = middle;
+            }
+            if fits(signer, &layout)? {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        layout.pop();
+        if low > 0 {
+            layout.push(low);
+        }
+        break;
+    }
+    Ok(layout)
+}
+
+fn block_of(tx: Tx) -> Block {
+    let mut block = Network::Regtest.genesis_block();
+    block.txs = vec![tx];
+    block
+}
+
+fn verify_block(block: &Block, prevouts: &[TxOut]) -> Result<Duration, BenchError> {
+    let parsed = BlockParse::parse(&consensus_bytes(block), ValidationEngine::Native)
+        .map_err(BenchError::Consensus)?;
+    let (source, facts) = parsed
+        .into_parts(&block.txs)
+        .map_err(BenchError::Consensus)?;
+    let mut view = BlockView::from_facts(&block.txs, facts);
+    view.set_resolved(vec![prevouts.iter().cloned().map(Some).collect()]);
+    let mut timings = ScriptStageTimings::default();
+    let started = Instant::now();
+    verify_block_input_scripts(
+        &mut view,
+        0,
+        0,
+        FLAGS,
+        &mut timings,
+        &source,
+        BlockScriptCache::Uncached,
+    )
+    .map_err(BenchError::Consensus)?;
+    Ok(started.elapsed())
+}
+
+fn median(mut samples: Vec<Duration>) -> Duration {
+    samples.sort_unstable();
+    let middle = samples.len() / 2;
+    let high = samples.get(middle).copied().unwrap_or_default();
+    match middle.checked_sub(1).and_then(|index| samples.get(index)) {
+        Some(&low) if samples.len().is_multiple_of(2) => low + high.saturating_sub(low) / 2,
+        _ => high,
+    }
+}
+
+fn count(value: usize) -> Result<u32, BenchError> {
+    u32::try_from(value).map_err(BenchError::Count)
+}
+
+fn status_kib(field: &'static str) -> Result<u64, BenchError> {
+    let path = Path::new("/proc/self/status");
+    let status = std::fs::read_to_string(path).map_err(|source| BenchError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|value| value.trim().strip_suffix("kB")?.trim().parse().ok())
+        .ok_or(BenchError::ProcStatus(field))
+}
+
+fn reset_peak_rss() -> Result<(), BenchError> {
+    let path = Path::new("/proc/self/clear_refs");
+    std::fs::write(path, "5").map_err(|source| BenchError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
+    std::fs::read(path).map_err(|source| BenchError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn measure(args: &[String]) -> Result<(), BenchError> {
+    let [block_path, prevouts_path, rounds, checks] = args else {
+        return Err(BenchError::Usage(args.join(" ")));
+    };
+    let rounds: NonZeroUsize = rounds
+        .parse()
+        .map_err(|_| BenchError::Usage(rounds.clone()))?;
+    let checks: usize = checks
+        .parse()
+        .map_err(|_| BenchError::Usage(checks.clone()))?;
+    let block: Block = deserialize(&read(Path::new(block_path))?).map_err(BenchError::Decode)?;
+    let holder: Tx = deserialize(&read(Path::new(prevouts_path))?).map_err(BenchError::Decode)?;
+    rayon::broadcast(|_| ());
+    reset_peak_rss()?;
+    let start_rss = status_kib("VmRSS")?;
+    let mut samples = Vec::with_capacity(rounds.get());
+    for _ in 0..rounds.get() {
+        samples.push(verify_block(&block, &holder.outputs)?);
+    }
+    let peak_rss = status_kib("VmHWM")?;
+    let fastest = samples.iter().min().copied().unwrap_or_default();
+    let slowest = samples.iter().max().copied().unwrap_or_default();
+    let middle = median(samples);
+    println!(
+        "  validation: median {:.1} ms (min {:.1}, max {:.1}) over {rounds} runs, {:.1} us per check, {} rayon threads",
+        middle.as_secs_f64() * 1e3,
+        fastest.as_secs_f64() * 1e3,
+        slowest.as_secs_f64() * 1e3,
+        (middle / count(checks.max(1))?).as_secs_f64() * 1e6,
+        rayon::current_num_threads(),
+    );
+    println!(
+        "  memory: peak RSS {peak_rss} KiB while parsing and validating, RSS {start_rss} KiB after loading the serialized block and prevouts"
+    );
+    Ok(())
+}
+
+fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result<(), BenchError> {
+    let mut signer = Signer::new(scheme)?;
+    let layout = packed_layout(&mut signer, max_inputs.get())?;
+    let built = shape(&mut signer, &layout, true)?;
+    let checks: usize = layout.iter().sum();
+    let shape = match layout.as_slice() {
+        [first, .., last] if layout.len() > 3 => {
+            format!("{} x {first} + {last}", layout.len() - 1)
+        }
+        _ => format!("{layout:?}"),
+    };
+    println!(
+        "{scheme:?}: {} inputs with {shape} checks, {checks} checks, spending transaction weight {} WU",
+        layout.len(),
+        weight(&built.tx),
+    );
+    let block = block_of(built.tx.clone());
+    verify_block(&block, &built.prevouts)?;
+    let mut forged = built.tx;
+    if let Some(input) = forged.inputs.last_mut() {
+        let mut stack: Vec<Vec<u8>> = input.witness.iter().map(<[u8]>::to_vec).collect();
+        if let Some(byte) = stack
+            .first_mut()
+            .and_then(|signature| signature.get_mut(10))
+        {
+            *byte ^= 1;
+        }
+        input.witness = Witness::from_stack(stack);
+    }
+    let expected = ScriptError::Invalid {
+        code: scheme.forged_signature_code(),
+    }
+    .to_string();
+    match verify_block(&block_of(forged), &built.prevouts) {
+        Err(BenchError::Consensus(ConsensusError::Script {
+            input_index,
+            reason,
+            ..
+        })) if input_index + 1 == layout.len() && reason == expected => {}
+        _ => {
+            return Err(BenchError::Unexpected {
+                scheme,
+                expected: "fail with a signature error at the input whose signature bit changed",
+            });
+        }
+    }
+
+    let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
+        path: std::env::temp_dir(),
+        source,
+    })?;
+    let block_path = dir.path().join("block");
+    let prevouts_path = dir.path().join("prevouts");
+    let holder = Tx {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: Script::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        outputs: built.prevouts,
+        lock_time: LockTime::ZERO,
+    };
+    for (path, bytes) in [
+        (&block_path, consensus_bytes(&block)),
+        (&prevouts_path, consensus_bytes(&holder)),
+    ] {
+        std::fs::write(path, bytes).map_err(|source| BenchError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    }
+    drop(block);
+    let exe = std::env::current_exe().map_err(|source| BenchError::Io {
+        path: PathBuf::from("current_exe"),
+        source,
+    })?;
+    let status = Command::new(&exe)
+        .arg("measure")
+        .arg(&block_path)
+        .arg(&prevouts_path)
+        .arg(rounds.to_string())
+        .arg(checks.to_string())
+        .status()
+        .map_err(|source| BenchError::Io { path: exe, source })?;
+    drop(dir);
+    if !status.success() {
+        return Err(BenchError::Child(status));
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), BenchError> {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != "--bench")
+        .collect();
+    if let Some(("measure", rest)) = args.split_first().map(|(mode, rest)| (mode.as_str(), rest)) {
+        return measure(rest);
+    }
+    let mut rounds = DEFAULT_ROUNDS;
+    let mut max_inputs = NonZeroUsize::MAX;
+    let mut schemes = Vec::new();
+    for arg in &args {
+        let usage = || BenchError::Usage(arg.clone());
+        if let Some(value) = arg.strip_prefix("rounds=") {
+            rounds = value.parse().map_err(|_| usage())?;
+        } else if let Some(value) = arg.strip_prefix("max-inputs=") {
+            max_inputs = value.parse().map_err(|_| usage())?;
+        } else {
+            schemes.push(Scheme::named(arg).ok_or_else(usage)?);
+        }
+    }
+    if schemes.is_empty() {
+        schemes = Scheme::ALL.to_vec();
+    }
+    for scheme in schemes {
+        run(scheme, rounds, max_inputs)?;
+    }
+    Ok(())
+}

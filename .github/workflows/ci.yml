@@ -1,14 +1,12 @@
 name: CI
 
-# PR checks; the same file also runs for merge-queue groups and main pushes.
-# Deep lanes: deep.yml. Nightly campaigns: scheduled.yml.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-  merge_group:
-  push:
-    branches: [main]
-  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -18,28 +16,33 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: "1"
+  CARGO_NET_RETRY: "5"
 
 jobs:
   lint:
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: ${{ runner.os }}-cargo-deny-db-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-deny-db-
       - run: bash scripts/ci-setup.sh deny
       - run: ./scripts/ci-pr.sh fmt
       - run: ./scripts/ci-pr.sh deny
       - run: ./scripts/ci-pr.sh contracts
       - name: Script tools
         run: |
-          for f in fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
+          for f in deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
-  # Path-gated on pull requests (all paths on manual runs), as the old fuzz-build,
-  # fuzz-lockfile and template-provider-lockfile workflows were.
   fuzz:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 60
     steps:
@@ -48,20 +51,24 @@ jobs:
           persist-credentials: false
       - name: Lockfile drift
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(crates/[^/]+/Cargo\.toml|fuzz/|Cargo\.toml$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(crates/[^/]+/Cargo\.toml|fuzz/|Cargo\.toml$|scripts/ci-setup\.sh)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh nightly
-          cargo +nightly metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+          NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
+          cargo +"${NIGHTLY_TOOLCHAIN}" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
       - name: Fuzz targets build
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|.*Cargo\.toml$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|.*Cargo\.toml$|scripts/ci-setup\.sh)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt nightly fuzz
-          cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+          NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
+          cargo +"${NIGHTLY_TOOLCHAIN}" fuzz build --target x86_64-unknown-linux-gnu
 
   template-provider:
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04-4
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,7 +76,7 @@ jobs:
           persist-credentials: false
       - name: Lockfile, tests and clippy
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt
           m=tools/stratum-sv2/template-provider/Cargo.toml
@@ -77,7 +84,73 @@ jobs:
           cargo test --locked --manifest-path "$m"
           cargo clippy --locked --manifest-path "$m" --all-targets -- -D warnings
 
+  template-provider-image:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image, start and probe
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.dockerignore$)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          docker build -f tools/stratum-sv2/template-provider/Dockerfile -t bitcoin-rs-template-provider:ci .
+          cid=$(docker run -d --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)
+          trap 'rc=$?; [ "$rc" -eq 0 ] || docker logs "$cid" 2>&1 || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=0
+          deadline=$((SECONDS + 300)); while [ "$SECONDS" -lt "$deadline" ]; do
+            if docker logs "$cid" 2>&1 | grep -q "TDP server listening"; then ready=1; break; fi
+            [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || exit 1
+            sleep 2
+          done
+          [ "$ready" = "1" ]
+          [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ]
+          probed=0
+          deadline=$((SECONDS + 300)); while [ "$SECONDS" -lt "$deadline" ]; do
+            if timeout 5 bash -c '</dev/tcp/127.0.0.1/18442' 2>/dev/null; then probed=1; break; fi
+            sleep 2
+          done
+          [ "$probed" = "1" ]
+          docker stop "$cid"
+          docker rm -f "$cid"
+          trap - EXIT
+
+  deploy:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compose and Helm deployment checks
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          bash scripts/ci-setup.sh helm kind kubeconform
+          ./scripts/deploy-check.sh lint
+          docker build -t bitcoin-rs:ci .
+          ./scripts/deploy-check.sh compose bitcoin-rs:ci
+          ./scripts/deploy-check.sh kind bitcoin-rs:ci
+
+  exposure-explorer:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Typecheck, test, and build static bundle
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/exposure-explorer/|tools/exposure-census/)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          docker run --rm -v "$PWD:/src" -w /src/tools/exposure-explorer node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 sh -c "npm ci && npm run typecheck && npm test && npm run build"
+
   lane:
+    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 90
     env:
@@ -91,6 +164,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
       - run: bash scripts/ci-setup.sh apt nextest corpus
       - name: Run lane
         run: |
@@ -98,17 +176,17 @@ jobs:
           case "$L" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
 
   ci-gate:
-    needs: [lint, fuzz, template-provider, lane]
-    if: always()
+    needs: [lint, fuzz, template-provider, template-provider-image, deploy, exposure-explorer, lane]
+    if: always() && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require the gate jobs
         run: |
           set -euo pipefail
-          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} lane=${{ needs.lane.result }}"
+          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} deploy=${{ needs.deploy.result }} exposure-explorer=${{ needs.exposure-explorer.result }} lane=${{ needs.lane.result }}"
           [ "${{ needs.lint.result }}" = "success" ]
           [ "${{ needs.lane.result }}" = "success" ]
-          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}"; do
+          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}" "${{ needs.deploy.result }}" "${{ needs.exposure-explorer.result }}"; do
             [ "$result" = "success" ] || [ "$result" = "skipped" ] || exit 1
           done

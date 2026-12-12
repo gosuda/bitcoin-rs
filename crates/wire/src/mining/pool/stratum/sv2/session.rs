@@ -7,7 +7,7 @@ use crate::mining::pool::{
     AcceptedShare, BlockReceipt, Extranonce, FoundBlock, Job, JobBook, JobError, JobId, Session,
     SessionId, SessionOpenError, ShareError, ShareOutcome, ShareSubmission, ShareTarget,
 };
-use crate::mining::{MiningControl, MiningControlError};
+use crate::mining::{BlockValidationResult, MiningControl, MiningControlError};
 use binary_sv2::{B032, B064K, Decodable, Encodable, GetSize, Seq0255, Str0255, Sv2Option, U256};
 use bitcoin_rs_consensus::primitives::{BlockHash, Hash256};
 use common_messages_sv2::{
@@ -217,7 +217,10 @@ impl PendingBlock {
         &self,
         mining_control: &dyn MiningControl,
     ) -> Result<BlockSubmission, MiningControlError> {
-        let receipt = self.found.submit(mining_control)?;
+        let receipt = match self.found.submit(mining_control) {
+            Err(MiningControlError::Unavailable(_)) => self.withheld_receipt(),
+            outcome => outcome?,
+        };
         Ok(BlockSubmission {
             ticket: self.ticket,
             channel_id: self.channel_id,
@@ -225,6 +228,19 @@ impl PendingBlock {
             block_hash: *receipt.hash.as_bytes(),
             receipt,
         })
+    }
+
+    fn withheld_receipt(&self) -> BlockReceipt {
+        BlockReceipt {
+            hash: self.found.share.hash,
+            height: self.found.share.height,
+            previous_block_hash: self.found.share.previous_block_hash,
+            coinbase_txid: self.found.coinbase_txid,
+            coinbase_value: self.found.coinbase_value,
+            session: self.found.share.session,
+            job: self.found.share.job,
+            result: BlockValidationResult::Inconclusive,
+        }
     }
 }
 

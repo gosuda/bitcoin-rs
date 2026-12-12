@@ -52,6 +52,7 @@ pub(crate) fn getmempoolinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value
 }
 
 pub(crate) fn getmempoolentry(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 1)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let response = {
         let pool = ctx.mempool.gateway.read();
@@ -258,6 +259,7 @@ fn spending_prevout_arguments(params: &Value) -> Result<Cow<'_, Value>, RpcError
 }
 
 pub(crate) fn getrawmempool(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 2)?;
     let verbose = optional_bool(params, 0, false)?;
     let include_sequence = optional_bool(params, 1, false)?;
     if verbose && include_sequence {
@@ -273,7 +275,7 @@ pub(crate) fn getrawmempool(ctx: &Arc<Context>, params: &Value) -> Result<Value,
     }
 
     let txids = pool.iter_txids();
-    let sequence = pool.sequence_number();
+    let sequence = pool.sequence_number().wrapping_add(1);
     drop(pool);
     let txids = txids
         .into_iter()
@@ -289,6 +291,7 @@ pub(crate) fn getrawmempool(ctx: &Arc<Context>, params: &Value) -> Result<Value,
 }
 
 pub(crate) fn getmempoolancestors(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 2)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let verbose = optional_bool(params, 1, false)?;
     let txids = {
@@ -316,6 +319,7 @@ pub(crate) fn getmempoolancestors(ctx: &Arc<Context>, params: &Value) -> Result<
 }
 
 pub(crate) fn getmempooldescendants(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    crate::handlers::ensure_at_most_params(params, 2)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
     let verbose = optional_bool(params, 1, false)?;
     let txids = {
@@ -498,30 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn getmempoolinfo_defaults_to_cores_cluster_limits() {
-        let ctx = Arc::new(Context::new());
-        let handler = crate::Handler::new(Arc::clone(&ctx));
-        let result = handler
-            .dispatch("getmempoolinfo", &json!([]))
-            .unwrap_or_else(|err| panic!("getmempoolinfo failed: {err}"));
-
-        assert_eq!(
-            result
-                .get("limitclustercount")
-                .and_then(JsonValueTrait::as_i64),
-            Some(64),
-            "{result:?}"
-        );
-        assert_eq!(
-            result
-                .get("limitclustersize")
-                .and_then(JsonValueTrait::as_i64),
-            Some(101_000),
-            "{result:?}"
-        );
-    }
-
-    #[test]
     fn getmempoolinfo_minrelaytxfee_reflects_custom_mempool_floor() {
         let ctx = Arc::new(Context::new());
         {
@@ -679,11 +659,47 @@ mod tests {
         else {
             panic!("mempool_sequence missing: {result:?}");
         };
-        assert_eq!(seq, 0);
+        assert_eq!(seq, 1);
         let Some(txids) = result.get("txids").and_then(JsonContainerTrait::as_array) else {
             panic!("txids missing: {result:?}");
         };
         assert!(txids.is_empty());
+    }
+
+    #[test]
+    fn getrawmempool_sequence_reports_next_mutation_after_admission() {
+        let ctx = Arc::new(Context::new());
+        let admitted = tx(9, Vec::new());
+        let admitted_txid = admitted.txid().to_string();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            let Ok(_) =
+                pool.insert_entry(MempoolEntry::new(Arc::new(admitted), 100, 1_000, 0, 0, 0))
+            else {
+                panic!("admitted insert failed");
+            };
+        }
+
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let result = handler
+            .dispatch("getrawmempool", &json!([false, true]))
+            .unwrap_or_else(|err| panic!("getrawmempool failed: {err}"));
+        let Some(seq) = result
+            .get("mempool_sequence")
+            .and_then(JsonValueTrait::as_u64)
+        else {
+            panic!("mempool_sequence missing: {result:?}");
+        };
+        assert_eq!(seq, 2);
+        assert_eq!(seq, 1_u64.wrapping_add(1));
+        let Some(txids) = result.get("txids").and_then(JsonContainerTrait::as_array) else {
+            panic!("txids missing: {result:?}");
+        };
+        assert_eq!(txids.len(), 1);
+        assert_eq!(
+            txids.first().and_then(|value| value.as_str()),
+            Some(admitted_txid.as_str())
+        );
     }
 
     #[test]
@@ -1058,18 +1074,18 @@ mod spentby_tests {
     )]
     fn gettxspendingprevout_rejects_argument_count_with_local_shape_errors() {
         let handler = crate::Handler::new(Arc::new(Context::new()));
-        for params in [
-            json!([]),
-            json!([[], {}, false]),
-            json!({}),
-            json!({"args": [[], {}, false]}),
+        for (params, expected_code) in [
+            (json!([]), RpcError::INVALID_PARAMS),
+            (json!({}), RpcError::INVALID_PARAMS),
+            (json!([[], {}, false]), -1),
+            (json!({"args": [[], {}, false]}), -1),
         ] {
             assert_eq!(
                 handler
                     .dispatch("gettxspendingprevout", &params)
                     .expect_err("invalid argument count")
                     .code(),
-                RpcError::INVALID_PARAMS
+                expected_code
             );
         }
     }

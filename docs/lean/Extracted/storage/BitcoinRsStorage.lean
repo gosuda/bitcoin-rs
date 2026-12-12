@@ -128,12 +128,13 @@ inductive column_families.ColumnFamily where
 | Filters : column_families.ColumnFamily
 
 /-- [bitcoin_rs_storage::error::StorageError]
-    Source: 'crates/storage/src/error.rs', lines 6:0-21:1
+    Source: 'crates/storage/src/error.rs', lines 6:0-23:1
     Visibility: public -/
 @[discriminant isize]
 inductive error.StorageError where
 | UnknownColumnFamily : column_families.ColumnFamily → error.StorageError
 | Io : core.io.error.Error → error.StorageError
+| BodyAppendRecovery : core.io.error.Error → error.StorageError
 | Backend : String → error.StorageError
 | InvalidOperation : Str → error.StorageError
 | IncompatibleData : String → error.StorageError

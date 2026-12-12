@@ -1,4 +1,6 @@
 use bitcoin_rs_consensus::primitives::Hash256;
+use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit as _, StreamCipher as _};
 use ruint::Uint;
 use sha2::{Digest, Sha256};
 
@@ -261,48 +263,10 @@ impl Default for MuHash3072 {
 #[inline(always)]
 fn element(data: &[u8]) -> Num3072 {
     let key: [u8; 32] = Sha256::digest(data).into();
-    let key_words = chacha20_key_words(&key);
-    let base_state = chacha20_base_state(&key_words);
-    let mut limbs = [0_u64; LIMBS];
-    let mut block_counter = 0_u32;
-    for limb_block in limbs.as_chunks_mut::<8>().0 {
-        write_chacha_block_as_limbs(limb_block, &base_state, block_counter);
-        block_counter = block_counter.wrapping_add(1);
-    }
-    Num3072 { limbs }
-}
-
-#[inline(always)]
-fn write_chacha_block_as_limbs(limbs: &mut [u64], base_state: &[u32; 16], counter: u32) {
-    debug_assert_eq!(limbs.len(), 8);
-    let mut state = *base_state;
-    state[12] = counter;
-    let mut working = state;
-    for _ in 0..10 {
-        quarter_round(&mut working, 0, 4, 8, 12);
-        quarter_round(&mut working, 1, 5, 9, 13);
-        quarter_round(&mut working, 2, 6, 10, 14);
-        quarter_round(&mut working, 3, 7, 11, 15);
-        quarter_round(&mut working, 0, 5, 10, 15);
-        quarter_round(&mut working, 1, 6, 11, 12);
-        quarter_round(&mut working, 2, 7, 8, 13);
-        quarter_round(&mut working, 3, 4, 9, 14);
-    }
-    limbs[0] = chacha_limb(working[0], state[0], working[1], state[1]);
-    limbs[1] = chacha_limb(working[2], state[2], working[3], state[3]);
-    limbs[2] = chacha_limb(working[4], state[4], working[5], state[5]);
-    limbs[3] = chacha_limb(working[6], state[6], working[7], state[7]);
-    limbs[4] = chacha_limb(working[8], state[8], working[9], state[9]);
-    limbs[5] = chacha_limb(working[10], state[10], working[11], state[11]);
-    limbs[6] = chacha_limb(working[12], state[12], working[13], state[13]);
-    limbs[7] = chacha_limb(working[14], state[14], working[15], state[15]);
-}
-
-#[inline(always)]
-fn chacha_limb(left: u32, left_state: u32, right: u32, right_state: u32) -> u64 {
-    let left = left.wrapping_add(left_state);
-    let right = right.wrapping_add(right_state);
-    u64::from(left) | (u64::from(right) << 32)
+    let mut stream = [0_u8; BYTE_LEN];
+    let mut cipher = ChaCha20::new(&key.into(), &[0_u8; 12].into());
+    cipher.apply_keystream(&mut stream);
+    Num3072::from_le_bytes(&stream)
 }
 
 #[inline(always)]
@@ -405,6 +369,7 @@ fn chacha20_keystream(key: &[u8; 32], out: &mut [u8; BYTE_LEN]) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn chacha20_key_words(key: &[u8; 32]) -> [u32; 8] {
     core::array::from_fn(|idx| {
@@ -418,6 +383,7 @@ fn chacha20_key_words(key: &[u8; 32]) -> [u32; 8] {
     })
 }
 
+#[cfg(test)]
 #[inline]
 fn chacha20_base_state(key_words: &[u32; 8]) -> [u32; 16] {
     [
@@ -483,6 +449,7 @@ fn chacha20_block(words: &[u32; 16], out: &mut [u8]) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 const fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     state[a] = state[a].wrapping_add(state[b]);
@@ -790,6 +757,22 @@ mod tests {
             chacha20_keystream(&key, &mut stream);
 
             assert_eq!(element(data), Num3072::from_le_bytes(&stream));
+        }
+    }
+
+    #[test]
+    fn element_matches_scalar_chacha_stream_on_random_inputs() {
+        let mut rng = SplitMix64::new(0x5e65_7265_7374_7265);
+        for _ in 0..512 {
+            let len = usize::try_from(rng.next_u64() % 201).unwrap_or(0);
+            let data: Vec<u8> = (0..len)
+                .map(|_| u8::try_from(rng.next_u64() & 0xff).unwrap_or(0))
+                .collect();
+            let key: [u8; 32] = Sha256::digest(&data).into();
+            let mut stream = [0_u8; BYTE_LEN];
+            chacha20_keystream(&key, &mut stream);
+
+            assert_eq!(element(&data), Num3072::from_le_bytes(&stream));
         }
     }
 

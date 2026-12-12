@@ -21,6 +21,8 @@ group: a timed-out framework process leaves its node processes running
 RPC/p2p ports for the rest of the parallel run.
 """
 
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import datetime
@@ -34,9 +36,10 @@ import sys
 import time
 
 LOG_TAIL_LINES = 30
+POST_KILL_WAIT_SECS = 30
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="run.sh", add_help=False)
     parser.add_argument("--tests", nargs="+", required=True)
     parser.add_argument("--dest", required=True, help="extraction dir (core-v31.1)")
@@ -48,12 +51,12 @@ def parse_args():
     return parser.parse_args()
 
 
-def render_config(template, dest, output_path):
+def render_config(template: pathlib.Path | str, dest: pathlib.Path | str, output_path: pathlib.Path | str) -> None:
     text = pathlib.Path(template).read_text(encoding="utf-8")
     pathlib.Path(output_path).write_text(text.replace("@CORE_TESTS_DIR@", str(dest)), encoding="utf-8")
 
 
-def classify(exit_code, timed_out):
+def classify(exit_code: int | None, timed_out: bool) -> str:
     if timed_out:
         return "FAIL"
     if exit_code == 0:
@@ -63,7 +66,7 @@ def classify(exit_code, timed_out):
     return "FAIL"
 
 
-def log_tail(path):
+def log_tail(path: pathlib.Path | str) -> str | None:
     try:
         lines = pathlib.Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
@@ -71,13 +74,7 @@ def log_tail(path):
     return "\n".join(lines[-LOG_TAIL_LINES:]) if lines else None
 
 
-def tail_text(text):
-    if not text:
-        return None
-    return "\n".join(text.splitlines()[-LOG_TAIL_LINES:])
-
-
-def run_one(test, args, env):
+def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[str, object]:
     """Run a single test file; return its result record."""
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
     script = test_dir / f"{test}.py"
@@ -91,20 +88,32 @@ def run_one(test, args, env):
         f"--tmpdir={tmpdir}",
         f"--cachedir={results_dir / 'cache'}",
     ]
+    tmp = results_dir / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    stdout_path = tmp / f"{test}.stdout.log"
+    stderr_path = tmp / f"{test}.stderr.log"
     started = time.monotonic()
-    proc = subprocess.Popen(
-        command, cwd=test_dir, env=env, start_new_session=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=args.timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            command, cwd=test_dir, env=env, start_new_session=True,
+            stdout=stdout_file, stderr=stderr_file)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the group: test + its nodes
-        except ProcessLookupError:
-            pass
-        stdout, stderr = proc.communicate()
+            proc.communicate(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=POST_KILL_WAIT_SECS)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
     duration = time.monotonic() - started
     return {
         "name": test,
@@ -113,12 +122,12 @@ def run_one(test, args, env):
         "timeout": timed_out,
         "duration_secs": round(duration, 1),
         "log_tail": log_tail(tmpdir / "test_framework.log") if proc.returncode != 0 else None,
-        "stdout_tail": tail_text(stdout),
-        "stderr_tail": tail_text(stderr),
+        "stdout_tail": log_tail(stdout_path),
+        "stderr_tail": log_tail(stderr_path),
     }
 
 
-def prime_cache(args, env):
+def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
     """Build the shared chain cache once, serially, before the pool starts.
 
     Core's test_runner.py runs create_cache.py the same way before its
@@ -142,22 +151,47 @@ def prime_cache(args, env):
         f"--cachedir={results_dir / 'cache'}",
     ]
     print("priming shared chain cache (create_cache.py, serial)", flush=True)
+    logs = results_dir / "cache-create-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    stdout_path = logs / "create_cache.stdout.log"
+    stderr_path = logs / "create_cache.stderr.log"
     started = time.monotonic()
-    proc = subprocess.run(command, cwd=test_dir, env=env,
-                          capture_output=True, text=True)
+    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            command, cwd=test_dir, env=env, start_new_session=True,
+            stdout=stdout_file, stderr=stderr_file)
+        try:
+            proc.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            for _ in range(2):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=POST_KILL_WAIT_SECS)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            sys.stderr.write(f"runner: create_cache.py timed out after {args.timeout}s; aborting before the parallel run\n")
+            for path in (stdout_path, stderr_path):
+                tail = log_tail(path)
+                if tail:
+                    sys.stderr.write(tail + "\n")
+            return proc.returncode or 1
     if proc.returncode != 0:
         sys.stderr.write(f"runner: create_cache.py failed (exit {proc.returncode});"
                          " aborting before the parallel run\n")
-        if tail_text(proc.stdout):
-            sys.stderr.write(tail_text(proc.stdout) + "\n")
-        if tail_text(proc.stderr):
-            sys.stderr.write(tail_text(proc.stderr) + "\n")
+        for path in (stdout_path, stderr_path):
+            tail = log_tail(path)
+            if tail:
+                sys.stderr.write(tail + "\n")
         return proc.returncode or 1
     print(f"cache ready in {time.monotonic() - started:.1f}s", flush=True)
     return 0
 
 
-def main():
+def main() -> int:
     args = parse_args()
     results_dir = pathlib.Path(args.results_dir).resolve()
     results_dir.mkdir(parents=True, exist_ok=True)

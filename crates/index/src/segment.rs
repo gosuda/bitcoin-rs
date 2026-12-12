@@ -4,7 +4,7 @@ pub mod import;
 mod read;
 pub mod spill;
 pub mod tail;
-pub(crate) use read::{RecordPage, SegmentSnapshot};
+pub(crate) use read::{HISTORY_POSTING_SCRATCH_BYTES, RecordPage, SegmentSnapshot};
 pub use tail::{TailWriterState, append_tail_block};
 #[cfg(test)]
 mod tests {
@@ -135,6 +135,104 @@ mod tests {
         let unpaged = snapshot.funding_rows(script, page_of(usize::MAX))?;
         assert!(unpaged.complete);
         assert_eq!(unpaged.rows.len(), usize::try_from(TXS).unwrap_or(0));
+        Ok(())
+    }
+
+    // PRJ-08, QRY-06: a height is indivisible, and repeated inputs or outputs count once per occurrence.
+    #[test]
+    fn history_pages_refuse_an_oversized_first_height_without_losing_the_cursor()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::import::{TxOccurrence, tx_lookup_segment};
+        use crate::segment::{Coverage, SegmentSnapshot};
+        use crate::types::{ScriptHash, ScriptHistoryOccurrence, TxPosition};
+        use crate::{IndexCapabilities, IndexCapability, IndexError, TxIndexSnapshot};
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, PrefixScanLimit, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let script = ScriptHash::from_script_bytes(b"one group per height");
+        let fixture =
+            [(7, 1, 81), (8, 2, 81), (9, 2, 181)].map(|(tag, height, byte_offset)| TxOccurrence {
+                txid: [tag; 32],
+                height,
+                block_hash: [2; 32],
+                position: TxPosition::new(byte_offset, 100),
+            });
+        let mut segment = tx_lookup_segment(fixture.to_vec(), Coverage::new(1, 2, [2; 32]), 0)?;
+        let funding = PostingItem {
+            delta_ordinal: 0,
+            flags: POSTING_FLAG_FUNDING,
+        };
+        let spending = PostingItem {
+            delta_ordinal: 0,
+            flags: POSTING_FLAG_SPENDING,
+        };
+        let postings = [vec![funding], vec![funding], vec![spending; 2049]];
+        let post_rows = postings
+            .into_iter()
+            .zip(0..)
+            .map(|(mut items, ordinal)| {
+                items.push(funding);
+                (
+                    encode_script_post_chunk_key(0, 0, ordinal).to_vec(),
+                    encode_posting_items(&items),
+                )
+            })
+            .collect();
+        segment.families.push((ColumnFamily::ScriptPost, post_rows));
+        segment.families.push((
+            ColumnFamily::ScriptDict,
+            vec![(
+                encode_script_dict_key(0, &script.to_byte_array()).to_vec(),
+                encode_script_dict_value(0).to_vec(),
+            )],
+        ));
+        let caps = IndexCapabilities::TX_LOOKUP.insert(IndexCapability::ScriptHistory);
+        publish_segment(&store, &segment, dir.path(), caps)?;
+        let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+        let newest_bytes = crate::HASH_PREFIX_ROW_SIZE + 2 * ScriptHistoryOccurrence::SIZE;
+        let page = |at, max_bytes| {
+            snapshot.funding_rows_from(
+                script,
+                at,
+                PrefixScanLimit {
+                    max_rows: 2,
+                    max_bytes,
+                },
+            )
+        };
+        assert!(matches!(
+            page(2, newest_bytes - 1),
+            Err(IndexError::HistoryGroupExceedsLimit)
+        ));
+
+        let exact_page = page(2, newest_bytes)?;
+        assert!(!exact_page.complete);
+        assert_eq!(exact_page.rows.len(), 1);
+        let newest = &exact_page.rows[0];
+        assert_eq!(newest.row.height(), 2);
+        let confirmed =
+            ScriptHistoryOccurrence::decode_all(&newest.value).ok_or("malformed newest group")?;
+        assert_eq!(
+            confirmed
+                .iter()
+                .map(|tx| (tx.txid, tx.flags))
+                .collect::<Vec<_>>(),
+            [
+                ([9; 32], POSTING_FLAG_FUNDING | POSTING_FLAG_SPENDING),
+                ([8; 32], POSTING_FLAG_FUNDING)
+            ],
+        );
+        let older = page(newest.row.height() - 1, newest_bytes)?;
+        assert!(older.complete);
+        assert_eq!(older.rows.len(), 1);
+        assert_eq!(older.rows[0].row.height(), 1);
+        let confirmed = ScriptHistoryOccurrence::decode_all(&older.rows[0].value)
+            .ok_or("malformed older group")?;
+        assert_eq!(
+            confirmed.iter().map(|tx| tx.txid).collect::<Vec<_>>(),
+            [[7; 32]]
+        );
         Ok(())
     }
 
@@ -1199,6 +1297,56 @@ mod tests {
             self.inner.get(cf, key)
         }
 
+        fn get_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            let row = self.inner.get_bounded(cf, key, max_bytes)?;
+            if cf == bitcoin_rs_storage::ColumnFamily::ScriptPost && row.is_some() {
+                self.chunks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+
+        fn first_prefix_from_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            let row = self
+                .inner
+                .first_prefix_from_bounded(cf, prefix, start, max_bytes)?;
+            if cf == bitcoin_rs_storage::ColumnFamily::ScriptPost && row.is_some() {
+                self.chunks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+
+        fn last_prefix_from_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            let row = self
+                .inner
+                .last_prefix_from_bounded(cf, prefix, start, max_bytes)?;
+            if cf == bitcoin_rs_storage::ColumnFamily::ScriptPost && row.is_some() {
+                self.chunks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+
         fn iter_prefix<'b>(
             &'b self,
             cf: bitcoin_rs_storage::ColumnFamily,
@@ -1623,6 +1771,107 @@ mod tests {
         );
     }
 
+    // IDX-02, PRJ-07
+    #[test]
+    fn one_transaction_that_spends_two_outpoints_with_one_prefix_seals_one_spend_row()
+    -> Result<(), crate::portable::TestError> {
+        use super::seal_tail_generation;
+        use super::tail::{TailWriterState, append_tail_block};
+        use crate::TxIndexSnapshot;
+        use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
+        use bitcoin_rs_storage::committed_facts::{CommittedBlock, SpentPrevout, TxFacts};
+        use bitcoin_rs_storage::{ColumnFamily, FactsScript, KvStore, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let first = [0x5a; 32];
+        let mut second = first;
+        second[31] ^= 1;
+        let spend = |txid: [u8; 32]| SpentPrevout {
+            txid,
+            vout: 3,
+            value: 5_000,
+            script: FactsScript::copy_from_slice(b"\x51creator"),
+            height: 0,
+            coinbase: false,
+        };
+        let block = CommittedBlock {
+            height: 1,
+            hash: [1; 32],
+            parent_hash: [0; 32],
+            header: [0; 80],
+            txs: vec![TxFacts {
+                txid: [0xb2; 32],
+                offset: 100,
+                len: 120,
+                inputs: vec![spend(first), spend(second)],
+                outputs: Vec::new(),
+            }],
+        };
+        let mut state = TailWriterState::new();
+        let mut batch = store.new_batch();
+        append_tail_block(&mut batch, &block, &mut state)?;
+        store.write_durable(batch)?;
+        let gen_id = 4;
+        seal_tail_generation(
+            &store,
+            gen_id,
+            block.height,
+            crate::IndexCapabilities::SCRIPT_HISTORY,
+            scratch.path(),
+        )?;
+        let sealed: Vec<_> = store
+            .iter_prefix(ColumnFamily::SpendDir, &gen_id.to_be_bytes())?
+            .map(|row| {
+                let (key, _) = row?;
+                Ok(decode_spend_dir_key(&key))
+            })
+            .collect::<Result<_, bitcoin_rs_storage::StorageError>>()?;
+        assert_eq!(
+            sealed,
+            vec![Some(crate::segment::format::SpendDirKey {
+                gen_id,
+                txid_prefix: [0x5a; 8],
+                vout: 3,
+                spending_height: 1,
+                spending_ordinal: 0,
+            })],
+            "the two inputs have one key, and the sealed generation holds it one time"
+        );
+        let view = super::SegmentSnapshot::open(store.snapshot()?)?;
+        for txid in [first, second] {
+            let answer = view.spending_rows(
+                &OutPoint {
+                    txid: Txid::from(Hash256::from_le_bytes(&txid)),
+                    vout: 3,
+                },
+                bitcoin_rs_storage::PrefixScanLimit {
+                    max_rows: 16,
+                    max_bytes: 1 << 20,
+                },
+            )?;
+            assert!(answer.complete);
+            let actual = answer
+                .rows
+                .iter()
+                .map(|row| {
+                    let positions = crate::TxPositionValue::decode(&row.value)
+                        .ok_or("spender positions must decode")?;
+                    Ok((
+                        row.row.height(),
+                        positions
+                            .iter()
+                            .map(|p| (p.offset(), p.byte_len()))
+                            .collect::<Vec<_>>(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, crate::portable::TestError>>()?;
+            assert_eq!(actual, vec![(1, vec![(100, 120)])]);
+        }
+        Ok(())
+    }
+
     // PRJ-06, PRJ-07
     #[test]
     fn spends_after_seal_preserve_repeated_outpoint_events()
@@ -1726,11 +1975,20 @@ mod tests {
             })
             .collect::<Result<_, bitcoin_rs_storage::StorageError>>()?;
         let input = &spending.txs[0].inputs[0];
+        let spend = |spending_height, spending_ordinal| {
+            Some(crate::segment::format::SpendDirKey {
+                gen_id: 0,
+                txid_prefix: crate::segment::format::spend_txid_prefix(&input.txid),
+                vout: input.vout,
+                spending_height,
+                spending_ordinal,
+            })
+        };
         assert_eq!(
             spends,
             vec![
-                Some((0, input.txid, input.vout, spending.height)),
-                Some((0, input.txid, input.vout, repeated.height)),
+                spend(spending.height, spending_ordinal),
+                spend(repeated.height, spending_ordinal + 2),
             ],
             "each spending height retains its own event for the exact repeated outpoint"
         );

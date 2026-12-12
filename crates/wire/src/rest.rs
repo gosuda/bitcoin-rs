@@ -64,6 +64,9 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
     if !enabled {
         return not_found();
     }
+    if ctx.chain.consensus_quarantine.is_quarantined() {
+        return consensus_quarantine_refusal();
+    }
     if let Some(suffix) = path.strip_prefix("/rest/tx/") {
         return route_tx(ctx, suffix);
     }
@@ -76,7 +79,7 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
     if let Some(suffix) = path.strip_prefix("/rest/block/") {
         return route_block(ctx, suffix, BlockTxVerbosity::Full);
     }
-    if path.starts_with("/rest/chaininfo") {
+    if chaininfo_suffix(path).is_some() {
         return route_chaininfo(ctx, path);
     }
     if let Some(suffix) = path.strip_prefix("/rest/mempool/") {
@@ -85,10 +88,10 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
     if let Some(suffix) = path.strip_prefix("/rest/headers/") {
         return route_headers(ctx, suffix, query);
     }
-    if let Some(suffix) = path.strip_prefix("/rest/getutxos") {
+    if let Some(suffix) = getutxos_suffix(path) {
         return route_getutxos(ctx, suffix, &[]);
     }
-    if let Some(suffix) = path.strip_prefix("/rest/deploymentinfo") {
+    if let Some(suffix) = deploymentinfo_suffix(path) {
         return route_deploymentinfo(ctx, suffix);
     }
     if let Some(suffix) = path.strip_prefix("/rest/blockhashbyheight/") {
@@ -105,10 +108,23 @@ pub(crate) fn getutxos_suffix(path: &str) -> Option<&str> {
         .filter(|suffix| suffix.is_empty() || suffix.starts_with(['/', '.']))
 }
 
+pub(crate) fn chaininfo_suffix(path: &str) -> Option<&str> {
+    path.strip_prefix("/rest/chaininfo")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
+pub(crate) fn deploymentinfo_suffix(path: &str) -> Option<&str> {
+    path.strip_prefix("/rest/deploymentinfo")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with(['/', '.']))
+}
+
 #[must_use]
 pub fn route_post(ctx: &Arc<Context>, path: &str, body: &[u8], enabled: bool) -> Response {
     if !enabled {
         return not_found();
+    }
+    if ctx.chain.consensus_quarantine.is_quarantined() {
+        return consensus_quarantine_refusal();
     }
     let Some(suffix) = getutxos_suffix(path) else {
         return not_found();
@@ -184,7 +200,7 @@ fn route_block(ctx: &Arc<Context>, suffix: &str, verbosity: BlockTxVerbosity) ->
         "json" => {
             let block = match deserialize::<Block>(&body) {
                 Ok(block) => block,
-                Err(_) => return not_found_with(format!("{hash_text} not found")),
+                Err(_) => return internal_error("stored block bytes failed decode"),
             };
             let view = ctx.chain.applied_view();
             let context = build_chain_context(ctx, &view, &record, &block.header);
@@ -230,11 +246,18 @@ fn bounded_block_body(ctx: &Context, record: &BlockRecord) -> Result<Vec<u8>, Re
             "stored block exceeds the REST response limit",
         ));
     }
-    let Some(body) = ctx.chain.block_body_bytes(record) else {
-        return Err(not_found_with(format!(
-            "{} not available (pruned data)",
-            record.hash
-        )));
+    let body = match ctx.chain.block_body_bytes(record) {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            return Err(not_found_with(format!(
+                "{} not available (pruned data)",
+                record.hash
+            )));
+        }
+        Err(error) => {
+            log::error!("stored block body read failed for {}: {error}", record.hash);
+            return Err(internal_error("stored block body could not be read"));
+        }
     };
     if body.len() > MAX_REST_BLOCK_BODY_BYTES {
         return Err(internal_error(
@@ -275,7 +298,7 @@ fn route_mempool(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
                 },
                 None => true,
             };
-            match query_param(query, "mempool_sequence") {
+            let include_sequence = match query_param(query, "mempool_sequence") {
                 Some(raw) if raw != "true" && raw != "false" => {
                     return bad_request(
                         "The \"mempool_sequence\" query parameter must be either \"true\" or \"false\".",
@@ -286,9 +309,10 @@ fn route_mempool(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
                         "Verbose results cannot contain mempool sequence values. (hint: set \"verbose=false\")",
                     );
                 }
-                _ => {}
-            }
-            json_response(getrawmempool(ctx, &json!([verbose])))
+                Some("true") => true,
+                _ => false,
+            };
+            json_response(getrawmempool(ctx, &json!([verbose, include_sequence])))
         }
         _ => unreachable!("mempool resource validated before rendering"),
     }
@@ -954,6 +978,15 @@ fn binary_response(content_type: &'static str, body: &[u8]) -> Response {
     text_response(content_type, body.to_vec())
 }
 
+pub(crate) fn consensus_quarantine_refusal() -> Response {
+    Response {
+        status: 503,
+        reason: "Service Unavailable",
+        content_type: "application/json",
+        body: br#"{"error":"consensus-quarantine","message":"this node is in consensus quarantine; chain-dependent data is withheld until an operator clears it"}"#.to_vec(),
+    }
+}
+
 pub(crate) fn service_unavailable(message: impl Into<String>) -> Response {
     Response {
         status: 503,
@@ -1001,6 +1034,7 @@ mod tests {
     use bitcoin_rs_chain::chain::{NodeStatus, TipSnapshot};
     use bitcoin_rs_consensus::primitives::{OutPoint, Tx, TxIn};
     use bitcoin_rs_index::block_log::BlockRecord;
+    use bitcoin_rs_mempool::MempoolEntry;
     use sonic_rs::{JsonContainerTrait as _, JsonValueTrait};
 
     fn publish_active_chain(ctx: &Context, headers: &[Header]) -> Vec<Hash256> {
@@ -1033,6 +1067,63 @@ mod tests {
         ctx.chain.applied_tip.store(Some(Arc::new(tip.clone())));
         ctx.chain.chain_tip.store(Some(Arc::new(tip)));
         hashes
+    }
+
+    // API-03, API-39
+    #[test]
+    fn consensus_quarantine_withholds_every_rest_read_and_keeps_a_disabled_gateway_absent() {
+        fn is_refusal(response: &Response) -> bool {
+            response.status == 503
+                && sonic_rs::from_slice::<sonic_rs::Value>(&response.body)
+                    .ok()
+                    .and_then(|body| {
+                        body.get("error")
+                            .and_then(|error| error.as_str().map(str::to_owned))
+                    })
+                    .as_deref()
+                    == Some("consensus-quarantine")
+        }
+        let owner = bitcoin_rs_chain::quarantine::ConsensusQuarantine::detached(
+            bitcoin_rs_consensus::primitives::Network::Regtest,
+        );
+        let mut ctx = Context::new();
+        ctx.chain.consensus_quarantine = owner.reader();
+        let ctx = Arc::new(ctx);
+        let reads = |ctx: &Arc<Context>| {
+            [
+                route(ctx, "/rest/chaininfo.json", "", true),
+                route(ctx, "/rest/mempool/info.json", "", true),
+                route(ctx, "/rest/blockhashbyheight/0.json", "", true),
+                route(
+                    ctx,
+                    "/rest/getutxos/checkmempool/0000000000000000000000000000000000000000000000000000000000000000-0.json",
+                    "",
+                    true,
+                ),
+                route_post(ctx, "/rest/getutxos.json", &[0, 0], true),
+            ]
+        };
+        assert!(reads(&ctx).iter().all(|response| !is_refusal(response)));
+
+        owner
+            .set(
+                bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence {
+                    source: "operator".to_owned(),
+                    reason: "suspected split".to_owned(),
+                    block_hash: None,
+                    block_height: None,
+                    detail: String::new(),
+                },
+                1,
+            )
+            .expect("set");
+        for response in reads(&ctx) {
+            assert!(is_refusal(&response), "status {}", response.status);
+        }
+        assert_eq!(route(&ctx, "/rest/chaininfo.json", "", false).status, 404);
+
+        owner.clear("verified").expect("clear");
+        assert!(!is_refusal(&route(&ctx, "/rest/chaininfo.json", "", true)));
     }
 
     struct PanicBlockSource;
@@ -1077,6 +1168,138 @@ mod tests {
             let response = route(&ctx, &path, "", true);
             assert_eq!(response.status, 503, "{path}");
         }
+    }
+
+    struct GarbageBlockSource;
+
+    impl bitcoin_rs_storage::block_body::BlockBodySource for GarbageBlockSource {
+        fn block_body(
+            &self,
+            _height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Ok(Some(vec![0xab; 64]))
+        }
+    }
+
+    #[test]
+    fn corrupt_stored_block_body_is_internal_error_for_json_and_raw_bytes_for_bin() {
+        let mut ctx = Context::new();
+        let genesis = regtest_genesis();
+        ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
+        ctx.chain.block_body_source = Some(Arc::new(GarbageBlockSource));
+        publish_active_chain(&ctx, &[genesis.header]);
+        let ctx = Arc::new(ctx);
+
+        let response = route(
+            &ctx,
+            &format!("/rest/block/{}.json", genesis.block_hash()),
+            "",
+            true,
+        );
+        assert_eq!(response.status, 500);
+        let response = route(
+            &ctx,
+            &format!("/rest/block/{}.bin", genesis.block_hash()),
+            "",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, vec![0xab; 64]);
+        let response = route(
+            &ctx,
+            &format!("/rest/block/{}.hex", genesis.block_hash()),
+            "",
+            true,
+        );
+        assert_eq!(response.status, 200);
+    }
+
+    struct UnreadableBlockSource;
+
+    impl bitcoin_rs_storage::block_body::BlockBodySource for UnreadableBlockSource {
+        fn block_body(
+            &self,
+            _height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(
+                "injected storage read failure".to_owned(),
+            ))
+        }
+    }
+
+    struct PrunedBlockSource;
+
+    impl bitcoin_rs_storage::block_body::BlockBodySource for PrunedBlockSource {
+        fn block_body(
+            &self,
+            _height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn read_failure_is_internal_error_and_only_absent_body_is_not_found() {
+        fn check(
+            genesis: &Block,
+            source: impl bitcoin_rs_storage::block_body::BlockBodySource + 'static,
+            expected: u16,
+        ) {
+            let mut ctx = Context::new();
+            ctx.chain.add_block(BlockRecord::from_block(0, genesis));
+            ctx.chain.block_body_source = Some(Arc::new(source));
+            publish_active_chain(&ctx, &[genesis.header]);
+            let ctx = Arc::new(ctx);
+
+            for path in [
+                format!("/rest/block/{}.json", genesis.block_hash()),
+                format!("/rest/block/{}.hex", genesis.block_hash()),
+                format!("/rest/block/{}.bin", genesis.block_hash()),
+                format!("/rest/blockpart/{}.hex", genesis.block_hash()),
+            ] {
+                let response = route(&ctx, &path, "", true);
+                assert_eq!(response.status, expected, "{path}");
+            }
+        }
+
+        let genesis = regtest_genesis();
+        check(&genesis, UnreadableBlockSource, 500);
+        check(&genesis, PrunedBlockSource, 404);
+    }
+
+    #[test]
+    fn mempool_transaction_serves_decodable_hex_and_bin_bodies() {
+        let ctx = Context::new();
+        let genesis = regtest_genesis();
+        let coinbase = genesis.txs.first().expect("genesis coinbase").clone();
+        let txid = coinbase.txid();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            let vsize = u32::try_from(coinbase.vsize()).expect("vsize fits u32");
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(coinbase.clone()),
+                vsize,
+                u64::from(vsize),
+                0,
+                0,
+                0,
+            ))
+            .expect("insert mempool entry");
+        }
+        let ctx = Arc::new(ctx);
+
+        let response = route(&ctx, &format!("/rest/tx/{txid}.hex"), "", true);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.body,
+            format!("{}\n", consensus_bytes(&coinbase).to_lower_hex_string()).into_bytes()
+        );
+        let response = route(&ctx, &format!("/rest/tx/{txid}.bin"), "", true);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, consensus_bytes(&coinbase));
     }
 
     #[test]
@@ -1599,6 +1822,10 @@ mod tests {
             (format!("/rest/blockpart/{HASH}.json"), "", 404),
             ("/rest/chaininfo.json".into(), "", 200),
             ("/rest/chaininfo.bin".into(), "", 404),
+            ("/rest/chaininfoXYZ.json".into(), "", 404),
+            ("/rest/chaininfo/foo.json".into(), "", 404),
+            ("/rest/getutxosXYZ.json".into(), "", 404),
+            ("/rest/deploymentinfoXYZ.json".into(), "", 404),
             ("/rest/mempool/info.json".into(), "", 200),
             ("/rest/mempool/contents.json".into(), "", 200),
             ("/rest/mempool/contents.json".into(), "verbose=false", 200),
@@ -2125,5 +2352,71 @@ mod tests {
                 "{format}"
             );
         }
+    }
+
+    #[test]
+    fn mempool_contents_sequence_returns_object_with_txids_and_sequence() {
+        let ctx = Arc::new(Context::new());
+        let response = route(
+            &ctx,
+            "/rest/mempool/contents.json",
+            "verbose=false&mempool_sequence=true",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        let value: Value =
+            sonic_rs::from_slice::<Value>(&response.body).expect("mempool contents JSON");
+        let txids = value
+            .get("txids")
+            .expect("txids")
+            .as_array()
+            .expect("txids array");
+        assert!(txids.is_empty());
+        assert_eq!(
+            value.get("mempool_sequence").and_then(Value::as_u64),
+            Some(1)
+        );
+
+        let genesis = regtest_genesis();
+        let coinbase = genesis.txs.first().expect("genesis coinbase").clone();
+        let txid = coinbase.txid();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            let vsize = u32::try_from(coinbase.vsize()).expect("vsize fits u32");
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(coinbase.clone()),
+                vsize,
+                u64::from(vsize),
+                0,
+                0,
+                0,
+            ))
+            .expect("insert mempool entry");
+        }
+
+        let response = route(
+            &ctx,
+            "/rest/mempool/contents.json",
+            "verbose=false&mempool_sequence=true",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        let value: Value =
+            sonic_rs::from_slice::<Value>(&response.body).expect("mempool contents JSON");
+        let txids = value
+            .get("txids")
+            .expect("txids")
+            .as_array()
+            .expect("txids array");
+        assert_eq!(txids.len(), 1);
+        let txid_text = txid.to_string();
+        assert_eq!(
+            txids.first().and_then(|entry| entry.as_str()),
+            Some(txid_text.as_str())
+        );
+        assert_eq!(
+            value.get("mempool_sequence").and_then(Value::as_u64),
+            Some(2)
+        );
     }
 }

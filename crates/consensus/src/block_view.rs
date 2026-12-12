@@ -1,12 +1,8 @@
 use crate::primitives::{
-    BlockImage, Header, Tx, TxOut, TxView, Txid, Wtxid,
-    encode::{double_sha256, finalize_double_sha256},
-    layout::{ParsedBlock, ParsedTransaction},
-    varint,
+    BlockImage, Hash256, Header, Tx, TxOut, TxView, Txid, Wtxid, layout::ParsedBlock, varint,
 };
-use sha2::{Digest, Sha256};
 
-use crate::verify_block::merkle_root_and_mutation_borrowed;
+use crate::verify_block::{compute_merkle_root, merkle_root_and_mutation_borrowed};
 
 #[expect(
     clippy::as_conversions,
@@ -21,6 +17,7 @@ pub struct BlockFacts {
     has_witness: bool,
     weight: u64,
     merkle_root: Option<Txid>,
+    witness_merkle_root: Option<Txid>,
     merkle_mutated: bool,
 }
 
@@ -34,15 +31,17 @@ impl BlockFacts {
         let mut has_witness = false;
 
         for tx in parsed.transactions() {
-            let (txid, base_size) = txid_and_base_size(tx);
-            if tx.is_segwit() {
+            let identity = tx.identity();
+            let txid = identity.txid();
+            let base_size = u64::from(identity.base_size());
+            if let Some(wtxid) = identity.wtxid() {
                 has_witness = true;
                 let ids = wtxids.get_or_insert_with(|| {
                     let mut ids = Vec::with_capacity(tx_count);
                     ids.extend(txids.iter().copied().map(|id: Txid| Wtxid(id.0)));
                     ids
                 });
-                ids.push(wtxid_from_span(tx));
+                ids.push(wtxid);
             } else if let Some(ids) = wtxids.as_mut() {
                 ids.push(Wtxid(txid.0));
             }
@@ -63,6 +62,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
+            witness_merkle_root: None,
             merkle_mutated,
         }
     }
@@ -105,6 +105,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
+            witness_merkle_root: None,
             merkle_mutated,
         }
     }
@@ -126,6 +127,7 @@ impl BlockFacts {
             has_witness,
             weight,
             merkle_root,
+            witness_merkle_root: None,
             merkle_mutated,
         }
     }
@@ -163,6 +165,19 @@ impl BlockFacts {
     #[must_use]
     pub const fn merkle_root(&self) -> Option<Txid> {
         self.merkle_root
+    }
+
+    #[must_use]
+    pub const fn witness_merkle_root(&self) -> Option<Txid> {
+        self.witness_merkle_root
+    }
+
+    #[must_use]
+    pub fn with_witness_merkle_root(mut self) -> Self {
+        if self.has_witness {
+            self.witness_merkle_root = self.wtxids.as_deref().and_then(witness_merkle_root_of);
+        }
+        self
     }
 
     #[must_use]
@@ -285,6 +300,19 @@ impl<'b> BlockView<'b> {
             .unwrap_or_else(|| unreachable!("witness IDs were just computed"))
     }
 
+    #[must_use]
+    pub fn order_wtxids(&mut self) -> OrderWtxids<'_> {
+        if self.facts.has_witness() && self.facts.wtxids().is_none() {
+            if let BlockViewSource::Txs(txs) = self.source {
+                self.facts.or_insert_wtxids_from(txs);
+            }
+        }
+        match self.facts.wtxids() {
+            Some(wtxids) => OrderWtxids(OrderWtxidsInner::Wtxids(wtxids.iter())),
+            None => OrderWtxids(OrderWtxidsInner::Txids(self.facts.txids().iter())),
+        }
+    }
+
     pub fn set_resolved(&mut self, resolved: Vec<Vec<Option<TxOut>>>) {
         self.resolved = resolved;
     }
@@ -296,6 +324,38 @@ impl<'b> BlockView<'b> {
 
     pub(crate) fn parts_mut(&mut self) -> (BlockViewSource<'b>, &mut Vec<Vec<Option<TxOut>>>) {
         (self.source, &mut self.resolved)
+    }
+}
+
+pub struct OrderWtxids<'v>(OrderWtxidsInner<'v>);
+
+enum OrderWtxidsInner<'v> {
+    Wtxids(core::slice::Iter<'v, Wtxid>),
+    Txids(core::slice::Iter<'v, Txid>),
+}
+
+impl Iterator for OrderWtxids<'_> {
+    type Item = Wtxid;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            OrderWtxidsInner::Wtxids(iter) => iter.next().copied(),
+            OrderWtxidsInner::Txids(iter) => iter.next().map(|txid| Wtxid(txid.0)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for OrderWtxids<'_> {
+    fn len(&self) -> usize {
+        match &self.0 {
+            OrderWtxidsInner::Wtxids(iter) => iter.len(),
+            OrderWtxidsInner::Txids(iter) => iter.len(),
+        }
     }
 }
 
@@ -315,27 +375,14 @@ fn merkle_root_and_mutation(txids: &[Txid]) -> (Option<Txid>, bool) {
         .map_or((None, false), |(root, mutated)| (Some(root), mutated))
 }
 
-fn txid_and_base_size(tx: &ParsedTransaction<'_>) -> (Txid, u64) {
-    let parts = tx.stripped_parts();
-    if !tx.is_segwit() {
-        return (Txid(double_sha256(parts[0])), u64::from(tx.span().len()));
+fn witness_merkle_root_of(wtxids: &[Wtxid]) -> Option<Txid> {
+    if wtxids.is_empty() {
+        return None;
     }
-
-    let mut engine = Sha256::new();
-    let mut base_size = 0;
-    for part in parts {
-        engine.update(part);
-        base_size += len_u64(part.len());
-    }
-    (Txid(finalize_double_sha256(engine)), base_size)
-}
-
-fn wtxid_from_span(tx: &ParsedTransaction<'_>) -> Wtxid {
-    debug_assert!(tx.is_segwit());
-    let bytes = tx
-        .span_bytes(tx.span())
-        .unwrap_or_else(|| unreachable!("span belongs to the parsed image"));
-    Wtxid(double_sha256(bytes))
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
+    leaves.push([0_u8; 32]);
+    leaves.extend(wtxids.iter().skip(1).map(|wtxid| *wtxid.as_bytes()));
+    compute_merkle_root(&mut leaves).map(|root| Txid(Hash256::from_le_bytes(&root)))
 }
 
 fn len_u64(len: usize) -> u64 {

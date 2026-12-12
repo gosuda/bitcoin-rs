@@ -85,8 +85,18 @@
 #### Admission signature cache
 
 - `PreparedAdmission::verify_scripts` constructs a local `SignatureCache`.
-- Native verification shares this cache across the `STANDARD` pass and the next-block script pass.
-- This cache reuses positive cryptographic signature results for one transaction across both passes.
+- Native verification shares this cache across the standard pass and the next-block script pass.
+- The standard pass uses `STANDARD` together with the next-block script flags.
+- The next-block script pass runs only for the native engine and only when the caller gives a `ScriptExecutionCache`.
+- This cache reuses positive ECDSA and Schnorr signature results for one transaction across both passes.
+- The cache does not store post-quantum signature results.
+- Under the `bip360-p2mr-v0.13.0-pqsig` rule profile, admission thus verifies each post-quantum signature again when the second pass runs.
+- A standard transaction has a weight of at most 400,000.
+- At this limit, the estimated upper bounds are 107 ML-DSA-44, 50 SLH-DSA-SHA2-128s, or 255 round-3 Falcon-512 checks.
+- This estimate counts one public key and one signature as witness bytes for each check.
+- It excludes all other transaction weight.
+- [The feasibility study](../pqc-feasibility.md#measured-script-validation-of-full-blocks-on-one-host) records the script validation time of full blocks of these checks on one host.
+- That record is not a measurement of admission, and this contract makes no performance claim from it.
 - `PreparedTransaction::verify_input` accepts an optional `&SignatureCache` argument.
 - The prepared transaction does not store the cache reference.
 - The prepared transaction remains `Sync` and shareable across parallel block input checks.
@@ -96,7 +106,7 @@
 - At capacity, existing entries remain valid and continue to hit.
 - The cache refuses new distinct entries at capacity and never evicts entries.
 - The trust boundary is strictly positive-only.
-- The cache stores only keys for successful signature verifications.
+- The cache stores only keys for successful ECDSA and Schnorr signature verifications.
 - Verification failures MUST never be stored.
 - A cache hit skips only the `secp256k1` group operation.
 - Every check still executes flag-dependent rules, signature and public key encodings, and sighash calculations.
@@ -150,3 +160,29 @@
 - Retarget boundaries MUST take precedence over that exception.
 - Rules map to Core `GetNextWorkRequired` and `CalculateNextWorkRequired`.
 - Update contract and reference identity together on consensus review.
+
+## Script flags and activation
+
+### `FLG-01`: Bitcoin Core 31.1 block script flags
+
+- **Owner**: `verify_flags` in `crates/consensus/src/verify_block.rs`.
+- In the `bitcoin` rule profile, the script flags of a block MUST equal the flags that Core 31.1 `GetBlockScriptFlags` (`src/validation.cpp`) gives for that block.
+- The opt-in regtest `bip360-p2mr-v0.13.0-pqsig` rule profile MUST add only `P2MR` and `P2MR_PQSIG` to those flags ([SCR-07](atomic-ownership.md#scr-07-post-quantum-signature-opcodes-in-p2mr-leaves)).
+- On a public network, `verify_flags` MUST NOT add either experiment flag, even if a caller passes a regtest profile.
+- A block starts with P2SH, WITNESS, and TAPROOT at every height.
+- A block in the Core `script_flag_exceptions` table (`src/kernel/chainparams.cpp`) starts with the flags of that table instead.
+- The table has three blocks: mainnet block 170060 with no flags, mainnet block 692261 with P2SH and WITNESS, and testnet3 block 394 with no flags.
+- The table identifies a block by its hash, not by its height.
+- DERSIG and CHECKLOCKTIMEVERIFY are added from the BIP66 and BIP65 heights.
+- CHECKSEQUENCEVERIFY is added when CSV is active. NULLDUMMY is added when segwit is active.
+- Segwit and Taproot activation do not control WITNESS or TAPROOT. Segwit activation continues to control the witness commitment and the unexpected-witness rule.
+- On mainnet and testnet3, CSV and segwit state comes from BIP9, and Core 31.1 uses buried heights ([external-api.md](external-api.md#native-deployment-reporting)). The two give the same flags only on the historical chains.
+
+### `FLG-02`: Regtest activation heights
+
+- **Owner**: `Network` in `crates/consensus/src/primitives/network.rs`.
+- Regtest MUST use the Core 31.1 regtest defaults (`src/kernel/chainparams.cpp`): BIP34, BIP66, BIP65, and CSV at height 1, and segwit and Taproot at height 0.
+- The header version floors, the BIP34 coinbase height, and the script flags MUST apply from these heights.
+- The node has no `-testactivationheight` option. A regtest chain that needs other heights is not supported.
+- Evidence MUST compare live regtest verdicts with the pinned Core 31.1 `bitcoind`.
+- Proof: `softfork_activations_match_core_chainparams` and `taproot_activation_height_matches_core_oracle` in `crates/consensus/src/primitives/network.rs` check each activation boundary. `deployment_info_historical_rpc_rest_and_native_deviations` in `e2e/tests/deployment_info.rs` compares live regtest verdicts with Core 31.1 `bitcoind`.

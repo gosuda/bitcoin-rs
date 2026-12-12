@@ -1376,6 +1376,23 @@ mod backend_metrics {
         assert_gauge_eq(&recorder, &cache_capacity("rocksdb"), share);
         Ok(())
     }
+
+    #[test]
+    fn shared_rocksdb_resources_report_the_block_cache_share() -> TestResult {
+        let recorder = LabeledRecorder::default();
+        let bytes = 64 << 20;
+        let charge = bitcoin_rs_storage::budget::ChargeHandle::new(
+            Arc::new(bitcoin_rs_storage::budget::UnboundedBudget),
+            bitcoin_rs_storage::budget::BudgetOwner::EngineCache,
+        );
+        metrics::with_local_recorder(&recorder, || {
+            let Ok(_resources) = bitcoin_rs_storage::RocksDbResources::new(bytes, charge) else {
+                panic!("rocksdb shared resources failed to open")
+            };
+        });
+        assert_gauge_eq(&recorder, &cache_capacity("rocksdb"), bytes - bytes / 4);
+        Ok(())
+    }
 }
 mod batch_range_ordering {
     use std::path::Path;
@@ -2308,8 +2325,8 @@ mod coins {
     use std::sync::Arc;
 
     use bitcoin_rs_storage::{
-        BatchOp, CoinKey, CoinStatsFeed, CoinStore, ColumnFamily, KvStore, PersistFault,
-        RocksDbStore, StorageError, WindowDelta,
+        BatchOp, CoinKey, CoinStore, ColumnFamily, KvStore, PersistFault, RocksDbStore,
+        StorageError, WindowDelta,
     };
     use bytes::Bytes;
 
@@ -2409,10 +2426,7 @@ mod coins {
 
         let coins = CoinStore::open(Arc::clone(&store), 64 * 1024);
         let committed = seeded[3].clone();
-        coins.install_committed(
-            &committed_delta(committed.0, committed.1.clone()),
-            CoinStatsFeed::default(),
-        );
+        coins.install_committed(&committed_delta(committed.0, committed.1.clone()), None);
 
         let query = [
             coin_key(9),
@@ -2541,7 +2555,7 @@ mod coins {
         );
         assert_eq!(store.get(ColumnFamily::Coins, created.as_bytes())?, None);
 
-        coins.install_committed(&delta, CoinStatsFeed::default());
+        coins.install_committed(&delta, None);
         assert_eq!(
             coins.cache().lookup(&created_and_spent),
             Some(spent_once.clone())
@@ -2569,10 +2583,7 @@ mod coins {
         assert_eq!(coins.get(&k2)?, Some(v2));
 
         let stale = Bytes::from_static(b"stale-value");
-        coins.install_committed(
-            &committed_delta(k1, stale.clone()),
-            CoinStatsFeed::default(),
-        );
+        coins.install_committed(&committed_delta(k1, stale.clone()), None);
         assert_eq!(coins.cache().lookup(&k1), Some(stale));
 
         let v1_new = Bytes::from(vec![5_u8; 40]);
@@ -2608,11 +2619,11 @@ mod coins {
         let coins = CoinStore::open(store, 16 * 1024);
         let k = coin_key(4);
         let v_old = Bytes::from(vec![1_u8; 256]);
-        coins.install_committed(&committed_delta(k, v_old.clone()), CoinStatsFeed::default());
+        coins.install_committed(&committed_delta(k, v_old.clone()), None);
         assert_eq!(coins.cache().lookup(&k), Some(v_old));
 
         let v_huge = Bytes::from(vec![2_u8; 32 * 1024]);
-        coins.install_committed(&committed_delta(k, v_huge), CoinStatsFeed::default());
+        coins.install_committed(&committed_delta(k, v_huge), None);
         assert_eq!(
             coins.cache().lookup(&k),
             None,
@@ -2630,10 +2641,7 @@ mod coins {
         let stale_epoch = coins.cache().epoch(k.shard());
 
         let v_committed = Bytes::from_static(b"committed-latest");
-        coins.install_committed(
-            &committed_delta(k, v_committed.clone()),
-            CoinStatsFeed::default(),
-        );
+        coins.install_committed(&committed_delta(k, v_committed.clone()), None);
         assert_eq!(coins.cache().lookup(&k), Some(v_committed.clone()));
 
         let v_stale = Bytes::from_static(b"stale-read-value");
@@ -2649,7 +2657,7 @@ mod coins {
         let epoch_before_delete = coins.cache().epoch(k.shard());
         let mut delete_delta = WindowDelta::default();
         delete_delta.push_final(k, None);
-        coins.install_committed(&delete_delta, CoinStatsFeed::default());
+        coins.install_committed(&delete_delta, None);
         assert_eq!(coins.cache().lookup(&k), None);
 
         coins
@@ -2738,11 +2746,11 @@ mod coins {
                     (other, Some(image(other, 700)?)),
                 ],
             };
-            let feed = coins.plan_stats_feed(&initial)?;
+            let stats = coins.stats_change(&initial)?;
             let mut batch = store.new_batch();
             coins.append_window(&mut batch, &initial)?;
             store.write_durable(batch)?;
-            coins.install_committed(&initial, feed);
+            coins.install_committed(&initial, Some(&stats));
 
             let final_image = if delete_final {
                 None
@@ -2756,11 +2764,11 @@ mod coins {
                     (key, final_image.clone()),
                 ],
             };
-            let feed = coins.plan_stats_feed(&delta)?;
+            let stats = coins.stats_change(&delta)?;
             let mut batch = store.new_batch();
             coins.append_window(&mut batch, &delta)?;
             store.write_durable(batch)?;
-            coins.install_committed(&delta, feed);
+            coins.install_committed(&delta, Some(&stats));
 
             assert_eq!(
                 store
@@ -2788,7 +2796,6 @@ mod durable_head_store {
 
     fn head(commit_id: u64, height: u32) -> DurableHead {
         DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id,
             height,
             tip: Hash256::from_le_bytes(&[0xB0; 32]),
@@ -2829,7 +2836,6 @@ mod durable_head_store {
                     .collect(),
                 body_rows: records.body_rows,
                 attestation: records.attestation,
-                coin_delta: WindowDelta::default(),
             })
             .map(|_receipt| ())
             .map_err(|error| match error {
@@ -2844,7 +2850,12 @@ mod durable_head_store {
         next: &DurableHead,
     ) -> Result<(), StorageError> {
         authority
-            .commit_disconnect(expected, next, WindowDelta::default())
+            .commit_disconnect(
+                expected,
+                next,
+                WindowDelta::default(),
+                bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+            )
             .map(|_receipt| ())
             .map_err(|error| match error {
                 CommitError::Storage(storage) => storage,
@@ -3270,95 +3281,6 @@ mod durable_head_store {
         Ok(())
     }
 
-    fn validating_head(commit_id: u64, height: u32) -> DurableHead {
-        DurableHead {
-            assumeutxo: bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus::Validating {
-                base_height: 2,
-                base_hash: Hash256::from_le_bytes(&[0xB1; 32]),
-                expected_hash_serialized: Hash256::from_le_bytes(&[0xB2; 32]),
-                chain_tx_count: 3,
-                historical_height: 0,
-                historical_hash: Hash256::default(),
-                pending: None,
-                checkpoint: None,
-            },
-            commit_id,
-            height,
-            tip: Hash256::from_le_bytes(&[0xB0; 32]),
-            chain_tx_count: 10,
-            body_extent: None,
-            undo_extent: None,
-        }
-    }
-
-    #[test]
-    fn rocksdb_suffix_attestation_tracks_only_pending_validation_commits()
-    -> Result<(), StorageError> {
-        let temp = tempfile::tempdir()?;
-        let family = open_store(temp.path())?;
-        let base = validating_head(1, 2);
-        commit(&family.authority, None, &base, CommitRecords::default())?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&base)?,
-            ScriptAttestation::Full,
-            "installing the base leaves no suffix commit to distrust"
-        );
-        let skipped = validating_head(2, 3);
-        commit(
-            &family.authority,
-            Some(&base),
-            &skipped,
-            CommitRecords {
-                attestation: Some(ScriptAttestation::AssumeValid),
-                ..CommitRecords::default()
-            },
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&skipped)?,
-            ScriptAttestation::AssumeValid
-        );
-        let executed = validating_head(3, 4);
-        commit(
-            &family.authority,
-            Some(&skipped),
-            &executed,
-            CommitRecords {
-                attestation: Some(ScriptAttestation::Full),
-                ..CommitRecords::default()
-            },
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&executed)?,
-            ScriptAttestation::AssumeValid,
-            "a commit never raises the weakest suffix level"
-        );
-        let progress = validating_head(4, 4);
-        commit(
-            &family.authority,
-            Some(&executed),
-            &progress,
-            CommitRecords::default(),
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&progress)?,
-            ScriptAttestation::AssumeValid,
-            "a status-only commit keeps the suffix level"
-        );
-        let finalized = head(5, 4);
-        commit(
-            &family.authority,
-            Some(&progress),
-            &finalized,
-            CommitRecords::default(),
-        )?;
-        assert_eq!(
-            family.head.load_suffix_attestation(&finalized)?,
-            ScriptAttestation::Unattested,
-            "the suffix row names only a pending-validation head"
-        );
-        Ok(())
-    }
-
     // RCV-02, RCV-08
     #[test]
     fn a_disconnect_carries_the_attestation_to_the_new_commit() -> Result<(), StorageError> {
@@ -3388,34 +3310,6 @@ mod durable_head_store {
             reopened.head.load_attestation(&back)?,
             ScriptAttestation::Full,
             "a disconnect re-labels the previous attestation under the new commit id"
-        );
-        Ok(())
-    }
-
-    // RCV-02, RCV-08
-    #[test]
-    fn a_disconnect_carries_the_suffix_attestation_to_the_new_commit() -> Result<(), StorageError> {
-        let temp = tempfile::tempdir()?;
-        let base = validating_head(1, 2);
-        let skipped = validating_head(2, 3);
-        let back = validating_head(3, 2);
-        {
-            let family = open_store(temp.path())?;
-            commit(&family.authority, None, &base, CommitRecords::default())?;
-            commit(
-                &family.authority,
-                Some(&base),
-                &skipped,
-                batch_of(ScriptAttestation::AssumeValid),
-            )?;
-            disconnect(&family.authority, &skipped, &back)?;
-        }
-        let reopened = open_store(temp.path())?;
-        assert_eq!(reopened.head.load()?, Some(back));
-        assert_eq!(
-            reopened.head.load_suffix_attestation(&back)?,
-            ScriptAttestation::AssumeValid,
-            "a disconnect re-labels the suffix level under the new commit id"
         );
         Ok(())
     }
@@ -3518,6 +3412,7 @@ mod engine_findings {
 
         let store_clone2 = Arc::clone(&store);
         let (cond_done_tx, cond_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (attempting_tx, attempting_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let cond_handle = std::thread::spawn(move || {
             let cond = WriteCondition::Equals {
                 cf,
@@ -3526,10 +3421,15 @@ mod engine_findings {
             };
             let mut b = BufferedWriteBatch::default();
             b.put(cf, b"k", b"v1");
+            let _ = attempting_tx.send(());
             let res = store_clone2.write_durable_if(&[cond], b);
             let _ = cond_done_tx.send(());
             res
         });
+
+        attempting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(map_err)?;
 
         let early_completion = cond_done_rx.recv_timeout(Duration::from_millis(100));
         assert!(
@@ -3793,6 +3693,7 @@ mod overhaul_atomic_durability {
             PersistFault::LostSync => "LostSync",
             PersistFault::FailFlush => "FailFlush",
             PersistFault::LostFlush => "LostFlush",
+            PersistFault::KillBeforeSync => "KillBeforeSync",
         }
     }
 
@@ -3998,6 +3899,7 @@ mod overhaul_atomic_durability {
                     "{label}: durable route reported success despite an observed fault"
                 ),
                 PersistFault::FailFlush | PersistFault::LostFlush => {}
+                PersistFault::KillBeforeSync => unreachable!("KillBeforeSync ends the process"),
             },
             Route::FlushDeferred => match fault {
                 PersistFault::FailApply
@@ -4009,6 +3911,7 @@ mod overhaul_atomic_durability {
                     "{label}: deferred+flush route reported success despite an observed fault"
                 ),
                 PersistFault::FailSync | PersistFault::LostSync => {}
+                PersistFault::KillBeforeSync => unreachable!("KillBeforeSync ends the process"),
             },
         }
     }
@@ -4432,8 +4335,8 @@ mod prune_then_reorg {
     use bitcoin_rs_storage::pruning::{
         BLOCK_DATA_CF, ExecutedFrontier, HistoryAccess, HistoryUnavailable, PrunePolicy,
         RetentionBudget, RetentionRegistry, block_body_key, load_executed_frontier,
-        load_pruneheight, prune_to_height, reclaim_staged_flat_block_files,
-        stage_block_and_undo_prune,
+        load_pruneheight, prune_to_height, reclaim_pruned_flat_block_files,
+        reclaim_staged_flat_block_files, stage_block_and_undo_prune,
     };
     use bitcoin_rs_storage::{
         BatchOp, BlockFilePosition, BufferedWriteBatch, ColumnFamily, FlatFileBlockStore, KvIter,
@@ -4584,6 +4487,112 @@ mod prune_then_reorg {
         assert!(undo_store.load_undo(11, fake_hash(11))?.is_some());
         assert!(undo_store.load_undo(12, fake_hash(12))?.is_some());
         assert_eq!(load_pruneheight(&*store)?, Some(11));
+        Ok(())
+    }
+
+    #[test]
+    fn frontier_reclaim_removes_files_orphaned_by_an_interrupted_pass() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(
+            &store,
+            &block_files,
+            &[
+                (10, b"block-body"),
+                (11, b"block-body"),
+                (12, b"block-body"),
+            ],
+        )?;
+        let retention = Arc::new(RetentionRegistry::new());
+        prune_at(&store, &block_files, &retention, 11)?;
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+
+        let orphan_path = block_files.file_path(1);
+        std::fs::write(&orphan_path, b"orphaned-block-file")?;
+        let orphan_max_key = block_file_max_height_key(1);
+        let mut orphan_batch = store.new_batch();
+        orphan_batch.put(
+            BLOCK_DATA_CF,
+            &orphan_max_key,
+            &encode_block_file_max_height(10),
+        );
+        store.write(orphan_batch)?;
+
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(
+            std::fs::metadata(&orphan_path).is_err(),
+            "orphaned block file must be reclaimed"
+        );
+        assert!(!row_stored(&store, &orphan_max_key)?);
+        assert!(row_stored(&store, &block_body_key(11, fake_hash(11)))?);
+        assert!(row_stored(&store, &block_body_key(12, fake_hash(12)))?);
+        Ok(())
+    }
+
+    #[test]
+    fn frontier_reclaim_retries_after_a_transient_unlink_failure() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(&store, &block_files, &[(10, b"block-body")])?;
+        let retention = Arc::new(RetentionRegistry::new());
+        prune_at(&store, &block_files, &retention, 11)?;
+
+        let orphan_path = block_files.file_path(1);
+        std::fs::write(&orphan_path, b"orphaned-block-file")?;
+        let orphan_max_key = block_file_max_height_key(1);
+        let mut orphan_batch = store.new_batch();
+        orphan_batch.put(
+            BLOCK_DATA_CF,
+            &orphan_max_key,
+            &encode_block_file_max_height(10),
+        );
+        store.write(orphan_batch)?;
+
+        std::fs::remove_file(&orphan_path)?;
+        std::fs::create_dir(&orphan_path)?;
+        assert!(reclaim_pruned_flat_block_files(&*store, &block_files).is_err());
+        assert!(row_stored(&store, &orphan_max_key)?);
+
+        std::fs::remove_dir(&orphan_path)?;
+        std::fs::write(&orphan_path, b"orphaned-block-file")?;
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(!orphan_path.exists());
+        assert!(!row_stored(&store, &orphan_max_key)?);
+        Ok(())
+    }
+
+    #[test]
+    fn frontier_reclaim_keeps_scanning_past_an_unlinkable_orphan() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(&store, &block_files, &[(10, b"block-body")])?;
+        let retention = Arc::new(RetentionRegistry::new());
+        prune_at(&store, &block_files, &retention, 11)?;
+
+        let stuck_path = block_files.file_path(1);
+        let reclaimable_path = block_files.file_path(2);
+        std::fs::create_dir(&stuck_path)?;
+        std::fs::write(&reclaimable_path, b"orphaned-block-file")?;
+        let mut orphan_batch = store.new_batch();
+        for file_number in [1, 2] {
+            orphan_batch.put(
+                BLOCK_DATA_CF,
+                &block_file_max_height_key(file_number),
+                &encode_block_file_max_height(10),
+            );
+        }
+        store.write(orphan_batch)?;
+
+        assert!(reclaim_pruned_flat_block_files(&*store, &block_files).is_err());
+
+        assert!(
+            std::fs::metadata(&reclaimable_path).is_err(),
+            "an unlinkable orphan must not stop the reclaim of the other files"
+        );
+        assert!(!row_stored(&store, &block_file_max_height_key(2))?);
+        assert!(row_stored(&store, &block_file_max_height_key(1))?);
         Ok(())
     }
 
@@ -5548,6 +5557,64 @@ mod rocksdb_txindex {
         k[0..4].copy_from_slice(&counter.to_le_bytes());
         k[40..].copy_from_slice(&counter.to_le_bytes()[..3]);
         k
+    }
+
+    #[test]
+    fn index_family_point_read_repeats_from_the_block_cache() -> TestResult<()> {
+        use rust_rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+        use sha2::{Digest, Sha256};
+
+        const ROWS: u32 = 1_000_000;
+        let cache_bytes = bitcoin_rs_storage::split_cache_budget_with_txindex(
+            bitcoin_rs_storage::cache_budget::MIN_DBCACHE_BYTES,
+        )[1]
+        .bytes;
+        let key = |counter: u32| -> [u8; 43] {
+            let mut key = [0u8; 43];
+            key[..32].copy_from_slice(&Sha256::digest(counter.to_le_bytes()));
+            key
+        };
+        const FAMILIES: [ColumnFamily; 8] = [
+            ColumnFamily::IdxMeta,
+            ColumnFamily::TxDir,
+            ColumnFamily::ScriptDict,
+            ColumnFamily::ScriptPost,
+            ColumnFamily::SpendDir,
+            ColumnFamily::ScriptStats,
+            ColumnFamily::Filters,
+            ColumnFamily::ScriptLive,
+        ];
+        let temp = tempfile::TempDir::new()?;
+        {
+            let store = RocksDbStore::open_with_cache(temp.path(), cache_bytes)?;
+            for cf in FAMILIES {
+                let mut batch = store.new_batch();
+                for counter in 0..ROWS {
+                    batch.put(cf, &key(counter), b"");
+                }
+                store.write_durable(batch)?;
+            }
+        }
+        let store = RocksDbStore::open_with_cache(temp.path(), cache_bytes)?;
+        let probe = key(ROWS / 2);
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        for cf in FAMILIES {
+            let mut perf = PerfContext::default();
+            perf.reset();
+            assert_eq!(store.get(cf, &probe)?, Some(Vec::new()));
+            assert!(
+                perf.metric(PerfMetric::BlockReadCount) > 0,
+                "{cf:?} first read"
+            );
+            perf.reset();
+            assert_eq!(store.get(cf, &probe)?, Some(Vec::new()));
+            assert_eq!(
+                perf.metric(PerfMetric::BlockReadCount),
+                0,
+                "{cf:?} repeat read"
+            );
+        }
+        Ok(())
     }
 
     fn row_count<S: KvStore>(store: &S, cf: ColumnFamily) -> Result<usize, StorageError> {

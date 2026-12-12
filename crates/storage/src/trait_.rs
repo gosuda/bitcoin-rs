@@ -47,6 +47,27 @@ impl WriteCondition<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WriteDurability {
+    Default,
+    Deferred,
+    Durable,
+}
+
+impl WriteDurability {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Deferred => "deferred",
+            Self::Durable => "durable",
+        }
+    }
+
+    pub(crate) const fn syncs(self) -> bool {
+        matches!(self, Self::Durable)
+    }
+}
+
 #[cfg(any(test, feature = "test-seam"))]
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -67,6 +88,7 @@ pub enum PersistFault {
     LostSync,
     FailFlush,
     LostFlush,
+    KillBeforeSync,
 }
 
 #[cfg(any(test, feature = "test-seam"))]
@@ -74,17 +96,32 @@ impl PersistFault {
     pub(crate) const fn boundary(self) -> PersistBoundary {
         match self {
             Self::FailApply | Self::LostApply | Self::PartialApply => PersistBoundary::Apply,
-            Self::FailSync | Self::LostSync => PersistBoundary::Sync,
+            Self::FailSync | Self::LostSync | Self::KillBeforeSync => PersistBoundary::Sync,
             Self::FailFlush | Self::LostFlush => PersistBoundary::Flush,
         }
     }
 
-    pub(crate) fn injected_error(self) -> StorageError {
+    pub(crate) fn strike(self) -> StorageError {
+        if self == Self::KillBeforeSync {
+            kill_process();
+        }
         let boundary = self.boundary();
         StorageError::Io(std::io::Error::other(format!(
             "injected persistence fault {self:?} at the {boundary:?} boundary"
         )))
     }
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+fn kill_process() -> ! {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))]
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    std::process::abort()
 }
 
 #[cfg(any(test, feature = "test-seam"))]
@@ -186,6 +223,31 @@ pub trait KvStore: Send + Sync + 'static {
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Bytes>>, StorageError>;
 
+    /// A missing or omitted slot is an unavailable hint. Only the ordered read
+    /// can establish absence. The sum of returned value bytes fits the limit.
+    #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
+    fn prefetch_values(
+        &self,
+        cf: ColumnFamily,
+        keys: &[&[u8]],
+        mut remaining: usize,
+    ) -> Vec<Option<Bytes>> {
+        let mut records = Vec::with_capacity(keys.len());
+        for key in keys {
+            let value = match self.get_bounded(cf, key, remaining) {
+                Ok(value) => value.map(Bytes::from),
+                Err(crate::BoundedReadError::Limit { .. }) => None,
+                Err(_) => break,
+            };
+            remaining -= value.as_ref().map_or(0, Bytes::len);
+            records.push(value);
+            if remaining == 0 {
+                break;
+            }
+        }
+        records
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,
@@ -205,19 +267,78 @@ pub trait KvStore: Send + Sync + 'static {
 
 fn _kv_store_is_dyn_compatible(_: &dyn KvStore) {}
 
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut next = prefix.to_vec();
+    while let Some(last) = next.pop() {
+        if last < u8::MAX {
+            next.push(last + 1);
+            return Some(next);
+        }
+    }
+    None
+}
+
+pub(crate) fn check_sorted_snapshot_keys(keys: &[&[u8]]) -> Result<(), StorageError> {
+    if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(StorageError::InvalidOperation(
+            "snapshot batch keys are not strictly ascending",
+        ));
+    }
+    Ok(())
+}
+
 pub trait KvSnapshot: Send + Sync {
     fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError>;
+
+    fn get_bounded(
+        &self,
+        _cf: ColumnFamily,
+        _key: &[u8],
+        _max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
+    }
+
+    fn get_many_sorted_bounded(
+        &self,
+        cf: ColumnFamily,
+        keys: &[&[u8]],
+        max_bytes: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, crate::BoundedReadError> {
+        check_sorted_snapshot_keys(keys)?;
+        keys.iter()
+            .map(|key| self.get_bounded(cf, key, max_bytes))
+            .collect()
+    }
+
+    /// Read the first prefix row at or after `start`. Bound the key and value together before copying.
+    fn first_prefix_from_bounded(
+        &self,
+        _cf: ColumnFamily,
+        _prefix: &[u8],
+        _start: &[u8],
+        _max_bytes: usize,
+    ) -> Result<Option<KvPair>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
+    }
+
+    /// Read the last prefix row at or before `start`. Bound the key and value together before copying.
+    fn last_prefix_from_bounded(
+        &self,
+        _cf: ColumnFamily,
+        _prefix: &[u8],
+        _start: &[u8],
+        _max_bytes: usize,
+    ) -> Result<Option<KvPair>, crate::BoundedReadError> {
+        Err(crate::BoundedReadError::Unsupported)
+    }
 
     fn get_many_sorted(
         &self,
         cf: ColumnFamily,
         keys: &[&[u8]],
     ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
-        if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(StorageError::InvalidOperation(
-                "snapshot batch keys are not strictly ascending",
-            ));
-        }
+        check_sorted_snapshot_keys(keys)?;
         keys.iter().map(|key| self.get(cf, key)).collect()
     }
 
@@ -253,14 +374,17 @@ pub trait KvSnapshot: Send + Sync {
     ) -> Result<PrefixScan, StorageError>;
 }
 
-pub(crate) fn push_bounded_row(
+pub(crate) fn push_bounded_row<V>(
     rows: &mut Vec<KvPair>,
     bytes: &mut usize,
     key: &[u8],
-    value: &[u8],
+    value: V,
     limit: PrefixScanLimit,
-) -> bool {
-    let Some(row_bytes) = key.len().checked_add(value.len()) else {
+) -> bool
+where
+    V: AsRef<[u8]> + Into<Vec<u8>>,
+{
+    let Some(row_bytes) = key.len().checked_add(value.as_ref().len()) else {
         return false;
     };
     let Some(next_bytes) = bytes.checked_add(row_bytes) else {
@@ -269,7 +393,7 @@ pub(crate) fn push_bounded_row(
     if rows.len() >= limit.max_rows || (!rows.is_empty() && next_bytes > limit.max_bytes) {
         return false;
     }
-    rows.push((key.to_vec(), value.to_vec()));
+    rows.push((key.to_vec(), value.into()));
     *bytes = next_bytes;
     true
 }
@@ -281,7 +405,7 @@ pub(crate) fn collect_bounded_prefix<K, V>(
 ) -> Result<PrefixScan, StorageError>
 where
     K: AsRef<[u8]>,
-    V: AsRef<[u8]>,
+    V: AsRef<[u8]> + Into<Vec<u8>>,
 {
     let mut out = Vec::new();
     let mut bytes = 0;
@@ -291,7 +415,7 @@ where
         if !key.starts_with(prefix) {
             break;
         }
-        if !push_bounded_row(&mut out, &mut bytes, key, value.as_ref(), limit) {
+        if !push_bounded_row(&mut out, &mut bytes, key, value, limit) {
             return Ok(PrefixScan {
                 rows: out,
                 complete: false,

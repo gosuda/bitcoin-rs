@@ -23,7 +23,7 @@ From the repository root, install and select stable:
 rustup toolchain install stable --component rustfmt --component clippy
 rustup override set stable
 cargo install --locked cargo-deny
-cargo install --locked cargo-nextest --version 0.9.151  # optional: speeds the test lanes up; ci-pr.sh falls back to cargo test
+cargo install --locked cargo-nextest --version 0.9.152  # optional: speeds the test lanes up; ci-pr.sh falls back to cargo test
 ```
 
 [`rust-toolchain.toml`](rust-toolchain.toml), CI, pre-commit hooks, and the
@@ -36,7 +36,7 @@ job set.
 
 ## Pull-request verification
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs for pull requests
+[`.depot/workflows/ci.yml`](.depot/workflows/ci.yml) runs for pull requests
 against any base branch (including stacked PRs), on merge-group requests, and
 for pushes to `main`. PR green is fast feedback only: `fmt`, `deny`,
 `contracts`, `clippy`, and `test-crates` passed while `book`, `test-binary`,
@@ -61,9 +61,10 @@ pre-commit hooks, and this guide all invoke:
 ```
 
 In CI the test lanes run under cargo-nextest's pooled scheduler and link
-with mold (`.github/actions/test-deps` installs both); where nextest is not
-installed the script falls back to `cargo test --no-fail-fast`, so local
-runs and hooks need no extra tooling.
+with mold (`bash scripts/ci-setup.sh apt nextest` installs both: `apt`
+provides mold and `nextest` fetches the pinned cargo-nextest); where
+nextest is not installed the script falls back to `cargo test --no-fail-fast`,
+so local runs and hooks need no extra tooling.
 
 Plain `cargo test --workspace` and `cargo clippy --workspace` also enable the
 library defaults, which are now kernel-free (the `kernel` feature is an opt-in
@@ -95,33 +96,97 @@ The merge queue enforces the integration contract on the latest combined ref
   `test-workspace`, and kernel/native checks are skipped to keep feedback fast
   (<3 min).
 - **Merge-group green (`merge_group`)**: Pre-dev integration eligibility.
-  `ci-gate` strictly requires `book`, `test-binary`, and `test-workspace`;
-  [`deep.yml`](.github/workflows/deep.yml) strictly requires
-  the `kernel` job (consensus kernel clippy with kernel-oracle
-  parity, plus full-node kernel clippy).
-- **Dev green (`push`)**: Post-merge historical evidence. Runs extended
-  campaigns and reference verifications in [`deep.yml`](.github/workflows/deep.yml).
+  `deep-gate` in [`deep.yml`](.depot/workflows/deep.yml) requires the
+  `tests` matrix (`test-binary`, `test-workspace`), `book`, and `kernel`
+  (consensus kernel clippy with kernel-oracle parity, plus full-node
+  kernel clippy); `ci-gate` keeps requiring the PR lane.
+- **Main green (`push`)**: Post-merge historical evidence. Pushes to `main`
+  run the extended campaigns and reference verifications in
+  [`deep.yml`](.depot/workflows/deep.yml).
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) publishes the `ci-gate`
-aggregate job: it needs `lint`, `fuzz`, `template-provider`, and `lane`, fails
-unless `lint` and `lane` succeed, and accepts `fuzz` and `template-provider`
-as `success` or `skipped` because both are path-gated on pull requests.
+Depot CI owns same-repository pull requests, merge groups, main pushes,
+compatibility schedules, and manual validation runs. GitHub Actions runs
+the fork pull-request fallback in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Both paths use only
+explicit `depot-ubuntu-24.04` runner sizes and keep the same validation
+commands. Their pull-request conditions do not overlap.
 
-Required status checks in repository branch rulesets (`ci-gate`,
-`kernel`) enforce this boundary, guaranteeing
-that heavy integration and production compilation checks have passed on the
-current base before `dev` moves forward.
+GitHub Actions also owns Pages publication, which uses the `github-pages`
+environment, and the daily fuzz campaign, which publishes to the separate
+corpus repository with `FUZZ_CORPUS_TOKEN`. It also owns the container image
+and Helm chart publication in [`image.yml`](.github/workflows/image.yml) and
+[`chart.yml`](.github/workflows/chart.yml), which push to GHCR with
+`GITHUB_TOKEN`, and the IBD performance check in
+[`ibd-performance.yml`](.github/workflows/ibd-performance.yml), whose manual
+`measure` stage downloads its baseline artifact by GitHub run ID. All of
+them use Depot runners; the IBD check uses `depot-ubuntu-24.04-4` so its
+measurements keep one host size. Keep these publication
+permissions separate from read-only validation: only the publish job of each
+workflow gets write permissions.
+
+[`.depot/workflows/ci.yml`](.depot/workflows/ci.yml) publishes the `ci-gate`
+aggregate job: it needs `lint`, `fuzz`, `template-provider`,
+`template-provider-image`, `deploy`, and `lane`. It fails unless `lint` and
+`lane` succeed. It accepts the other four as `success` or `skipped` because
+they are event-gated to pull requests and manual runs (on pull requests their
+jobs return early success when the touched paths do not match).
+
+[`.depot/workflows/deep.yml`](.depot/workflows/deep.yml) publishes the
+`deep-gate` aggregate job: it needs `tests`, `book`, `kernel`, and `pinned`,
+requires the first three to succeed, and accepts `pinned` as `success` or
+`skipped` because it is event-gated.
+
+The repository rulesets do not currently require these gates by name. The
+remaining owner step is requiring `ci-gate` on pull requests and `deep-gate`
+with `kernel` on the merge queue; `deep.yml` never runs on pull requests, so
+its jobs cannot be required as pull-request checks.
+
+### Deployment files
+
+`deploy/compose` holds the Docker Compose files and `deploy/helm/bitcoin-rs`
+holds the Helm chart. [`scripts/deploy-check.sh`](scripts/deploy-check.sh)
+tests them:
+
+```sh
+./scripts/deploy-check.sh lint            # helm lint, kubeconform, and refused values
+./scripts/deploy-check.sh compose IMAGE   # regtest node: health, clean stop, restart, volume
+./scripts/deploy-check.sh kind IMAGE      # kind cluster: install, helm test, pod replacement, upgrade
+```
+
+The stages need these tools:
+
+- `lint`: `helm` and `kubeconform`.
+- `compose`: Docker with Docker Compose v2.24 or later.
+- `kind`: Docker, `kind`, `helm`, and `kubectl`.
+
+On Linux, `scripts/ci-setup.sh helm kind kubeconform` installs the pinned
+versions of the first three tools. It does not install `kubectl`, because the
+CI runner image has it. Each stage uses its own
+Compose project, cluster, and kubeconfig, and removes them at the end.
+
+The `deploy` CI job runs all three stages when a pull request changes
+`Dockerfile`, `.dockerignore`, `deploy/`, `scripts/deploy-check.sh`, or the
+Rust sources and build settings that go into the image (`bin/`, `crates/`,
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`). The
+image workflow also runs the `compose` stage on each candidate image before it
+pushes the image.
+
+A change to the deployment files must also update the book chapters
+[Run with Docker Compose](docs/book/src/run/docker-compose.md) and
+[Run on Kubernetes with Helm](docs/book/src/run/kubernetes.md), and the
+agent skills in [`.agents/skills`](.agents/skills). The skills repeat the
+commands of the chapters, so they go stale together.
 
 ## Post-merge CI lanes
 
-[`.github/workflows/deep.yml`](.github/workflows/deep.yml) runs kernel-enabled
+[`.depot/workflows/deep.yml`](.depot/workflows/deep.yml) runs kernel-enabled
 tests and the main-only verification lanes. It triggers on pushes to `main` and
 on manual dispatch. The lanes are bench smoke, native-script evidence, the
 kernel oracle, and Core differential. Bench smoke
 includes the witness-activation kernel regression and the SegWit-v0 kernel
 oracle.
 Pull-request-triggered checks are defined in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). The `fuzz`
+[`.depot/workflows/ci.yml`](.depot/workflows/ci.yml). The `fuzz`
 and `template-provider` jobs start on every pull request and on manual
 dispatch; on pull requests each validation step is path-gated and also
 covers shared workspace and crate manifests, while manual dispatch runs
@@ -176,19 +241,20 @@ cargo install cargo-fuzz
 cargo +nightly fuzz run block_validate --target x86_64-unknown-linux-gnu -- -runs=10000
 ```
 
-[`ci.yml`](.github/workflows/ci.yml) compiles every fuzz
+[`ci.yml`](.depot/workflows/ci.yml) compiles every fuzz
 target on pull requests that touch `fuzz/**` or any `Cargo.toml`; the scheduled campaign is defined in
 [`.github/workflows/daily-fuzz.yml`](.github/workflows/daily-fuzz.yml). See
 [`fuzz/README.md`](fuzz/README.md) for local fuzzing, the
-[shared corpus and local campaigns](fuzz/README.md#shared-corpus-and-local-campaigns),
+[campaign automation](fuzz/README.md#campaign-automation),
 and the companion [corpus repository](https://github.com/gosuda/bitcoin-rs-fuzz-corpus).
 
 ### Dependency-range check
 
 Prove the declared ranges, not only the committed lockfile
 (`docs/contracts/dependency-range.md`):
-This lane changes `Cargo.lock`. Run it in a disposable checkout, with nightly
-and kernel build dependencies installed:
+This lane changes `Cargo.lock`. Run it in a disposable checkout, with the
+pinned nightly toolchain and kernel build dependencies installed
+(`bash scripts/ci-setup.sh nightly` installs the pin that the script resolves):
 
 ```sh
 # Oldest allowed direct-dependency versions (nightly, mutates Cargo.lock)
@@ -203,7 +269,7 @@ Each lane also runs `cargo deny check bans` against the mutated lockfile.
 Optional native storage backends are owned by the named feature matrix, not
 this script.
 CI runs these endpoints in the scheduled/manual
-[`scheduled.yml`](.github/workflows/scheduled.yml).
+[`scheduled.yml`](.depot/workflows/scheduled.yml).
 
 ### Bitcoin Core differential
 
@@ -229,7 +295,7 @@ scripts/check-feature-matrix.sh pure   # kernel-free and C++-engine-free crate r
 ```
 
 CI runs the matrix and the MSRV gate in the scheduled/manual
-[`scheduled.yml`](.github/workflows/scheduled.yml).
+[`scheduled.yml`](.depot/workflows/scheduled.yml).
 
 ## Architecture and contribution scope
 

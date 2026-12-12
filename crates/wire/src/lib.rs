@@ -13,6 +13,7 @@ pub(crate) mod decimal;
 mod error;
 pub mod esplora;
 pub mod handlers;
+pub mod key_expression;
 pub mod manifest;
 pub mod mining;
 pub(crate) mod registry;
@@ -28,10 +29,15 @@ pub use manifest::MANIFEST_TOML;
 
 pub use error::RpcError;
 pub use handlers::Handler;
-pub use server::{RpcServer, RpcSurface};
+pub use server::{PublicPolicy, RpcServer, RpcSurface};
 
 #[cfg(feature = "test-seam")]
 pub use server::{handle_json, read_http_request};
+
+#[cfg(feature = "test-seam")]
+pub use compressed_tx::{
+    CodecError, Limit, LookupError, PrevoutResolver, ResolvedPrevout, decompress_transaction,
+};
 
 #[cfg(test)]
 pub(crate) mod test_error {

@@ -1,41 +1,49 @@
 # Block connect and reorg
 
-The connect path turns admitted blocks into a durably committed chain tip: it checks each block in a fixed order, groups the writes of consecutive blocks into one commit, and keeps an undo record so any later reorg can roll back. Reorgs and invalidations run through the same machinery in reverse. Read [how/validation.md](validation.md) for the script rules and [run/sync-and-recovery.md](../run/sync-and-recovery.md) for what the operator sees; this page is the code-level view.
+The connect path turns admitted blocks into a durably committed chain tip: it checks each block in a fixed order, collects the writes of consecutive blocks into one epoch commit, and keeps an undo record so any later reorg can roll back. Reorgs and invalidations run through the same machinery in reverse. Read [how/validation.md](validation.md) for the script rules and [run/sync-and-recovery.md](../run/sync-and-recovery.md) for what the operator sees; this page is the code-level view.
 
 The whole path lives in `crates/chain/src`: `window.rs` owns the apply window and error classification, `connect.rs` owns per-block checks and commit, `reorg.rs` and `disconnect.rs` own rollback, `durable.rs` owns the durable head. The contracts own the guarantees: `SYNC-05` (commit-before-publish), `SYNC-04` (failure classification), `RCV-04` to `RCV-08` (recovery mechanics) in `docs/contracts/synchronization.md`.
 
 ## The apply window
 
-The sync layer hands the chainstate a batch of consecutive blocks, not one at a time. `apply_window_admitted` in `crates/chain/src/window.rs` walks the batch and stages each validated block in a `WindowGroup` in `crates/chain/src/window.rs`. Staging means: the block is fully validated, its undo record is built, and its coin effects accumulate in the window workspace; block bodies are appended, but the durable head and published applied tip do not advance, and no reader sees the new tip. The final `WindowDelta` is built at flush.
+The sync layer hands chainstate a batch of consecutive blocks. `apply_window_admitted` in `crates/chain/src/window.rs` validates the blocks in order and stages them in `EpochState`. It builds the undo records, accumulates coin effects in the window workspace, and appends the block bodies. Staging does not advance the durable head or the published tip.
 
-A group flushes when it holds 64 blocks (`DURABLE_HEAD_GROUP_BLOCKS` in `crates/chain/src/window_limits.rs`) or 8 MiB of staged block bytes (`DURABLE_HEAD_GROUP_MAX_BYTES` in `crates/chain/src/window_limits.rs`). `flush` in `crates/chain/src/window.rs` then does one group commit:
+At the end of each window, `WindowWorkspace::build_flush_delta` builds a `WindowDelta` for the valid prefix. `WindowWorkspace::stage_prefix` folds it into the dirty records of `CoinStore`. At epoch close, `CommitAuthority::commit_prefix` builds the final coin delta from the accumulated dirty records. The batch writes the final coin puts and deletes for the whole epoch with its durable head.
+
+Live sync can keep one epoch open across apply passes. Only builds of the chain tests with `prevout-prefetch` can compare bounded cache hints with ordered demand reads. A hint cannot replace a dirty record or suppress a required read.
+
+An epoch commits when, at the end of a window, its retained block, undo, and dirty coin bytes reach 1 GiB or the staged-image charge for undo and dirty coin records is refused, when it is 600 seconds old, when a block fails non-fatally (committing the valid prefix), or when its owner closes it (`EpochLimits` in `crates/chain/src/window_limits.rs`). A fatal failure instead abandons the epoch and its dirty records and closes mutation admission until recovery. `EpochState::commit` in `crates/chain/src/window.rs` then does one epoch commit:
 
 ```
+each window end: window workspace  --stage_prefix-->  dirty coin records
 staged blocks 1..n  --sync_appended_blocks-->  appended bodies durable
-window workspace  --build_flush_delta-->  final coin replacements
-undo rows + body locator rows + attestation + coin replacements + head
-  --commit_prefix--> durable batch, then coin-cache and stats-feed installation, then receipt
+dirty coin records  --CoinStore::dirty_delta-->  final coin delta
+dirty coin records vs committed rows read by the committing thread
+  --global pool decodes and hashes each chunk (tracked store writing a new head)--> coin statistics change
+undo rows + body locator rows + block-file maximum heights + attestation + final coin delta + coin statistics row (tracked store writing a new head) + head
+  --commit_prefix--> durable batch, then clean cache and any statistics listener update, then receipt
 receipt.commit_id backfilled into every ConnectOutcome, then tips published per block
 ```
 
-Each block in the group must continue the previous one: `WindowGroup::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
+Each block in the epoch must continue the previous one: `EpochState::predecessor` in `crates/chain/src/window.rs` returns the last staged tip as the parent and rejects a `prev_hash` mismatch with `PrevHashMismatch { tip, prev }`. This lets validation chain block N+1 against block N's in-memory tip without a storage round trip.
 
-The log line for a group flush is `durable_head: group commit` with `blocks`, `sync_us`, and `commit_us` fields, and the counter `node.durable_head.group_flushes` increments per flush (both in `crates/chain/src/window.rs`). Single-block applies, such as `generatetoaddress` over RPC, take the `PublishMode::Now` path in `crates/chain/src/connect.rs` and log `apply_block: profile` there.
+In `crates/chain/src/window.rs`, a successful epoch commit emits the debug log `durable_head: epoch commit blocks=<count> sync_us=<microseconds> commit_us=<microseconds>` and increments `node.durable_head.epoch_commits`. Single-block applies, such as `generatetoaddress` over RPC, route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close in `crates/chain/src/lib.rs`; `PublishMode::Now` is rejected in `Publication::run`, while `apply_block: profile` logs during per-block validation in `crates/chain/src/connect.rs`.
 
 ## Per-block checks and their order
 
 `apply_block_admitted` in `crates/chain/src/connect.rs` runs the same sequence for every block regardless of intent. The order matters because the first failing check decides the error, and because later checks are more expensive.
 
-1. Locate the predecessor: `application_predecessor` in `crates/chain/src/connect.rs` resolves the parent tip and height, from the staged group when grouped.
-2. Historical-target guard in `crates/chain/src/connect.rs`: under the assumeutxo historical role, blocks past `base_height` fail with `ConnectPastHistoricalTarget` and a height-equal mismatch fails with `HistoricalTargetHashMismatch`.
+Window preparation resolves external prevouts in block order. Chain tests with the `prevout-prefetch` feature can warm the coin cache with bounded lookahead before those reads. Production does not use that test path.
+
+1. Locate the predecessor: `application_predecessor` in `crates/chain/src/connect.rs` resolves the parent tip and height, from the open epoch when one holds staged blocks.
 3. Contextual header check in `crates/chain/src/connect.rs`: median-time-past, nbits, version gates, reusing `validate_contextual_header` from the chain header-sync module (`crates/chain/src/chain/header_sync.rs`) (see the next chapter).
 4. Self proof of work in `crates/chain/src/connect.rs`.
 5. `BlockRules::check` in `crates/chain/src/connect.rs`: block rules from `verify_block_rules_precomputed` (merkle roots, size, weight, coinbase structure), signet solution, block finality (`check_block_finality`), an early BIP34 check, the optional pow-valid announce hook, and the combined BIP30/BIP34 scan (`check_bip30_and_bip34`).
-6. Script verification (`ScriptVerification::run` in `crates/chain/src/connect.rs`), possibly skipped under assume-valid; see [how/validation.md](validation.md) and clause `VAL-02` of `docs/contracts/validation-default.md`.
-7. Budget checks (`BudgetChecks::run` in `crates/chain/src/connect.rs`): sigop cost (`check_block_sigops` in `crates/chain/src/connect.rs`), coinbase maturity, BIP68 sequence locks, coinbase value.
-8. Commit (`commit_application` in `crates/chain/src/connect.rs`): build UTXO changes and the undo record (`build_block_changes_checked`), check the coinbase value against subsidy and fees, persist the body, then publish via the mode picked by the caller.
+6. Script verification (`ScriptVerification::run` in `crates/chain/src/connect.rs`), possibly skipped under assume-valid; see [how/validation.md](validation.md) and clause `VAL-02` of `docs/contracts/validation-default.md`. When it runs on a block with non-coinbase transactions, it also does the input and value checks of each transaction. A coinbase-only block takes the `only_coinbase` fast path without per-transaction input and value checks there; its coinbase value check stays in step 7. When script verification is skipped, step 7 does the input and value checks of the non-coinbase transactions.
+7. Spend checks (`SpendChecks::check` in `crates/chain/src/connect.rs`): one walk over the transactions does the input and value checks of a skipped-script block, then sigop cost, coinbase maturity, and BIP68 sequence locks. Then `build_block_changes_checked` builds the UTXO changes, the undo record, and the value totals, and `check_coinbase_value` checks the coinbase amount against subsidy and fees. The checks run rule by rule over the whole block, so the first failing rule decides the error; clause `API-19` of `docs/contracts/external-api.md` owns this order.
+8. Commit (`commit_application` in `crates/chain/src/connect.rs`): persist the body with the changes and undo record from step 7, then publish via the mode picked by the caller.
 
-The timing breakdown line `apply_block: profile` from a real regtest run is shown in [how/architecture.md](architecture.md); the `bip30_bip34_us` field in that profile times step 6's combined scan. Single-block RPC applies take the same path; a window commit from the p2p sync layer instead logs one `durable_head: group commit` line per flush, not per block.
+The timing breakdown line `apply_block: profile` from a real regtest run is shown in [how/architecture.md](architecture.md); the `bip30_bip34_us` field in that profile times step 5's combined scan. Single-block RPC applies take the same path; a window commit from the p2p sync layer instead logs one `durable_head: epoch commit` line per epoch, not per block.
 
 ## BIP30 and BIP34
 
@@ -72,9 +80,9 @@ A reorg is a planned disconnect-then-connect. `plan_reorg` in `crates/chain/src/
 | `Permanent` | consensus-invalid block: bad merkle root, `SigopsLimit`, `CoinbaseAmount`, `ProofOfWork`, `NbitsMismatch` | invalidate the block's subtree (`invalidate_permanent_failure` in `crates/chain/src/window.rs`) and return the list of invalidated hashes |
 | `BodyMutated` | witness or merkle mutation of a staged body | same as `Operational` for the window; the peer that sent the mutated body is at fault |
 | `Operational` | transient or local: `Shutdown`, `ConcurrentChainChange`, disconnect mismatches, missing bodies | stop the window, keep already-committed blocks, let the caller retry |
-| `Fatal` | storage engine failures: `UtxoCommit`, `DurableHeadCommit`, `BlockBodyPersistence`, `UndoPersistence`, group flush failure | abandon the group, latch recovery, no retry |
+| `Fatal` | storage engine failures: `UtxoCommit`, `DurableHeadCommit`, `BlockBodyPersistence`, `UndoPersistence`, epoch commit failure | abandon the epoch and its dirty coin records, latch recovery, no retry |
 
-The window treats them asymmetrically (`apply_window_admitted` in `crates/chain/src/window.rs`): a `Fatal` error abandons the staged group and returns immediately; a `Permanent` error first invalidates the offending subtree, then flushes what is still committable; an `Operational` error flushes the staged prefix and reports how many blocks landed in `WindowApplyError.applied`. A flush failure is inherently ambiguous (the durable head may or may not name the batch), so `flush_group` in `crates/chain/src/window.rs` always converts it to `Fatal`.
+The window treats them asymmetrically (`apply_window_admitted` in `crates/chain/src/window.rs`): a `Fatal` error abandons the epoch and returns immediately; a `Permanent` error first commits the epoch through the block before the failure, then invalidates the offending subtree; an `Operational` error commits the epoch and reports how many blocks landed in `WindowApplyError.applied`. An epoch commit failure is inherently ambiguous (the durable head may or may not name the batch), so `apply_window_admitted` in `crates/chain/src/window.rs` always converts it to `Fatal`.
 
 `ReorgError::requires_recovery` in `crates/chain/src/reorg.rs` maps the same rule: `Fatal`, `RestorationFailed`, `TransitionSettlement`, and a `ConnectFailed` whose inner disposition is `Fatal` latch the chainstate closed via `fail_closed_for_recovery`; everything else leaves the node retryable. This is the code side of clause `SYNC-04` in `docs/contracts/synchronization.md`: failed undo, body, UTXO, or durable-head writes settle `Fatal` and the event loop shuts the node down; transient failures hand over to the caller.
 
@@ -101,9 +109,9 @@ Contract clauses named: `SYNC-02`, `SYNC-04`, `SYNC-05`, `RCV-04` to `RCV-08`, `
 
 ## Difference from Bitcoin Core
 
-Bitcoin Core flushes coins and connects blocks inside `CoinsViews`/`ApplyChainState` with per-block batch commits and an undo file per block; here the durable head is a single named record advanced by `CommitAuthority::commit_prefix` once per group of up to 64 blocks, and the coin writes in the same batch are the only coin authority. A restart replays any gap between the newest checkpoint and that head. See [how/state-and-storage.md](state-and-storage.md) for the on-disk side and `docs/contracts/synchronization.md` clause `SYNC-05` for the commit-before-publish guarantee.
+Bitcoin Core flushes coins and connects blocks inside `CoinsViews`/`ApplyChainState` with per-block batch commits and an undo file per block; here the durable head is a single named record advanced by `CommitAuthority::commit_prefix` once per epoch, and the coin writes in the same batch are the only coin authority. A restart replays any gap between the newest checkpoint and that head. See [how/state-and-storage.md](state-and-storage.md) for the on-disk side and `docs/contracts/synchronization.md` clause `SYNC-05` for the commit-before-publish guarantee.
 
 ## Limits
 
-- The group-flush log line (`durable_head: group commit`) was read from source but not observed on regtest; RPC-driven applies take the `PublishMode::Now` path. It fires under p2p window commits only.
+- The epoch-commit log line (`durable_head: epoch commit`) was read from source but not observed on regtest. RPC-driven single-block applies route through `ChainTransition::connect` to a one-payload `connect_window` and an epoch close, so it can fire on that path too, not only under p2p window commits.
 - `BodyMutated` handling inside reorg connects (poisoning a body whose witness mutated mid-switch) is exercised by fault-injection tests, not by a live network run.

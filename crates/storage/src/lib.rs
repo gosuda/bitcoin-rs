@@ -8,8 +8,9 @@ use core::{fmt, str::FromStr};
 pub use batch::{BatchOp, BufferedWriteBatch};
 
 pub use block_file::{
-    BlockFilePosition, FlatFileBlockStore, block_file_max_height_key, decode_block_file_max_height,
-    encode_block_file_max_height,
+    BlockFilePosition, BlockRecordReader, FlatFileBlockStore, MIN_COMPRESSED_CHUNK_BYTES,
+    block_file_max_height_key, decode_block_file_max_height, encode_block_file_max_height,
+    encode_block_record, read_block_record,
 };
 
 pub use cache_budget::{
@@ -20,7 +21,7 @@ pub use cache_budget::{
 pub use column_families::ColumnFamily;
 
 pub mod committed_facts;
-pub use coins::{COIN_KEY_LEN, CoinCache, CoinKey, CoinStatsFeed, CoinStore, WindowDelta};
+pub use coins::{COIN_KEY_LEN, CoinCache, CoinKey, CoinStore, PriorCoin, WindowDelta};
 #[cfg(any(test, feature = "test-seam"))]
 pub use commit::CommitFault;
 pub use commit::{AcceptedPrefix, CommitAuthority, CommitError, DurableReceipt};
@@ -31,7 +32,6 @@ pub use committed_facts::{
 pub use bytes::Bytes;
 pub use error::{BoundedReadError, StorageError};
 pub use memory_kv::MemoryKvStore;
-pub use snapshot_activation::{SNAPSHOT_ACTIVATION_KEY, SnapshotActivationMarker};
 
 #[cfg(any(test, feature = "test-seam"))]
 pub use trait_::PersistFault;
@@ -60,13 +60,14 @@ pub use durable_head::{
     KvDurableHeadStore, SCRIPT_ATTESTATION_KEY, ScriptAttestation,
 };
 
-pub use rocksdb_impl::{ROCKSDB_DEFAULT_CACHE_BYTES, RocksDbStore};
+pub use rocksdb_impl::{ROCKSDB_DEFAULT_CACHE_BYTES, RocksDbResources, RocksDbStore};
 #[cfg(feature = "surrealkv")]
 pub use surrealkv_impl::{SURREALKV_DEFAULT_CACHE_BYTES, SurrealKvStore};
 
 #[cfg(feature = "mdbx")]
 pub use mdbx_impl::{MAX_KEY_SIZE, MAX_VAL_SIZE, MdbxStore};
 
+pub mod data_dir_lock;
 pub mod engine_detect;
 pub use checkpoint::open_checkpoint_store;
 pub use engine_detect::detect_engine;
@@ -128,10 +129,11 @@ mod column_families;
 pub mod commit;
 pub mod durable_head;
 mod error;
+#[doc(hidden)]
+pub mod legacy_durable_head;
 pub mod memory_kv;
 pub mod pruning;
 pub mod recovery_evidence;
-pub mod snapshot_activation;
 mod trait_;
 pub mod undo;
 
@@ -142,6 +144,8 @@ mod rocksdb_impl;
 mod surrealkv_impl;
 
 pub mod checkpoint;
+#[cfg(any(test, kani))]
+pub(crate) mod coins_model;
 #[cfg(any(test, verification, kani))]
 pub mod schema_model;
 #[cfg(test)]

@@ -19,6 +19,7 @@ struct NodeReorgObserver<'a> {
     disconnected_full: bool,
     disconnected_blocks: usize,
     connect_failed: bool,
+    mempool_change: Option<bitcoin_rs_mempool::ChainChangeGuard>,
 }
 
 impl<'a> NodeReorgObserver<'a> {
@@ -32,11 +33,17 @@ impl<'a> NodeReorgObserver<'a> {
             disconnected_full: false,
             disconnected_blocks: 0,
             connect_failed: false,
+            mempool_change: None,
         }
     }
 }
 
 impl ReorgObserver for NodeReorgObserver<'_> {
+    fn begin(&mut self) -> Result<(), ApplyError> {
+        self.mempool_change = self.followers.begin_mempool_change()?;
+        Ok(())
+    }
+
     fn disconnected(&mut self, outcome: &DisconnectOutcome) {
         self.disconnected_blocks += 1;
         self.followers.on_disconnect(outcome);
@@ -91,9 +98,9 @@ fn trim_after_reorg(
 fn settle_node_reorg(
     handles: &Chainstate,
     observer: &mut NodeReorgObserver<'_>,
-    mempool_change: &mut Option<bitcoin_rs_mempool::ChainChangeGuard>,
     outcome: core::result::Result<(), ReorgError>,
 ) -> core::result::Result<(), ReorgError> {
+    let mempool_change = &mut observer.mempool_change;
     if outcome.as_ref().is_err_and(ReorgError::requires_recovery) {
         drop(mempool_change.take());
         return outcome;
@@ -116,6 +123,7 @@ fn settle_node_reorg(
                 handles.applied_tip_reader(),
                 handles.block_tree_reader(),
                 handles.network(),
+                handles.rule_profile(),
             );
             let reconsidered = !outcome
                 .as_ref()
@@ -179,23 +187,52 @@ fn settle_checkpoint_debt<T>(
     }
 }
 
+fn settle_operator_outcome(
+    handles: &Chainstate,
+    outcome: core::result::Result<InvalidationOutcome, ReorgError>,
+) -> core::result::Result<InvalidationOutcome, ReorgError> {
+    let fallback = match &outcome {
+        Ok(outcome) => Some((outcome.invalid.clone(), outcome.demoted_tip)),
+        Err(_) => None,
+    };
+    match (settle_checkpoint_debt(handles, outcome), fallback) {
+        (Err(error), Some((invalid, demoted_tip))) => {
+            Err(error.with_fallback_cleanup(invalid, demoted_tip))
+        }
+        (outcome, _) => outcome,
+    }
+}
+
 pub fn invalidate_block(
     handles: &Chainstate,
     followers: &ChainFollowers,
     hash: Hash256,
 ) -> core::result::Result<InvalidationOutcome, ReorgError> {
-    let mut mempool_change = followers
-        .begin_mempool_change()
-        .map_err(|source| ReorgError::Unavailable(Box::new(source)))?;
     let mut connected_body = |_| {};
     let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
     let outcome = bitcoin_rs_chain::reorg::invalidate_block(
         handles,
         &mut observer,
         hash,
-        |observer, outcome| settle_node_reorg(handles, observer, &mut mempool_change, outcome),
+        |observer, outcome| settle_node_reorg(handles, observer, outcome),
     );
-    settle_checkpoint_debt(handles, outcome)
+    settle_operator_outcome(handles, outcome)
+}
+
+pub fn reconsider_block(
+    handles: &Chainstate,
+    followers: &ChainFollowers,
+    hash: Hash256,
+) -> core::result::Result<InvalidationOutcome, ReorgError> {
+    let mut connected_body = |_| {};
+    let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
+    let outcome = bitcoin_rs_chain::reorg::reconsider_block(
+        handles,
+        &mut observer,
+        hash,
+        |observer, outcome| settle_node_reorg(handles, observer, outcome),
+    );
+    settle_operator_outcome(handles, outcome)
 }
 
 pub fn switch_to_branch<F, G>(
@@ -209,16 +246,13 @@ where
     F: FnMut(Hash256) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
     G: FnMut(Hash256),
 {
-    let mut mempool_change = followers
-        .begin_mempool_change()
-        .map_err(|source| ReorgError::Unavailable(Box::new(source)))?;
     let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
     let outcome = bitcoin_rs_chain::reorg::switch_to_branch(
         handles,
         target,
         &mut staged_body,
         &mut observer,
-        |observer, outcome| settle_node_reorg(handles, observer, &mut mempool_change, outcome),
+        |observer, outcome| settle_node_reorg(handles, observer, outcome),
     );
     settle_checkpoint_debt(handles, outcome)
 }

@@ -200,7 +200,9 @@ mod tests {
                 bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
             );
             if !fixed {
-                service.add_node(endpoint).expect("persistent addnode");
+                service
+                    .add_node(endpoint, &endpoint.to_string())
+                    .expect("persistent addnode");
             }
             let ready: Arc<dyn Fn(crate::PeerSource) + Send + Sync> = Arc::new(|_| {});
             service
@@ -221,7 +223,9 @@ mod tests {
                 }
             }
             service.shutdown();
-            service.join().expect("join");
+            service
+                .join(Instant::now() + Duration::from_secs(10))
+                .expect("join");
             assert_eq!(
                 attempts, 2,
                 "fixed={fixed}: a failed handshake must permit a new dial"

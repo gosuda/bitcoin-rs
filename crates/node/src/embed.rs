@@ -32,8 +32,6 @@ pub enum NodeError {
     NotFound(String),
     #[error("transaction broadcast failed: {0}")]
     Broadcast(String),
-    #[error("snapshot activation failed: {0}")]
-    Snapshot(String),
 }
 
 pub struct Node {
@@ -64,29 +62,14 @@ impl Node {
             .ok_or_else(|| NodeError::Unavailable("mining control is not attached".to_owned()))
     }
 
-    pub fn chainstates_summary(&self) -> Result<bitcoin_rs_chain::ChainstatesSummary, NodeError> {
-        self.state
-            .chainstates_summary()
-            .map_err(|error| NodeError::Unavailable(error.to_string()))
-    }
-
-    pub async fn import_manifest(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> Result<bitcoin_rs_wire::context::SnapshotImport, NodeError> {
-        self.state
-            .import_manifest(path)
-            .map_err(|error| NodeError::Snapshot(error.to_string()))
-    }
-    pub fn three_positions(&self) -> Result<crate::snapshot::ThreePositions, NodeError> {
-        self.state
-            .three_positions()
-            .map_err(|error| NodeError::Snapshot(error.to_string()))
-    }
-
     #[must_use]
     pub fn capabilities(&self) -> CapabilitySnapshot {
         bitcoin_rs_index::txindex_snapshot(Some(self.state.derived_index_status().as_ref()))
+    }
+
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.state.readiness().is_ready()
     }
 
     #[must_use]
@@ -99,10 +82,18 @@ impl Node {
         let Some(record) = self.context.chain.block_by_hash(hash) else {
             return Ok(None);
         };
-        let Some(bytes) = self.context.chain.block_body_bytes(&record) else {
-            return Err(NodeError::Unavailable(format!(
-                "block body pruned for {hash}"
-            )));
+        let bytes = match self.context.chain.block_body_bytes(&record) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(NodeError::Unavailable(format!(
+                    "block body pruned for {hash}"
+                )));
+            }
+            Err(error) => {
+                return Err(NodeError::Unavailable(format!(
+                    "block body unreadable for {hash}: {error}"
+                )));
+            }
         };
         let block = deserialize::<Block>(&bytes).map_err(|error| {
             NodeError::Unavailable(format!("block body decode failed: {error}"))
@@ -192,6 +183,7 @@ impl Node {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         self.state
             .mempool_gateway()
@@ -212,6 +204,7 @@ impl Node {
             chainstate.applied_tip_reader(),
             chainstate.block_tree_reader(),
             chainstate.network(),
+            chainstate.rule_profile(),
         );
         self.state
             .mempool_gateway()

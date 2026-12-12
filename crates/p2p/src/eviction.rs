@@ -1,6 +1,6 @@
 use crate::PeerRemote;
 use std::cmp::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hashbrown::HashMap;
 
@@ -8,6 +8,7 @@ use hashbrown::HashMap;
 pub(crate) struct EvictionCandidate {
     pub(crate) addr: PeerRemote,
     pub(crate) connected: Instant,
+    pub(crate) minimum_ping: Option<Duration>,
     pub(crate) last_block: u64,
     pub(crate) last_tx: u64,
     pub(crate) relevant_services: bool,
@@ -24,6 +25,16 @@ pub(crate) fn select_inbound_to_evict(
         &mut candidates,
         4,
         |a, b| a.keyed_netgroup.cmp(&b.keyed_netgroup),
+        |_| true,
+    );
+    protect_last(
+        &mut candidates,
+        8,
+        |a, b| {
+            a.minimum_ping
+                .map(std::cmp::Reverse)
+                .cmp(&b.minimum_ping.map(std::cmp::Reverse))
+        },
         |_| true,
     );
     protect_last(&mut candidates, 4, compare_tx_time, |_| true);
@@ -71,23 +82,76 @@ fn compare_block_time(a: &EvictionCandidate, b: &EvictionCandidate) -> Ordering 
         .then_with(|| b.connected.cmp(&a.connected))
 }
 
+#[derive(Clone, Copy)]
+enum ProtectedNetwork {
+    I2p,
+    Local,
+    Onion,
+}
+
+impl ProtectedNetwork {
+    fn contains(self, candidate: &EvictionCandidate) -> bool {
+        match self {
+            Self::I2p => candidate.addr.network() == crate::PeerNetwork::I2p,
+            Self::Local => candidate.is_local,
+            Self::Onion => candidate.addr.network() == crate::PeerNetwork::Onion,
+        }
+    }
+}
+
 fn protect_by_ratio(candidates: &mut Vec<EvictionCandidate>) {
     let initial = candidates.len();
     let protect_total = initial / 2;
-    let local_quota = protect_total / 2;
-    if local_quota > 0 && candidates.iter().any(|candidate| candidate.is_local) {
-        protect_last(
-            candidates,
-            local_quota,
-            |a, b| {
-                a.is_local
-                    .cmp(&b.is_local)
-                    .then_with(|| b.connected.cmp(&a.connected))
-            },
-            |candidate| candidate.is_local,
-        );
+    let network_quota = protect_total / 2;
+    let mut networks = [
+        ProtectedNetwork::I2p,
+        ProtectedNetwork::Local,
+        ProtectedNetwork::Onion,
+    ]
+    .map(|network| {
+        let count = candidates
+            .iter()
+            .filter(|candidate| network.contains(candidate))
+            .count();
+        (network, count)
+    });
+    networks.sort_by_key(|(_, count)| *count);
+    let mut protected = 0;
+    while protected < network_quota {
+        let active = networks.iter().filter(|(_, count)| *count > 0).count();
+        if active == 0 {
+            break;
+        }
+        let per_network = ((network_quota - protected) / active).max(1);
+        let previous = protected;
+        for (network, count) in &mut networks {
+            if *count == 0 {
+                continue;
+            }
+            let before = candidates.len();
+            protect_last(
+                candidates,
+                per_network,
+                |a, b| {
+                    network
+                        .contains(a)
+                        .cmp(&network.contains(b))
+                        .then_with(|| b.connected.cmp(&a.connected))
+                },
+                |candidate| network.contains(candidate),
+            );
+            let removed = before - candidates.len();
+            protected += removed;
+            *count -= removed;
+            if protected >= network_quota {
+                break;
+            }
+        }
+        if protected == previous {
+            break;
+        }
     }
-    let protected = initial - candidates.len();
+    assert_eq!(protected, initial - candidates.len());
     protect_last(
         candidates,
         protect_total - protected,
@@ -124,6 +188,7 @@ mod tests {
         EvictionCandidate {
             addr: PeerRemote::from(([203, 0, 113, 1], order)),
             connected: base + Duration::from_secs(u64::from(order)),
+            minimum_ping: None,
             last_block: 0,
             last_tx: 0,
             relevant_services: false,
@@ -144,13 +209,13 @@ mod tests {
     }
 
     #[test]
-    fn twelve_plain_candidates_are_all_protected() {
+    fn twenty_plain_candidates_are_all_protected() {
         let base = Instant::now();
         assert_eq!(select_inbound_to_evict(Vec::new()), None);
-        let twelve: Vec<_> = (0..12).map(|order| candidate(base, order, 7)).collect();
-        assert_eq!(select_inbound_to_evict(twelve), None);
-        let thirteen: Vec<_> = (0..13).map(|order| candidate(base, order, 7)).collect();
-        assert_eq!(port(select_inbound_to_evict(thirteen)), Some(12));
+        let twenty: Vec<_> = (0..20).map(|order| candidate(base, order, 7)).collect();
+        assert_eq!(select_inbound_to_evict(twenty), None);
+        let twenty_one: Vec<_> = (0..21).map(|order| candidate(base, order, 7)).collect();
+        assert_eq!(port(select_inbound_to_evict(twenty_one)), Some(20));
     }
 
     // P2P-08
@@ -192,6 +257,133 @@ mod tests {
         assert_eq!(port(select_inbound_to_evict(candidates)), Some(39));
     }
 
+    // P2P-08
+    #[test]
+    fn eight_lowest_minimum_pings_protect_connections() {
+        let base = Instant::now();
+        let mut candidates = flood(base);
+        for (offset, candidate) in candidates[31..].iter_mut().enumerate() {
+            candidate.minimum_ping = Some(Duration::from_micros(
+                9 - u64::try_from(offset).unwrap_or_else(|_| panic!("fixture index fits")),
+            ));
+        }
+        assert_eq!(port(select_inbound_to_evict(candidates)), Some(31));
+    }
+
+    // P2P-08
+    #[test]
+    fn zero_ping_is_measured_and_unknown_ping_is_not_fast() {
+        let base = Instant::now();
+        let mut candidates = flood(base);
+        candidates[39].minimum_ping = Some(Duration::ZERO);
+        assert_eq!(port(select_inbound_to_evict(candidates)), Some(38));
+    }
+
+    // P2P-08
+    #[test]
+    fn network_ratio_matches_core_v31_1_vectors() {
+        use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
+        let data: sonic_rs::Value = sonic_rs::from_str(include_str!(
+            "../../../testdata/wire/data/core-eviction-v31.1.json"
+        ))
+        .unwrap_or_else(|_| panic!("Core eviction vectors load"));
+        let base = Instant::now();
+        for case in data["cases"]
+            .as_array()
+            .unwrap_or_else(|| panic!("eviction vector cases"))
+        {
+            let ports = |key: &str| {
+                case[key]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("eviction vector ports"))
+                    .iter()
+                    .map(|port| {
+                        u16::try_from(
+                            port.as_u64()
+                                .unwrap_or_else(|| panic!("eviction vector port")),
+                        )
+                        .unwrap_or_else(|_| panic!("eviction vector port fits"))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let count = u16::try_from(
+                case["count"]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("eviction vector count")),
+            )
+            .unwrap_or_else(|_| panic!("eviction vector count fits"));
+            let (local, i2p, onion, expected) = (
+                ports("local"),
+                ports("i2p"),
+                ports("onion"),
+                ports("expected"),
+            );
+            for anonymous in [false, true] {
+                for reverse in [false, true] {
+                    let mut candidates: Vec<_> = (0..count)
+                        .map(|order| {
+                            let mut entry = candidate(base, order, 7);
+                            entry.is_local = local.contains(&order);
+                            if i2p.contains(&order) {
+                                entry.addr = crate::PeerEndpoint::I2p {
+                                    hash: [1; 32],
+                                    port: order,
+                                }
+                                .into();
+                            } else if onion.contains(&order) {
+                                entry.addr = if anonymous {
+                                    PeerRemote::AnonymousTor(
+                                        crate::connection::ConnectionId::for_test_raw(
+                                            u64::from(order) + 1,
+                                        ),
+                                    )
+                                } else {
+                                    crate::PeerEndpoint::TorV3 {
+                                        key: [2; 32],
+                                        port: order,
+                                    }
+                                    .into()
+                                };
+                            }
+                            entry
+                        })
+                        .collect();
+                    if reverse {
+                        candidates.reverse();
+                    }
+                    protect_by_ratio(&mut candidates);
+                    let mut retained: Vec<_> = candidates
+                        .iter()
+                        .map(|candidate| candidate.connected.duration_since(base).as_secs())
+                        .collect();
+                    retained.sort_unstable();
+                    let expected: Vec<_> = expected.iter().copied().map(u64::from).collect();
+                    assert_eq!(retained, expected, "{count}, {anonymous}, {reverse}");
+                }
+            }
+        }
+    }
+
+    // P2P-08
+    #[test]
+    fn absent_network_groups_leave_half_protected_by_uptime() {
+        let base = Instant::now();
+        for count in 0..40_u16 {
+            let mut candidates: Vec<_> =
+                (0..count).map(|order| candidate(base, order, 7)).collect();
+            protect_by_ratio(&mut candidates);
+            let mut retained: Vec<_> = candidates
+                .iter()
+                .map(|candidate| candidate.connected.duration_since(base).as_secs())
+                .collect();
+            retained.sort_unstable();
+            assert_eq!(
+                retained,
+                (u64::from(count / 2)..u64::from(count)).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn localhost_peers_keep_up_to_a_quarter_of_the_protection() {
         let base = Instant::now();
@@ -202,7 +394,7 @@ mod tests {
             is_local: true,
             ..candidate(base, order, 0)
         }));
-        assert_eq!(port(select_inbound_to_evict(candidates.clone())), Some(31));
+        assert_eq!(port(select_inbound_to_evict(candidates.clone())), Some(23));
         for candidate in &mut candidates[36..] {
             candidate.is_local = false;
         }

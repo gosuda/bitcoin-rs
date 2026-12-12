@@ -2,6 +2,7 @@ use hashbrown::{HashMap, HashSet};
 use std::borrow::Borrow;
 
 use crate::{StorageError, UndoStore};
+use bitcoin_rs_consensus::MAX_BLOCK_SERIALIZED_SIZE;
 use bitcoin_rs_consensus::primitives::{
     Block, BlockImage, Hash256, OutPoint, Script, TransactionView, Tx, TxOut, Txid,
 };
@@ -10,8 +11,9 @@ use crate::utxo::set::{UtxoCoin, UtxoError, UtxoSet};
 use crate::utxo::undo_codec;
 
 pub use crate::utxo::undo_codec::{
-    UndoCodecError, decode as decode_undo_record, encode as encode_undo_record,
-    record_size_limit as undo_record_size_limit,
+    UndoCodecError, block_image_input_outpoints, block_input_outpoints,
+    decode as decode_undo_record, decode_bounded as decode_undo_record_bounded,
+    encode as encode_undo_record, record_size_limit as undo_record_size_limit,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +147,16 @@ impl UndoRecord {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    #[must_use]
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
 }
 
 pub trait SpentOutputLookup {
@@ -182,6 +194,65 @@ pub fn resolve_coin_entries(
     coins: &crate::CoinStore,
     outpoints: &[OutPoint],
 ) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
+    resolve_coin_entries_with(
+        outpoints,
+        |keys| coins.multi_get(keys),
+        |bytes| bytes.to_vec().into_boxed_slice(),
+    )
+}
+
+/// Largest encoded coin record that one valid transaction can produce.
+///
+/// A coin record holds the outputs of one transaction, and the serialized outputs of a valid
+/// transaction fit in [`MAX_BLOCK_SERIALIZED_SIZE`] bytes. Each serialized output spends at least
+/// 9 of those bytes (an 8-byte value and a script-length byte) and adds at most 41 record bytes
+/// around its script: 8 directory bytes and a 33-byte payload prologue. A record therefore exceeds
+/// the block budget by at most 32 bytes per output, for at most `MAX_BLOCK_SERIALIZED_SIZE / 9`
+/// outputs, plus its 38-byte header.
+const MAX_COIN_RECORD_BYTES: u64 =
+    38 + 32 * (MAX_BLOCK_SERIALIZED_SIZE / 9) + MAX_BLOCK_SERIALIZED_SIZE;
+
+pub fn resolve_snapshot_coin_entries(
+    snapshot: &dyn crate::KvSnapshot,
+    outpoints: &[OutPoint],
+) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
+    let max_record_bytes = usize::try_from(MAX_COIN_RECORD_BYTES).unwrap_or(usize::MAX);
+    resolve_coin_entries_with(
+        outpoints,
+        |keys| {
+            let mut ordered: Vec<_> = keys.iter().enumerate().collect();
+            ordered.sort_unstable_by(|(_, left), (_, right)| left.as_bytes().cmp(right.as_bytes()));
+            let sorted: Vec<_> = ordered
+                .iter()
+                .map(|(_, key)| key.as_bytes().as_slice())
+                .collect();
+            let rows = snapshot
+                .get_many_sorted_bounded(crate::ColumnFamily::Coins, &sorted, max_record_bytes)
+                .map_err(coin_row_read_error)?;
+            let mut in_input_order = vec![None; keys.len()];
+            for ((position, _), row) in ordered.into_iter().zip(rows) {
+                in_input_order[position] = row;
+            }
+            Ok(in_input_order)
+        },
+        Vec::into_boxed_slice,
+    )
+}
+
+fn coin_row_read_error(error: crate::BoundedReadError) -> StorageError {
+    match error {
+        error @ crate::BoundedReadError::Limit { .. } => {
+            StorageError::IncompatibleData(error.to_string())
+        }
+        error => StorageError::backend(error.to_string()),
+    }
+}
+
+fn resolve_coin_entries_with<Row>(
+    outpoints: &[OutPoint],
+    mut fetch: impl FnMut(&[crate::CoinKey]) -> Result<Vec<Option<Row>>, StorageError>,
+    into_record_bytes: impl Fn(Row) -> Box<[u8]>,
+) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
     let mut slots: HashMap<Txid, usize> = HashMap::with_capacity(outpoints.len());
     let mut keys = Vec::new();
     for outpoint in outpoints {
@@ -192,14 +263,11 @@ pub fn resolve_coin_entries(
     }
     let mut records: Vec<Option<crate::utxo::record::UtxoRecord>> = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(COIN_ENTRY_TXIDS_PER_FETCH) {
-        let values = coins.multi_get(chunk)?;
-        for value in values {
+        for value in fetch(chunk)? {
             records.push(
                 value
-                    .map(|bytes| {
-                        crate::utxo::record::UtxoRecord::from_encoded(
-                            bytes.to_vec().into_boxed_slice(),
-                        )
+                    .map(|row| {
+                        crate::utxo::record::UtxoRecord::from_encoded(into_record_bytes(row))
                     })
                     .transpose()?,
             );
@@ -303,6 +371,7 @@ pub fn decode_undo_record_for_block(
     let batch = undo_codec::decode_bounded(
         bytes,
         block.block_hash().into(),
+        &block_input_outpoints(block),
         inputs.saturating_add(outputs),
     )?;
     let restores = batch.into_restores();
@@ -377,8 +446,9 @@ pub fn block_spent_outputs(
 
 /// Applies UTXO changes directly to the coin store without advancing chain durability.
 ///
-/// This updates coin rows and CoinStore statistics only; it does not advance the durable head
-/// or write undo data. Offline fixtures and rebuilds may use it. Active chainstate commits MUST
+/// This updates coin rows and CoinStore statistics and deletes the durable
+/// `node:coin-stats` row; it does not advance the durable head or write undo data.
+/// Offline fixtures and rebuilds may use it. Active chainstate commits MUST
 /// use [`crate::CommitAuthority`] so coin rows, the durable head, and undo data are published as
 /// one commit.
 pub fn populate_block_changes<T: Borrow<TxOut>>(
@@ -386,7 +456,8 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
     changes: &BlockChanges<T>,
 ) -> Result<(), UtxoError> {
     use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
-    use crate::{Bytes, CoinKey, WindowDelta};
+    use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
+    use crate::{Bytes, CoinKey, ColumnFamily, WindowDelta};
     use std::collections::{HashMap, HashSet};
     let mut touched = HashSet::new();
     let mut adds_by_txid: HashMap<Hash256, Vec<&UtxoAdd<T>>> = HashMap::new();
@@ -403,12 +474,19 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
         removes_by_txid.entry(txid).or_default().push(remove.vout);
     }
 
+    if touched.is_empty() {
+        return Ok(());
+    }
+
     let mut delta = WindowDelta::default();
     for txid in touched {
         let key = CoinKey(txid.to_le_bytes());
         let existing = coin_store.get(&key)?;
         let mut outputs: Vec<OwnedUtxoOut> = if let Some(bytes) = existing {
             let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
+            if record.txid() != txid {
+                return Err(UtxoError::CorruptRecord);
+            }
             record
                 .outputs()
                 .map(|out| OwnedUtxoOut {
@@ -456,11 +534,15 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
         }
     }
     delta.records.sort_by_key(|(k, _)| *k);
+    let stats = coin_store
+        .tracks_coin_stats()
+        .then(|| coin_store.stats_change(&delta))
+        .transpose()?;
     let mut batch = coin_store.store().new_batch();
     coin_store.append_window(&mut batch, &delta)?;
-    let stats_feed = coin_store.plan_stats_feed(&delta)?;
+    batch.delete(ColumnFamily::UtxoMeta, COIN_STATS_KEY);
     coin_store.store().write_durable(batch)?;
-    coin_store.install_committed(&delta, stats_feed);
+    coin_store.install_committed(&delta, stats.as_ref());
     Ok(())
 }
 
@@ -510,9 +592,8 @@ impl BlockChangeInputs<'_, '_> {
             .is_some_and(|spends| spends.contains(&outpoint))
     }
 
-    fn is_unstorable(&self, txout: &TxOut) -> bool {
-        txout.script_pubkey.first() == Some(&0x6a)
-            || txout.script_pubkey.len() > self.max_script_size
+    fn is_unstorable(&self, script_pubkey: &[u8]) -> bool {
+        script_pubkey.first() == Some(&0x6a) || script_pubkey.len() > self.max_script_size
     }
 }
 
@@ -527,7 +608,7 @@ impl ChangeBuilder {
     fn with_capacity(adds: usize, removes: usize, height: u32) -> Self {
         Self {
             changes: BlockChanges::with_capacity(adds, removes),
-            undo: UndoBatch::empty(),
+            undo: UndoBatch::from_parts(Vec::with_capacity(removes), Vec::with_capacity(adds)),
             totals: BlockValueTotals::default(),
             height,
         }
@@ -551,13 +632,14 @@ impl ChangeBuilder {
             let same_block = inputs.contains(outpoint);
             let value = tx.output_value(vout_idx);
             self.account_output_value(coinbase, same_block, value.to_sat())?;
-            let txout = TxOut {
-                value,
-                script_pubkey: Script::from_bytes(tx.output_script(vout_idx).to_vec()),
-            };
-            if same_block || inputs.is_unstorable(&txout) {
+            let script_pubkey = tx.output_script(vout_idx);
+            if same_block || inputs.is_unstorable(script_pubkey) {
                 continue;
             }
+            let txout = TxOut {
+                value,
+                script_pubkey: Script::from_bytes(script_pubkey.to_vec()),
+            };
             self.stage_created(outpoint, txout, coinbase);
         }
         Ok(())
@@ -633,8 +715,10 @@ pub fn persist_block_undo(
     height: u32,
     hash: Hash256,
     undo: &UndoBatch,
+    inputs: &[OutPoint],
 ) -> Result<UndoRecord, StorageError> {
-    let record = undo_codec::encode(undo, hash);
+    let record = undo_codec::encode(undo, hash, inputs)
+        .map_err(|error| StorageError::IncompatibleData(error.to_string()))?;
     store.persist_undo(height, hash, &record)?;
     Ok(UndoRecord::new(record))
 }
@@ -643,12 +727,14 @@ pub fn load_block_undo(
     store: &dyn UndoStore,
     height: u32,
     hash: Hash256,
+    inputs: &[OutPoint],
 ) -> Result<UndoBatch, UndoLoadError> {
     let record = store
         .load_undo(height, hash)
         .map_err(UndoLoadError::Read)?
         .ok_or(UndoLoadError::Missing { hash, height })?;
-    undo_codec::decode(&record, hash).map_err(|source| UndoLoadError::Unreadable { hash, source })
+    undo_codec::decode(&record, hash, inputs)
+        .map_err(|source| UndoLoadError::Unreadable { hash, source })
 }
 
 pub struct BlockUndoCheck<'a> {
@@ -663,7 +749,7 @@ pub fn load_block_undo_for_block(
     hash: Hash256,
     check: &BlockUndoCheck<'_>,
 ) -> Result<UndoBatch, UndoLoadError> {
-    let undo = load_block_undo(store, height, hash)?;
+    let undo = load_block_undo(store, height, hash, &block_input_outpoints(check.block))?;
     validate_undo_for_block(check, height, &undo)
         .map_err(|source| UndoLoadError::Unreadable { hash, source })?;
     if height == 0 {
@@ -744,9 +830,10 @@ fn validate_undo_for_block(
 pub fn rewrite_overwrite_restores(
     record: &[u8],
     block_hash: Hash256,
+    inputs: &[OutPoint],
     created_txids: &HashSet<Txid>,
 ) -> Result<Option<Vec<u8>>, UndoCodecError> {
-    let batch = undo_codec::decode(record, block_hash)?;
+    let batch = undo_codec::decode(record, block_hash, inputs)?;
     let mut restores = Vec::with_capacity(batch.restores.len());
     let mut dropped = false;
     for add in batch.restores {
@@ -759,10 +846,12 @@ pub fn rewrite_overwrite_restores(
     if !dropped {
         return Ok(None);
     }
-    Ok(Some(undo_codec::encode(
+    undo_codec::encode(
         &UndoBatch::from_parts(restores, Vec::new()),
         block_hash,
-    )))
+        inputs,
+    )
+    .map(Some)
 }
 
 fn block_outputs(
@@ -907,8 +996,8 @@ mod tests {
             header: block.header,
             txs: vec![cb],
         };
-        let bytes = crate::utxo::undo_codec::encode(&undo, no_outputs.block_hash().into());
-        assert!(decode_undo_record(&bytes, no_outputs.block_hash().into()).is_ok());
+        let bytes = crate::utxo::undo_codec::encode(&undo, no_outputs.block_hash().into(), &[])?;
+        assert!(decode_undo_record(&bytes, no_outputs.block_hash().into(), &[]).is_ok());
         assert!(matches!(
             decode_undo_record_for_block(&bytes, &no_outputs),
             Err(UndoCodecError::BlockCountLimit { .. })
@@ -941,25 +1030,26 @@ mod tests {
             HEIGHT,
             HASH,
             &undo,
+            &[FUNDED],
         )?;
         let reopened = KvUndoStore::new(Arc::new(RocksDbStore::open(dir.path())?));
-        assert_eq!(load_block_undo(&reopened, HEIGHT, HASH)?, undo);
+        assert_eq!(load_block_undo(&reopened, HEIGHT, HASH, &[FUNDED])?, undo);
         Ok(())
     }
 
     #[test]
     fn missing_and_foreign_records_are_refused() -> TestResult {
         let store = InMemoryUndoStore::default();
-        let outcome = load_block_undo(&store, HEIGHT, HASH);
+        let outcome = load_block_undo(&store, HEIGHT, HASH, &[]);
         assert!(
             matches!(outcome, Err(UndoLoadError::Missing { hash, height }) if hash == HASH && height == HEIGHT),
             "{outcome:?}"
         );
 
         let other = Hash256::from_le_bytes(&[0xab; 32]);
-        let record = persist_block_undo(&store, HEIGHT, other, &UndoBatch::empty())?;
+        let record = persist_block_undo(&store, HEIGHT, other, &UndoBatch::empty(), &[])?;
         store.persist_undo(HEIGHT, HASH, record.as_bytes())?;
-        let outcome = load_block_undo(&store, HEIGHT, HASH);
+        let outcome = load_block_undo(&store, HEIGHT, HASH, &[]);
         assert!(
             matches!(outcome, Err(UndoLoadError::Unreadable { hash, .. }) if hash == HASH),
             "{outcome:?}"
@@ -971,9 +1061,12 @@ mod tests {
     fn persisted_record_bytes_decode_back_to_the_batch() -> TestResult {
         let undo = sample_undo();
         let store = InMemoryUndoStore::default();
-        let record = persist_block_undo(&store, HEIGHT, HASH, &undo)?;
-        assert_eq!(decode_undo_record(record.as_bytes(), HASH)?, undo);
-        assert_eq!(load_block_undo(&store, HEIGHT, HASH)?, undo);
+        let record = persist_block_undo(&store, HEIGHT, HASH, &undo, &[FUNDED])?;
+        assert_eq!(
+            decode_undo_record(record.as_bytes(), HASH, &[FUNDED])?,
+            undo
+        );
+        assert_eq!(load_block_undo(&store, HEIGHT, HASH, &[FUNDED])?, undo);
         Ok(())
     }
 
@@ -1233,10 +1326,13 @@ mod tests {
             false,
             12,
         ));
-        let bytes = crate::utxo::undo_codec::encode(&batch, hash);
+        let third = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x33; 32])), 1);
+        batch.restore(UtxoAdd::new(third, coin(7), false, 9));
+        let inputs = [FUNDED, CREATED, second];
+        let bytes = crate::utxo::undo_codec::encode(&batch, hash, &inputs)?;
         for cut in 0..bytes.len() {
             assert!(
-                crate::utxo::undo_codec::decode(&bytes[..cut], hash).is_err(),
+                crate::utxo::undo_codec::decode(&bytes[..cut], hash, &inputs).is_err(),
                 "truncation at {cut} decoded"
             );
         }
@@ -1244,11 +1340,12 @@ mod tests {
             for bit in 0..8_u8 {
                 let mut mutated = bytes.clone();
                 mutated[index] = *byte ^ (1 << bit);
-                let Ok(decoded) = crate::utxo::undo_codec::decode(&mutated, hash) else {
+                let Ok(decoded) = crate::utxo::undo_codec::decode(&mutated, hash, &inputs) else {
                     continue;
                 };
+                let form: &[OutPoint] = if mutated[33] == 0 { &[] } else { &inputs };
                 assert_eq!(
-                    crate::utxo::undo_codec::encode(&decoded, hash),
+                    crate::utxo::undo_codec::encode(&decoded, hash, form)?,
                     mutated,
                     "flip at byte {index} bit {bit} decoded to a non-canonical batch"
                 );
@@ -1260,10 +1357,12 @@ mod tests {
     #[test]
     fn coin_stats_feed_tracks_utxo_accounting_through_populate() -> TestResult {
         use crate::utxo::stats::{CoinStats, CoinStatsListener};
-        use crate::{CoinStore, MemoryKvStore};
+        use crate::{
+            AcceptedPrefix, CoinStore, CommitAuthority, DurableHead, KvStore, MemoryKvStore,
+        };
         use std::sync::Arc;
-        let store = Arc::new(MemoryKvStore::new());
-        let coin_store = CoinStore::open(store, 64 * 1024 * 1024);
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        let coin_store = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
         let listener = CoinStatsListener::new(CoinStats::new());
         coin_store.track_coin_stats(listener.clone());
 
@@ -1278,11 +1377,30 @@ mod tests {
         expected.insert_utxo(&CREATED, &coin(700), 1, true);
         expected.finish_block(1, 2);
         assert_eq!(listener.snapshot(), expected);
+        let head = DurableHead {
+            commit_id: 1,
+            height: 1,
+            tip: HASH,
+            chain_tx_count: 2,
+            body_extent: None,
+            undo_extent: None,
+        };
+        CommitAuthority::new(store, Arc::clone(&coin_store))
+            .commit_prefix(AcceptedPrefix {
+                expected_head: None,
+                next_head: head,
+                undo_rows: Vec::new(),
+                body_rows: Vec::new(),
+                attestation: None,
+            })
+            .map_err(StorageError::backend)?;
+        assert_eq!(coin_store.committed_stats(&head)?.as_ref(), Some(&expected));
 
         let mut block2 = BlockChanges::default();
         block2.remove(CREATED);
         block2.add(UtxoAdd::new(FUNDED, coin(800), false, 2));
         populate_block_changes(&coin_store, &block2)?;
+        assert_eq!(coin_store.committed_stats(&head)?, None);
         listener.finish_block(2, 1);
 
         expected.remove_utxo(&CREATED, &coin(700), 1, true);
@@ -1341,24 +1459,29 @@ mod tests {
                 undo.restore(UtxoAdd::new(*prev, coin(90), false, HEIGHT - 1));
             }
             let hash = block.block_hash().0;
-            let bytes = crate::utxo::undo_codec::encode(&undo, hash);
-            let mut expected_len = 37_usize;
+            let inputs = block_input_outpoints(block);
+            let bytes = crate::utxo::undo_codec::encode(&undo, hash, &inputs)?;
+            let input_count_len = if inputs.len() < 128 { 1 } else { 2 };
+            let mut expected_len = 33 + input_count_len + inputs.len().div_ceil(8) + 1;
             for add in undo.restores() {
-                let script_len = add.txout.script_pubkey.len();
-                let varint_len = if script_len < 253 { 1 } else { 3 };
+                let amount_len = 1_usize;
+                let script_code_len = 1_usize;
+                let height_len = if (u64::from(add.height) << 1) < 128 {
+                    1
+                } else {
+                    2
+                };
                 expected_len = expected_len
-                    .saturating_add(36)
-                    .saturating_add(8)
-                    .saturating_add(varint_len)
-                    .saturating_add(script_len)
-                    .saturating_add(1)
-                    .saturating_add(4);
+                    .saturating_add(amount_len)
+                    .saturating_add(script_code_len)
+                    .saturating_add(add.txout.script_pubkey.len())
+                    .saturating_add(height_len);
             }
             assert_eq!(bytes.len(), expected_len);
-            for point in &created {
-                if undo.restores().iter().any(|add| add.outpoint == *point) {
-                    continue;
-                }
+            for point in created
+                .iter()
+                .chain(undo.restores().iter().map(|add| &add.outpoint))
+            {
                 let mut needle = [0_u8; 36];
                 needle[..32].copy_from_slice(point.txid.as_bytes());
                 needle[32..].copy_from_slice(&point.vout.to_le_bytes());
@@ -1371,7 +1494,7 @@ mod tests {
                         }
                     }
                 }
-                assert!(!found, "encoded record holds a created outpoint");
+                assert!(!found, "encoded record holds an outpoint");
             }
             let decoded = decode_undo_record_for_block(&bytes, block)?;
             assert_eq!(decoded.restores().len(), undo.restores().len());
@@ -1423,6 +1546,52 @@ mod tests {
             });
             assert_eq!(got_removes, expected_removes);
         }
+        Ok(())
+    }
+
+    // BUD-01
+    #[test]
+    fn snapshot_coin_entries_refuse_an_oversized_record_row() -> TestResult {
+        use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use crate::{KvStore, MemoryKvStore};
+
+        const OVERSIZED: OutPoint = OutPoint {
+            txid: Txid(Hash256::from_le_bytes(&[0x24; 32])),
+            vout: 0,
+        };
+
+        let record = UtxoRecord::from_owned_outputs(
+            CREATED.txid.0,
+            &[OwnedUtxoOut::new(0, 700, vec![0x51], false, HEIGHT)],
+        )?;
+        let oversized_len = usize::try_from(MAX_COIN_RECORD_BYTES)? + 1;
+        let store = MemoryKvStore::new();
+        store.put(crate::ColumnFamily::Coins, &[0x42; 32], record.bytes())?;
+        store.put(
+            crate::ColumnFamily::Coins,
+            &[0x24; 32],
+            &vec![0_u8; oversized_len],
+        )?;
+        let snapshot = store.snapshot()?;
+
+        for outpoints in [[OVERSIZED, CREATED], [CREATED, OVERSIZED]] {
+            assert!(matches!(
+                resolve_snapshot_coin_entries(snapshot.as_ref(), &outpoints),
+                Err(CoinEntryError::Read(StorageError::IncompatibleData(_)))
+            ));
+        }
+        let Ok(resolved) = resolve_snapshot_coin_entries(snapshot.as_ref(), &[CREATED]) else {
+            return Err(TestError::Missing("a valid small coin record must resolve"));
+        };
+        assert_eq!(
+            resolved,
+            vec![Some(UtxoCoin {
+                outpoint: CREATED,
+                txout: coin(700),
+                coinbase: false,
+                height: HEIGHT,
+            })]
+        );
         Ok(())
     }
 }

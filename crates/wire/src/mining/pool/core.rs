@@ -63,12 +63,14 @@ struct Published {
     seq: u64,
     clean_seq: u64,
     job: Option<Arc<Job>>,
+    quarantined: bool,
 }
 
 pub(super) struct Latest {
     pub(super) seq: u64,
     pub(super) clean_seq: u64,
     pub(super) job: Option<Arc<Job>>,
+    pub(super) quarantined: bool,
 }
 
 pub(super) struct Lease {
@@ -380,6 +382,11 @@ impl PoolCore {
         self.install_with(false, candidate, extra_outputs)
     }
 
+    #[must_use]
+    pub fn is_quarantined(&self) -> bool {
+        locked(&self.published).quarantined
+    }
+
     pub fn invalidate_active(&self) -> Vec<JobId> {
         let mut book = locked(&self.book);
         let stale = book.invalidate_active();
@@ -393,13 +400,21 @@ impl PoolCore {
         long_poll_id: Option<&str>,
         extra_outputs: Vec<TxOut>,
     ) -> Result<Refreshed, RefreshError> {
-        let template = fetch_template(&*self.control, self.budget, long_poll_id)
-            .map_err(RefreshError::Template)?;
+        let template = match fetch_template(&*self.control, self.budget, long_poll_id) {
+            Ok(template) => template,
+            Err(MiningControlError::Quarantined) => {
+                self.invalidate_active();
+                locked(&self.published).quarantined = true;
+                return Err(RefreshError::Template(MiningControlError::Quarantined));
+            }
+            Err(error) => return Err(RefreshError::Template(error)),
+        };
         let next = template.candidate.template_id.as_str().to_owned();
         let invalidate = template.submit_old == Some(false);
         let installed = self
             .install_with(invalidate, Arc::clone(&template.candidate), extra_outputs)
             .map_err(RefreshError::Install)?;
+        locked(&self.published).quarantined = false;
         Ok(Refreshed {
             installed,
             long_poll_id: next,
@@ -443,6 +458,7 @@ impl PoolCore {
             seq: published.seq,
             clean_seq: published.clean_seq,
             job: published.job.clone(),
+            quarantined: published.quarantined,
         }
     }
 
@@ -519,7 +535,11 @@ impl PoolCore {
     }
 
     pub fn drain_outbox(&self) {
-        if self.pending_count.load(Ordering::Acquire) == 0 {
+        self.drain_outbox_until(&|| false);
+    }
+
+    pub fn drain_outbox_until(&self, interrupted: &dyn Fn() -> bool) {
+        if interrupted() || self.pending_count.load(Ordering::Acquire) == 0 {
             return;
         }
         if self
@@ -532,6 +552,9 @@ impl PoolCore {
         let _guard = DrainGuard(&self.draining);
 
         loop {
+            if interrupted() {
+                break;
+            }
             let item = {
                 let mut outbox = locked(&self.outbox);
                 let Some(item) = outbox.items.pop_front() else {
@@ -548,6 +571,9 @@ impl PoolCore {
 
             let mut succeeded = false;
             for attempt in 0..self.ledger_attempts {
+                if interrupted() {
+                    break;
+                }
                 match self.attempt_item(&item) {
                     Ok(RecordOutcome::Recorded | RecordOutcome::AlreadyRecorded) => {
                         item.completion().record();
@@ -561,6 +587,9 @@ impl PoolCore {
                     }
                     Err(LedgerUnavailable) => {
                         if attempt + 1 < self.ledger_attempts {
+                            if interrupted() {
+                                break;
+                            }
                             self.retry_pause(attempt, item.hash());
                         }
                     }
@@ -737,5 +766,211 @@ impl PoolCore {
             completion,
             block: Some(block_outcome),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mining::{FakeMiningControl, TemplateId};
+    use bitcoin_rs_consensus::primitives::{
+        Amount, CompactTarget, LockTime, OutPoint, Script, Sequence, Tx, TxIn, Witness,
+    };
+
+    struct ScriptedLedger {
+        failures_left: AtomicUsize,
+        interrupt_after_answer: AtomicBool,
+        abandoned: Arc<AtomicBool>,
+        recorded: Mutex<Vec<BlockHash>>,
+    }
+
+    impl ScriptedLedger {
+        fn answer_may_interrupt(&self) {
+            if self.interrupt_after_answer.swap(false, Ordering::AcqRel) {
+                self.abandoned.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl ShareLedger for ScriptedLedger {
+        fn record_share(
+            &self,
+            _worker: &WorkerIdentity,
+            share: &AcceptedShare,
+        ) -> Result<RecordOutcome, LedgerUnavailable> {
+            if self.failures_left.load(Ordering::Acquire) != 0 {
+                self.failures_left.fetch_sub(1, Ordering::AcqRel);
+                self.answer_may_interrupt();
+                return Err(LedgerUnavailable);
+            }
+            locked(&self.recorded).push(share.hash);
+            self.answer_may_interrupt();
+            Ok(RecordOutcome::Recorded)
+        }
+
+        fn record_block(
+            &self,
+            _worker: &WorkerIdentity,
+            _block: &FoundBlock,
+            _submission: &Result<BlockReceipt, MiningControlError>,
+        ) -> Result<(), LedgerUnavailable> {
+            Err(LedgerUnavailable)
+        }
+    }
+
+    fn scripted_ledger(abandoned: &Arc<AtomicBool>) -> Arc<ScriptedLedger> {
+        Arc::new(ScriptedLedger {
+            failures_left: AtomicUsize::new(usize::MAX),
+            interrupt_after_answer: AtomicBool::new(false),
+            abandoned: Arc::clone(abandoned),
+            recorded: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn pool_with_deferred_shares(
+        ledger: Arc<ScriptedLedger>,
+        attempts: u32,
+        shares: usize,
+    ) -> Arc<PoolCore> {
+        let config = JobBookConfig {
+            budget: CoinbaseBudget {
+                additional_size: 0,
+                additional_sigops: 0,
+            },
+            extranonce: ExtranonceLayout::new(4, 4),
+            coinbase_tag: b"/btcrs/".to_vec(),
+            version_mask: crate::mining::pool::BIP320_VERSION_MASK,
+            ntime_forward_secs: crate::mining::pool::MAX_NTIME_FORWARD_SECS,
+            max_jobs: 16,
+            max_sessions: 16,
+            max_shares_per_job: 1024,
+        };
+        let control: Arc<dyn MiningControl> = Arc::new(FakeMiningControl::default());
+        let pool = Arc::new(
+            PoolCore::new(config, control, ledger)
+                .unwrap_or_else(|error| panic!("test operation failed: {error}"))
+                .with_ledger_retry(attempts, Duration::ZERO),
+        );
+        let prev = Hash256::from_le_bytes(&[0x33; 32]);
+        let candidate = Arc::new(Candidate {
+            template_id: TemplateId::new(&prev, 1),
+            previous_block_hash: prev,
+            height: 2,
+            version: 0x2000_0000,
+            bits: CompactTarget::from_consensus(0x1d00_ffff),
+            min_time: 1_700_000_000,
+            current_time: 1_700_000_000,
+            csv_active: true,
+            segwit_active: true,
+            max_weight: 4_000_000,
+            max_size: 4_000_000,
+            max_sigops: 80_000,
+            mempool_sequence: 1,
+            coinbase: Tx {
+                version: 1,
+                lock_time: LockTime::ZERO,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: Script::from_bytes(vec![0x03, 0x02, 0x00, 0x00]),
+                    sequence: Sequence::ZERO,
+                    witness: Witness::default(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(50_0000_0000),
+                    script_pubkey: Script::new(),
+                }],
+            },
+            coinbase_value: 50_0000_0000,
+            weight: 1000,
+            transactions: Vec::new(),
+            witness_commitment: None,
+        });
+        let installed = pool
+            .install(candidate, Vec::new())
+            .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let lease = pool
+            .open_lease()
+            .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let target = ShareTarget::from_le_bytes([0xff; 32])
+            .unwrap_or_else(|error| panic!("test operation failed: {error}"));
+        let worker = WorkerIdentity {
+            account: "42".to_owned(),
+            worker: "rig".to_owned(),
+        };
+        let job = installed.job.id();
+        let ntime = installed.job.ntime();
+        let version = installed.job.version();
+        for nonce in 1..=shares {
+            let request = ShareRequest {
+                session: lease.session.id(),
+                job,
+                rolled: &[0, 0, 0, 1],
+                ntime,
+                nonce: u32::try_from(nonce)
+                    .unwrap_or_else(|error| panic!("test operation failed: {error}")),
+                version,
+            };
+            assert!(
+                pool.submit(&worker, &request, &target).is_ok(),
+                "a share must stay deferred while the ledger fails"
+            );
+        }
+        assert_eq!(
+            pool.pending_ledger_writes(),
+            shares,
+            "every share must wait in the outbox while the ledger fails"
+        );
+        pool
+    }
+
+    // POOL-09
+    #[test]
+    fn outbox_drain_stops_before_the_next_item_once_interrupted() {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let ledger = scripted_ledger(&abandoned);
+        let pool = pool_with_deferred_shares(Arc::clone(&ledger), 1, 3);
+        ledger.failures_left.store(0, Ordering::Release);
+        ledger.interrupt_after_answer.store(true, Ordering::Release);
+        pool.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
+        assert!(abandoned.load(Ordering::Acquire));
+        assert_eq!(
+            locked(&ledger.recorded).len(),
+            1,
+            "only the item in flight when abandonment landed may reach the ledger"
+        );
+        assert_eq!(
+            pool.pending_ledger_writes(),
+            2,
+            "the items behind the interrupted one must stay queued"
+        );
+        abandoned.store(false, Ordering::Release);
+        pool.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
+        assert_eq!(locked(&ledger.recorded).len(), 3);
+        assert_eq!(
+            pool.pending_ledger_writes(),
+            0,
+            "queued items drain once nothing interrupts"
+        );
+    }
+
+    // POOL-09
+    #[test]
+    fn outbox_drain_stops_before_the_next_retry_once_interrupted() {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let ledger = scripted_ledger(&abandoned);
+        let pool = pool_with_deferred_shares(Arc::clone(&ledger), 3, 1);
+        ledger.failures_left.store(1, Ordering::Release);
+        ledger.interrupt_after_answer.store(true, Ordering::Release);
+        pool.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
+        assert!(abandoned.load(Ordering::Acquire));
+        assert!(
+            locked(&ledger.recorded).is_empty(),
+            "no retry may reach the ledger after abandonment"
+        );
+        assert_eq!(
+            pool.pending_ledger_writes(),
+            1,
+            "the interrupted item must stay queued"
+        );
     }
 }

@@ -63,23 +63,31 @@ impl Worker {
         if batch.is_empty() {
             return Ok(None);
         }
+        let endpoint = batch
+            .watermark()
+            .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
+        if !self.current_chain_covers(endpoint) {
+            return Ok(None);
+        }
         if let Some(store) = self.body_store.as_ref() {
             store.sync().map_err(DerivedIndexWorkerError::Storage)?;
             store
                 .flush_index()
                 .map_err(DerivedIndexWorkerError::Storage)?;
         }
-        if self.runtime.should_stop() {
+        if !self.current_chain_covers(endpoint) {
             return Ok(None);
         }
-
-        let endpoint = batch
-            .watermark()
-            .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
         let capabilities = batch
             .capabilities()
             .ok_or(DerivedIndexWorkerError::PendingDurableChanged)?;
         let cursor = self.cursor_for_result(capabilities, Some(endpoint), watermarks);
+        #[cfg(any(test, feature = "test-seam"))]
+        self.runtime
+            .fixture_index_work(super::FixtureIndexWork::FinalCursorResolved);
+        if self.runtime.should_stop() || self.shutdown.is_triggered() {
+            return Ok(None);
+        }
         let watermark = match self.writer.commit_forward_with_cursor(
             fence,
             batch,
@@ -99,6 +107,13 @@ impl Worker {
             Err(error) => return Err(DerivedIndexWorkerError::Index(error)),
         };
         Ok(Some(watermark))
+    }
+
+    fn current_chain_covers(&self, endpoint: IndexWatermark) -> bool {
+        self.applied_tip
+            .load_full()
+            .as_deref()
+            .is_some_and(|tip| self.watermark_is_on_target_chain(endpoint, tip))
     }
 
     pub(super) fn cursor_for_result(

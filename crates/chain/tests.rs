@@ -460,7 +460,7 @@ mod chain_header_sync_roundtrip {
         let mut merkle = [0_u8; 32];
         merkle[..4].copy_from_slice(&height.to_le_bytes());
         let mut header = BlockHeader {
-            version: 1,
+            version: 4,
             prev_blockhash,
             merkle_root: Hash256::from_le_bytes(&merkle),
             time,
@@ -483,7 +483,7 @@ mod chain_header_sync_roundtrip {
         let mut merkle = [0_u8; 32];
         merkle[..4].copy_from_slice(&height.to_le_bytes());
         BlockHeader {
-            version: 1,
+            version: 4,
             prev_blockhash,
             merkle_root: Hash256::from_le_bytes(&merkle),
             time,
@@ -986,7 +986,7 @@ mod chain_reorg_deep {
         merkle[..4].copy_from_slice(&height.to_le_bytes());
         merkle[4] = branch;
         let mut header = BlockHeader {
-            version: 1,
+            version: 4,
             prev_blockhash,
             merkle_root: Hash256::from_le_bytes(&merkle),
             time: height,

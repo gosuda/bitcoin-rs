@@ -2,7 +2,7 @@
 
 The normative rule for where instrumentation lands in bitcoin-rs. The
 observability surface has three layers: `metrics::` counters/histograms/
-gauges, `tracing::` logs, and USDT probes (`bitcoin_rs_consensus::trace`). This
+gauges, diagnostic logs, and USDT probes (`bitcoin_rs_consensus::trace`). This
 page keeps new instrumentation in the right one. Issue #1195 raised it as a
 follow-up to the USDT work of #1187/#1194.
 
@@ -135,12 +135,11 @@ it is not a count of bytes written.
 | `filters` | The key and value bytes of each `Filters` put that the tail append writes. |
 | `tail_log` | The key and value bytes of each `IdxMeta` put that the tail append writes, plus 36 bytes (`4 + SCRIPT_STATS_VALUE_LEN`) for each `ScriptStats` put, the prior value its undo entry may carry. |
 
-### `OBS-02`: `tracing::` is diagnostics, not an API
+### `OBS-02`: Diagnostics can change
 
-Free-form development and debugging detail belongs in `tracing::` events and
-spans. This includes per-event stage decompositions, timings a developer
-attaches to one investigation, and anything whose fields or verbosity will
-change with the code. `tracing::` content is explicitly not a stable surface: field names,
+Use the `log` crate for new development and debugging diagnostics. Existing
+`tracing::` events and spans also carry diagnostics. This includes per-event
+decompositions and timings for one investigation. Field names,
 event names, and levels may change without notice. Operator runbooks
 (`docs/operations/runtime-stall.md`) do not depend on log field shapes.
 
@@ -157,8 +156,8 @@ argument, not a metric label. This slice adds no new probes.
 
 The per-event decomposition histograms named below are grandfathered into the
 metrics API. They are the only `metrics::histogram!` names allowed to carry
-per-event decompositions; a new decomposition is a `tracing::` event, not a new
-metric. The named hooks are:
+per-event decompositions. Log new decompositions as diagnostics. Do not add a
+metric for them. The named hooks are:
 | Histogram |
 | --- |
 | `node.window.verify_seconds` |
@@ -185,10 +184,10 @@ metric. The named hooks are:
 | Question | Layer |
 | --- | --- |
 | Would an operator alert or dashboard on it? Is it a rate/total, backlog, or stable latency? | `metrics::` (OBS-01) |
-| Is it a per-event decomposition a developer attaches to one investigation? | `tracing::` (OBS-02) |
+| Is it a per-event decomposition a developer attaches to one investigation? | Diagnostic log (OBS-02) |
 | Is it detailed per-event data (hashes, payloads, peer identity, raw durations) worth keeping in production? | USDT probe argument (OBS-03) |
-| Is it a new per-event decomposition of a measured product stage? | `tracing::` (OBS-02); the OBS-04 histogram exempt set is closed |
-| Does it need a block hash, txid, or peer address as a metric label? | none of the above, so it is a `tracing::` field or probe argument |
+| Is it a new per-event decomposition of a measured product stage? | Diagnostic log (OBS-02); the OBS-04 histogram exempt set is closed |
+| Does it need a block hash, txid, or peer address as a metric label? | Diagnostic log detail or USDT probe argument |
 
 ### `OBS-06`: Metric migration
 
@@ -199,8 +198,8 @@ below):
 | --- | --- |
 | `node.apply_block.contextual_header_seconds` | `tracing::debug!("apply_block: profile")` field `contextual_header_us` |
 | `node.apply_block.pow_self_consistency_seconds` | `"apply_block: profile"` field `pow_self_us` |
-| `node.apply_block.coinbase_maturity_seconds` | `"apply_block: profile"` field `coinbase_maturity_us` |
-| `node.apply_block.bip68_seconds` | `"apply_block: profile"` field `bip68_us` |
+| `node.apply_block.coinbase_maturity_seconds` | `"apply_block: profile"` field `spend_checks_us` |
+| `node.apply_block.bip68_seconds` | `"apply_block: profile"` field `spend_checks_us` |
 | `node.apply_block.utxo_changes_seconds` | `"apply_block: profile"` field `utxo_changes_us` |
 | `node.apply_block.durable_sync_seconds` | `tracing::debug!("apply_block: publish profile")` field `durable_sync_us` |
 | `node.apply_block.durable_commit_seconds` | `"apply_block: publish profile"` field `durable_commit_us` |
@@ -210,9 +209,10 @@ below):
 | `node.apply_block.script_resolution_seconds` | `tracing::debug!("script_verify: profile")` field `script_resolution_us` |
 | `node.apply_block.script_prepare_seconds` | `"script_verify: profile"` field `script_prepare_us` |
 | `node.apply_block.script_parallel_seconds` | `"script_verify: profile"` field `script_parallel_us` |
-| `node.durable_head.group_sync_seconds` | `tracing::debug!("durable_head: group commit")` field `sync_us` |
-| `node.durable_head.group_commit_seconds` | `"durable_head: group commit"` field `commit_us` |
-| `node.durable_head.group_blocks` | `"durable_head: group commit"` field `blocks` |
+| `node.durable_head.group_sync_seconds` | `sync_us=<microseconds>` in the text of the `durable_head: epoch commit` debug log |
+| `node.durable_head.group_commit_seconds` | `commit_us=<microseconds>` in the text of the `durable_head: epoch commit` debug log |
+| `node.durable_head.group_blocks` | `blocks=<count>` in the text of the `durable_head: epoch commit` debug log |
+| `node.durable_head.group_flushes` | `node.durable_head.epoch_commits` |
 | `node.window.checks_seconds` | `tracing::debug!("prove_window: profile")` field `checks_us` |
 | `node.utxo.listener.event_batches_seconds` | `tracing::debug!("utxo listener: event batches")` field `listener_us` |
 | `mempool_observer_leg_failed_total{leg}` | aggregate `node.mempool.observer_failures_total`; leg identity remains on `tracing::warn!(leg = *name, "mempool observer leg panicked; later legs continue")` |
@@ -223,7 +223,7 @@ below):
 | `node.sync.idle_frontier_probes` | `tracing::debug!("block sync: sent idle-frontier capability probe")` |
 | `node.sync.chain_sync_probes` | `tracing::debug!("block sync: sent chain-sync eviction probe")` |
 | `node.sync.prefix_probe_peers` | `tracing::info!("block sync: started common-prefix peer probe")` field `alternates` |
-| `node.sync.cold_front_hedges` | `tracing::info!("block sync: hedged cold-start stalled front")` |
+| `node.sync.cold_front_hedges` | `tracing::info!("block sync: hedged stalled front")` |
 | Prometheus global labels `binary_sha256`, `version`, `config_sha256`, `backend`, `durability`, `hardware`, `corpus_id`, `corpus_manifest_sha256` | removed from operator scrapes; `EvidenceIdentity` (`crates/node/src/metrics.rs`) stays in code, not in operator series |
 
 Retired validation-stage timers emit `apply_block: profile` events as each
@@ -235,6 +235,15 @@ and prevout-resolution clocks start only when DEBUG tracing is enabled; no
 retired metric is restored. `script_verify: profile` emits `script_resolution_us`
 before propagating a resolution error, then emits preparation/parallel timings
 if verification runs. Consumers must not require every field on a single event.
+`spend_checks_us` times one walk over the transactions of the block. This walk
+does the sigop, coinbase maturity, and BIP68 checks. The walk skips the
+coinbase transaction for the input, value, maturity, and sequence-lock checks.
+When the block skips script verification, the same walk also does the non-script
+input checks, including each non-coinbase transaction's input/output balance
+check. Thus, for such a block, `node.apply_block.script_verify_seconds` and the
+`script_verify_us` field exclude those walk checks. The coinbase value check is
+separate: `check_coinbase_value` runs later, untimed, after
+`build_block_changes_checked`.
 
 ## Evidence and checks
 

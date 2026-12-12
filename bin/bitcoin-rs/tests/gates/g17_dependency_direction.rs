@@ -10,15 +10,14 @@ const READ_CONTROL: &str = r"
 use std::sync::Arc;
 use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader, TipSnapshot};
 use bitcoin_rs_chain::{Chainstate, ChainstateSnapshot};
-use bitcoin_rs_node::p2p::sync::SyncChain;
-use bitcoin_rs_node::p2p::sync::chain::{ReorgError, HistoricalAdvance, WindowApplyDisposition};
+use bitcoin_rs_node::p2p::sync::chain::{ReorgError, WindowApplyDisposition};
+pub use bitcoin_rs_node::sync::{BlockSync, default_sync_budget};
 
 pub fn sync_outcomes(
     branch: bitcoin_rs_chain::reorg::ReorgError,
-    historical: bitcoin_rs_chain::assumeutxo::HistoricalAdvance,
     disposition: bitcoin_rs_chain::WindowApplyDisposition,
-) -> (ReorgError, HistoricalAdvance, WindowApplyDisposition) {
-    (branch, historical, disposition)
+) -> (ReorgError, WindowApplyDisposition) {
+    (branch, disposition)
 }
 
 pub fn observe(state: &Chainstate) -> (Option<Arc<TipSnapshot>>, usize) {
@@ -42,10 +41,10 @@ pub fn observe_undo(state: &Chainstate) {
     }
 }
 
-pub fn observe_sync(chain: &dyn SyncChain) -> Option<Arc<TipSnapshot>> {
-    let _ = chain.block_tree().tip();
-    let _ = chain.chain_tip();
-    chain.applied_tip()
+pub fn observe_sync(chain: &Chainstate) -> Option<Arc<TipSnapshot>> {
+    let _ = chain.block_tree_reader().read().tip();
+    let _ = chain.header_tip();
+    chain.applied_tip_snapshot()
 }
 ";
 
@@ -172,7 +171,9 @@ fn chainstate_facade_exposes_no_production_raw_mutation_handles() -> Result<(), 
         .ok_or(TestError::Missing("workspace root"))?
         .canonicalize()?;
     let consumer = capability_compile::ProductionConsumer::new(&root)?;
-    consumer.allow_reads(READ_CONTROL)?;
+    consumer.allow_reads(&format!(
+        "{READ_CONTROL}\npub fn allowed() {{ let _ = Chainstate::admit_headers; }}"
+    ))?;
 
     for (receiver, statement, member) in [
         ("tip: &TipReader", "tip.store(None)", "store"),
@@ -244,6 +245,39 @@ fn chainstate_facade_exposes_no_production_raw_mutation_handles() -> Result<(), 
             &format!("{READ_CONTROL}\npub fn denied() {{ let _ = Chainstate::{method}; }}"),
             &["E0599"],
             method,
+        )?;
+    }
+    for method in ["begin_transition", "lock_transition", "prune_authority"] {
+        consumer.deny(
+            &format!("{READ_CONTROL}\npub fn denied() {{ let _ = Chainstate::{method}; }}"),
+            &["E0624", "E0599"],
+            method,
+        )?;
+    }
+    for root in [
+        "TransitionLock",
+        "ChainTransition",
+        "PruneAuthority",
+        "PruneGuard",
+    ] {
+        consumer.deny(
+            &format!("{READ_CONTROL}\nuse bitcoin_rs_chain::{root};"),
+            &["E0603", "E0432"],
+            root,
+        )?;
+    }
+    for root in ["SyncChain", "SyncChainError", "WindowCommitError"] {
+        consumer.deny(
+            &format!("{READ_CONTROL}\nuse bitcoin_rs_node::p2p::sync::chain::{root};"),
+            &["E0432"],
+            root,
+        )?;
+    }
+    for symbol in ["block_sync", "BlockSyncInputs"] {
+        consumer.deny(
+            &format!("{READ_CONTROL}\nuse bitcoin_rs_node::sync::{symbol};"),
+            &["E0432", "E0603"],
+            symbol,
         )?;
     }
     consumer.deny(

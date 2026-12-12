@@ -30,37 +30,44 @@ New features and refactors MUST preserve the guarantees here even when component
 > The term "eventually" in any clause means the owning mechanism retries, releases, or terminates the work item.
 > No clause MAY consume another clause's discharge as its own proof.
 
-## Pipeline obligations
+## Outcomes and mechanisms
 
-| Stage | Obligation | Discharged by |
-| :--- | :--- | :--- |
-| Discovery | An unapplied required block is always discoverable from the authoritative frontier | `SYNC-02` (frontier owns the next block; transient work is a hint) |
-| Scheduling/execution | Once required work is eligible, the scheduler actually sends or executes it | `SYNC-06` (each work item has a driver that ticks or wakes it; discoverability alone is insufficient) |
-| Recovery closure | Cancellation, timeout, failed delivery, peer replacement, reorg, backfill, and restart cannot lose work permanently; every outstanding item completes, is retried/released, or reaches an explicit terminal/unavailable outcome | `SYNC-04` (typed outcomes); `RCV-04`–`RCV-08` own the durable mechanics |
-| Non-starvation | Optional index/historical/mining/RPC activity cannot indefinitely deny foreground progress under the stated assumptions | `SYNC-03` (bounded holds; open gaps recorded, not assumed away) |
-| Durable convergence | A successful apply is durably committed and correctly published and recoverable | `SYNC-05` (commit-before-publish; coherent consumer views) |
+- The obligations on this page bind outcomes: safety, ownership, resource bounds, conditional liveness, and scoped recovery.
+- A cited clause can also describe the mechanism that currently gives an outcome. Examples are a timeout value, a threshold, a priority order, and a retry or hedge count.
+- A change can replace such a mechanism. The change updates the text of the owner's clause and keeps the evidence for each outcome in the convergence evidence map.
+- [Test evidence](test-evidence.md) owns the rewrite or deletion of a test that pins only a replaced mechanism.
 
-### Ownership map
+## Convergence evidence map
+
+| Stage | Obligation | Discharged by | Smallest evidence | Open condition |
+| :--- | :--- | :--- | :--- | :--- |
+| Discovery | An unapplied required block is always discoverable from the authoritative frontier. A lost or cancelled frontier request becomes requestable again. | `SYNC-02`: the frontier owns the next block, and transient work is a hint. `BlockSync` sweeps (`P2P-05`). | `crates/node/src/p2p/sync.rs` frontier and handover regressions | None recorded |
+| Scheduling/execution | When required work is eligible, the scheduler sends or executes it, or the tick records why not. | `SYNC-06`: each work item has a driver that ticks or wakes it. Discoverability alone is not sufficient. The event-loop sync tick wakes the chain-owned network writer. The writer runs `BlockSync::tick`. | `crates/node/src/p2p/sync.rs::tick_fetches_new_tip_headers_from_at_tip_peers`, `crates/node/src/p2p/sync.rs::header_backlog_yields_to_block_apply_and_request_scheduling`, `crates/node/src/p2p/sync.rs::sufficient_work_chain_syncs_presync_then_redownload`, `crates/node/src/p2p/sync.rs::cold_start_stall_hedges_front_without_reassigning_owner`, `crates/node/src/p2p/sync.rs::tick_demotes_peer_after_expired_pending_and_retries_on_alternate_peer`, `crates/node/src/p2p/sync.rs::tick_retries_when_all_selected_peers_have_expired_pending` | None recorded |
+| Recovery closure | Cancellation, timeout, failed delivery, peer replacement, reorg, backfill, and restart cannot lose work permanently. Every outstanding item completes, is retried or released, or reaches an explicit terminal or unavailable outcome. A peer loss, timeout, or failed delivery ends in retry, handover, or a terminal outcome without restart. Recovery keeps unrelated valid work, its owner, and its progress. After the failure clears, no lower peer rank or reduced scheduling mode stays. | `SYNC-04`: typed outcomes and scoped recovery. `RCV-04` to `RCV-08` own the durable mechanics. `P2P-05` owns strike, expiry, and peer handover. `IDX-07` isolates a capability failure. Startup dialing recovers from the persisted AddrMan. `RCV-08` covers only chainstate reorg disconnect and reconnect. | `crates/node/src/p2p/sync.rs` expiry strikes. `bin/bitcoin-rs/tests/addrman_restart_e2e.rs` restart reconnection. Scoped recovery: the `SYNC-04` tags in `crates/node/src/p2p/sync.rs`, `crates/node/src/p2p/download_window.rs`, and `crates/p2p/src/inbound/block_memory.rs`. Capability failure isolation: `crates/index/src/runtime.rs::filter_failure_refuses_filters_but_preserves_durable_progress_and_tx_queries` (`SYNC-03`). | The combined live reorg and expiry lane is main-only. No test runs one healthy multi-peer scenario with and without one injected failure and compares the unrelated work. Receive pressure ends the connection without a misbehavior score. |
+| Non-starvation | Optional index, historical, mining, or RPC activity cannot indefinitely deny foreground progress under the stated assumptions. A foreground commit lands while optional work runs, on paths that the fences bound. | `SYNC-03`: bounded holds, with open gaps recorded and not assumed away. Apply fences (`EVT-02`) and immutable artifact or replay seeding. | `EVT-02` fencing tests. Paused-seed concurrent-apply proof. | No live-UTXO seed lock. Scoped `ScriptLive` unavailability is isolated from other work. |
+| Index delay/failure | Queries refuse honestly during index worker failure. | `IDX-07` supervision and `SYNC-01` authorities. | `unusable_worker_makes_queries_unavailable` marks the worker failed and asserts `TxQueryError::Unavailable`. `crates/node/src/state/index.rs::foreground_submission_commits_while_the_real_index_open_is_paused` checks that the foreground block commits durably before the test releases the index open. | No test covers queries during index delay or rebuild. The paused-open test does not prove foreground isolation during index replay or against every index failure. General apply isolation rests on the `SYNC-03` fences and the `EVT-02` evidence. |
+| Durable convergence | A successful apply is durably committed, correctly published, and recoverable. It survives restart at the published tip. | `SYNC-05`: commit before publish, and coherent consumer views. Durable head and checkpoint (`RCV-01` to `RCV-04`). | `crates/node/crash_recovery_tests.rs` `RCV-04` matrix | Formal temporal runs are not completed proofs. |
+
+## Ownership map
 
 | Work item | Role authority | Consumers/read capability | Stale when | Permissible failure/recovery | Owning clause/proof |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Header tip | Header admission inside the chainstate transition (`ARCH-07`) | `SyncChain::chain_tip` readers; P2P frontier planning | A newer admitted header supersedes it | Invalid header rejected per `P2P-10`; ancestry not admitted | `SYNC-01` / `P2P-10` |
-| Applied-tip commit | Chainstate transition owning mutation and durability (`EVT-02` steps 1 to 5) | `SyncChain::applied_tip`; status RPC snapshots; generation-fenced readers | A newer durable commit publishes | Commit failure publishes nothing; crash replays via `RCV-04` | `SYNC-02`, `SYNC-05` / `EVT-02`; `crates/node/crash_recovery_tests.rs` |
-| AssumeUTXO historical frontier | `AssumeUtxoManager` historical role (`ARCH-07b`) | `getchainstates` readers (`API-33`) | Historical validation advances or terminates | Terminal validation failure stops the role; never converts into success | `SYNC-01`, `SYNC-04` / `ARCH-07b` |
+| Header tip | Header admission inside the chainstate transition (`ARCH-07`) | `TipReader`; P2P frontier planning | A newer admitted header supersedes it | Invalid header rejected per `P2P-10`; ancestry not admitted | `SYNC-01` / `P2P-10` |
+| Applied-tip commit | Chainstate transition owning mutation and durability (`EVT-02` steps 1 to 5) | Applied `TipReader`; status RPC snapshots; generation-fenced readers | A newer durable commit publishes | Commit failure publishes nothing; crash replays via `RCV-04` | `SYNC-02`, `SYNC-05` / `EVT-02`; `crates/node/crash_recovery_tests.rs` |
 | Reorg | Chainstate transition branch switch (`RCV-05`, `RCV-08`) | Chain tip and applied-tip readers observe the new best only after commit | A heavier valid branch commits | Invalid branch poisons the block and descendants; transient failures hand over | `SYNC-04` / `crates/chain/src/reorg.rs` |
 | Post-commit followers | Committed chain effects in commit order (`EVT-02` step 7) | Index worker wakes; mining/announce; mempool followers | The next commit supersedes the prior outcome | Settlement failure closes admission for recovery; the committed outcome is retained | `SYNC-06` / `crates/node/src/chain_effects.rs` |
-| Index watermark/backfill | `IndexWriter` atomic commit paths (`IDX-01`–`IDX-10`) | Watermark-gated queries; RPC readiness projections | A new capability commit or rollback moves the watermark | Worker failure renders queries `Unavailable`; backfill resumes and never signals complete when disabled | `SYNC-01`, `SYNC-03`, `SYNC-05`, `SYNC-07` / `crates/index/src/runtime.rs` |
+| Index watermark/backfill | `IndexWriter` atomic commit paths (`IDX-01`–`IDX-12`) | Watermark-gated queries; RPC readiness projections | A new capability commit or rollback moves the watermark | Worker failure renders queries `Unavailable`; backfill resumes and never signals complete when disabled | `SYNC-01`, `SYNC-03`, `SYNC-05`, `SYNC-07` / `crates/index/src/runtime.rs` |
 | Retained history | Retention/pruning authority (`ARCH-08`) with `RCV-07` rebuild | Sync, reorg, and historical-validation consumers requiring bodies/undo records | Explicitly permitted pruning; otherwise retained until consumed | A missing prerequisite is reported `Unavailable`/recoverable, never empty success | `SYNC-07` / `RCV-07` |
 | Settlement closure | Chainstate commit retains the outcome; `ConnectMutationError::CommittedButSettlementFailed` closes admission | Mining submission and admission callers observe the error, never a retry | Never stale within the process: the committed tip stands and retry is forbidden | No process-level settlement-injection scenario exists; recovery uses only the existing restart/replay lanes | `SYNC-04` / `crates/node/src/chain_effects.rs::committed_connect_settlement_failure_retains_outcome_and_forbids_retry` |
 
 ## Existing authoritative contracts
 
 These contracts remain authoritative. This page adds no second source of truth for their content:
-- [architecture.md](architecture.md) (`ARCH-07`/`ARCH-07a`/`ARCH-07b` chainstate transitions and AssumeUTXO roles; `ARCH-08` pruning/retention; `ARCH-09` read-only capability boundaries).
+- [architecture.md](architecture.md) (`ARCH-07`/`ARCH-07a` chainstate transitions; `ARCH-08` pruning/retention; `ARCH-09` read-only capability boundaries).
 - [p2p-wire.md](p2p-wire.md) (`P2P-03`/`P2P-05`/`P2P-06`/`P2P-10` capability, frontier recovery, admission, presync gating).
-- [recovery.md](recovery.md) (`RCV-01`–`RCV-15`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
-- [indexing.md](indexing.md) (`IDX-01`–`IDX-10`).
-- [chain-events.md](chain-events.md) (`EVT-01`–`EVT-05`; `EVT-02` owns post-durable-commit applied-tip publication).
+- [recovery.md](recovery.md) (`RCV-01`–`RCV-16`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
+- [indexing.md](indexing.md) (`IDX-01`–`IDX-12`).
+- [chain-events.md](chain-events.md) (`EVT-01`–`EVT-06`; `EVT-02` owns post-durable-commit applied-tip publication).
 - [mempool-mutations.md](mempool-mutations.md) (`MPL-01`–`MPL-04` chain-change generation fencing).
 - [embedding.md](embedding.md) (`EMB-*` startup/shutdown/worker lifecycle and readiness).
 - [../CONSTRAINTS.md](../../CONSTRAINTS.md) (bounded-resource and data-safety invariants).
@@ -68,24 +75,23 @@ These contracts remain authoritative. This page adds no second source of truth f
 ## Clauses
 ### `SYNC-01`: Independent progress authorities
 
-- The header tip, applied tip, AssumeUTXO historical validation frontier, and each derived-index watermark describe different facts.
+- The header tip, applied tip, and each derived-index watermark describe different facts.
 - One authority does not prove the others.
-- Header admission inside the chainstate transition publishes the header tip (`ARCH-07`), read through `SyncChain::chain_tip`.
-- The chainstate transition publishes the applied tip through `EVT-02` steps 1 to 5 and is read through `SyncChain::applied_tip`.
+- Header admission publishes the header tip inside the chainstate transition (`ARCH-07`). A header reader does not prove apply progress.
+- The chainstate transition publishes the applied tip through `EVT-02` steps 1 to 5. The applied tip reader returns this independent position.
 - `P2P-05` owns only selection of the next required body.
-- The `AssumeUtxoManager` historical role (`ARCH-07b`) owns the historical frontier, reported through `getchainstates` (`API-33`).
 - `IndexWriter` atomic commit paths own publication of capability watermarks.
 - Publication uses `commit_block` for selected capabilities, and `seed_script_live_stream` with bounded batch commits for `ScriptLive`.
-- Serving-visible readiness projections are RPC reads of those watermarks, not a second publication.
+- Node readiness is false during initial block download or after shutdown begins. Node readiness requires the durable applied tip to match the selected header target. It requires the script attestation for the configured validation mode. Each configured `TxLookup`, `ScriptHistory`, and `ScriptLive` index must cover the same tip. If none are configured, only the chain conditions apply. `Node::is_ready` and `node.ready` report this result. Compact filter and RPC capability status remain separate.
 - No consumer may derive "fully synchronized", "validated", or "ready" from a different frontier.
 - `sync_progress` reports blocks and headers separately for this reason (`crates/wire/src/context.rs`).
-- A `blocks == headers` projection is not validation progress when an AssumeUTXO historical role is still replaying.
 
 ### `SYNC-02`: Canonical applied progress; transient work is a hint
 
-- The selected header ancestry plus the chainstate's committed applied frontier decide what block must be applied next.
+- The selected header ancestry plus the connected frontier decide what block must be applied next. The connected frontier is the newest verified block of the open live epoch, or the committed applied frontier when no epoch is open.
 - Download-window cursors, scheduled requests, peer claims, staged bodies, and cached snapshots are transient work.
 - Transient work MUST NOT act as a chain authority.
+- Verified blocks above the durable head are transient work. They do not publish progress. When the epoch that holds them fails or a crash drops them, the connected frontier falls back to the durable head.
 - `P2P-05` owns the rule that an unowned frontier becomes discoverable again after cancellation, peer replacement, rejection, rollback, or reorg.
 - A stalled or cancelled scheduler run never leaves the node without a discoverable next block.
 - No transient completed state is read back as chain progress.
@@ -94,14 +100,23 @@ These contracts remain authoritative. This page adds no second source of truth f
 
 ### `SYNC-03`: Foreground progress, resource, and failure isolation
 
-- Optional subsystems (historical validation, derived-index backfill, RPC/observer work, mining) MUST NOT prevent authoritative chain synchronization from making progress under `CONV-1`.
+- Optional subsystems (derived-index backfill, RPC/observer work, mining) MUST NOT prevent authoritative chain synchronization from making progress under `CONV-1`.
 - Optional components acquire no authority to publish active-chain transitions.
 - Optional components never route historical effects through live mempool, mining, RPC/ZMQ, or index-event publication.
-- The historical chainstate's events are detached (`ARCH-07b`).
 - Resource use and backpressure have an owner and a bound (`CONSTRAINTS.md`).
 - Component failure stays isolated unless it compromises shared authoritative data or a required commit (`IDX-07`, `EVT-04`).
 - A shared lock's hold time MUST be bounded by construction or by explicit evidence.
 - Known bounded holds: apply holds both fences only around the mutation window (`EVT-02`).
+- The live sync epoch holds the chain transition reservation across apply passes (`RCV-02`). The epoch keeps the blocks that the passes took from the block stager. A pass takes at most the staged count. The stager evicts to its block budget on insert, so the staged count normally stays at that budget; a failed commit restores the epoch's blocks without eviction, so the staged count can exceed it when blocks arrive during an epoch. The stager's retained-byte cap counts block bytes plus decoded bytes and equals the staged-image ingress limit, which bounds each pass's bytes (`BUD-05`). Inside a pass, `connect_window` splits the blocks into sub-windows bounded by block count and byte limit (`WindowLimits::script_batch_defaults`) and by the staged-image headroom that remains; a single block larger than that bound forms its own sub-window. The receive policy limits that cap received and retained bytes are owned by `p2p`, and each is capped at the ingress limit. The epoch limits of `RCV-02` bound the epoch. A `StagedImages` charge refusal and a non-fatal block failure also close an epoch.
+- The sync owner ends the live epoch when one listed condition is observed, either after an apply pass or on a sync tick:
+  - Another thread waits for the transition domain (a transition or a stable read) or for the admission barrier.
+  - Staged-image reclaim asks for memory (`BUD-06`).
+  - The node is not in initial block download.
+  - No block connected during the last second.
+  The sync owner also ends the epoch before it switches branch and when the event loop stops. A waiter waits for the current apply pass, or for at most one sync tick (1 second) when no pass runs. It then waits for the epoch commit and the follower settlement of the epoch blocks. This hold is longer than one apply pass: on a loopback sync to height 150,000, one epoch commit took 0.9 to 1.7 seconds.
+- A reader that only tries the stable read without a wait (`chain_feed`) does not count as a waiter. It answers `Unavailable` while the live epoch is open.
+- Header admission by the sync owner runs under the reservation that the live epoch holds.
+- The sync owner schedules downloads from the connected tip: the newest block of the open epoch, or the durable head. The connected tip is never published (`SYNC-02`).
 - `ScriptLive` seeding never holds the live UTXO stable-view lock.
 - Seeding consumes an accepted immutable snapshot artifact or replays retained block bodies and undo records through the existing worker.
 - Missing history produces a scoped `ScriptLive` `Unavailable` response.
@@ -119,20 +134,25 @@ Distinguish, and never conflate:
 - **Unavailable history**: missing or pruned bodies; reported as unavailable or recoverable, never as an empty successful answer.
   - `RCV-07` missing-body recovery owns the canonical rebuild.
   - `IDX-03` reports `TxQueryError::Unavailable`.
-- **Durable corruption**: fail closed with the owning recovery story (`RCV-01`; assumeutxo mismatch fails closed across both roles).
+- **Durable corruption**: fail closed with the owning recovery story (`RCV-01`).
+- If the block bodies supplied for a held epoch differ from its verified prefix, the chainstate discards the uncommitted epoch and closes admission for recovery.
 - **Unusable storage engine**: a failed undo, block-body, coin, or durable-head write, and a failed recovery checkpoint publication settle `Fatal`. `fail_closed_for_recovery` closes the chainstate admission latch, schedules no retry, and the event loop requests node shutdown; a supervisor restart replays the durable state with a clean engine (`SYNC-06`). Teardown of a closed chainstate publishes no checkpoint and saves no mempool snapshot, the process exits nonzero, and `getblockchaininfo` reports `is_apply_halted` until the process exits.
-- **Terminal validation failure**: the historical role stops; it never silently converts into successful synchronization.
 - Every outstanding work item ends in one of these outcomes or is retried under the owning mechanism (`RCV-08` reconnection, `RCV-07` reconstruction).
 - This is the recovery-closure obligation of `CONV-1`.
 - Failed validation publishes nothing.
-- Settlement failure closes admission for recovery and stays an error even when the anchor committed (`API-33`).
+- Recovery closure also keeps healthy progress:
+  - Recovery acts on the failed work item, its failed source, and the work that depends on them.
+  - Recovery MUST keep the owner, the live request, the staged body, and the index capability ownership of all other valid work.
+  - Broader recovery is permitted only when shared state, a resource bound, or an authoritative chain transition requires it.
+  - The node MUST NOT record its own budget pressure or apply delay as peer misbehavior or peer silence.
+  - Recovery state that lowers the rank of a peer applies to that peer only. Its time is bounded, or it ends with the work or the connection that caused it.
+  - After the failure clears, no recovery state stays as a lower peer rank or a reduced scheduling mode.
 
 ### `SYNC-05`: Validated/durable progress and coherent cross-consumer views
 
 - Received, staged, and decoded bytes are not validated or committed progress.
 - Only authoritative validation plus durable commit publishes applied state and corresponding ordered events.
 - Durability precedes publication (`EVT-02` step 4–5: durability before publication).
-- Historical validated progress has its own durability authority and cannot advance the active tip (`ARCH-07b`).
 - **Status RPC** (`getblockchaininfo`, mining info, wait responses) retain one applied publication and answer from it.
 - A later commit behind the capture is not an error, and the response stays coherent at that snapshot.
 - **Generation-fenced reads** (wallet-facing/Esplora reads under `WF-02`) return the declared unavailable response when the chain generation moves between capture and read.
@@ -150,7 +170,7 @@ Distinguish, and never conflate:
 - Discoverability alone is not progress.
 - This clause, not `SYNC-02`, rules out the execution gap where the next block is unowned but the request never reaches a peer.
 - Only the named execution evidence below discharges it.
-- Download/frontier work: the event-loop sync tick drives `BlockSync::tick` only (`crates/node/src/event_loop.rs::on_sync_tick` → `sync.tick()`).
+- The event loop sends a coalesced wake to the chain-owned network writer. The writer runs `BlockSync::tick`. A queued wake does not hold an apply or follower fence.
 - The sync tick does not drive the index worker.
 - Index worker work: the worker has its own wake/timeout reconciliation loop (`crates/index/src/runtime/reconciliation.rs`, with revision-coalesced quiet wait, 1 s `recv_timeout` tick, and `IDX-08`).
 - Committed chain effects send its wakes (`crates/node/src/chain_effects.rs::wake_index`).
@@ -159,7 +179,7 @@ Distinguish, and never conflate:
 - **Liveness distinction** (observability and assumptions, not a proof):
 - **Safety**: invalid or uncommitted states are never promoted, and stale cross-domain views are refused; unconditional.
 - **Conditional liveness**: under `CONV-1`'s assumptions, bounded failed requests and lost work eventually permit fresh scheduling and progress.
-- This is not promised with unavailable block history (a `MissingBody` needs the fetch path, `crates/node/src/p2p/sync/historical.rs`), unusable peers, or terminal fail-closed conditions.
+- This is not promised with unavailable block history, unusable peers, or terminal fail-closed conditions.
 - Progress is observable through `getchainstates`, `getindexinfo`, and `getblockchaininfo`.
 - No new global sync manager, mirrored cursor, persistent verdict, or extra state machine is implied.
 - Cross-crate composition proof: `crates/node/tests.rs::tick_recovers_rejected_frontier_without_publishing_unapplied_blocks` feeds admitted headers and a malformed frontier body through the real delivery channels.
@@ -174,10 +194,10 @@ Distinguish, and never conflate:
 - New features, optional indexes, snapshots, or pruning MUST NOT discard block bodies, undo records, validated historical receipts, or other required history.
 - This rule protects that history while an authoritative, currently required synchronization/recovery operation still depends on it.
 - Retained bytes alone do not certify historical validity.
-- Certification follows the owning durable/recovery policy (`RCV-*`, `ARCH-07b`).
+- Certification follows the owning durable/recovery policy (`RCV-*`, `ARCH-07`).
 - A missing prerequisite is reported as unavailable/recoverable (`RCV-07` owns the missing-body rule), never as successful progress or a proven-absent object.
 - The retention/pruning authority stays in `ARCH-08`/storage; the index-specific consequences stay in `IDX-*`.
-- This clause owns only the system-level consequence: a feature MUST NOT destroy the prerequisites of already-supported sync, reorg, AssumeUTXO historical validation, or authorized catch-up/recovery.
+- This clause owns only the system-level consequence: a feature MUST NOT destroy the prerequisites of already-supported sync, reorg, or authorized catch-up/recovery.
 - Explicitly permitted pruning and a documented inability to serve pruned history are not violations; do not promise archival availability on a pruned node.
 
 ## Review guidance by change class
@@ -185,19 +205,9 @@ Distinguish, and never conflate:
 Change-class review aid (not a demand for new tests):
 - An optional read/index BIP MUST NOT block authoritative apply or signal complete while disabled or unavailable (relevant: `SYNC-01`, `SYNC-03`, `SYNC-05`, `SYNC-07`).
 - Relay/transport work MUST NOT strand the body frontier or bypass header/body admission (relevant: `SYNC-02`, `SYNC-04`, `SYNC-06`).
+- A recovery, hedge, demotion, or scheduling change MUST keep scoped recovery. Its evidence asserts the recovered work and the unrelated work that the recovery keeps (relevant: `SYNC-04`, `SYNC-06`).
 - Download/validation/storage performance changes MUST preserve the consensus outcome plus failure, reorg, and restart recovery.
 - A benchmark delta is not proof of correctness (relevant: the affected `SYNC-*` clauses and their owner contracts).
-
-## Convergence evidence map
-
-| `CONV-1` obligation | Observable end-to-end result | Owner / mechanism | Smallest evidence | Open condition |
-| :--- | :--- | :--- | :--- | :--- |
-| Discovery | A lost/cancelled frontier request becomes requestable again | P2P `BlockSync` sweeps (`P2P-05`) | `crates/node/src/p2p/sync.rs` frontier/handover regressions | None recorded |
-| Scheduling/execution | An eligible request is actually sent to a peer, or the tick records why not | Event-loop sync tick → `BlockSync::tick` | `crates/node/src/p2p/sync.rs::tick_fetches_new_tip_headers_from_at_tip_peers`, `crates/node/src/p2p/sync.rs::header_backlog_yields_to_block_apply_and_request_scheduling`, `crates/node/src/p2p/sync.rs::sufficient_work_chain_syncs_presync_then_redownload`, `crates/node/src/p2p/sync.rs::cold_start_stall_hedges_front_without_reassigning_owner`, `crates/node/src/p2p/sync.rs::tick_demotes_peer_after_expired_pending_and_retries_on_alternate_peer`, `crates/node/src/p2p/sync.rs::tick_retries_when_all_selected_peers_have_expired_pending` | None recorded |
-| Recovery closure | A peer loss/timeout/failed delivery ends in retry, handover, or terminal outcome without restart | `P2P-05` strike/expiry and peer handover; startup dialing on persisted AddrMan recovery (not `RCV-08`, which covers chainstate reorg disconnect/reconnect) | `crates/node/src/p2p/sync.rs` expiry strikes; `bin/bitcoin-rs/tests/addrman_restart_e2e.rs` restart reconnection | Live reorg + expiry combined lane is main-only |
-| Non-starvation | A foreground commit lands while optional work runs, on paths the fences bound | Apply fences (`EVT-02`) and immutable artifact/replay seeding | `EVT-02` fencing tests; paused-seed concurrent-apply proof | No live-UTXO seed lock; scoped `ScriptLive` unavailability is isolated from other work |
-| Index delay/failure | Queries refuse honestly during index worker failure | `IDX-07` supervision + `SYNC-01` authorities | `unusable_worker_makes_queries_unavailable` (marks the worker failed, asserts `TxQueryError::Unavailable`) | **Not proven for delay or apply isolation:** no test covers queries during index delay/rebuild or applies a block while the index is unusable, so "index failure never blocks apply" is an unproven obligation resting on the `SYNC-03` fences and `EVT-02` evidence |
-| Durable convergence | A successful apply survives restart at the published tip | Durable head + checkpoint (`RCV-01`–`RCV-04`) | `crates/node/crash_recovery_tests.rs` `RCV-04` matrix | Formal temporal runs are not completed proofs |
 
 ## Formal models
 

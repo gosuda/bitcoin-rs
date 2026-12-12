@@ -13,7 +13,29 @@ use crate::Chainstate;
 pub(crate) struct TipNotification {
     pub(crate) gate: Mutex<()>,
     pub(crate) changed: Condvar,
+    #[cfg(test)]
+    pub(crate) wakeups: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) unlatched_wakeups: std::sync::atomic::AtomicUsize,
 }
+
+impl TipNotification {
+    #[cfg(test)]
+    fn note_wakeup(&self, woken: usize, shutdown_latched: impl FnOnce() -> bool) {
+        self.wakeups
+            .fetch_add(woken, std::sync::atomic::Ordering::SeqCst);
+        if !shutdown_latched() {
+            self.unlatched_wakeups
+                .fetch_add(woken, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn note_wakeup(&self, _woken: usize, _shutdown_latched: impl FnOnce() -> bool) {}
+}
+
+#[cfg(feature = "test-seam")]
+pub(crate) const PARK_POINT: &str = "chain::tip_wait::park";
 
 impl ActiveTipWait for Chainstate {
     fn wait_for_tip(
@@ -27,6 +49,7 @@ impl ActiveTipWait for Chainstate {
                 || cancellation.is_triggered()
                 || deadline.is_some_and(|end| Instant::now() >= end)
         };
+        let stable = self.chain_transition.stable_read();
         let settled_transition = || loop {
             if stopped() {
                 return None;
@@ -35,7 +58,7 @@ impl ActiveTipWait for Chainstate {
                 end.saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(50))
             });
-            if let Some(guard) = self.chain_transition.try_lock_for(remaining) {
+            if let Some(guard) = stable.try_lock_for(remaining) {
                 return Some(guard);
             }
         };
@@ -69,6 +92,8 @@ impl ActiveTipWait for Chainstate {
                 }
                 drop(transition);
             }
+            #[cfg(feature = "test-seam")]
+            bitcoin_rs_consensus::test_gate::point(PARK_POINT);
             if let Some(end) = deadline {
                 self.tip_notification.changed.wait_until(&mut gate, end);
             } else {
@@ -79,7 +104,9 @@ impl ActiveTipWait for Chainstate {
 
     fn wake_waiters(&self) {
         let _gate = self.tip_notification.gate.lock();
-        self.tip_notification.changed.notify_all();
+        let woken = self.tip_notification.changed.notify_all();
+        self.tip_notification
+            .note_wakeup(woken, || self.shutdown.reader().is_triggered());
     }
 }
 
@@ -227,8 +254,15 @@ mod tests {
         );
         {
             let transition = owner.begin_transition().expect("transition");
-            transition.disconnect(&second).expect("disconnect second");
-            transition.disconnect(&first).expect("disconnect first");
+            transition
+                .disconnect(
+                    &second,
+                    bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+                )
+                .expect("disconnect second");
+            transition
+                .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary)
+                .expect("disconnect first");
             let first_payload = BlockImage::from_local(first);
             transition.connect(&first_payload).expect("reconnect first");
         }
@@ -322,7 +356,7 @@ mod tests {
         owner.apply_block(&first_payload).expect("first commit");
         let transition = owner.begin_transition().expect("transition");
         transition
-            .disconnect(&first)
+            .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary)
             .expect("durable rollback prefix");
         let committed = owner
             .durable_head
@@ -387,7 +421,9 @@ mod tests {
                 std::thread::yield_now();
             }
             let transition = owner.begin_transition().expect("transition");
-            transition.disconnect(&first).expect("durable rollback");
+            transition
+                .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary)
+                .expect("durable rollback");
             let committed = owner
                 .durable_head
                 .load()
@@ -412,6 +448,34 @@ mod tests {
             drop(transition);
             waiter.join().expect("waiter");
         }
+    }
+
+    // ARCH-07
+    #[test]
+    fn matched_tip_wait_takes_a_stable_read_but_a_cancelled_wait_does_not() {
+        let owner = owner();
+        let expected = owner.applied_tip.load_full().expect("genesis");
+        let stable = owner.chain_transition.stable_read();
+        let stop = LatchWriter::new();
+        stop.trigger();
+        {
+            let _transition = owner.chain_transition.lock();
+            let cancelled = owner
+                .wait_for_tip(TipWaitCondition::Height(0), None, &stop.reader())
+                .expect("durable tip");
+            assert_eq!(cancelled.hash, expected.hash);
+        }
+        assert_eq!(stable.lock_acquisitions(), 0);
+
+        let settled = owner
+            .wait_for_tip(
+                TipWaitCondition::Height(0),
+                None,
+                &LatchReader::fixture_never(),
+            )
+            .expect("settled tip");
+        assert_eq!(settled.hash, expected.hash);
+        assert_eq!(stable.lock_acquisitions(), 1);
     }
 
     #[test]

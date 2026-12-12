@@ -49,7 +49,7 @@ scripts/run-fuzz-campaign.sh all 60
 
 `all` discovers every target from `fuzz/Cargo.toml` and runs each for 60 seconds. A single target uses `scripts/run-fuzz-campaign.sh p2p_message 60`. The script exits nonzero when `fuzz/artifacts/<target>/` or `campaign-output/artifacts/` contains a crash, OOM, or timeout.
 
-Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and integer overflow checks. Campaigns enforce an RSS ceiling, a malloc ceiling, and a per-input timeout. The build gate on pull requests that touch `fuzz/**` or any `Cargo.toml` compiles every target, as enforced by the [`ci.yml` fuzz build step](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml#L55-L60). The daily campaign owns execution, minimizes seeds, and publishes non-empty corpora.
+Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and integer overflow checks. Campaigns enforce an RSS ceiling, a malloc ceiling, and a per-input timeout. The build gate on pull requests that touch `fuzz/**` or any `Cargo.toml` compiles every target, as enforced by the [`ci.yml` fuzz build step](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml#L59-L65). The daily campaign owns execution, minimizes seeds, and publishes non-empty corpora.
 
 The corpus verdict gate is separate from a live campaign:
 
@@ -93,7 +93,7 @@ The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/mai
 
 The default timeout is 3,600 seconds per solver invocation. This resource limit does not establish safety or progress.
 
-The tool pins are Apalache 0.62.4, its release archive, and the JAR digest. The contract records Java 25.0.5 as the observed runtime; provision that runtime before you treat a run as the pinned lane.
+The tool pins are Apalache 0.62.4, its release archive, and the JAR digest. Provision the Java runtime recorded in the formal verification contract before you treat a run as the pinned lane.
 
 ## Differential oracle
 
@@ -119,7 +119,7 @@ That test reads the evidence document produced by `scripts/run-p2p-core-interop.
 cargo run --locked -p contract-index -- --check
 ```
 
-The check exits 0 in this checkout. The generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records 204 clauses, 157 with tagged proof artifacts, and 47 gap clauses. `./scripts/ci-pr.sh contracts` runs the same check and also verifies the contract list in `docs/contracts/README.md`.
+The check exits 0 in this checkout. The generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. `./scripts/ci-pr.sh contracts` runs the same check and also verifies the contract list in `docs/contracts/README.md`.
 
 A gap clause has no tagged artifact. It is not a waiver and not a pass. Closing one means adding the artifact and its tag, then regenerating the index in the same change-set. The count moves only when the tree moves.
 

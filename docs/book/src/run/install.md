@@ -64,11 +64,17 @@ Help output is the authoritative flag list for the binary in front of you. The [
 
 ## Docker
 
-The shipped image is not the default kernel-free build. Its Dockerfile builds with `--no-default-features --features kernel` and selects `kernel` at the config-file layer, so a bare `docker run` uses the kernel engine. Setting `BITCOIN_RS_VALIDATION_ENGINE=native` or mounting your own config file over the image's default still overrides it.
+The `image` workflow publishes the image as `ghcr.io/gosuda/bitcoin-rs`, for `linux/amd64` only. On an arm64 host, build the image from the checkout. A push to `main` publishes the tags `edge` and `sha-<commit>`. A version tag `vX.Y.Z` publishes `X.Y.Z`, `X.Y`, and `latest`. Pin a digest or a full version tag in a deployment. Each published image has a build provenance attestation:
+
+```sh
+$ gh attestation verify oci://ghcr.io/gosuda/bitcoin-rs@sha256:<digest> -R gosuda/bitcoin-rs
+```
+
+The shipped image is not the default kernel-free build. Its Dockerfile builds with `--no-default-features --features kernel` and selects `kernel` at the config-file layer, so a bare `docker run` uses the kernel engine. The build turns off the default `zmq` feature, so the image has no ZeroMQ notifications. Setting `BITCOIN_RS_VALIDATION_ENGINE=native` or mounting your own config file over the image's default still overrides the engine.
 
 > **Warning** The image keeps RPC on loopback. To serve RPC outside the container you must set an explicit bind and operator credentials; Basic authentication is unencrypted without a TLS-terminating proxy.
 
-The image details are owned by [Getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md) and the [Dockerfile](https://github.com/gosuda/bitcoin-rs/blob/main/Dockerfile).
+[Run with Docker Compose](docker-compose.md) and [Run on Kubernetes with Helm](kubernetes.md) deploy the image. The image details are owned by [Getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md) and the [Dockerfile](https://github.com/gosuda/bitcoin-rs/blob/main/Dockerfile).
 
 ## Next
 

@@ -79,7 +79,8 @@ change. A transaction mined in a connected block emits no `R`: the block's `C`
 event covers it, matching Core. Every event concludes with a topic-local
 little-endian `u32` sequence counter frame. Reorg disconnects are emitted
 tip-first before connects on the replacement branch. Each socket owns
-`DEFAULT_ZMQ_HWM = 1_000`.
+`DEFAULT_ZMQ_HWM = 1_000`, except a `rawblock` socket without an explicit
+`hwm`, which owns a capped HWM of 16 messages.
 `bitcoin_rs_wire::zmq` owns the compatibility payload and transport;
 `ChainFollowers` owns emission timing relative to committed
 chain transitions.
@@ -146,7 +147,7 @@ the identical start and shutdown path.
 ### Data-dir lock
 The process-exclusive lock a node takes on its data directory before
 the schema check or process epoch runs
-(`crates/node/src/state/data_dir_lock.rs`). The lock file is
+(`crates/storage/src/data_dir_lock.rs`). The lock file is
 `{datadir}/.lock`. Ownership is the open-file lock, never the file's
 existence, so a stale file after a crash opens normally. The lock has
 no owner of its own. Every store the node opens carries it and drops it
@@ -174,8 +175,8 @@ A peer holding up the apply frontier by failing to deliver a frontier block it w
 `PeerTable`, which `P2pService` holds directly and uses for its send and
 disconnect helpers. Ready snapshots carry `PeerSource`, and identity-checked
 table methods are what authorize a mutation. Address equality alone never does.
-`BlockSync` drives the P2P-owned [`DownloadWindow`] and [`BlockStager`] and may
-call identity-checked [`PeerTable`] methods directly. `P2pService` does not
+`BlockSync` drives the P2P-owned `DownloadWindow` and `BlockStager` and may
+call identity-checked `PeerTable` methods directly. `P2pService` does not
 hold a second window. See `P2P-02` in `docs/contracts/p2p-wire.md`.
 
 ### assumevalid
@@ -219,7 +220,7 @@ Parsing each block exactly once on the apply path, then reusing that parse downs
 Parent hashing of Merkle pairs uses Bitcoin Core's 8-way AVX2 SHA-256d kernel on x86-64 hosts that advertise AVX2, selected at runtime. Hosts without AVX2, and trees too small to fill one 8-pair batch, use the allocation-free scalar spine. Both paths implement Bitcoin's odd-leaf duplication and mutated-tree rule.
 
 ### Script-flag exceptions (BIP16Exception)
-Blocks Core hardcodes in `consensus.script_flag_exceptions` to validate under a reduced flag set. As of Core v29: mainnet 170060 (P2SH) and 692261 (Taproot); testnet3 394. The P2SH waivers are reproduced by `Network::is_bip16_p2sh_exception` (by block hash); missing them wedges full-validation sync. The Taproot override needs no exception because `is_taproot_active` already height-gates TAPROOT. Compare *effective* flag sets, not raw overrides.
+Blocks Core hardcodes in `consensus.script_flag_exceptions` to validate under a reduced flag set. As of Core 31.1: mainnet 170060 (no flags), mainnet 692261 (P2SH and WITNESS only), and testnet3 394 (no flags). Every other block starts from P2SH, WITNESS, and TAPROOT at every height, as in Core's `GetBlockScriptFlags`; buried heights and deployment state then add DERSIG, CLTV, CSV, and NULLDUMMY. `verify_flags` in `crates/consensus/src/verify_block.rs` owns the table and matches by block hash ([FLG-01](docs/contracts/validation-default.md#flg-01-bitcoin-core-311-block-script-flags)). A missing exception wedges full-validation sync at that block. Compare *effective* flag sets, not raw overrides.
 
 ### Signet block solution
 The BIP325 signature a signet block carries after a 4-byte header inside its coinbase witness-commitment output. It proves that the block's signers approved the block, and signet proof of work alone is trivial. Connect checks it against the default signet challenge after the Merkle and witness bindings pass. It does this only when a block commits, and a proposal skips it, as Core does when it is not checking proof of work. Connect exempts the signet genesis. Custom challenges are unsupported.
@@ -247,7 +248,8 @@ one endpoint group contains its endpoint, all topics published by that socket,
 and an optional socket HWM override. Topics that share an endpoint therefore
 cannot claim different HWM values. The ZMQ publisher owns the default HWM of
 1,000; configuration mentions HWM only when an endpoint needs an operational
-override.
+override. A `rawblock` endpoint without an explicit HWM uses the capped HWM
+of 16 messages (64 MiB budget for 4 MB maximum blocks).
 
 The supported file form is `[[notifications.zmq]]` with `endpoint`, `topics`,
 and optional `hwm`. The former topic-specific `zmqpub*` endpoint and HWM fields
@@ -265,10 +267,10 @@ The failure mode where a batched fast path recomputes the sequential path's prep
 A stage that is parallel in shape but serial in effect because each dispatch is too small to amortise waking the workers. Diagnose with a scaling sweep (1, 4, 32 threads), not a profiler. On the apply path, issuing fewer, larger dispatches (*Window script batching*) addresses it.
 
 ### Parallel granularity (per-item cost rule)
-Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 32, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
+Whether a fan-out pays is decided by per-item work against dispatch cost, not by how parallelizable the loop looks. ~100 µs script checks want more parallelism (`MIN_PARALLEL_SCRIPT_CHECKS` = 16, `crates/consensus/src/verify_tx.rs`). ~500 ns UTXO lookups want none. ~2.6 µs Merkle nodes gain from SIMD batching rather than task fan-out. Thresholds have an interior optimum in both directions. Gate on **elapsed**, never on the stage being targeted.
 
-### Global rayon pool cap
-The process-wide rayon pool is capped at `GLOBAL_RAYON_THREADS` (4) by `cap_global_thread_pool` (`crates/node/src/lifecycle.rs`). It serves the apply-path parse, non-script checks, UTXO commit, coinstats, and index preparation fan-outs. `SCRIPT_VERIFY_POOL` separately holds up to 32 threads; uncapped, its workers oversubscribe a many-core host and spin. Rationale and the measurement table are at the constant's doc comment.
+### CPU permits and the Rayon pool
+At node startup and at offline import, `cap_global_thread_pool` (`crates/node/src/lifecycle.rs`) initializes the global Rayon pool to the lower of the available parallelism and 8 threads. If a global pool already exists, the node keeps it. The node sizes its CPU permit table from the actual number of workers. Chain validation uses foreground permits, and live index preparation requires a background permit. Window parsing, offline import parsing, and offline archive hashing use the pool. A batch of 16 or more script checks uses the pool. Smaller batches run on the calling thread. A tracked coin store uses the pool to compute the statistics change for a batch that writes a new head. MuHash lanes use the pool for large batches in non-cancellable scans. Cancellable scans and smaller batches run on the calling thread. See [BUD-04](docs/contracts/atomic-ownership.md#bud-04-bounded-scheduling-domains).
 
 ### Chain generation
 The even/odd atomic counter on `MempoolGateway` that fences admission
@@ -298,21 +300,10 @@ Downstream consumers (ZMQ publisher, metrics) can therefore distinguish relay
 from reorg re-admission without inspecting call sites.
 
 ### Chainstate facade
-The in-process owner of applied-tip mutation (`bitcoin_rs_chain::Chainstate`).
-Callers copy a `ChainstateSnapshot` or obtain a `ChainTransition`; they do
-not hold the raw UTXO, tip, and lock cells and reproduce a partial
-transition. `chain` still plans the branch. Node-level reorg still sequences
-disconnect then connect. UTXO, storage, and index still own their operations.
+`bitcoin_rs_chain::Chainstate` owns applied-chain mutation. Its operations take the transition reservation, run consensus checks, commit, and publish in order. Node callers submit work and provide observers for mempool and other followers. They do not assemble a mutation from raw handles. See [ARCH-07](docs/contracts/architecture.md#arch-07-chainstate-owns-authoritative-applied-chain-mutation).
 
 ### Chain-change proof
-The type-level binding of a `TransitionLock` to the `TransitionGuard` that
-reserved the active odd generation (`crates/chain/src/lib.rs`). The
-caller-facing mutation capability is `ChainTransition`, which promotion of
-the lock produces. Apply-path helpers accept `&ChainTransition`, not
-independent lock and guard arguments, so a call without an active odd
-generation cannot compile. The proof owns the guard, so the reserved
-generation is fixed for the whole transition rather than read from a
-snapshot that may have moved.
+Chainstate's private transition guard proves exclusive mutation admission. During an apply or branch switch, the node observer independently holds the mempool’s odd generation through settlement. The chain guard does not own the mempool counter. See [EVT-02](docs/contracts/chain-events.md#evt-02-ordered-commit-and-best-effort-observer-delivery).
 
 ### Count-and-byte bound
 A window sized by whichever of a count cap and a byte cap binds first, because item size varies by orders of magnitude across the chain. The script window (`window_len_within`, `crates/chain/src/window_limits.rs`) and the download window's pending and staging budgets (`SyncBudget` in `crates/node/src/p2p/download_window.rs`) both use it. In the script window one block larger than the whole byte cap still goes through alone rather than stalling the chain.
@@ -320,7 +311,7 @@ A window sized by whichever of a count cap and a byte cap binds first, because i
 ## Chain state and reorg
 
 ### Chain control
-Consensus-affecting RPCs never mutate the block tree directly; they delegate through the node-owned `ChainControl` so the same apply-admission and chain-transition locks protect RPC- and sync-triggered reorganizations. `invalidateblock` previews the replacement tip and loads every body the disconnect/connect plan needs. It then holds the chain-transition witness through header invalidation and branch switching; its disconnects emit the same `pubsequence` `D` events as an organic reorg. `PruneAuthority` takes the same locks before reading the applied tip.
+Consensus-affecting RPCs delegate to chainstate through `ChainControl`. On an invalidation, chainstate prepares the replacement branch and retains the bodies the plan needs. It holds the same transition reservation for operator and peer branch switches. Both emit `pubsequence` `D` events for disconnects. Pruning takes that reservation before it reads the applied height.
 
 ### Commit point (multi-store mutation)
 The mutation that makes a multi-store operation visible; it does not make preceding mutations atomic. For an authoritative disconnect it is the durable head batch that carries the coin inverse and the parent head, applied after the coin-stats rewind. A failed batch leaves the prior head in place; an ambiguous batch outcome is fatal and resolved by recovery. `DisconnectError` (`crates/chain/src/error.rs`) splits `Refused` (nothing touched) from `Fatal` (partly rolled back) and `MarkerStuck` (rolled back cleanly, though uncleared in-flight marker forces recovery on next start). `Fatal` and `MarkerStuck` both close apply admission; `Fatal` shuts the process down.
@@ -332,18 +323,18 @@ The durable record that an authoritative disconnect started and how far it got. 
 The per-block inverse of a coin commit, written in the same atomic batch as the head that commits its block. Keyed by height **and** block hash so an abandoned-branch record cannot replay against another block at the same height. Retained after a disconnect because branch flip-flop is normal.
 
 ### Owed derived state
-State that connection writes and disconnection must account for. `coin_stats` needs an explicit inverse for its block-level fields (the default node recomputes them at checkpoint and stable reads). `TxIndex` is durable derived state outside the authoritative transaction (see *TxIndex capability watermarks*). `switch_to_branch` (`crates/node/src/reorg.rs`) is the production disconnect caller. It preloads all disconnect bodies and the available contiguous connect prefix. A `ChainTransition` requires the authoritative plan to equal the preloaded plan before mutation. A permanent connect failure invalidates the failed header and descendants; an operational failure leaves the branch eligible for retry.
+Disconnect can owe an inverse for coin statistics, derived-index reconciliation, and checkpoint publication. Chainstate revalidates the branch plan and durable predecessor before mutation. A permanent connect failure invalidates the failed header and its descendants. An operational failure can leave them eligible for retry. A derived index owns its own atomic row and watermark commit.
 
 ## Derived indexes
 
 ### TxIndex capability watermarks
-Versioned durable `(height, block hash)` cursors identifying the exact active-chain prefix each independently ready row family represents. `TxLookup` owns `TxConfirmed` (`--txindex`). `ScriptHistory` owns `Funding` and `Spending` (`--scriptindex=full`, which also builds internal `TxLookup` rows for Esplora without changing Core txindex advertisement). `ScriptLive` owns compact live-output locators (`--scriptindex=utxo` or `full`). It is rebuilt from the authoritative UTXO set rather than block history. `BlockHeaders` is shared rollback-integrity metadata. Its row order and count must never be read as the active chain. Equal cursors advance in one body scan and one atomic batch. A lagging cursor moves independently. Height alone cannot prove identity across a reorg. On startup the writer accepts the current row-format 6 marker. Startup recovery resets incompatible markers or unversioned cursorless tables for rebuild (`IndexWriter::open` in `crates/index/src/index/write.rs`, `open_derived_index_store_in` in `crates/index/src/runtime/startup.rs`). There is no in-place format upgrade. A crash-resumable reset marker makes restart finish deletion before the writer is exposed.
+A durable watermark identifies a projection's covered chain prefix by height and full block hash. `TxLookup`, `ScriptHistory`, `ScriptLive`, and compact filters keep independent watermarks. Equal frontiers can advance in one atomic batch. Height alone never identifies a branch. [IDX-02 and IDX-05](docs/contracts/indexing.md) own current row formats, startup admission, selective reset, and namespace recreation.
 
 ### Coalesced TxIndex wake
 The nonblocking hint published after a committed `applied_tip.store`: an atomic revision incremented with `Release` plus `try_send` on a capacity-one channel. Tokens may coalesce or drop; the worker checks the authoritative revision before sleeping and also wakes on a bounded timeout.
 
 ### Complete derived-index query
-A query returns a result only when one snapshot proves that every capability it consumes covers the exact applied tip. The steps are: capture tip and revision, open one typed snapshot, check the required watermark(s) by height and hash, and recheck tip and revision before returning. Live UTXO answers also hold chain-transition authority across that check and the authoritative UTXO lookup, because apply commits coins before publishing the tip. Capability lag, worker failure, missing body, truncated scan, budget exhaustion, tip change, or ABA revision change return `Retry` or `Unavailable`. A configured-off capability returns `Unavailable` with a distinct disabled reason. None of these can become a false absence.
+Exact-tip queries require the full watermark identity of the current applied tip. Historical-prefix queries prove coverage at an ancestor using one pinned view. Ordinary extension does not revoke that historical view. `ScriptLive` answers from its stored coin row without a live UTXO lookup. Lag, worker failure, a missing body, an invalidated view, and resource refusal do not prove absence. See [IDX-03 and IDX-12](docs/contracts/indexing.md).
 
 ### Identity-bearing key
 A key that says which producer wrote a row, not merely where it is. Funding, spending, and txid keys are an 8-byte prefix plus height, so two same-height blocks sharing a script collide. A second rollback of the first block would then delete the second block's rows. The block-header row is keyed by the 80-byte header whose hash is the block hash, so it is identity-bearing. Checking it before deleting stands in for rekeying the other families, which would break the electrs-compatible layout.
@@ -378,14 +369,7 @@ The bounded-channel wake-up `ChainEventPublisher::record` emits after replacing 
 An index that mirrors the applied chain by re-planning positionally against a fresh chain snapshot instead of receiving inline writes from the apply path. The txindex worker is the current consumer. A consumer owns its rows, its cursor, and its batch atomicity, and a failure or lag in it can never stall block application.
 
 ### ScriptLive view
-The compact, rebuildable reverse view from script-hash prefix to currently
-unspent outpoints. A `ScriptLive` row stores only an empty value and the full
-outpoint after the lossy eight-byte prefix; the authoritative UTXO set owns
-coin value, height, and script bytes. Queries hold the chain-transition
-authority, resolve locators from one stable UTXO view, and exact-check the full
-script before returning a result. Its watermark is independent of historical
-script rows, so live queries can become ready while history is still catching
-up.
+A rebuildable reverse view from a script-hash prefix to unspent outpoints. The row includes the full script hash and a compact coin payload. The reader checks the full hash in one index snapshot. It does not take a chain-transition reservation or read the live UTXO set. The `ScriptLive` watermark is independent of historical script rows. See [IDX-02 and IDX-03](docs/contracts/indexing.md).
 
 ### Logical owner ledger
 Exact serialized key and value bytes for each column family or owning
@@ -461,4 +445,4 @@ A throughput change is measured against CPU time as well as wall time, because a
 A parallelism constant tuned while the harness competes with the node for CPU, so the optimum measures the contention. Never tune a parallelism constant against a harness sharing CPU with the node, and never on wall alone.
 
 ### CI lane parity
-A branch is green only against [`scripts/ci-pr.sh`](scripts/ci-pr.sh), which [`.github/workflows/ci.yml`](.github/workflows/ci.yml) invokes. A local approximation never counts. Pull requests run the fast `fmt`, `deny`, `contracts`, `clippy`, and `test-crates` jobs. Merge-group requests add `book`, `test-binary`, and `test-workspace` (backed by the pinned Core fixture) alongside the `kernel` job in [`deep.yml`](.github/workflows/deep.yml). Merge-group runs the kernel clippy and oracle parity gate; `main` pushes and manual dispatches additionally run the full-node kernel tests, `--include-ignored` consensus vectors, `core-differential`, and native-script evidence. Those parity tests are not `#[ignore]`, and they are skipped if `--ignored` is passed. MSRV, dependency-range, and feature-matrix lanes run in [`.github/workflows/scheduled.yml`](.github/workflows/scheduled.yml). Apalache model checks run in [`.github/workflows/model-check-manual.yml`](.github/workflows/model-check-manual.yml). `cargo deny` failures are bug reports, not lint noise. See [`CONTRIBUTING.md`](CONTRIBUTING.md#pull-request-verification).
+A branch is green only against [`scripts/ci-pr.sh`](scripts/ci-pr.sh), which [`.depot/workflows/ci.yml`](.depot/workflows/ci.yml) invokes. A local approximation never counts. Pull requests run the fast `fmt`, `deny`, `contracts`, `clippy`, and `test-crates` jobs. Merge-group requests add `book`, `test-binary`, and `test-workspace` (backed by the pinned Core fixture) alongside the `kernel` job in [`deep.yml`](.depot/workflows/deep.yml). Merge-group runs the kernel clippy and oracle parity gate; `main` pushes and manual dispatches additionally run the full-node kernel tests, `--include-ignored` consensus vectors, `core-differential`, and native-script evidence. Those parity tests are not `#[ignore]`, and they are skipped if `--ignored` is passed. MSRV, dependency-range, and feature-matrix lanes run in [`.depot/workflows/scheduled.yml`](.depot/workflows/scheduled.yml). Apalache model checks run in [`.depot/workflows/model-check-manual.yml`](.depot/workflows/model-check-manual.yml). `cargo deny` failures are bug reports, not lint noise. See [`CONTRIBUTING.md`](CONTRIBUTING.md#pull-request-verification).

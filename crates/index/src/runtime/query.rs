@@ -5,8 +5,9 @@ use super::{
     QUERY_BODY_READ_LIMIT, QUERY_SCAN_BYTE_LIMIT, QUERY_SCAN_COUNT_LIMIT, QUERY_SCAN_ROW_LIMIT,
     ScriptHash, ScriptHistoryRecord, ScriptIndexQuery, ScriptIndexRecord, ScriptIndexSnapshot,
     ScriptLiveScan, SpendingRecord, Tx, TxIndexScan, TxIndexScanRow, TxIndexSnapshot, TxPosition,
-    TxPositionValue, TxQueryError, TxUnavailableCause, Txid, deserialize,
+    TxPositionValue, TxQueryError, TxUnavailableCause, Txid,
 };
+use crate::index::BuildCredit;
 use crate::query_api::{
     Answer, AppliedEpoch, CapabilityCoverage, CoveredPrefix, QueryMiss, RetryReason,
     ScriptHistoryPage, TransactionBlock, VerificationState,
@@ -21,6 +22,8 @@ pub(crate) mod proofs;
 mod scripts;
 mod transactions;
 
+pub(super) type ChargedTx = (Tx, BuildCredit);
+
 pub const DEFAULT_SCRIPTHASH_LIMIT: usize = 25_000;
 
 pub(crate) struct QueryBudget {
@@ -28,7 +31,10 @@ pub(crate) struct QueryBudget {
     remaining_bytes: usize,
     remaining_scans: usize,
     remaining_body_reads: usize,
-    block_memo: Option<(u32, Hash256, Arc<Block>)>,
+    charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
+    scan_credit: Option<BuildCredit>,
+    retained_scan_credit: Vec<BuildCredit>,
+    block_memo: Option<(u32, Hash256, Arc<MemoBlock>)>,
 }
 
 impl QueryBudget {
@@ -39,20 +45,14 @@ impl QueryBudget {
             remaining_scans: QUERY_SCAN_COUNT_LIMIT,
             remaining_body_reads: QUERY_BODY_READ_LIMIT,
             block_memo: None,
+            charge: None,
+            scan_credit: None,
+            retained_scan_credit: Vec::new(),
         }
     }
 
     pub(super) fn next_scan_limit(&mut self) -> Result<PrefixScanLimit, TxQueryError> {
-        if self.remaining_scans == 0 || self.remaining_rows == 0 || self.remaining_bytes == 0 {
-            return Err(TxQueryError::Unavailable(
-                TxUnavailableCause::RowBudgetExhausted,
-            ));
-        }
-        self.remaining_scans -= 1;
-        Ok(PrefixScanLimit {
-            max_rows: self.remaining_rows,
-            max_bytes: self.remaining_bytes,
-        })
+        self.next_page_scan_limit(usize::MAX, usize::MAX)
     }
 
     pub(super) fn next_page_scan_limit(
@@ -60,11 +60,58 @@ impl QueryBudget {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<PrefixScanLimit, TxQueryError> {
-        let limit = self.next_scan_limit()?;
-        Ok(PrefixScanLimit {
-            max_rows: limit.max_rows.min(max_rows),
-            max_bytes: limit.max_bytes.min(max_bytes),
-        })
+        self.admit_scan(max_rows, max_bytes, 2, 0)
+    }
+
+    pub(super) fn next_history_scan_limit(
+        &mut self,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScanLimit, TxQueryError> {
+        self.admit_scan(
+            max_rows,
+            max_bytes,
+            4,
+            crate::segment::HISTORY_POSTING_SCRATCH_BYTES,
+        )
+    }
+
+    fn admit_scan(
+        &mut self,
+        max_rows: usize,
+        max_bytes: usize,
+        heap_per_byte: usize,
+        scratch: usize,
+    ) -> Result<PrefixScanLimit, TxQueryError> {
+        if self.remaining_scans == 0 || self.remaining_rows == 0 || self.remaining_bytes == 0 {
+            return Err(TxQueryError::Unavailable(
+                TxUnavailableCause::RowBudgetExhausted,
+            ));
+        }
+        let mut limit = PrefixScanLimit {
+            max_rows: self.remaining_rows.min(max_rows),
+            max_bytes: self.remaining_bytes.min(max_bytes),
+        };
+        if let Some(charge) = &self.charge {
+            let available = usize::try_from(charge.available())
+                .unwrap_or(usize::MAX)
+                .saturating_sub(scratch);
+            limit.max_bytes = limit.max_bytes.min(available / (4 * heap_per_byte));
+            limit.max_rows = limit.max_rows.min((available / 2) / SCAN_ROW_HEAP_BYTES);
+            if limit.max_rows == 0 || limit.max_bytes == 0 {
+                return Err(TxQueryError::Unavailable(
+                    TxUnavailableCause::NodeBudgetExhausted,
+                ));
+            }
+            let peak = limit
+                .max_rows
+                .saturating_mul(SCAN_ROW_HEAP_BYTES)
+                .saturating_add(limit.max_bytes.saturating_mul(heap_per_byte))
+                .saturating_add(scratch);
+            self.scan_credit = Some(self.reserve_heap(peak)?);
+        }
+        self.remaining_scans -= 1;
+        Ok(limit)
     }
 
     pub(super) fn accept_page_scan(
@@ -116,6 +163,15 @@ impl QueryBudget {
                 TxUnavailableCause::RowBudgetExceeded,
             ));
         }
+        if let Some(mut credit) = self.scan_credit.take() {
+            let actual = u64::try_from(scan_heap_bytes(rows, encoded_bytes)).unwrap_or(u64::MAX);
+            if actual > credit.bytes || !credit.resize(actual) {
+                return Err(TxQueryError::Unavailable(
+                    TxUnavailableCause::NodeBudgetExhausted,
+                ));
+            }
+            self.retained_scan_credit.push(credit);
+        }
         self.remaining_rows -= rows;
         self.remaining_bytes -= encoded_bytes;
         Ok(())
@@ -141,7 +197,17 @@ impl QueryBudget {
         Ok(())
     }
 
-    pub(super) fn memoized_block(&mut self, height: u32, hash: Hash256) -> Option<Arc<Block>> {
+    pub(super) fn reserve_heap(&self, bytes: usize) -> Result<BuildCredit, TxQueryError> {
+        BuildCredit::acquire(
+            self.charge.as_ref(),
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+        )
+        .ok_or(TxQueryError::Unavailable(
+            TxUnavailableCause::NodeBudgetExhausted,
+        ))
+    }
+
+    pub(super) fn memoized_block(&mut self, height: u32, hash: Hash256) -> Option<Arc<MemoBlock>> {
         if let Some((memo_height, memo_hash, block)) = &self.block_memo {
             if *memo_height == height && *memo_hash == hash {
                 return Some(Arc::clone(block));
@@ -155,10 +221,33 @@ impl QueryBudget {
         &mut self,
         height: u32,
         hash: Hash256,
-        block: Arc<Block>,
-    ) -> Arc<Block> {
+        block: Arc<MemoBlock>,
+    ) -> Arc<MemoBlock> {
         self.block_memo = Some((height, hash, Arc::clone(&block)));
         block
+    }
+}
+
+const SCAN_ROW_HEAP_BYTES: usize = 4
+    * (std::mem::size_of::<TxIndexScanRow>()
+        + std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
+        + std::mem::size_of::<(crate::ScriptLiveRow, crate::ScriptLiveCoin)>());
+
+fn scan_heap_bytes(rows: usize, encoded_bytes: usize) -> usize {
+    rows.saturating_mul(SCAN_ROW_HEAP_BYTES)
+        .saturating_add(encoded_bytes.saturating_mul(2))
+}
+
+pub(super) struct MemoBlock {
+    block: Block,
+    _charge: BuildCredit,
+}
+
+impl std::ops::Deref for MemoBlock {
+    type Target = Block;
+
+    fn deref(&self) -> &Block {
+        &self.block
     }
 }
 
@@ -166,13 +255,9 @@ impl QueryBudget {
 /// deadline so a long reader cannot pin a stale generation indefinitely.
 pub(crate) const VIEW_DEADLINE: Duration = Duration::from_secs(60);
 
-pub type HistoricalVerifiedReader =
-    Arc<dyn Fn() -> Result<Option<(u32, Hash256)>, TxQueryError> + Send + Sync>;
-
 pub(crate) struct QueryEngineLive {
     pub(crate) enabled: IndexCapabilities,
     pub(crate) generation: Arc<Generation>,
-    pub(crate) historical_verified: Option<HistoricalVerifiedReader>,
     #[cfg(any(test, feature = "test-seam"))]
     pub(crate) chain_transition: Option<bitcoin_rs_chain::chain::StableRead>,
 }
@@ -255,7 +340,6 @@ pub struct DerivedIndexQueryEngine {
     body_source: Option<Arc<dyn BlockBodySource>>,
     enabled: IndexCapabilities,
     generation: Arc<Generation>,
-    historical_verified: Option<HistoricalVerifiedReader>,
     query_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     #[cfg(any(test, feature = "test-seam"))]
     #[expect(dead_code, reason = "test seam field")]
@@ -270,7 +354,6 @@ pub(crate) struct ServingView {
     pub epoch: AppliedEpoch,
     pub generation_id: u64,
     pub coverage: [Option<CapabilityCoverage>; 4],
-    pub historical_verified: Option<(u32, Hash256)>,
     pub(super) tip_id: NodeId,
     deadline: Instant,
     #[cfg(test)]
@@ -358,7 +441,6 @@ impl DerivedIndexQueryEngine {
             body_source,
             enabled: live.enabled,
             generation: live.generation,
-            historical_verified: live.historical_verified,
             query_charge: None,
             #[cfg(any(test, feature = "test-seam"))]
             chain_transition: live.chain_transition,
@@ -491,10 +573,6 @@ impl DerivedIndexQueryEngine {
             }
         }
 
-        let historical_verified = match &self.historical_verified {
-            Some(read) => read()?,
-            None => None,
-        };
         let view_charge = self.charge_view()?;
         Ok((
             ServingView {
@@ -505,7 +583,6 @@ impl DerivedIndexQueryEngine {
                 },
                 generation_id: self.generation.id(),
                 coverage,
-                historical_verified,
                 tip_id: tip.tip_id,
                 deadline: Instant::now() + VIEW_DEADLINE,
                 #[cfg(test)]
@@ -560,6 +637,7 @@ impl DerivedIndexQueryEngine {
         self.check_view(view)?;
 
         let mut budget = QueryBudget::new();
+        budget.charge = self.query_charge.clone();
         let result = f(snapshot, view, &mut budget);
 
         self.query_health()?;
@@ -573,15 +651,6 @@ impl DerivedIndexQueryEngine {
         let (floor, height, hash) = coverage.map_or((0, view.epoch.height, view.epoch.hash), |c| {
             (c.floor, c.last_height, c.last_hash)
         });
-        let verification_state = match view.historical_verified {
-            Some((verified_height, verified_hash)) if verified_height < view.epoch.height => {
-                VerificationState::AssumedHistory {
-                    verified_height,
-                    verified_hash,
-                }
-            }
-            _ => VerificationState::ChainVerified,
-        };
         Answer {
             value,
             block_hash: view.epoch.hash,
@@ -591,7 +660,7 @@ impl DerivedIndexQueryEngine {
                 height,
                 hash,
             },
-            verification_state,
+            verification_state: VerificationState::ChainVerified,
         }
     }
 
@@ -625,10 +694,10 @@ impl DerivedIndexQueryEngine {
 
     /// Historical queries stay answerable under ordinary chain extension
     /// (`QRY-03`): the view pins its epoch, so extension cannot invalidate it.
-    pub(crate) fn transaction_at_answer(
+    pub(super) fn transaction_at_answer(
         &self,
         txid: &Txid,
-    ) -> Result<Answer<Option<(u32, Tx)>>, TxQueryError> {
+    ) -> Result<Answer<Option<(u32, ChargedTx)>>, TxQueryError> {
         let (view, snapshot) = self.capture_view(IndexCapabilities::TX_LOOKUP)?;
         let value = self.with_view(
             IndexCapabilities::TX_LOOKUP,
@@ -692,6 +761,49 @@ impl DerivedIndexQueryEngine {
         view.prefix_for(capability, false)
     }
 
+    pub(super) fn required_ready_at(
+        &self,
+        required: IndexCapabilities,
+        expected: IndexWatermark,
+    ) -> bool {
+        let at_expected_tip = || {
+            self.applied_tip.load_full().is_some_and(|tip| {
+                tip.height == expected.height && tip.hash.to_le_bytes() == expected.hash
+            })
+        };
+        let healthy = || {
+            !self.generation.is_revoked()
+                && self.query_health().is_ok()
+                && self.check_capability_failures(required).is_ok()
+        };
+        let revision = self.runtime.revision();
+        if required.is_empty()
+            || self.require_enabled(required).is_err()
+            || !healthy()
+            || !at_expected_tip()
+        {
+            return false;
+        }
+
+        let Ok(snapshot) = self.reader.snapshot() else {
+            return false;
+        };
+        required.iter().all(|capability| {
+            matches!(snapshot.capability_published(capability), Ok(true))
+                && matches!(
+                    snapshot.capability_watermark(capability),
+                    Ok(Some(watermark)) if watermark == expected
+                )
+                && matches!(
+                    snapshot.capability_floor(capability),
+                    Ok(floor) if floor <= expected.height
+                        && (capability == IndexCapability::ScriptLive || floor == 0)
+                )
+        }) && healthy()
+            && at_expected_tip()
+            && self.runtime.revision() == revision
+    }
+
     pub(crate) fn index_progress_for(
         &self,
         required: IndexCapabilities,
@@ -744,7 +856,14 @@ impl DerivedIndexQueryEngine {
         };
         let synced = required
             .iter()
-            .all(|capability| at_tip(marks[capability.index()]));
+            .all(|capability| at_tip(marks[capability.index()]))
+            && {
+                let outages = self.runtime.capability_outages();
+                required.iter().all(|capability| {
+                    outages.forward_gap_for(capability).is_none()
+                        && !outages.has_own_outage(capability)
+                })
+            };
         let best_block_height = required
             .iter()
             .map(|capability| marks[capability.index()].map_or(0, |watermark| watermark.height))
@@ -784,11 +903,37 @@ pub(crate) struct IndexProgress {
     pub target_height: u32,
 }
 
+impl DerivedIndexQueryEngine {
+    fn charged_transaction_block(
+        &self,
+        txid: &Txid,
+    ) -> Result<Option<(ChargedTx, TransactionBlock)>, TxQueryError> {
+        let (view, snapshot) = self.capture_view(IndexCapabilities::TX_LOOKUP)?;
+        self.with_view(
+            IndexCapabilities::TX_LOOKUP,
+            &view,
+            snapshot.as_ref(),
+            |snapshot, view, budget| {
+                Self::require_tip_coverage_on_view(view, IndexCapabilities::TX_LOOKUP)?;
+                let prefix = Self::require_tip_prefix(view, IndexCapability::TxLookup)?;
+                let found = self
+                    .locate_transaction_for(snapshot, &prefix, budget, txid)?
+                    .map(|(height, transaction)| {
+                        let hash = self.resolve_hash_at_height(height, &prefix)?;
+                        Ok::<_, TxQueryError>((transaction, TransactionBlock { height, hash }))
+                    })
+                    .transpose()?;
+                self.scoped_or_outside(view, IndexCapability::TxLookup, found)
+            },
+        )
+    }
+}
+
 impl DerivedIndexQuery for DerivedIndexQueryEngine {
     fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError> {
         Ok(self
-            .transaction_block(txid)?
-            .map(|(transaction, _)| transaction))
+            .charged_transaction_block(txid)?
+            .map(|((transaction, _charge), _)| transaction))
     }
 
     fn outpoint_value(&self, outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError> {
@@ -810,24 +955,9 @@ impl DerivedIndexQuery for DerivedIndexQueryEngine {
         &self,
         txid: &Txid,
     ) -> Result<Option<(Tx, TransactionBlock)>, TxQueryError> {
-        let (view, snapshot) = self.capture_view(IndexCapabilities::TX_LOOKUP)?;
-        self.with_view(
-            IndexCapabilities::TX_LOOKUP,
-            &view,
-            snapshot.as_ref(),
-            |snapshot, view, budget| {
-                Self::require_tip_coverage_on_view(view, IndexCapabilities::TX_LOOKUP)?;
-                let prefix = Self::require_tip_prefix(view, IndexCapability::TxLookup)?;
-                let found = self
-                    .locate_transaction_for(snapshot, &prefix, budget, txid)?
-                    .map(|(height, transaction)| {
-                        let hash = self.resolve_hash_at_height(height, &prefix)?;
-                        Ok::<_, TxQueryError>((transaction, TransactionBlock { height, hash }))
-                    })
-                    .transpose()?;
-                self.scoped_or_outside(view, IndexCapability::TxLookup, found)
-            },
-        )
+        Ok(self
+            .charged_transaction_block(txid)?
+            .map(|((transaction, _charge), block)| (transaction, block)))
     }
 
     fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
@@ -966,31 +1096,30 @@ impl ScriptIndexQuery for DerivedIndexQueryEngine {
 
 impl DerivedIndexQueryEngine {
     fn check_capability_failures(&self, required: IndexCapabilities) -> Result<(), TxQueryError> {
-        if required.contains(IndexCapability::TxLookup)
-            && let Some(reason) = self.runtime.tx_lookup_failure.read().clone()
-        {
-            return Err(TxQueryError::Unavailable(TxUnavailableCause::Other(reason)));
-        }
-        if required.contains(IndexCapability::CompactFilters)
-            && let Some(reason) = self.runtime.compact_filter_failure.read().clone()
-        {
-            return Err(TxQueryError::Unavailable(
-                TxUnavailableCause::CompactFilterFailed(reason),
-            ));
-        }
-        if required.contains(IndexCapability::ScriptLive)
-            && let Some(outage) = self.runtime.script_live_failure.read().clone()
-        {
-            return Err(TxQueryError::Unavailable(
-                TxUnavailableCause::ScriptLiveUnavailable(outage.reason()),
-            ));
-        }
-        if required.contains(IndexCapability::ScriptHistory)
-            && let Some(reason) = self.runtime.script_history_failure.read().clone()
-        {
-            return Err(TxQueryError::Unavailable(
-                TxUnavailableCause::ScriptHistoryUnavailable(reason),
-            ));
+        let outages = self.runtime.capability_outages();
+        for capability in [
+            IndexCapability::TxLookup,
+            IndexCapability::CompactFilters,
+            IndexCapability::ScriptLive,
+            IndexCapability::ScriptHistory,
+        ] {
+            if required.contains(capability)
+                && let Some(reason) = outages.serving_block_reason(capability)
+            {
+                let cause = match capability {
+                    IndexCapability::TxLookup => TxUnavailableCause::Other(reason),
+                    IndexCapability::CompactFilters => {
+                        TxUnavailableCause::CompactFilterFailed(reason)
+                    }
+                    IndexCapability::ScriptLive => {
+                        TxUnavailableCause::ScriptLiveUnavailable(reason)
+                    }
+                    IndexCapability::ScriptHistory => {
+                        TxUnavailableCause::ScriptHistoryUnavailable(reason)
+                    }
+                };
+                return Err(TxQueryError::Unavailable(cause));
+            }
         }
         Ok(())
     }
@@ -1076,7 +1205,7 @@ mod tests {
                 remaining_bytes: bytes,
                 remaining_scans: scans,
                 remaining_body_reads: 1,
-                block_memo: None,
+                ..QueryBudget::new()
             };
             assert!(matches!(
                 budget.next_scan_limit(),
@@ -1134,18 +1263,96 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn block_memo_retains_only_the_latest_identity() {
-        use std::sync::Weak;
+    use bitcoin_rs_storage::budget::{BudgetCharge, BudgetError, BudgetOwner, ChargeHandle};
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicU64;
 
+    struct Ledger {
+        capacity: u64,
+        held: AtomicU64,
+    }
+
+    impl BudgetCharge for Ledger {
+        fn reserve_bytes(&self, _: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+            self.held
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    held.checked_add(bytes)
+                        .filter(|total| *total <= self.capacity)
+                })
+                .map(|_| ())
+                .map_err(|_| BudgetError::BudgetExhausted)
+        }
+
+        fn allocate_bytes(&self, _: BudgetOwner, _: u64) -> Result<(), BudgetError> {
+            Ok(())
+        }
+
+        fn release_bytes(&self, _: BudgetOwner, bytes: u64) {
+            self.held.fetch_sub(bytes, Ordering::Relaxed);
+        }
+
+        fn available_bytes(&self, _: BudgetOwner) -> u64 {
+            self.capacity - self.held.load(Ordering::Relaxed)
+        }
+    }
+
+    // IDX-03, BUD-06
+    #[test]
+    fn idle_query_admits_default_candidates_without_reserving_the_whole_owner()
+    -> Result<(), TxQueryError> {
+        const CAPACITY: u64 = 64 << 20;
+        let ledger = Arc::new(Ledger {
+            capacity: CAPACITY,
+            held: AtomicU64::new(0),
+        });
+        let charge = ChargeHandle::new(ledger.clone(), BudgetOwner::QueryViews);
+        let candidates = DEFAULT_SCRIPTHASH_LIMIT + 1;
+        let mut first = QueryBudget::new();
+        first.charge = Some(charge.clone());
+        let view = first.reserve_heap(std::mem::size_of::<ServingView>())?;
+        let first_limit = first.next_page_scan_limit(candidates, usize::MAX)?;
+        assert_eq!(first_limit.max_rows, candidates);
+
+        let mut second = QueryBudget::new();
+        second.charge = Some(charge);
+        let second_limit = second.next_page_scan_limit(candidates, usize::MAX)?;
+        assert!(second_limit.max_rows > 0);
+        assert!(ledger.held.load(Ordering::Relaxed) <= CAPACITY);
+        let bytes = first_limit.max_bytes.min(64 << 10);
+        first.charge_scan(candidates, bytes)?;
+        drop(second);
+        let retained =
+            view.bytes + u64::try_from(scan_heap_bytes(candidates, bytes)).unwrap_or(u64::MAX);
+        assert_eq!(ledger.held.load(Ordering::Relaxed), retained);
+        drop(first);
+        drop(view);
+        assert_eq!(ledger.held.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    // BUD-06
+    #[test]
+    fn block_memo_retains_only_the_latest_identity() -> Result<(), TxQueryError> {
         let mut budget = QueryBudget::new();
+        let ledger = Arc::new(Ledger {
+            capacity: 1,
+            held: AtomicU64::new(0),
+        });
+        let charge = ChargeHandle::new(ledger.clone(), BudgetOwner::QueryViews);
+        budget.charge = Some(charge.clone());
         let hash_a = Hash256::from_le_bytes(&[0x11; 32]);
         let hash_b = Hash256::from_le_bytes(&[0x22; 32]);
 
-        let block_a = Arc::new(Block::default());
-        let weak_a: Weak<Block> = Arc::downgrade(&block_a);
+        let block_a = Arc::new(MemoBlock {
+            block: Block::default(),
+            _charge: budget.reserve_heap(1)?,
+        });
+        let weak_a: Weak<MemoBlock> = Arc::downgrade(&block_a);
         let pinned_a = budget.memoize_block(1, hash_a, block_a);
         assert!(weak_a.upgrade().is_some());
+        assert!(budget.memoized_block(2, hash_b).is_none());
+        assert_eq!(charge.charge(1), Err(BudgetError::BudgetExhausted));
+        let pinned_a = budget.memoize_block(1, hash_a, pinned_a);
         drop(pinned_a);
 
         assert!(budget.memoized_block(2, hash_b).is_none());
@@ -1153,15 +1360,320 @@ mod tests {
             weak_a.upgrade().is_none(),
             "a miss must release the previously retained block before fetching its replacement"
         );
+        assert_eq!(ledger.held.load(Ordering::Relaxed), 0);
 
-        let block_b = Arc::new(Block::default());
-        let weak_b: Weak<Block> = Arc::downgrade(&block_b);
+        let block_b = Arc::new(MemoBlock {
+            block: Block::default(),
+            _charge: budget.reserve_heap(1)?,
+        });
+        let weak_b: Weak<MemoBlock> = Arc::downgrade(&block_b);
         let pinned_b = budget.memoize_block(2, hash_b, block_b);
-        drop(pinned_b);
-        assert!(budget.memoized_block(2, hash_b).is_some());
+        let Some(hit) = budget.memoized_block(2, hash_b) else {
+            return Err(TxQueryError::Unavailable(TxUnavailableCause::Other(
+                "memoized block missing".into(),
+            )));
+        };
+        assert!(Arc::ptr_eq(&pinned_b, &hit));
+        drop(hit);
         assert!(weak_b.upgrade().is_some());
         drop(budget);
+        assert_eq!(ledger.held.load(Ordering::Relaxed), 1);
+        assert!(weak_b.upgrade().is_some());
+        drop(pinned_b);
+        assert_eq!(ledger.held.load(Ordering::Relaxed), 0);
         assert!(weak_b.upgrade().is_none());
+        assert_eq!(charge.charge(1), Ok(()));
+        charge.release(1);
+        Ok(())
+    }
+
+    #[test]
+    fn query_refuses_before_unadmitted_body_copy_or_decode_allocations()
+    -> Result<(), crate::portable::TestError> {
+        use crate::allocation_witness::count_at_least;
+        use crate::runtime::query_tests::{
+            DECODER_ALLOCATION_FLOOR, DECODER_OUTPUT_COUNT, DECODER_WITNESS_BYTES,
+            decoder_allocation_fixture,
+        };
+        use bitcoin_rs_consensus::{
+            MAX_BLOCK_SERIALIZED_SIZE,
+            primitives::{
+                TxOut,
+                layout::{ParsedBlock, ParsedTransaction},
+            },
+        };
+
+        let floor = DECODER_ALLOCATION_FLOOR;
+        let (engine, body) = decoder_allocation_fixture()?;
+        let (height, hash) = (body.height, body.hash);
+
+        let (raw_block, block_copy_allocations) =
+            count_at_least(floor, || body.block_body(height, hash));
+        let raw_block = raw_block
+            .map_err(std::io::Error::other)?
+            .ok_or("decoder fixture body")?;
+        let (parsed_block, block_parse_allocations) =
+            count_at_least(floor, || ParsedBlock::parse_exact(&raw_block));
+        let parsed_block = parsed_block?;
+        let span = parsed_block
+            .transaction_spans()
+            .last()
+            .ok_or("decoder fixture transaction span")?;
+        let position = TxPosition::new(span.start(), span.len());
+        let (raw_tx, tx_copy_allocations) = count_at_least(floor, || {
+            body.block_body_range(height, hash, position.offset(), position.byte_len())
+        });
+        let raw_tx = raw_tx.ok_or("decoder fixture transaction bytes")?;
+        let (parsed_tx, tx_parse_allocations) =
+            count_at_least(floor, || ParsedTransaction::parse_exact(&raw_tx));
+        let parsed_tx = parsed_tx?;
+
+        let cases = [
+            (
+                None,
+                [
+                    usize::try_from(MAX_BLOCK_SERIALIZED_SIZE)?,
+                    raw_block.capacity() + ParsedBlock::parse_heap_bound(&raw_block)?,
+                    raw_block.capacity()
+                        + parsed_block.scratch_heap_bytes()
+                        + parsed_block.materialized_heap_bound(),
+                ],
+                [block_copy_allocations, block_parse_allocations],
+            ),
+            (
+                Some(position),
+                [
+                    raw_tx.len(),
+                    raw_tx.capacity() + ParsedTransaction::parse_heap_bound(raw_tx.len()),
+                    raw_tx.capacity()
+                        + parsed_tx.scratch_heap_bytes()
+                        + parsed_tx.materialized_heap_bound(),
+                ],
+                [tx_copy_allocations, tx_parse_allocations],
+            ),
+        ];
+        drop(parsed_block);
+        drop(raw_block);
+        drop(parsed_tx);
+        drop(raw_tx);
+
+        let retained_floor = u64::try_from(
+            DECODER_WITNESS_BYTES + DECODER_OUTPUT_COUNT * std::mem::size_of::<TxOut>(),
+        )?;
+        for (position, [read, parse, materialize], [copy_allocations, parse_allocations]) in cases {
+            assert!(
+                read < parse && parse < materialize,
+                "fixture separates admission stages"
+            );
+            assert!(
+                copy_allocations > 0 && parse_allocations > 0,
+                "fixture allocations must be observable"
+            );
+
+            let (read, parse, peak) = (
+                u64::try_from(read)?,
+                u64::try_from(parse)?,
+                u64::try_from(materialize)?,
+            );
+            let capacity = 2 * peak;
+            let charge = ChargeHandle::new(
+                Arc::new(Ledger {
+                    capacity,
+                    held: AtomicU64::new(0),
+                }),
+                BudgetOwner::QueryViews,
+            );
+            let resolve = || {
+                let mut budget = QueryBudget {
+                    charge: Some(charge.clone()),
+                    ..QueryBudget::new()
+                };
+                match position {
+                    Some(position) => engine
+                        .resolve_positioned_transaction(&mut budget, height, hash.0, position)
+                        .map(|tx| (None, tx)),
+                    None => engine
+                        .resolve_block(&mut budget, height, hash.0)
+                        .map(|block| (Some(block), None)),
+                }
+            };
+
+            for (headroom, allowed_allocations) in [
+                (read - 1, 0),
+                (parse - 1, copy_allocations),
+                (peak - 1, copy_allocations + parse_allocations),
+            ] {
+                let occupied = capacity - headroom;
+                assert_eq!(charge.charge(occupied), Ok(()));
+                let (refused, observed) = count_at_least(floor, resolve);
+                assert!(matches!(
+                    refused,
+                    Err(TxQueryError::Unavailable(
+                        TxUnavailableCause::NodeBudgetExhausted
+                    ))
+                ));
+                assert_eq!(
+                    observed, allowed_allocations,
+                    "query allocated before admission at {headroom} bytes of headroom ({position:?})"
+                );
+                assert_eq!(charge.available(), headroom);
+                charge.release(occupied);
+            }
+
+            let (first, complete_allocations) = count_at_least(floor, resolve);
+            let first = first?;
+            assert!(complete_allocations > copy_allocations + parse_allocations);
+            let decoded = first
+                .0
+                .as_ref()
+                .and_then(|block| block.txs.last())
+                .or_else(|| first.1.as_ref().map(|(tx, _)| tx))
+                .ok_or("decoded fixture transaction")?;
+            assert_eq!(decoded.outputs.len(), DECODER_OUTPUT_COUNT);
+
+            let retained = capacity - charge.available();
+            assert!(retained >= retained_floor && retained < peak);
+            let occupied = capacity - retained - peak;
+            assert_eq!(charge.charge(occupied), Ok(()));
+            let second = resolve()?;
+            assert_eq!(charge.available(), peak - retained);
+            drop(first);
+            assert_eq!(charge.available(), peak);
+            drop(second);
+            assert_eq!(charge.available(), peak + retained);
+            charge.release(occupied);
+            assert_eq!(charge.available(), capacity);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoded_transaction_budget_tracks_index_owned_lifetime()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_chain::chain::{BlockTreeReader, NodeStatus, TipSnapshot};
+        use bitcoin_rs_consensus::primitives::{BlockHash, Network, consensus_bytes};
+        use bitcoin_rs_storage::{MemoryKvStore, block_body::BlockBodyReadError};
+
+        enum GenesisBody {
+            Positioned(Vec<u8>),
+            FullBlock(Vec<u8>),
+        }
+
+        impl BlockBodySource for GenesisBody {
+            fn block_body(
+                &self,
+                _: u32,
+                _: BlockHash,
+            ) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+                match self {
+                    Self::FullBlock(bytes) => Ok(Some(bytes.clone())),
+                    Self::Positioned(_) => Ok(None),
+                }
+            }
+
+            fn block_body_range(
+                &self,
+                _: u32,
+                _: BlockHash,
+                offset: u32,
+                len: u32,
+            ) -> Option<Vec<u8>> {
+                let Self::Positioned(bytes) = self else {
+                    return None;
+                };
+                let start = usize::try_from(offset).ok()?;
+                let end = start.checked_add(usize::try_from(len).ok()?)?;
+                bytes.get(start..end).map(<[u8]>::to_vec)
+            }
+        }
+
+        const CAPACITY: u64 = 64 << 20;
+        let competitor = ChargeHandle::new(
+            Arc::new(Ledger {
+                capacity: CAPACITY,
+                held: AtomicU64::new(0),
+            }),
+            BudgetOwner::QueryViews,
+        );
+        let genesis = Network::Regtest.genesis_block();
+        let bytes = consensus_bytes(&genesis);
+        let txid = genesis
+            .txs
+            .first()
+            .ok_or("genesis coinbase is missing")?
+            .txid();
+        let mut tree = BlockTree::new();
+        let tip_id = tree.insert_header(genesis.header, NodeStatus::HeaderValid)?;
+        let node = tree.node(tip_id)?;
+        let tip = TipReader::new(Arc::new(arc_swap::ArcSwapOption::from_pointee(
+            TipSnapshot {
+                tip_id,
+                height: node.height,
+                chainwork: node.chainwork,
+                hash: node.hash,
+                chain_tx_count: node.chain_tx_count,
+            },
+        )));
+        let tree = BlockTreeReader::new(Arc::new(parking_lot::RwLock::new(tree)));
+        let store = Arc::new(MemoryKvStore::new());
+        crate::IndexWriter::open(Arc::clone(&store), 1)?.commit_block(0, &bytes)?;
+        let reader: Arc<dyn IndexReader> = Arc::new(crate::Indexer::new(store));
+        let (wake, _receiver) = crossbeam_channel::bounded(1);
+        let runtime = DerivedIndexRuntime::new(wake);
+
+        for source in [
+            GenesisBody::Positioned(bytes.clone()),
+            GenesisBody::FullBlock(bytes),
+        ] {
+            let engine = DerivedIndexQueryEngine::new(
+                Arc::clone(&runtime),
+                Arc::clone(&reader),
+                tree.clone(),
+                tip.clone(),
+                Some(Arc::new(source)),
+                QueryEngineLive {
+                    enabled: IndexCapabilities::TX_LOOKUP,
+                    generation: Arc::new(Generation::new(1)),
+                    chain_transition: None,
+                },
+            )
+            .with_query_charge(Some(competitor.clone()));
+            let (owned, _) = engine
+                .charged_transaction_block(&txid)?
+                .ok_or("genesis coinbase was not found")?;
+            assert_eq!(
+                competitor.charge(CAPACITY),
+                Err(BudgetError::BudgetExhausted),
+                "a live decoded transaction must block a reservation for the full capacity",
+            );
+            assert_eq!(
+                owned.0.outputs.first().map(|output| output.value.to_sat()),
+                Some(50 * 100_000_000),
+            );
+            drop(owned);
+            assert_eq!(competitor.charge(CAPACITY), Ok(()));
+            competitor.release(CAPACITY);
+            let caller_tx = engine
+                .transaction(&txid)?
+                .ok_or("genesis coinbase was not found")?;
+            assert_eq!(competitor.charge(CAPACITY), Ok(()));
+            competitor.release(CAPACITY);
+            let (caller_block_tx, location) = engine
+                .transaction_block(&txid)?
+                .ok_or("genesis coinbase location was not found")?;
+            assert_eq!(competitor.charge(CAPACITY), Ok(()));
+            competitor.release(CAPACITY);
+            assert_eq!(caller_tx.txid(), txid);
+            assert_eq!(caller_block_tx, caller_tx);
+            assert_eq!(
+                location,
+                TransactionBlock {
+                    height: 0,
+                    hash: genesis.block_hash().0,
+                }
+            );
+        }
+        Ok(())
     }
 
     // IDX-03
@@ -1186,7 +1698,6 @@ mod tests {
                 None,
                 None,
             ],
-            historical_verified: None,
             tip_id: NodeId::new(0),
             deadline: Instant::now() + VIEW_DEADLINE,
             expired_for_test: std::sync::atomic::AtomicBool::new(false),

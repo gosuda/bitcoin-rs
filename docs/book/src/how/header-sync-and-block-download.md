@@ -1,6 +1,6 @@
 # Header sync and block download
 
-The node learns about new blocks in two stages. Headers flow through a peer-by-peer pipeline that refuses cheap fake chains, then bodies download through a budgeted window and get applied in order. This page covers the header pipeline (`crates/chain/src/chain/header_sync.rs`, `crates/node/src/p2p/sync/headers_presync.rs`), difficulty and deployment state (`crates/chain/src/chain/deployment.rs`, `progress.rs`), the download window and stager (`crates/node/src/p2p/download_window.rs`, `block_stager.rs`), stale tips and peer eviction (`crates/node/src/p2p/sync/stale_tips.rs`, `staletip.rs`, `eviction.rs`), historical sync for assumeutxo (`crates/node/src/p2p/sync/historical.rs`), and the frontier that drives all of it (`crates/node/src/p2p/sync/frontier.rs`). [how/p2p.md](p2p.md) covers the wire protocol; [run/sync-and-recovery.md](../run/sync-and-recovery.md) covers operator-facing behavior. Contract clauses: `P2P-10` in `docs/contracts/p2p-wire.md`, `SYNC-01`, `SYNC-02`, `SYNC-06` in `docs/contracts/synchronization.md`.
+The node learns about new blocks in two stages. Headers flow through a peer-by-peer pipeline that refuses cheap fake chains, then bodies download through a budgeted window and get applied in order. This page covers the header pipeline (`crates/chain/src/chain/header_sync.rs`, `crates/node/src/p2p/sync/headers_presync.rs`), difficulty and deployment state (`crates/chain/src/chain/deployment.rs`, `progress.rs`), the download window and stager (`crates/node/src/p2p/download_window.rs`, `block_stager.rs`), stale tips and peer eviction (`crates/node/src/p2p/sync/stale_tips.rs`, `staletip.rs`, `eviction.rs`), and the frontier that drives all of it (`crates/node/src/p2p/sync/frontier.rs`). [how/p2p.md](p2p.md) covers the wire protocol; [run/sync-and-recovery.md](../run/sync-and-recovery.md) covers operator-facing behavior. Contract clauses: `P2P-10` in `docs/contracts/p2p-wire.md`, `SYNC-01`, `SYNC-02`, `SYNC-06` in `docs/contracts/synchronization.md`.
 
 ## Header admission
 
@@ -23,7 +23,7 @@ A peer with no stake can announce an endless low-difficulty header chain. Before
 
 1. **Presync.** Every header gets three cheap checks: continuity (`NonContinuous`), permitted difficulty transition (`permitted_difficulty_transition`, `DifficultyTransition`), and its own proof of work (`InvalidPow`). Nothing is stored. At every `commitment_period` heights, the state records one bit: a salted hash of the header, where the salt-derived offset (`presync.rs:227`) keeps a malicious peer from predicting commitment positions. `max_commitments` scales with time since the anchor at six commitments per hour (`presync.rs:231`), so a peer cannot stretch the pass forever (`MaxCommitments`).
 2. **Redownload.** Once accumulated work crosses `minimum_work` (`presync.rs:301`), the state rewinds to the fork point and demands the headers again (`begin_redownload`, `presync.rs:341`). Now each header is re-verified and its commitment bit must match the recorded bit (`CommitmentMismatch`); headers are released from a bounded buffer only after the re-check (`pop_ready_headers`, `presync.rs:444`).
-3. **Final.** The release gate opens and the remaining headers flow to `SyncChain::admit_headers`.
+3. **Final.** The release gate opens and the remaining headers are admitted through `SyncEndpoint::admit_headers` (`crates/node/src/sync.rs:219`). With no sync epoch held, that call reaches `Chainstate::admit_headers` (`crates/chain/src/lib.rs:1286`), which takes the chain transition lock. While an epoch is held, it goes through `HeldEpoch::admit_headers` (`crates/chain/src/mutation.rs:102`), which calls `admit_headers_held` under the reservation the epoch already holds, without taking the transition lock again.
 
 Errors classify into peer faults and not: `is_peer_fault` (`presync.rs:66`) is false only for `NonContinuous`, since a stale batch boundary can break continuity without lying. Every other failure finalizes the state and disconnects.
 
@@ -35,7 +35,9 @@ $ cargo test --offline --locked -p bitcoin-rs-node \
 test sync::tests::headers_presync::sufficient_work_chain_syncs_presync_then_redownload ... ok
 ```
 
-`minimum_chain_work` comes from the network parameters (`SyncChain::minimum_chain_work`, `crates/node/src/p2p/sync/chain.rs:91`). Chains below the anti-DoS work threshold are collected, not admitted. The threshold is that floor or, once a tip is applied, the applied tip's work minus 144 blocks of the tip's work, whichever is larger (`BlockSync::anti_dos_work_threshold`). When the applied tip is missing from the block tree, the threshold is the larger of `minimum_chain_work` and the full applied tip work, with no 144-block subtraction. This is what makes the download-twice rule cheaper than the fake chain.
+`minimum_chain_work` comes from the network parameters (`SyncEndpoint::minimum_chain_work`, `crates/node/src/sync.rs:90`, set from `Network::minimum_chain_work` at `crates/node/src/sync.rs:76`). Chains below the anti-DoS work threshold are collected, not admitted. The threshold is that floor or, once a tip is applied, the applied tip's work minus 144 blocks of the tip's work, whichever is larger (`BlockSync::anti_dos_work_threshold`, `crates/node/src/p2p/sync/headers.rs:1054`). When the applied tip is missing from the block tree, the threshold is the larger of `minimum_chain_work` and the full applied tip work, with no 144-block subtraction. This is what makes the download-twice rule cheaper than the fake chain.
+
+The threshold goes up when the block tree keeps many side-branch headers. When 2,000 or more stored headers are off the best header chain (`BlockTree::off_best_node_count`, `MAX_OFF_BEST_HEADERS`), a new side branch must also have more work than the best header tip. A branch with less work is collected, not admitted. A header that a peer delivers inside a block body takes the same work check; below the threshold it is neither admitted nor stored. The node does not delete stored headers, so the raised threshold usually stays on in the running process. The count can still go down, for example when a longer branch of lower-difficulty headers becomes the best chain.
 
 ## Difficulty, deployments, and progress
 
@@ -58,9 +60,9 @@ Deployment state comes from `softfork_state` (`crates/chain/src/chain/deployment
 | `MIN_PEERS_FOR_FANOUT` | 8 (`policy.rs:36`) | peers needed before requests fan out |
 | `FAST_BLOCKS_IN_TRANSIT_PER_PEER` | 8, fanout at 2 (`policy.rs:40`) | `--fast-sync` profile |
 
-Each `SyncBudget` field pairs a count with a byte budget; both must hold. The window tracks per-peer delivery speed (an EWMA of front-of-window intervals, `download_window.rs:141`) and detects stalls: when the window front stops moving, `stall_timeout` (`download_window.rs:906`) grows from `stall_timeout_initial` to `stall_timeout_max`, the stalling peer is put on `staller_cooldown`, and its heights re-request from others. Timeouts scale with peers that could serve the height (`BLOCK_DOWNLOAD_TIMEOUT_BASE = 2` plus one per peer, `policy.rs:16`).
+The window limits both the number of blocks and their bytes. Stall detection can start when the next block is still in flight, a later block is staged, and staging reaches half its block-count limit or half its retained-byte limit. The stall timeout adapts to observed delivery speed. If it expires, the scheduler puts the stalling peer on cooldown and can request its blocks from other peers. The separate owner timeout scales with the number of active downloaders up to the greater of 20 minutes and one target block interval.
 
-The scheduler runs from one place: `BlockSync::tick` (`crates/node/src/p2p/sync.rs:426`), driven by a 1-second timer and by peer-readiness wakes (see [startup.md](startup.md)). Each tick retires timed-out header syncs, drains inbound headers and blocks, advances historical validation, builds the frontier, and sends `getdata` per `frontier.plan()`.
+The scheduler runs from one place: `BlockSync::tick` (`crates/node/src/p2p/sync.rs:426`), driven by a 1-second timer and by peer-readiness wakes (see [startup.md](startup.md)). Each tick retires timed-out header syncs, drains inbound headers and blocks, builds the frontier, and sends `getdata` per `frontier.plan()`.
 
 ## The frontier
 
@@ -86,10 +88,6 @@ When inbound slots are exhausted, `select_inbound_to_evict` (`crates/p2p/src/evi
 6. the newest peer in the largest netgroup evicted (`newest_in_largest_netgroup`, `eviction.rs:113`)
 
 The peer table (`crates/p2p/src/peer_table.rs`) feeds this: `try_register_inbound` (`peer_table.rs:202`) enforces slot limits, and the `note_*` family (`peer_table.rs:555` onward) records the announcement, usefulness, and compact-relay facts the eviction criteria read.
-
-## Historical sync for assumeutxo
-
-After a snapshot load, the node must backfill and fully validate the block range before the snapshot base. `HistoricalDownload` (`crates/node/src/p2p/sync/historical.rs:17`) runs a second, smaller download window for exactly that: budgets clamp to 32 pending and received blocks, 64 MiB either side, and 16 inflight per peer (`historical.rs:26`). `BlockSync::advance_historical` (`historical.rs:48`) asks `chain.advance_historical()` for the next required height, requests it, and feeds `connect_historical` (declared on `SyncChain`, `crates/node/src/p2p/sync/chain.rs:67`). A validation error stops the role: `tracing::error!(%error, "historical validation stopped")` (`historical.rs:54`) and the window is cleared; the terminal state never converts into success (clause `SYNC-01` row "AssumeUTXO historical frontier" in `docs/contracts/synchronization.md`). See [how/state-and-storage.md](state-and-storage.md) for the snapshot side.
 
 ## Where this is proven
 

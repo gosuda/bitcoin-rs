@@ -1,3 +1,6 @@
+#[cfg(feature = "p2mr-pqsig")]
+mod pq_signing;
+
 mod adversarial_consensus {
     use bitcoin::hashes::Hash as _;
     use bitcoin_rs_consensus::bip34::check_bip34;
@@ -5798,6 +5801,85 @@ mod script_core_vectors {
         );
     }
 
+    // VAL-02
+    #[test]
+    fn script_tests_native_error_codes_match_expected() {
+        let mut counts = Counts::default();
+        let rows = match load_script_tests(&mut counts) {
+            Ok(r) => r,
+            Err(e) => panic!("script_tests.json should load: {e}"),
+        };
+        assert!(!rows.is_empty(), "script_tests produced zero runnable rows");
+        let mut mismatches = Vec::new();
+        let mut overly_long_total = 0_u32;
+        let mut overly_long_sig_der = 0_u32;
+        for row in &rows {
+            let credit = build_crediting_tx(&row.script_pubkey, row.amount);
+            let spend = build_spending_tx(&row.script_sig, &row.witness, &credit);
+            let prevouts = [credit.outputs[0].clone()];
+            let result = Interpreter.execute_with_prevouts(
+                &row.script_pubkey,
+                &row.script_sig,
+                &Witness::from_stack(row.witness.clone()),
+                row.flags,
+                &prevouts,
+                &spend,
+                0,
+            );
+            let matched = if row.expected == "OK" {
+                matches!(result, Ok(true))
+            } else if row.expected == "EVAL_FALSE" {
+                matches!(
+                    result,
+                    Ok(false)
+                        | Err(ScriptError::Invalid {
+                            code: ScriptErrCode::EvalFalse
+                        })
+                )
+            } else {
+                matches!(&result, Err(ScriptError::Invalid { code }) if code.to_string() == row.expected)
+            };
+            if row
+                .comment
+                .contains("Overly long signature is incorrectly encoded for DERSIG")
+            {
+                overly_long_total += 1;
+                if matches!(&result, Err(ScriptError::Invalid { code }) if code.to_string() == "SIG_DER")
+                {
+                    overly_long_sig_der += 1;
+                }
+            }
+            if !matched {
+                mismatches.push(format!(
+                    "row {}: expected {}, got {:?} (flags {:#x}, sig {}, pubkey {}, comment: {})",
+                    row.row_index,
+                    row.expected,
+                    result,
+                    row.flags.bits(),
+                    hex_of(&row.script_sig),
+                    hex_of(&row.script_pubkey),
+                    row.comment
+                ));
+            }
+        }
+        assert!(
+            overly_long_total > 0,
+            "DERSIG overly-long-signature vector row is missing"
+        );
+        assert_eq!(
+            overly_long_sig_der, overly_long_total,
+            "DERSIG overly-long signature must report SIG_DER"
+        );
+        for m in mismatches.iter().take(mismatch_print_limit()) {
+            println!("  {m}");
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} native error-code mismatches",
+            mismatches.len()
+        );
+    }
+
     #[cfg(feature = "kernel")]
     const SCRIPT_TESTS_POLICY_SKIP: &str =
         "policy-only rejection: libbitcoinkernel enforces mandatory consensus flags only";
@@ -5999,6 +6081,81 @@ mod script_core_vectors {
             &[TX_INVALID_BADTX_SKIP],
             "tx_invalid",
         );
+    }
+
+    struct EmptyUtxo;
+
+    impl bitcoin_rs_consensus::UtxoView for EmptyUtxo {
+        fn lookup(&self, _outpoint: &OutPoint) -> Option<TxOut> {
+            None
+        }
+    }
+
+    // VAL-02
+    #[test]
+    fn tx_invalid_badtx_rows_reject_with_structure_error() {
+        use bitcoin_rs_consensus::{ConsensusError, verify_transaction_non_script};
+
+        let path = reference_path("tx_invalid.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => panic!("tx_invalid.json unreadable: {e}"),
+        };
+        let root: sonic_rs::Value = match sonic_rs::from_str(&text) {
+            Ok(root) => root,
+            Err(e) => panic!("tx_invalid.json parse: {e}"),
+        };
+        let arr = match root.as_array() {
+            Some(arr) => arr,
+            None => panic!("tx_invalid.json root is not an array"),
+        };
+        let mut badtx = Vec::new();
+        for (index, row) in arr.iter().enumerate() {
+            let Some(arr) = row.as_array() else {
+                continue;
+            };
+            if arr.len() < 3 || !arr[0].is_array() || arr[1].as_str().is_none() {
+                continue;
+            }
+            let flags_str = arr[2].as_str().unwrap_or("NONE");
+            if !flags_str.contains("BADTX") {
+                continue;
+            }
+            let tx_hex = arr[1].as_str().unwrap_or("");
+            let tx_bytes = match hex_to_bytes(tx_hex) {
+                Ok(bytes) => bytes,
+                Err(e) => panic!("BADTX row {}: bad tx hex: {e}", index + 1),
+            };
+            let tx: Tx = match deserialize(&tx_bytes) {
+                Ok(tx) => tx,
+                Err(e) => panic!("BADTX row {}: unparseable: {e}", index + 1),
+            };
+            badtx.push((index + 1, tx));
+        }
+        assert_eq!(
+            badtx.len(),
+            9,
+            "BADTX corpus changed size; retriage expected errors"
+        );
+        let expected = [
+            ConsensusError::EmptyOutputs,
+            ConsensusError::OutputValueOverflow,
+            ConsensusError::OutputValueOverflow,
+            ConsensusError::OutputValueOverflow,
+            ConsensusError::DuplicateInput { input_index: 1 },
+            ConsensusError::CoinbaseScriptSigSize { len: 1 },
+            ConsensusError::CoinbaseScriptSigSize { len: 101 },
+            ConsensusError::NullPrevout { input_index: 0 },
+            ConsensusError::NullPrevout { input_index: 1 },
+        ];
+        let empty = EmptyUtxo;
+        for ((row_index, tx), expected_error) in badtx.iter().zip(expected) {
+            assert_eq!(
+                verify_transaction_non_script(tx, &empty, 0, 0, VerifyFlags::MANDATORY),
+                Err(expected_error),
+                "BADTX row {row_index}"
+            );
+        }
     }
 
     #[cfg(feature = "kernel")]
@@ -6407,6 +6564,176 @@ mod script_core_vectors {
         Witness::from_stack(stack)
     }
 }
+mod script_csv_resign {
+    #![expect(clippy::expect_used, reason = "fixed regression fixtures")]
+
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+    use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+    use bitcoin::{
+        Amount as BitcoinAmount, OutPoint as BitcoinOutPoint, ScriptBuf,
+        Sequence as BitcoinSequence, Transaction, TxIn as BitcoinTxIn, TxOut as BitcoinTxOut,
+        Witness as BitcoinWitness, absolute, transaction,
+    };
+    use bitcoin_rs_consensus::primitives::{
+        Amount, SEQUENCE_LOCKTIME_TYPE_FLAG, Script, Tx, TxOut, deserialize,
+    };
+    use bitcoin_rs_consensus::script::{
+        Instruction, PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags, instructions,
+        opcode::{OP_CHECKSIG, OP_DROP},
+        push_data, push_int,
+    };
+
+    const OP_CSV: u8 = bitcoin::opcodes::all::OP_CSV.to_u8();
+
+    fn template() -> Transaction {
+        Transaction {
+            version: transaction::Version(2),
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![BitcoinTxIn {
+                previous_output: BitcoinOutPoint::new(bitcoin::Txid::from_byte_array([17; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: BitcoinSequence::MAX,
+                witness: BitcoinWitness::new(),
+            }],
+            output: vec![BitcoinTxOut {
+                value: BitcoinAmount::from_sat(90_000),
+                script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array(
+                    [42; 20],
+                )),
+            }],
+        }
+    }
+
+    fn native_spend(tx: &Transaction, prevout: &BitcoinTxOut) -> (Tx, TxOut) {
+        let native: Tx = deserialize(&bitcoin::consensus::serialize(tx)).expect("native decode");
+        let native_prevout = TxOut {
+            value: Amount::from_sat(prevout.value.to_sat()),
+            script_pubkey: Script::from_bytes(prevout.script_pubkey.to_bytes()),
+        };
+        (native, native_prevout)
+    }
+
+    #[test]
+    fn time_based_csv_prefix_enforces_lock_boundary_across_resign() {
+        const BASE_RELATIVE_LOCKTIME: u32 = 10;
+        const SEQ_RANDOM_HIGH_BIT: u32 = 1 << 25;
+        const SEQ_RANDOM_LOW_BIT: u32 = 1 << 18;
+        const MATCHING_TIME_SEQUENCE: u32 = BASE_RELATIVE_LOCKTIME | SEQUENCE_LOCKTIME_TYPE_FLAG;
+        const SHORT_TIME_SEQUENCE: u32 = (BASE_RELATIVE_LOCKTIME - 1) | SEQUENCE_LOCKTIME_TYPE_FLAG;
+
+        let secp = Secp256k1::new();
+        let secret = SecretKey::from_slice(&[37; 32]).expect("fixed fixture key");
+        let pubkey = PublicKey::from_secret_key(&secp, &secret);
+        let mut p2pk = push_data(&pubkey.serialize());
+        p2pk.push(OP_CHECKSIG);
+        let prevout = BitcoinTxOut {
+            value: BitcoinAmount::from_sat(100_000),
+            script_pubkey: ScriptBuf::from_bytes(p2pk),
+        };
+        let without_csv = VerifyFlags::from_bits_retain(
+            VerifyFlags::MANDATORY.bits() & !VerifyFlags::CHECKSEQUENCEVERIFY.bits(),
+        );
+
+        let sign_p2pk = |tx: &Transaction| {
+            let sighash = SighashCache::new(tx)
+                .legacy_signature_hash(0, &prevout.script_pubkey, EcdsaSighashType::All.to_u32())
+                .expect("independent legacy sighash");
+            let sig = bitcoin::ecdsa::Signature::sighash_all(
+                secp.sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), &secret),
+            );
+            push_data(&sig.to_vec())
+        };
+
+        let verify = |tx: &Transaction, flags: VerifyFlags| {
+            let (native, native_prevout) = native_spend(tx, &prevout);
+            let rows = [(native.inputs[0].previous_output, native_prevout)];
+            PreparedTransaction::new(&native, &rows)
+                .expect("ordered complete prevouts")
+                .verify_input(0, flags, None)
+        };
+
+        let resign_preserving_prefix = |tx: &mut Transaction, sequence: u32| {
+            let mut script_sig = {
+                let parsed = instructions(tx.input[0].script_sig.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("valid scriptSig instructions");
+                let [
+                    Instruction::PushBytes(locktime_bytes),
+                    Instruction::Op(OP_CSV),
+                    Instruction::Op(OP_DROP),
+                    Instruction::PushBytes(_),
+                ] = parsed.as_slice()
+                else {
+                    panic!("scriptSig must carry <locktime> OP_CSV OP_DROP <sig>");
+                };
+                let mut prefix = push_data(locktime_bytes);
+                prefix.push(OP_CSV);
+                prefix.push(OP_DROP);
+                prefix
+            };
+            tx.input[0].sequence = BitcoinSequence::from_consensus(sequence);
+            script_sig.extend_from_slice(&sign_p2pk(tx));
+            tx.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
+        };
+
+        for extra_bits in [
+            0,
+            SEQ_RANDOM_LOW_BIT,
+            SEQ_RANDOM_HIGH_BIT,
+            SEQ_RANDOM_HIGH_BIT | SEQ_RANDOM_LOW_BIT,
+        ] {
+            let locktime = MATCHING_TIME_SEQUENCE | extra_bits;
+            let mut tx = template();
+            tx.input[0].sequence = BitcoinSequence::from_consensus(BASE_RELATIVE_LOCKTIME);
+            let mut script_sig = push_int(i64::from(locktime));
+            script_sig.push(OP_CSV);
+            script_sig.push(OP_DROP);
+            script_sig.extend_from_slice(&sign_p2pk(&tx));
+            tx.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
+
+            assert_eq!(
+                verify(&tx, VerifyFlags::MANDATORY),
+                Err(ScriptError::Invalid {
+                    code: ScriptErrCode::UnsatisfiedLocktime
+                }),
+                "time-based OP_CSV {locktime:#010x} must reject height-based nSequence"
+            );
+            assert_eq!(
+                verify(&tx, without_csv),
+                Ok(true),
+                "initial P2PK signature for {locktime:#010x} must verify without CSV"
+            );
+
+            for short_sequence in [
+                SHORT_TIME_SEQUENCE,
+                SHORT_TIME_SEQUENCE | SEQ_RANDOM_HIGH_BIT | SEQ_RANDOM_LOW_BIT,
+            ] {
+                resign_preserving_prefix(&mut tx, short_sequence);
+                assert_eq!(
+                    verify(&tx, VerifyFlags::MANDATORY),
+                    Err(ScriptError::Invalid {
+                        code: ScriptErrCode::UnsatisfiedLocktime
+                    }),
+                    "OP_CSV {locktime:#010x} must reject nSequence {short_sequence:#010x}"
+                );
+                assert_eq!(
+                    verify(&tx, without_csv),
+                    Ok(true),
+                    "re-signed P2PK signature for {short_sequence:#010x} must verify without CSV"
+                );
+            }
+
+            resign_preserving_prefix(&mut tx, MATCHING_TIME_SEQUENCE);
+            assert_eq!(
+                verify(&tx, VerifyFlags::MANDATORY),
+                Ok(true),
+                "time-based OP_CSV {locktime:#010x} must accept matching time nSequence"
+            );
+        }
+    }
+}
+
 mod script_ecdsa_encoding_order {
     #![expect(clippy::expect_used, reason = "fixed regression fixtures")]
 
@@ -6748,6 +7075,1364 @@ mod script_ecdsa_encoding_order {
             ),
             Ok(true),
         );
+    }
+}
+mod script_p2mr_spend_rules {
+    #![expect(clippy::expect_used, reason = "test assertions")]
+
+    use std::path::PathBuf;
+
+    use bitcoin::hex::FromHex as _;
+    use bitcoin_rs_consensus::primitives::{
+        Amount, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut, Txid, Witness, deserialize,
+    };
+    use bitcoin_rs_consensus::script::{
+        PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags,
+    };
+    use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
+
+    const P2MR_ACTIVE: VerifyFlags = VerifyFlags::MANDATORY.union(VerifyFlags::P2MR);
+    const TAPSCRIPT_LEAF: u8 = 0xc0;
+
+    fn load(name: &str) -> Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/consensus/vectors")
+            .join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        sonic_rs::from_str(&text)
+            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()))
+    }
+
+    fn bytes(value: &Value) -> Vec<u8> {
+        Vec::from_hex(value.as_str().expect("hex string")).expect("valid hex")
+    }
+
+    fn script_error(code: ScriptErrCode) -> ScriptError {
+        ScriptError::Invalid { code }
+    }
+
+    #[derive(Clone)]
+    struct Spend {
+        tx: Tx,
+        prevouts: Vec<(OutPoint, TxOut)>,
+        input: usize,
+    }
+
+    impl Spend {
+        fn from_vector(tx_hex: &Value, utxos: &[&Value], input: usize) -> Self {
+            let tx: Tx = deserialize(&bytes(tx_hex)).expect("vector transaction decodes");
+            assert_eq!(tx.inputs.len(), utxos.len(), "one spent output per input");
+            let prevouts = tx
+                .inputs
+                .iter()
+                .zip(utxos)
+                .map(|(txin, utxo)| {
+                    let output = TxOut {
+                        value: Amount::from_sat(utxo["amountSats"].as_u64().expect("amountSats")),
+                        script_pubkey: Script::from_bytes(bytes(&utxo["scriptPubKey"])),
+                    };
+                    (txin.previous_output, output)
+                })
+                .collect();
+            Self {
+                tx,
+                prevouts,
+                input,
+            }
+        }
+
+        fn single(script_pubkey: Vec<u8>, witness: Vec<Vec<u8>>) -> Self {
+            let previous_output = OutPoint::new(Txid::default(), 0);
+            let tx = Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output,
+                    script_sig: Script::new(),
+                    sequence: Sequence::from_consensus(0xffff_fffd),
+                    witness: Witness::from_stack(witness),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(90_000),
+                    script_pubkey: Script::new(),
+                }],
+                lock_time: LockTime::ZERO,
+            };
+            let spent = TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: Script::from_bytes(script_pubkey),
+            };
+            Self {
+                tx,
+                prevouts: vec![(previous_output, spent)],
+                input: 0,
+            }
+        }
+
+        fn verify(&self, flags: VerifyFlags) -> Result<bool, ScriptError> {
+            PreparedTransaction::new(&self.tx, &self.prevouts)
+                .expect("ordered complete prevouts")
+                .verify_input(self.input, flags, None)
+        }
+
+        fn witness(&self) -> Vec<Vec<u8>> {
+            self.tx.inputs[self.input]
+                .witness
+                .iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        }
+
+        fn with_witness(&self, stack: Vec<Vec<u8>>) -> Self {
+            let mut spend = self.clone();
+            spend.tx.inputs[spend.input].witness = Witness::from_stack(stack);
+            spend
+        }
+
+        fn script_pubkey(&self) -> Vec<u8> {
+            self.prevouts[self.input]
+                .1
+                .script_pubkey
+                .as_slice()
+                .to_vec()
+        }
+
+        fn with_script_pubkey(&self, script_pubkey: Vec<u8>) -> Self {
+            let mut spend = self.clone();
+            spend.prevouts[spend.input].1.script_pubkey = Script::from_bytes(script_pubkey);
+            spend
+        }
+
+        fn with_program_bit_flipped(&self) -> Self {
+            let mut script = self.script_pubkey();
+            script[2] ^= 0x01;
+            self.with_script_pubkey(script)
+        }
+
+        fn wrapped_in_p2sh(&self) -> Self {
+            let mut spend = self.clone();
+            let output = &mut spend.prevouts[spend.input].1;
+            let redeem = bitcoin::ScriptBuf::from_bytes(output.script_pubkey.as_slice().to_vec());
+            let push = u8::try_from(redeem.len()).expect("witness program is a direct push");
+            spend.tx.inputs[spend.input].script_sig =
+                Script::from_bytes([&[push][..], redeem.as_bytes()].concat());
+            output.script_pubkey = Script::from_bytes(redeem.to_p2sh().to_bytes());
+            spend
+        }
+    }
+
+    struct ValidInput {
+        name: String,
+        spend: Spend,
+        signed: bool,
+        annex: bool,
+    }
+
+    fn valid_inputs(vectors: &Value) -> Vec<ValidInput> {
+        let mut inputs = Vec::new();
+        for group in vectors["scriptPathSpending"]
+            .as_array()
+            .expect("scriptPathSpending")
+            .iter()
+        {
+            let utxos: Vec<&Value> = group["given"]["utxosSpent"]
+                .as_array()
+                .expect("utxosSpent")
+                .iter()
+                .collect();
+            for case in group["inputSpending"]
+                .as_array()
+                .expect("inputSpending")
+                .iter()
+            {
+                let given = &case["given"];
+                let index = usize::try_from(given["txinIndex"].as_u64().expect("txinIndex"))
+                    .expect("txinIndex fits usize");
+                let spend = Spend::from_vector(&group["auxiliary"]["fullySignedTx"], &utxos, index);
+                let name = format!(
+                    "input {index}: {}",
+                    case["comment"].as_str().expect("comment")
+                );
+                let published: Vec<Vec<u8>> = case["expected"]["witness"]
+                    .as_array()
+                    .expect("witness")
+                    .iter()
+                    .map(bytes)
+                    .collect();
+                assert_eq!(spend.witness(), published, "{name}");
+                inputs.push(ValidInput {
+                    name,
+                    spend,
+                    signed: !given["privkey"].is_null(),
+                    annex: !given["annex"].is_null(),
+                });
+            }
+        }
+        assert!(
+            !inputs.is_empty(),
+            "BIP360 spending vectors must not be vacuous"
+        );
+        inputs
+    }
+
+    fn expected_rejection(error: &str) -> ScriptError {
+        match error {
+            "invalid signature" => script_error(ScriptErrCode::SchnorrSig),
+            "missing signature" => script_error(ScriptErrCode::InvalidStackOperation),
+            "invalid hash type" => script_error(ScriptErrCode::SchnorrSigHashtype),
+            "witness program mismatch" => script_error(ScriptErrCode::WitnessProgramMismatch),
+            "empty witness" => script_error(ScriptErrCode::WitnessProgramWitnessEmpty),
+            "fewer than two witness elements"
+            | "annex with fewer than two remaining witness elements" => {
+                ScriptError::P2mrWitnessTooShort
+            }
+            "invalid control block size" => ScriptError::P2mrWrongControlSize,
+            "invalid control byte" => ScriptError::P2mrControlByteLowBit,
+            other => panic!("unmapped BIP360 rejection class {other}"),
+        }
+    }
+
+    #[test]
+    fn spending_vectors_verify_exactly_where_bip360_allows() {
+        let vectors = load("bip360-p2mr-spending.json");
+        let mut mismatches = Vec::new();
+        for input in valid_inputs(&vectors) {
+            let result = input.spend.verify(P2MR_ACTIVE);
+            if result != Ok(true) {
+                mismatches.push(format!("valid {}: {result:?}", input.name));
+            }
+        }
+        let invalid = vectors["invalidSpending"]
+            .as_array()
+            .expect("invalidSpending");
+        assert!(
+            !invalid.is_empty(),
+            "BIP360 invalid vectors must not be vacuous"
+        );
+        for case in invalid.iter() {
+            let id = case["id"].as_str().expect("id");
+            let spend =
+                Spend::from_vector(&case["given"]["rawTx"], &[&case["given"]["utxoSpent"]], 0);
+            let rejection = expected_rejection(case["expected"]["error"].as_str().expect("error"));
+            for (label, result, want) in [
+                (
+                    "without P2MR",
+                    spend.verify(VerifyFlags::MANDATORY),
+                    Ok(true),
+                ),
+                ("with P2MR", spend.verify(P2MR_ACTIVE), Err(rejection)),
+                (
+                    "P2SH-wrapped with P2MR",
+                    spend.wrapped_in_p2sh().verify(P2MR_ACTIVE),
+                    Ok(true),
+                ),
+            ] {
+                if result != want {
+                    mismatches.push(format!("{id} {label}: {result:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "BIP360 spending mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn spec_mutations_of_valid_spends_are_rejected_with_p2mr() {
+        let vectors = load("bip360-p2mr-spending.json");
+        let mismatch = || script_error(ScriptErrCode::WitnessProgramMismatch);
+        let mut mismatches = Vec::new();
+        for input in valid_inputs(&vectors) {
+            let stack = input.spend.witness();
+            let control_at = stack.len() - 1 - usize::from(input.annex);
+            let control = &stack[control_at];
+            let depth = (control.len() - 1) / 32;
+            let mutated = |edit: &dyn Fn(&mut Vec<Vec<u8>>)| {
+                let mut stack = stack.clone();
+                edit(&mut stack);
+                input.spend.with_witness(stack).verify(P2MR_ACTIVE)
+            };
+            let mut cases = vec![
+                (
+                    "witness program bit flipped".to_owned(),
+                    input.spend.with_program_bit_flipped().verify(P2MR_ACTIVE),
+                    Err(mismatch()),
+                ),
+                (
+                    "control byte low bit cleared".to_owned(),
+                    mutated(&|stack| stack[control_at][0] &= 0xfe),
+                    Err(ScriptError::P2mrControlByteLowBit),
+                ),
+                (
+                    "control block one byte short".to_owned(),
+                    mutated(&|stack| {
+                        stack[control_at].pop();
+                    }),
+                    Err(ScriptError::P2mrWrongControlSize),
+                ),
+                (
+                    "control block one byte long".to_owned(),
+                    mutated(&|stack| stack[control_at].push(0)),
+                    Err(ScriptError::P2mrWrongControlSize),
+                ),
+            ];
+            for node in 0..depth {
+                cases.push((
+                    format!("path node {node} bit flipped"),
+                    mutated(&|stack| stack[control_at][1 + 32 * node] ^= 0x01),
+                    Err(mismatch()),
+                ));
+            }
+            if input.signed {
+                cases.push((
+                    "signature bit flipped".to_owned(),
+                    mutated(&|stack| stack[0][0] ^= 0x01),
+                    Err(script_error(ScriptErrCode::SchnorrSig)),
+                ));
+            }
+            if input.annex {
+                cases.push((
+                    "annex bit flipped".to_owned(),
+                    mutated(&|stack| {
+                        if let Some(annex) = stack.last_mut() {
+                            annex[1] ^= 0x01;
+                        }
+                    }),
+                    Err(script_error(ScriptErrCode::SchnorrSig)),
+                ));
+            }
+            if control[0] & 0xfe != TAPSCRIPT_LEAF {
+                cases.push((
+                    "unknown leaf version under the upgradable leaf policy".to_owned(),
+                    input.spend.verify(
+                        P2MR_ACTIVE.union(VerifyFlags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+                    ),
+                    Err(script_error(
+                        ScriptErrCode::DiscourageUpgradableTaprootVersion,
+                    )),
+                ));
+            }
+            for (label, result, want) in cases {
+                if result != want {
+                    mismatches.push(format!("{} {label}: {result:?}, want {want:?}", input.name));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "BIP360 mutation mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn depth_zero_future_leaf_checks_the_commitment_before_upgrade_policy() {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::taproot::{LeafVersion, TapLeafHash};
+
+        let script = [0x6a];
+        let version = LeafVersion::from_consensus(0xc2).expect("future leaf version");
+        let root = TapLeafHash::from_script(bitcoin::Script::from_bytes(&script), version);
+        let mut program = vec![0x52, 0x20];
+        program.extend_from_slice(&root.to_byte_array());
+        let spend = Spend::single(program, vec![script.to_vec(), vec![0xc3]]);
+        let policy = P2MR_ACTIVE.union(VerifyFlags::DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+        assert_eq!(spend.verify(P2MR_ACTIVE), Ok(true));
+        assert_eq!(
+            spend.verify(policy),
+            Err(script_error(
+                ScriptErrCode::DiscourageUpgradableTaprootVersion
+            ))
+        );
+        assert_eq!(
+            spend.with_program_bit_flipped().verify(policy),
+            Err(script_error(ScriptErrCode::WitnessProgramMismatch))
+        );
+    }
+
+    fn leaf_scripts(node: &Value, scripts: &mut Vec<Vec<u8>>) {
+        if let Some(children) = node.as_array() {
+            for child in children.iter() {
+                leaf_scripts(child, scripts);
+            }
+        } else {
+            scripts.push(bytes(&node["script"]));
+        }
+    }
+
+    #[test]
+    fn flag_changes_only_native_version_2_outputs_with_32_byte_programs() {
+        let vectors = load("bip360-p2mr-spending.json");
+        let taproot_active = VerifyFlags::MANDATORY.union(VerifyFlags::TAPROOT);
+        let mut mismatches = Vec::new();
+        for input in valid_inputs(&vectors) {
+            let script = input.spend.script_pubkey();
+            let program = &script[2..];
+            for (label, other) in [
+                (
+                    "version 1 with the same program",
+                    [&[0x51, 0x20][..], program].concat(),
+                ),
+                (
+                    "version 2 with a 20-byte program",
+                    [&[0x52, 0x14][..], &program[..20]].concat(),
+                ),
+                (
+                    "version 3 with the same program",
+                    [&[0x53, 0x20][..], program].concat(),
+                ),
+            ] {
+                let spend = input.spend.with_script_pubkey(other);
+                let without = spend.verify(taproot_active);
+                let with = spend.verify(taproot_active.union(VerifyFlags::P2MR));
+                if with != without {
+                    mismatches.push(format!(
+                        "{} {label}: {with:?} with P2MR, {without:?} without",
+                        input.name
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "the P2MR flag changed another output type:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn construction_vectors_commit_each_leaf_to_the_published_program() {
+        let mut mismatches = Vec::new();
+        let mut trees = 0_usize;
+        for name in [
+            "bip360-p2mr-construction.json",
+            "bip360-p2mr-pqc-construction.json",
+        ] {
+            for vector in load(name)["test_vectors"]
+                .as_array()
+                .expect("test_vectors")
+                .iter()
+            {
+                let expected = &vector["expected"];
+                if expected.get("error").is_some() {
+                    continue;
+                }
+                let id = vector["id"].as_str().expect("id");
+                let mut scripts = Vec::new();
+                leaf_scripts(&vector["given"]["scriptTree"], &mut scripts);
+                let program = bytes(&expected["scriptPubKey"]);
+                let controls: Vec<Vec<u8>> = expected["scriptPathControlBlocks"]
+                    .as_array()
+                    .expect("scriptPathControlBlocks")
+                    .iter()
+                    .map(bytes)
+                    .collect();
+                assert_eq!(
+                    controls.len(),
+                    scripts.len(),
+                    "{name} {id}: control block count"
+                );
+                for (leaf, (script, control)) in scripts.into_iter().zip(controls).enumerate() {
+                    let spend = Spend::single(program.clone(), vec![script, control]);
+                    let committed = spend.verify(P2MR_ACTIVE);
+                    if matches!(
+                        committed,
+                        Err(ScriptError::P2mrWitnessTooShort
+                            | ScriptError::P2mrWrongControlSize
+                            | ScriptError::P2mrControlByteLowBit
+                            | ScriptError::Invalid {
+                                code: ScriptErrCode::WitnessProgramMismatch
+                            })
+                    ) {
+                        mismatches.push(format!("{name} {id} leaf {leaf}: {committed:?}"));
+                    }
+                    let flipped = spend.with_program_bit_flipped().verify(P2MR_ACTIVE);
+                    if flipped != Err(script_error(ScriptErrCode::WitnessProgramMismatch)) {
+                        mismatches.push(format!(
+                            "{name} {id} leaf {leaf} under a flipped program: {flipped:?}"
+                        ));
+                    }
+                }
+                trees += 1;
+            }
+        }
+        assert!(trees > 0, "BIP360 construction vectors must not be vacuous");
+        assert!(
+            mismatches.is_empty(),
+            "BIP360 construction mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    struct DraftVector {
+        id: String,
+        spend: Spend,
+        flags: VerifyFlags,
+        expected: Result<bool, ScriptError>,
+        scheme: Option<String>,
+    }
+
+    fn draft_flags(names: &str) -> VerifyFlags {
+        names.split(',').fold(VerifyFlags::NONE, |flags, name| {
+            flags.union(match name {
+                "P2MR" => VerifyFlags::P2MR,
+                "P2MR_PQSIG" => VerifyFlags::P2MR_PQSIG,
+                core => VerifyFlags::from_core_names(core).expect("Core flag name"),
+            })
+        })
+    }
+
+    fn draft_outcome(name: &str) -> Result<bool, ScriptError> {
+        match name {
+            "OK" => Ok(true),
+            "P2MR_CONTROL_PARITY" => Err(ScriptError::P2mrControlByteLowBit),
+            "P2MR_WRONG_CONTROL_SIZE" => Err(ScriptError::P2mrWrongControlSize),
+            "P2MR_STACK_SIZE" => Err(ScriptError::P2mrWitnessTooShort),
+            "PQ_SIG" => Err(script_error(ScriptErrCode::PqSig)),
+            "PQ_SIG_SIZE" => Err(script_error(ScriptErrCode::PqSigSize)),
+            "PQ_LARGE_ELEMENT" => Err(script_error(ScriptErrCode::PqLargeElement)),
+            "PUSH_SIZE" => Err(script_error(ScriptErrCode::PushSize)),
+            "WITNESS_PROGRAM_MISMATCH" => Err(script_error(ScriptErrCode::WitnessProgramMismatch)),
+            other => panic!("unmapped draft outcome {other}"),
+        }
+    }
+
+    fn draft_vectors() -> &'static [DraftVector] {
+        static VECTORS: std::sync::LazyLock<Vec<DraftVector>> =
+            std::sync::LazyLock::new(parse_draft_vectors);
+        &VECTORS
+    }
+
+    fn parse_draft_vectors() -> Vec<DraftVector> {
+        let vectors = load("p2mr-pq-draft-vectors.json");
+        let vectors: Vec<DraftVector> = vectors["vectors"]
+            .as_array()
+            .expect("vectors")
+            .iter()
+            .map(|case| {
+                let tx: Tx = deserialize(&bytes(&case["tx"])).expect("draft transaction decodes");
+                assert_eq!(tx.inputs.len(), 1, "every draft vector spends one input");
+                let spent = TxOut {
+                    value: Amount::from_sat(case["spent_amount"].as_u64().expect("spent_amount")),
+                    script_pubkey: Script::from_bytes(bytes(&case["scriptPubKey"])),
+                };
+                DraftVector {
+                    id: case["id"].as_str().expect("id").to_owned(),
+                    spend: Spend {
+                        prevouts: vec![(tx.inputs[0].previous_output, spent)],
+                        tx,
+                        input: 0,
+                    },
+                    flags: draft_flags(case["flags"].as_str().expect("flags")),
+                    expected: draft_outcome(case["expected"].as_str().expect("expected")),
+                    scheme: case["scheme"].as_str().map(str::to_owned),
+                }
+            })
+            .collect();
+        assert_eq!(vectors.len(), 41, "the pinned draft file holds 41 vectors");
+        vectors
+    }
+
+    // SCR-07
+    #[cfg(not(feature = "p2mr-pqsig"))]
+    #[test]
+    fn a_post_quantum_leaf_fails_closed_without_the_verifiers() {
+        for vector in draft_vectors() {
+            let result = vector.spend.verify(vector.flags);
+            if vector
+                .flags
+                .contains(VerifyFlags::P2MR.union(VerifyFlags::P2MR_PQSIG))
+                && vector.scheme.is_some()
+            {
+                assert_eq!(
+                    result,
+                    Err(ScriptError::PqVerifiersNotBuilt),
+                    "{}",
+                    vector.id
+                );
+            } else if vector.scheme.is_some() {
+                assert_eq!(result, vector.expected, "{}", vector.id);
+            }
+        }
+    }
+
+    // SCR-07
+    #[test]
+    fn the_post_quantum_flag_changes_nothing_outside_p2mr_leaves() {
+        let mut mismatches = Vec::new();
+        for vector in draft_vectors() {
+            let mut cases = vec![("P2MR inactive", VerifyFlags::MANDATORY)];
+            if vector.id.starts_with("p2tr_") {
+                cases.push(("Taproot leaf with P2MR active", P2MR_ACTIVE));
+            }
+            for (label, base) in cases {
+                let without = vector.spend.verify(base);
+                let with = vector.spend.verify(base.union(VerifyFlags::P2MR_PQSIG));
+                if with != without {
+                    mismatches.push(format!(
+                        "{} {label}: {with:?} with the flag, {without:?} without",
+                        vector.id
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "flag leaked:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[cfg(feature = "p2mr-pqsig")]
+    mod post_quantum_leaves {
+        use super::*;
+
+        const P2MR_PQ_ACTIVE: VerifyFlags = P2MR_ACTIVE.union(VerifyFlags::P2MR_PQSIG);
+
+        fn valid_signed(vectors: &[DraftVector]) -> Vec<&DraftVector> {
+            let valid: Vec<&DraftVector> = vectors
+                .iter()
+                .filter(|vector| {
+                    vector.scheme.is_some()
+                        && vector.flags == draft_flags("P2SH,WITNESS,TAPROOT,P2MR,P2MR_PQSIG")
+                        && vector.expected == Ok(true)
+                })
+                .collect();
+            assert_eq!(valid.len(), 6, "two valid signed spends per scheme");
+            valid
+        }
+
+        // SCR-07
+        #[test]
+        fn only_the_pre_013_depth_zero_success_differs_from_the_pq_draft() {
+            let differences: Vec<_> = draft_vectors()
+                .iter()
+                .filter_map(|vector| {
+                    let result = vector.spend.verify(vector.flags);
+                    (result != vector.expected).then_some((
+                        vector.id.as_str(),
+                        &vector.expected,
+                        result,
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                differences,
+                [(
+                    "p2mr_depth0_anyone_can_spend",
+                    &Ok(true),
+                    Err(script_error(ScriptErrCode::OpReturn)),
+                )]
+            );
+        }
+
+        fn with_signature(vector: &DraftVector, edit: impl Fn(&mut Vec<u8>)) -> Spend {
+            let mut stack = vector.spend.witness();
+            edit(&mut stack[0]);
+            vector.spend.with_witness(stack)
+        }
+
+        // SCR-07
+        #[test]
+        fn planted_signature_faults_fail_each_valid_spend_with_their_own_error() {
+            let mut mismatches = Vec::new();
+            for vector in valid_signed(draft_vectors()) {
+                let slh = vector.scheme.as_deref() == Some("SLH-DSA-SHA2-128s");
+                let len = match vector.scheme.as_deref() {
+                    Some("ML-DSA-44") => 2_420,
+                    Some("SLH-DSA-SHA2-128s") => 7_856,
+                    _ => 666,
+                };
+                let cases: Vec<(&str, Spend, ScriptErrCode)> = vec![
+                    (
+                        "signature byte flipped",
+                        with_signature(vector, |sig| {
+                            let middle = sig.len() / 2;
+                            sig[middle] ^= 0x01;
+                        }),
+                        ScriptErrCode::PqSig,
+                    ),
+                    (
+                        "explicit SIGHASH_DEFAULT byte",
+                        with_signature(vector, |sig| {
+                            sig.truncate(len);
+                            sig.push(0x00);
+                        }),
+                        ScriptErrCode::SchnorrSigHashtype,
+                    ),
+                    (
+                        "undefined sighash type byte",
+                        with_signature(vector, |sig| {
+                            sig.truncate(len);
+                            sig.push(0x04);
+                        }),
+                        ScriptErrCode::SchnorrSigHashtype,
+                    ),
+                    (
+                        "two trailing bytes",
+                        with_signature(vector, |sig| sig.extend([0x01, 0x01])),
+                        ScriptErrCode::PqSigSize,
+                    ),
+                    (
+                        "signature cut to one byte",
+                        with_signature(vector, |sig| sig.truncate(1)),
+                        if slh {
+                            ScriptErrCode::TapscriptValidationWeight
+                        } else {
+                            ScriptErrCode::PqSigSize
+                        },
+                    ),
+                ];
+                for (label, spend, code) in cases {
+                    let result = spend.verify(P2MR_PQ_ACTIVE);
+                    if result != Err(script_error(code)) {
+                        mismatches.push(format!("{} {label}: {result:?}, want {code}", vector.id));
+                    }
+                }
+                let without_flag = vector.spend.verify(P2MR_ACTIVE);
+                if without_flag != Ok(true) {
+                    mismatches.push(format!("{} as OP_SUCCESS: {without_flag:?}", vector.id));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "planted faults:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        const OP_0: u8 = 0x00;
+        const OP_1: u8 = 0x51;
+        const OP_5: u8 = 0x55;
+        const OP_IF: u8 = 0x63;
+        const OP_ENDIF: u8 = 0x68;
+        const OP_DROP: u8 = 0x75;
+        const OP_EQUAL: u8 = 0x87;
+        const OP_NOT: u8 = 0x91;
+        const OP_CHECKMLSIG: u8 = 0xd0;
+        const OP_CHECKMLSIGVERIFY: u8 = 0xd1;
+        const OP_CHECKMLSIGADD: u8 = 0xd2;
+        const OP_CHECKSLHSIG: u8 = 0xd3;
+        const OP_CHECKFALCONSIG: u8 = 0xd6;
+
+        fn push(data: &[u8]) -> Vec<u8> {
+            let mut script = match data.len() {
+                len @ 0..=75 => vec![u8::try_from(len).expect("direct push")],
+                len @ 76..=255 => vec![0x4c, u8::try_from(len).expect("one-byte length")],
+                len => {
+                    let len = u16::try_from(len).expect("two-byte length");
+                    vec![0x4d, len.to_le_bytes()[0], len.to_le_bytes()[1]]
+                }
+            };
+            script.extend_from_slice(data);
+            script
+        }
+
+        fn p2mr_leaf(leaf: &[u8], mut stack: Vec<Vec<u8>>) -> Spend {
+            use bitcoin::hashes::Hash as _;
+            use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
+
+            let sibling = [0x5a; 32];
+            let leaf_hash =
+                TapLeafHash::from_script(bitcoin::Script::from_bytes(leaf), LeafVersion::TapScript);
+            let root = TapNodeHash::from_node_hashes(
+                leaf_hash.into(),
+                TapNodeHash::from_byte_array(sibling),
+            );
+            let mut script_pubkey = vec![0x52, 0x20];
+            script_pubkey.extend_from_slice(&root.to_byte_array());
+            let mut control = vec![0xc1];
+            control.extend_from_slice(&sibling);
+            stack.push(leaf.to_vec());
+            stack.push(control);
+            Spend::single(script_pubkey, stack)
+        }
+
+        fn compact_size_len(len: usize) -> usize {
+            match len {
+                0..=0xfc => 1,
+                0xfd..=0xffff => 3,
+                _ => 5,
+            }
+        }
+
+        fn witness_weight(stack: &[Vec<u8>]) -> usize {
+            compact_size_len(stack.len())
+                + stack
+                    .iter()
+                    .map(|item| compact_size_len(item.len()) + item.len())
+                    .sum::<usize>()
+        }
+
+        // SCR-07
+        #[test]
+        fn each_scheme_charges_its_draft_validation_weight_before_any_size_check() {
+            for (opcode, weight) in [
+                (OP_CHECKMLSIG, 150_usize),
+                (OP_CHECKSLHSIG, 1_100),
+                (OP_CHECKFALCONSIG, 100),
+            ] {
+                let leaf = [opcode];
+                let control_and_leaf = vec![leaf.to_vec(), vec![0; 33]];
+                for (budget, want) in [
+                    (weight - 1, ScriptErrCode::TapscriptValidationWeight),
+                    (weight, ScriptErrCode::PqPubkeySize),
+                ] {
+                    let mut pad_len = 0;
+                    let stack = loop {
+                        let stack = vec![vec![0x01; pad_len], vec![0x01], vec![0x01]];
+                        let all: Vec<Vec<u8>> =
+                            stack.iter().chain(&control_and_leaf).cloned().collect();
+                        if witness_weight(&all) + 50 >= budget {
+                            assert_eq!(
+                                witness_weight(&all) + 50,
+                                budget,
+                                "padding hits the budget"
+                            );
+                            break stack;
+                        }
+                        pad_len += 1;
+                    };
+                    let result = p2mr_leaf(&leaf, stack).verify(P2MR_PQ_ACTIVE);
+                    assert_eq!(
+                        result,
+                        Err(script_error(want)),
+                        "opcode {opcode:#04x} with a budget of {budget}"
+                    );
+                }
+            }
+        }
+
+        type StackWith = fn(Vec<u8>) -> Vec<Vec<u8>>;
+
+        fn pq_enabled(prefix: &[u8]) -> Vec<u8> {
+            [prefix, &[OP_0, OP_IF, OP_CHECKMLSIG, OP_ENDIF, OP_1]].concat()
+        }
+
+        // SCR-07
+        #[test]
+        fn element_size_limit_is_8000_only_in_post_quantum_leaves() {
+            for (size, want) in [
+                (8_000, Ok(true)),
+                (8_001, Err(script_error(ScriptErrCode::PushSize))),
+            ] {
+                let witness = p2mr_leaf(&pq_enabled(&[OP_DROP]), vec![vec![0x01; size]]);
+                assert_eq!(
+                    witness.verify(P2MR_PQ_ACTIVE),
+                    want,
+                    "witness element of {size} bytes"
+                );
+                let pushed = p2mr_leaf(
+                    &pq_enabled(&[push(&vec![0x01; size]), vec![OP_DROP]].concat()),
+                    Vec::new(),
+                );
+                assert_eq!(pushed.verify(P2MR_PQ_ACTIVE), want, "push of {size} bytes");
+            }
+            for (leaf, stack) in [
+                (vec![OP_DROP, OP_1], vec![vec![0x01; 521]]),
+                (
+                    [push(&[0x01; 521]), vec![OP_DROP, OP_1]].concat(),
+                    Vec::new(),
+                ),
+            ] {
+                assert_eq!(
+                    p2mr_leaf(&leaf, stack).verify(P2MR_PQ_ACTIVE),
+                    Err(script_error(ScriptErrCode::PushSize)),
+                    "a leaf without a post-quantum opcode keeps 520 bytes"
+                );
+            }
+        }
+
+        fn stack_with_big_at(depth: usize, len: usize, big: Vec<u8>) -> Vec<Vec<u8>> {
+            let mut stack = vec![vec![0x02]; len];
+            stack[len - depth] = big;
+            stack
+        }
+
+        // SCR-07
+        #[test]
+        fn post_quantum_leaves_never_copy_or_hash_an_element_over_520_bytes() {
+            const OP_2: u8 = 0x52;
+            const OP_PICK: u8 = 0x79;
+            let reads: [(&[u8], usize, &[usize]); 15] = [
+                (&[0x76], 1, &[1]),
+                (&[0x73], 1, &[1]),
+                (&[0x7d], 2, &[1]),
+                (&[0x6e], 2, &[1, 2]),
+                (&[0x6f], 3, &[1, 2, 3]),
+                (&[0x78], 2, &[2]),
+                (&[0x70], 4, &[3, 4]),
+                (&[OP_0, OP_PICK], 3, &[1]),
+                (&[OP_1, OP_PICK], 3, &[2]),
+                (&[OP_2, OP_PICK], 3, &[3]),
+                (&[0xa6], 1, &[1]),
+                (&[0xa7], 1, &[1]),
+                (&[0xa8], 1, &[1]),
+                (&[0xa9], 1, &[1]),
+                (&[0xaa], 1, &[1]),
+            ];
+            let allowed: [(u8, StackWith); 5] = [
+                (0x7c, |big| vec![big, vec![0x02]]),
+                (0x7a, |big| vec![big, vec![0x02], vec![0x01]]),
+                (0x82, |big| vec![big]),
+                (OP_DROP, |big| vec![big]),
+                (OP_EQUAL, |big| vec![big.clone(), big]),
+            ];
+            let mut mismatches = Vec::new();
+            for (ops, len, read) in reads {
+                let leaf = pq_enabled(ops);
+                for depth in 1..=len {
+                    for fill in [0x01, 0x00] {
+                        for size in [520, 521] {
+                            let banned_here = size == 521 && read.contains(&depth);
+                            let stack = stack_with_big_at(depth, len, vec![fill; size]);
+                            let result = p2mr_leaf(&leaf, stack).verify(P2MR_PQ_ACTIVE);
+                            let is_banned =
+                                result == Err(script_error(ScriptErrCode::PqLargeElement));
+                            if is_banned != banned_here {
+                                mismatches.push(format!(
+                                    "{ops:02x?} with {size} bytes of {fill:#04x} at depth {depth}: {result:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let stack = stack_with_big_at(read[0], len, vec![0x01; 521]);
+                let op_success = p2mr_leaf(&leaf, stack).verify(P2MR_ACTIVE);
+                if op_success != Ok(true) {
+                    mismatches.push(format!("{ops:02x?} without the flag: {op_success:?}"));
+                }
+            }
+            for (opcode, stack) in allowed {
+                let leaf = pq_enabled(&[opcode]);
+                let result = p2mr_leaf(&leaf, stack(vec![0x01; 521])).verify(P2MR_PQ_ACTIVE);
+                if result == Err(script_error(ScriptErrCode::PqLargeElement)) {
+                    mismatches.push(format!("opcode {opcode:#04x} must still accept 521 bytes"));
+                }
+            }
+            let unexecuted = pq_enabled(&[OP_0, OP_IF, 0x76, OP_ENDIF, OP_DROP]);
+            let result = p2mr_leaf(&unexecuted, vec![vec![0x01; 521]]).verify(P2MR_PQ_ACTIVE);
+            if result != Ok(true) {
+                mismatches.push(format!("an unexecuted OP_DUP: {result:?}"));
+            }
+            assert!(
+                mismatches.is_empty(),
+                "large-element rule:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        // SCR-07
+        #[test]
+        fn any_other_op_success_in_a_post_quantum_leaf_still_succeeds() {
+            const OP_RESERVED: u8 = 0x50;
+            const OP_SUCCESS217: u8 = 0xd9;
+            for leaf in [
+                [OP_CHECKMLSIG, OP_RESERVED],
+                [OP_RESERVED, OP_CHECKMLSIG],
+                [OP_CHECKFALCONSIG, OP_SUCCESS217],
+                [OP_SUCCESS217, OP_CHECKFALCONSIG],
+            ] {
+                assert_eq!(
+                    p2mr_leaf(&leaf, Vec::new()).verify(P2MR_PQ_ACTIVE),
+                    Ok(true),
+                    "leaf {leaf:02x?}"
+                );
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn an_extra_element_over_8000_bytes_fails_each_valid_spend() {
+            for vector in valid_signed(draft_vectors()) {
+                for (size, want) in [
+                    (8_001, Err(script_error(ScriptErrCode::PushSize))),
+                    (8_000, Err(script_error(ScriptErrCode::CleanStack))),
+                ] {
+                    let mut stack = vector.spend.witness();
+                    stack.insert(0, vec![0x01; size]);
+                    assert_eq!(
+                        vector.spend.with_witness(stack).verify(P2MR_PQ_ACTIVE),
+                        want,
+                        "{} with an extra element of {size} bytes",
+                        vector.id
+                    );
+                }
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn each_of_the_nine_opcodes_has_its_draft_scheme_and_form() {
+            let rows: [(u8, usize, &str); 9] = [
+                (0xd0, 1_312, "checksig"),
+                (0xd1, 1_312, "verify"),
+                (0xd2, 1_312, "add"),
+                (0xd3, 32, "checksig"),
+                (0xd4, 32, "verify"),
+                (0xd5, 32, "add"),
+                (0xd6, 897, "checksig"),
+                (0xd7, 897, "verify"),
+                (0xd8, 897, "add"),
+            ];
+            let mut mismatches = Vec::new();
+            for (index, (opcode, key_len, form)) in rows.into_iter().enumerate() {
+                let unexecuted_other_scheme = [OP_0, OP_IF, rows[(index + 3) % 9].0, OP_ENDIF];
+                for prefix in [&[][..], &unexecuted_other_scheme[..]] {
+                    for (len, right_size) in
+                        [(key_len, true), (key_len - 1, false), (key_len + 1, false)]
+                    {
+                        let key = vec![0x07; len];
+                        let (body, want) = match form {
+                            "checksig" => (
+                                [push(&[]), push(&key), vec![opcode, OP_NOT]].concat(),
+                                Ok(true),
+                            ),
+                            "verify" => (
+                                [push(&[]), push(&key), vec![opcode, OP_1]].concat(),
+                                Err(script_error(ScriptErrCode::CheckSigVerify)),
+                            ),
+                            _ => (
+                                [
+                                    push(&[]),
+                                    vec![OP_5],
+                                    push(&key),
+                                    vec![opcode, OP_5, OP_EQUAL],
+                                ]
+                                .concat(),
+                                Ok(true),
+                            ),
+                        };
+                        let want = if right_size {
+                            want
+                        } else {
+                            Err(script_error(ScriptErrCode::PqPubkeySize))
+                        };
+                        let leaf = [prefix, &body].concat();
+                        let result = p2mr_leaf(&leaf, Vec::new()).verify(P2MR_PQ_ACTIVE);
+                        if result != want {
+                            mismatches.push(format!(
+                                "opcode {opcode:#04x} after {prefix:02x?} with a {len}-byte key: {result:?}, want {want:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "opcode table:\n{}",
+                mismatches.join("\n")
+            );
+        }
+
+        fn soft_fork_runner() -> proptest::test_runner::TestRunner {
+            proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+                cases: 256,
+                failure_persistence: None,
+                ..proptest::test_runner::Config::default()
+            })
+        }
+
+        fn both_rule_sets(spend: &Spend) -> (Result<bool, ScriptError>, Result<bool, ScriptError>) {
+            (spend.verify(P2MR_PQ_ACTIVE), spend.verify(P2MR_ACTIVE))
+        }
+
+        #[derive(Clone, Debug)]
+        enum Variation {
+            Unchanged,
+            FlipSignatureBit { at: usize, bit: u8 },
+            SetSighashByte(u8),
+            Truncate(usize),
+            InsertElement(usize),
+        }
+
+        // SCR-07
+        #[test]
+        fn changed_draft_spends_stay_valid_without_the_flag_and_forged_signatures_fail_only_with_it()
+         {
+            use proptest::prelude::*;
+
+            let valid = valid_signed(draft_vectors());
+            let variation = prop_oneof![
+                Just(Variation::Unchanged),
+                (any::<usize>(), 0_u8..8)
+                    .prop_map(|(at, bit)| Variation::FlipSignatureBit { at, bit }),
+                any::<u8>().prop_map(Variation::SetSighashByte),
+                (0_usize..8_000).prop_map(Variation::Truncate),
+                prop::sample::select(vec![0_usize, 520, 521, 8_000, 8_001])
+                    .prop_map(Variation::InsertElement),
+            ];
+            let outcome =
+                soft_fork_runner().run(&(0..valid.len(), variation), |(index, variation)| {
+                    let vector = valid[index];
+                    let len = match vector.scheme.as_deref() {
+                        Some("ML-DSA-44") => 2_420,
+                        Some("SLH-DSA-SHA2-128s") => 7_856,
+                        _ => 666,
+                    };
+                    let spend = match &variation {
+                        Variation::Unchanged => vector.spend.clone(),
+                        Variation::FlipSignatureBit { at, bit } => {
+                            with_signature(vector, |sig| sig[at % len] ^= 1 << bit)
+                        }
+                        Variation::SetSighashByte(byte) => with_signature(vector, |sig| {
+                            sig.truncate(len);
+                            sig.push(*byte);
+                        }),
+                        Variation::Truncate(keep) => {
+                            with_signature(vector, |sig| sig.truncate(keep % len))
+                        }
+                        Variation::InsertElement(size) => {
+                            let mut stack = vector.spend.witness();
+                            stack.insert(0, vec![0x01; *size]);
+                            vector.spend.with_witness(stack)
+                        }
+                    };
+                    let (with, without) = both_rule_sets(&spend);
+                    prop_assert!(
+                        with != Ok(true) || without == Ok(true),
+                        "{} {variation:?}: {with:?} with the flag, {without:?} without",
+                        vector.id
+                    );
+                    if matches!(variation, Variation::FlipSignatureBit { .. }) {
+                        prop_assert_eq!(&with, &Err(script_error(ScriptErrCode::PqSig)));
+                        prop_assert_eq!(&without, &Ok(true));
+                    }
+                    Ok(())
+                });
+            if let Err(error) = outcome {
+                panic!("{error}");
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum Token {
+            Opcode(u8),
+            Push { len: usize, fill: u8 },
+        }
+
+        // SCR-07
+        #[test]
+        fn post_quantum_rules_only_narrow_the_valid_set_of_generated_p2mr_leaves() {
+            use proptest::prelude::*;
+
+            let sizes =
+                || prop::sample::select(vec![0_usize, 1, 32, 520, 521, 897, 1_312, 8_000, 8_001]);
+            let fills = || prop::sample::select(vec![0x01_u8, 0xd0, 0xd4, 0xd8]);
+            let token = prop_oneof![
+                (0xd0_u8..=0xd8).prop_map(Token::Opcode),
+                prop::sample::select(vec![
+                    OP_0, OP_1, OP_5, 0x4d, OP_IF, 0x64, 0x67, OP_ENDIF, 0x69, OP_DROP, 0x76, 0x7c,
+                    0x82, OP_EQUAL, OP_NOT, 0xa8, 0xac, 0xba,
+                ])
+                .prop_map(Token::Opcode),
+                (sizes(), fills()).prop_map(|(len, fill)| Token::Push { len, fill }),
+            ];
+            let leaf = prop::collection::vec(token, 0..8);
+            let stack = prop::collection::vec((sizes(), fills()), 0..4);
+            let outcome = soft_fork_runner().run(&(leaf, stack), |(tokens, elements)| {
+                let leaf: Vec<u8> = tokens
+                    .iter()
+                    .flat_map(|token| match token {
+                        Token::Opcode(op) => vec![*op],
+                        Token::Push { len, fill } => push(&vec![*fill; *len]),
+                    })
+                    .collect();
+                let stack = elements
+                    .iter()
+                    .map(|(len, fill)| vec![*fill; *len])
+                    .collect();
+                let (with, without) = both_rule_sets(&p2mr_leaf(&leaf, stack));
+                prop_assert!(
+                    with != Ok(true) || without == Ok(true),
+                    "leaf {tokens:?} on {} elements: {with:?} with the flag, {without:?} without",
+                    elements.len()
+                );
+                Ok(())
+            });
+            if let Err(error) = outcome {
+                panic!("{error}");
+            }
+        }
+
+        fn leaf_sighash(spend: &Spend, leaf: &[u8], key_version: u8) -> [u8; 32] {
+            let spent: Vec<TxOut> = spend
+                .prevouts
+                .iter()
+                .map(|(_, output)| output.clone())
+                .collect();
+            crate::pq_signing::p2mr_leaf_sighash(
+                &spend.tx,
+                &spent,
+                spend.input,
+                leaf,
+                key_version,
+                None,
+                u32::MAX,
+            )
+            .expect("BIP342 signing data")
+        }
+
+        fn ml_dsa_signed_leaf_spend(leaf_after_key: &[u8], before_key: &[u8]) -> (Spend, Vec<u8>) {
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x24; 32]),
+            );
+            let pubkey = signer.verifying_key().encode().to_vec();
+            let leaf = [before_key, &push(&pubkey), leaf_after_key].concat();
+            let unsigned = p2mr_leaf(&leaf, Vec::new());
+            let digest = leaf_sighash(&unsigned, &leaf, 1);
+            let signature = signer
+                .sign_deterministic(&digest, &[])
+                .expect("ML-DSA signature")
+                .encode()
+                .to_vec();
+            (unsigned, signature)
+        }
+
+        // SCR-07
+        #[test]
+        fn a_signed_checksigadd_adds_one_and_a_changed_signature_fails() {
+            const OP_6: u8 = 0x56;
+            let (spend, signature) =
+                ml_dsa_signed_leaf_spend(&[OP_CHECKMLSIGADD, OP_6, OP_EQUAL], &[OP_5]);
+            let mut stack = spend.witness();
+            stack.insert(0, signature.clone());
+            assert_eq!(
+                spend.with_witness(stack.clone()).verify(P2MR_PQ_ACTIVE),
+                Ok(true)
+            );
+            stack[0][100] ^= 0x01;
+            assert_eq!(
+                spend.with_witness(stack).verify(P2MR_PQ_ACTIVE),
+                Err(script_error(ScriptErrCode::PqSig))
+            );
+            let (verify_spend, signature) =
+                ml_dsa_signed_leaf_spend(&[OP_CHECKMLSIGVERIFY, OP_1], &[]);
+            let mut stack = verify_spend.witness();
+            stack.insert(0, signature);
+            assert_eq!(
+                verify_spend.with_witness(stack).verify(P2MR_PQ_ACTIVE),
+                Ok(true)
+            );
+        }
+
+        // SCR-07
+        #[test]
+        fn a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails() {
+            let mut signer =
+                crate::pq_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+            let leaf = [push(&signer.pubkey), vec![OP_CHECKFALCONSIG]].concat();
+            let unsigned = p2mr_leaf(&leaf, Vec::new());
+            let signed_with = |signature: Vec<u8>| {
+                let mut stack = unsigned.witness();
+                stack.insert(0, signature);
+                unsigned.with_witness(stack)
+            };
+            let signature = signer.sign(&leaf_sighash(&unsigned, &leaf, 3));
+            assert_eq!((signature.len(), signature[0]), (666, 0x39));
+            assert_eq!(
+                signed_with(signature.clone()).verify(P2MR_PQ_ACTIVE),
+                Ok(true)
+            );
+            let mut forged = signature;
+            forged[333] ^= 0x01;
+            assert_eq!(
+                signed_with(forged).verify(P2MR_PQ_ACTIVE),
+                Err(script_error(ScriptErrCode::PqSig))
+            );
+            let other_key_version = signer.sign(&leaf_sighash(&unsigned, &leaf, 1));
+            assert_eq!(
+                signed_with(other_key_version).verify(P2MR_PQ_ACTIVE),
+                Err(script_error(ScriptErrCode::PqSig))
+            );
+        }
+
+        // SCR-07
+        #[test]
+        fn a_signed_spend_commits_its_input_index_annex_and_code_separator_position() {
+            const OP_CODESEPARATOR: u8 = 0xab;
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x24; 32]),
+            );
+            let pubkey = signer.verifying_key().encode().to_vec();
+            let leaf = [
+                vec![OP_1, OP_DROP],
+                push(&[0x01; 80]),
+                vec![OP_DROP, OP_CODESEPARATOR],
+                push(&pubkey),
+                vec![OP_CHECKMLSIG],
+            ]
+            .concat();
+            let codesep_opcode_index = 4;
+            let codesep_byte_offset = 85;
+            assert_eq!(leaf[codesep_byte_offset], OP_CODESEPARATOR);
+            let annex = vec![0x50, 0x01, 0x02];
+            let mut spend = p2mr_leaf(&leaf, Vec::new());
+            let other = OutPoint::new(Txid::default(), 7);
+            spend.tx.inputs.insert(
+                0,
+                TxIn {
+                    previous_output: other,
+                    script_sig: Script::new(),
+                    sequence: Sequence::from_consensus(0xffff_fffd),
+                    witness: Witness::new(),
+                },
+            );
+            spend.prevouts.insert(
+                0,
+                (
+                    other,
+                    TxOut {
+                        value: Amount::from_sat(50_000),
+                        script_pubkey: Script::from_bytes(vec![OP_1]),
+                    },
+                ),
+            );
+            spend.input = 1;
+            let spent: Vec<TxOut> = spend
+                .prevouts
+                .iter()
+                .map(|(_, output)| output.clone())
+                .collect();
+            let signed = |input: usize, annex_signed: Option<&[u8]>, codesep_pos: u32| {
+                let digest = crate::pq_signing::p2mr_leaf_sighash(
+                    &spend.tx,
+                    &spent,
+                    input,
+                    &leaf,
+                    1,
+                    annex_signed,
+                    codesep_pos,
+                )
+                .expect("BIP342 signing data");
+                let signature = signer
+                    .sign_deterministic(&digest, &[])
+                    .expect("ML-DSA signature")
+                    .encode()
+                    .to_vec();
+                let mut stack = spend.witness();
+                stack.insert(0, signature);
+                stack.push(annex.clone());
+                spend.with_witness(stack).verify(P2MR_PQ_ACTIVE)
+            };
+            let codesep_pos = u32::try_from(codesep_opcode_index).expect("opcode index");
+            assert_eq!(signed(1, Some(&annex), codesep_pos), Ok(true));
+            let byte_offset = u32::try_from(codesep_byte_offset).expect("byte offset");
+            for (label, result) in [
+                ("input index 0", signed(0, Some(&annex), codesep_pos)),
+                ("no annex", signed(1, None, codesep_pos)),
+                ("no code separator", signed(1, Some(&annex), u32::MAX)),
+                ("byte offset", signed(1, Some(&annex), byte_offset)),
+            ] {
+                assert_eq!(
+                    result,
+                    Err(script_error(ScriptErrCode::PqSig)),
+                    "a signature over {label}"
+                );
+            }
+        }
     }
 }
 mod script_proptest {
@@ -7548,10 +9233,10 @@ mod script_stack_limits {
 
     type TestResult = Result<(), TestError>;
 
-    fn fixture(spend: Spend, initial: usize, script: Vec<u8>) -> Result<(Tx, TxOut), TestError> {
+    fn fixture(spend: Spend, stack: &[Vec<u8>], script: Vec<u8>) -> Result<(Tx, TxOut), TestError> {
         let script = ScriptBuf::from_bytes(script);
-        let mut script_sig = vec![opcode::OP_0; initial];
-        let mut witness = vec![Vec::new(); initial];
+        let mut script_sig: Vec<u8> = stack.iter().flat_map(|item| push_data(item)).collect();
+        let mut witness = stack.to_vec();
         let script_pubkey = match spend {
             Spend::Legacy => {
                 witness.clear();
@@ -7616,7 +9301,17 @@ mod script_stack_limits {
         script: Vec<u8>,
         expected: &Result<bool, ScriptError>,
     ) -> TestResult {
-        let (tx, prevout) = fixture(spend, initial, script)?;
+        check_stack(spend, &vec![Vec::new(); initial], script, expected)
+    }
+
+    fn check_stack(
+        spend: Spend,
+        stack: &[Vec<u8>],
+        script: Vec<u8>,
+        expected: &Result<bool, ScriptError>,
+    ) -> TestResult {
+        let initial = stack.len();
+        let (tx, prevout) = fixture(spend, stack, script)?;
         let rows = [(tx.inputs[0].previous_output, prevout.clone())];
         assert_eq!(
             PreparedTransaction::new(&tx, &rows)?.verify_input(0, VerifyFlags::MANDATORY, None),
@@ -7789,11 +9484,103 @@ mod script_stack_limits {
         }
         Ok(())
     }
+
+    fn stack_size() -> Result<bool, ScriptError> {
+        Err(ScriptError::Invalid {
+            code: ScriptErrCode::StackSize,
+        })
+    }
+
+    // VAL-02
+    #[test]
+    fn op_tuck_on_a_full_stack_fails_with_stack_size() -> TestResult {
+        for spend in SPENDS {
+            check(
+                spend,
+                998,
+                vec![
+                    opcode::OP_0,
+                    opcode::OP_0,
+                    bitcoin::opcodes::all::OP_TUCK.to_u8(),
+                ],
+                &stack_size(),
+            )?;
+        }
+        Ok(())
+    }
+
+    // VAL-02
+    #[test]
+    fn op_pick_and_op_roll_check_stack_depth_before_decoding_the_index() -> TestResult {
+        for spend in SPENDS {
+            for op in [
+                bitcoin::opcodes::all::OP_PICK.to_u8(),
+                bitcoin::opcodes::all::OP_ROLL.to_u8(),
+            ] {
+                let mut script = push_data(&[1, 2, 3, 4, 5]);
+                script.push(op);
+                check(
+                    spend,
+                    0,
+                    script,
+                    &Err(ScriptError::Invalid {
+                        code: ScriptErrCode::InvalidStackOperation,
+                    }),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // VAL-02
+    #[test]
+    fn only_witness_v0_runs_a_script_on_more_than_1000_initial_items() -> TestResult {
+        let drop = vec![opcode::OP_DROP];
+        let mut oversized_last = vec![Vec::new(); 1_001];
+        oversized_last.push(vec![0xaa; 521]);
+        for spend in SPENDS {
+            let (dropped, oversized) = match spend {
+                Spend::WitnessV0 => (ScriptErrCode::CleanStack, ScriptErrCode::PushSize),
+                _ => (ScriptErrCode::StackSize, ScriptErrCode::StackSize),
+            };
+            check(
+                spend,
+                1_001,
+                drop.clone(),
+                &Err(ScriptError::Invalid { code: dropped }),
+            )?;
+            check_stack(
+                spend,
+                &oversized_last,
+                drop.clone(),
+                &Err(ScriptError::Invalid { code: oversized }),
+            )?;
+        }
+        Ok(())
+    }
+
+    // VAL-02
+    #[test]
+    fn tapscript_rejects_more_than_1000_initial_items_that_the_script_drops() -> TestResult {
+        let mut script = vec![bitcoin::opcodes::all::OP_2DROP.to_u8(); 500];
+        script.push(opcode::OP_PUSHNUM_1);
+        check(Spend::Tapscript, 1_000, script, &Ok(true))?;
+        let mut script = vec![bitcoin::opcodes::all::OP_2DROP.to_u8(); 500];
+        script.extend([opcode::OP_DROP, opcode::OP_PUSHNUM_1]);
+        check(Spend::Tapscript, 1_001, script, &stack_size())
+    }
 }
+#[path = "../../testdata/consensus/taproot_spend_cases.rs"]
+#[expect(
+    unreachable_pub,
+    reason = "the shared fixture also serves the public E2E test helper"
+)]
+mod taproot_spend_fixture;
+
 mod script_taproot_spend_rules {
     #![expect(clippy::expect_used)]
 
-    use bitcoin_rs_e2e::helpers::taproot as fixture;
+    use super::taproot_spend_fixture as fixture;
 
     use bitcoin::hashes::Hash as _;
     use bitcoin_rs_consensus::primitives::{Script, Tx, TxOut, Witness};
@@ -8884,7 +10671,7 @@ mod shared_sighash {
             VerifyFlags::MANDATORY,
             &mut ScriptStageTimings::default(),
             &parsed,
-            None,
+            bitcoin_rs_consensus::verify_tx::BlockScriptCache::Uncached,
         )
     }
 
@@ -9423,7 +11210,7 @@ mod validation_engine {
             VerifyFlags::MANDATORY,
             &mut ScriptStageTimings::default(),
             &parsed,
-            None,
+            bitcoin_rs_consensus::verify_tx::BlockScriptCache::Uncached,
         );
         assert!(
             script_reason(native_block).starts_with("script failed:"),

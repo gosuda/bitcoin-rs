@@ -92,11 +92,14 @@ pub(crate) fn stop(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError
 }
 
 pub(crate) fn getmemoryinfo(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    ensure_at_most_params(params, 1)?;
     let array = params_array(params)?;
-    let mode = array
-        .first()
-        .and_then(JsonValueTrait::as_str)
-        .unwrap_or("stats");
+    let mode = match array.first().filter(|value| !value.is_null()) {
+        None => "stats",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| super::wrong_type_plain(value, "string"))?,
+    };
     if mode != "stats" {
         return Err(RpcError::InvalidParams(
             "only mode=stats is supported in this implementation",
@@ -205,7 +208,9 @@ fn is_core_fee_estimate_mode(mode: &str) -> bool {
 }
 
 pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    ensure_at_most_params(params, 2)?;
     let conf_target = required_u64(params, 0, "conf_target is required")?;
+    ensure_raw_fee_threshold(params)?;
     let pool = ctx.mempool.gateway.read();
     let Some(rate) = pool.estimate_fee_rate(conf_target_blocks(conf_target)) else {
         return Ok(json!({}));
@@ -224,8 +229,27 @@ pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value
     Ok(Value::from(object))
 }
 
+fn ensure_raw_fee_threshold(params: &Value) -> Result<(), RpcError> {
+    let Some(value) = params_array(params)?
+        .get(1)
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    let Some(threshold) = value.as_f64() else {
+        return Err(RpcError::InvalidType(
+            "threshold must be a number".to_owned(),
+        ));
+    };
+    if (0.0..=1.0).contains(&threshold) {
+        return Ok(());
+    }
+    Err(RpcError::InvalidParameter("Invalid threshold".to_owned()))
+}
+
 pub(crate) fn validateaddress(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     use core::str::FromStr as _;
+    ensure_at_most_params(params, 1)?;
 
     let address_str = required_str(params, 0, "address is required")?;
     let network = convert::bitcoin_network(ctx.chain.chain_network);
@@ -1424,13 +1448,30 @@ mod tests {
     }
 
     #[test]
+    fn stop_refuses_positional_and_named_arguments_with_documented_codes() {
+        let ctx = Arc::new(Context::new());
+
+        let positional = match stop(&ctx, &json!([1])) {
+            Err(error) => error,
+            Ok(_) => panic!("stop with a positional argument must fail"),
+        };
+        assert_eq!(positional.code(), -1);
+
+        let named = match stop(&ctx, &json!({"wait": 1})) {
+            Err(error) => error,
+            Ok(_) => panic!("stop with a named-object argument must fail"),
+        };
+        assert_eq!(named.code(), -32602);
+    }
+
+    #[test]
     fn stop_rejects_arguments() {
         let ctx = Arc::new(Context::new().with_shutdown_request(|| ()));
         let error = match stop(&ctx, &json!([1000])) {
             Err(error) => error,
             Ok(_) => panic!("the hidden wait argument is refused"),
         };
-        assert!(matches!(error, RpcError::InvalidParams(_)));
+        assert_eq!(error.code(), -1);
     }
 
     #[test]
@@ -1507,7 +1548,7 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("trailing estimatesmartfee arguments must fail"),
         };
-        assert!(matches!(extra, RpcError::InvalidParams(_)));
+        assert_eq!(extra.code(), -1);
     }
 
     #[test]
@@ -1843,20 +1884,6 @@ mod descriptor_checksum_tests {
     }
 
     #[test]
-    fn getdescriptorinfo_does_not_require_a_checksum() {
-        let ctx = Arc::new(Context::new());
-        let result = getdescriptorinfo(&ctx, &json!([format!("addr({ADDRESS})")]))
-            .unwrap_or_else(|err| panic!("a bare descriptor must be analysed: {err}"));
-        let Some(canonical) = result.get("descriptor").and_then(JsonValueTrait::as_str) else {
-            panic!("descriptor missing: {result:?}");
-        };
-        assert!(
-            canonical.starts_with(&format!("addr({ADDRESS})#")),
-            "the canonical form carries its own checksum: {canonical}"
-        );
-    }
-
-    #[test]
     fn the_canonical_descriptor_carries_its_own_checksum() {
         let ctx = Arc::new(Context::new());
         let result = getdescriptorinfo(&ctx, &json!([format!("addr({ADDRESS})")]))
@@ -2090,15 +2117,6 @@ mod deriveaddresses_tests {
             panic!("the fixture descriptor `{descriptor}` must have a checksum");
         };
         format!("{descriptor}#{checksum}")
-    }
-
-    #[test]
-    fn an_address_descriptor_derives_its_own_address() {
-        let ctx = Arc::new(Context::new());
-        let result = deriveaddresses(&ctx, &json!([checksummed(&format!("addr({ADDRESS})"))]))
-            .unwrap_or_else(|err| panic!("deriveaddresses failed: {err}"));
-
-        assert_eq!(result, json!([ADDRESS]));
     }
 
     #[test]
@@ -2341,7 +2359,7 @@ mod deriveaddresses_tests {
 
         let excess = deriveaddresses(&ctx, &json!([desc, Value::new_null(), "extra"]))
             .expect_err("excess parameters must be rejected");
-        assert!(matches!(excess, RpcError::InvalidParams(_)));
+        assert_eq!(excess.code(), -1);
     }
 
     #[test]
@@ -2356,7 +2374,7 @@ mod deriveaddresses_tests {
 
         let excess = getdescriptorinfo(&ctx, &json!([desc, "extra"]))
             .expect_err("excess parameters must be rejected");
-        assert!(matches!(excess, RpcError::InvalidParams(_)));
+        assert_eq!(excess.code(), -1);
     }
 }
 

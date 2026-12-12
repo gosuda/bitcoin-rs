@@ -3,9 +3,11 @@ use super::{
     error::IndexError,
     rows::{LiveOp, PendingRows},
 };
+use crate::segment::tail::PreparedTail;
 use crate::{
     types::MAX_POSITION_END_BYTES, types::ScriptHash, types::U24_MAX, types::encode_height,
 };
+use bitcoin_rs_consensus::ConsensusError;
 use bitcoin_rs_consensus::primitives::{
     BlockImage, Hash256, OutPoint, TransactionView, Txid, layout::ByteSpan,
 };
@@ -22,6 +24,15 @@ pub struct SpentCoin<'a> {
 
 pub trait SpentCoins {
     fn spent_coin(&self, txid: &[u8; 32], vout: u32) -> Option<SpentCoin<'_>>;
+
+    /// Gives the source the parsed block whose inputs the next `spent_coin` calls name.
+    ///
+    /// The preparation calls it one time for each parse, after the block hash matches.
+    ///
+    /// A source that uses input positions must authenticate the image's transaction commitment.
+    fn bind_block(&self, _image: &BlockImage) -> Result<(), ConsensusError> {
+        Ok(())
+    }
 }
 
 pub(crate) struct NoSpentScripts;
@@ -49,18 +60,10 @@ impl<'a> CommittedBlockSpentCoins<'a> {
     pub(crate) fn new(block: &'a bitcoin_rs_storage::CommittedBlock) -> Self {
         let mut map = hashbrown::HashMap::new();
         for tx in &block.txs {
-            for out in &tx.outputs {
-                map.insert(
-                    (tx.txid, out.vout),
-                    SpentCoin {
-                        script: out.script.as_ref(),
-                        value: out.value,
-                        height: block.height,
-                        coinbase: false,
-                    },
-                );
-            }
             for input in &tx.inputs {
+                if is_null_prevout(&input.txid, input.vout) {
+                    continue;
+                }
                 map.insert(
                     (input.txid, input.vout),
                     SpentCoin {
@@ -87,6 +90,7 @@ impl SpentCoins for CommittedBlockSpentCoins<'_> {
 pub(super) fn pending_rows_for_facts(
     block: &bitcoin_rs_storage::CommittedBlock,
     capabilities: IndexCapabilities,
+    tail: &PreparedTail,
 ) -> Result<PendingRows, IndexError> {
     let mut rows = PendingRows::default();
     rows.header_rows.push(block.header);
@@ -95,21 +99,40 @@ pub(super) fn pending_rows_for_facts(
     }
     let height_bytes = encode_height(block.height);
     let mut live_created: Vec<LiveCreation> = Vec::new();
-    let mut live_spent: Vec<([u8; 32], u32)> = Vec::new();
-    for tx in &block.txs {
-        for input in &tx.inputs {
-            live_spent.push((input.txid, input.vout));
+    let mut live_spent: Vec<([u8; 32], u32, Option<[u8; 32]>)> = Vec::new();
+    let history = !tail.outputs.is_empty();
+    for (tx_index, tx) in block.txs.iter().enumerate() {
+        let input_digests = tail.inputs.get(tx_index).map(Vec::as_slice).unwrap_or(&[]);
+        for (input_index, input) in tx.inputs.iter().enumerate() {
+            if is_null_prevout(&input.txid, input.vout) {
+                continue;
+            }
+            let digest = input_digests.get(input_index).copied().flatten();
+            live_spent.push((input.txid, input.vout, digest));
         }
         if height_bytes == [0_u8; crate::types::HEIGHT_SIZE] {
             continue;
         }
-        for output in &tx.outputs {
+        let output_digests = tail.outputs.get(tx_index).map(Vec::as_slice).unwrap_or(&[]);
+        for (output_index, output) in tx.outputs.iter().enumerate() {
+            let digest = output_digests.get(output_index).copied().flatten();
+            let scripthash = match digest {
+                Some(bytes) if output.script.len() <= MAX_LIVE_SCRIPT_SIZE => {
+                    Some(ScriptHash::from_byte_array(bytes))
+                }
+                Some(_) => None,
+                None if history => None,
+                None => live_admission(output.script.as_ref()),
+            };
             live_created.push(LiveCreation {
                 txid: tx.txid,
                 vout: output.vout,
-                scripthash: live_admission(output.script.as_ref()),
+                scripthash,
                 value: output.value,
-                coinbase: tx.inputs.is_empty(),
+                coinbase: tx
+                    .inputs
+                    .iter()
+                    .all(|input| is_null_prevout(&input.txid, input.vout)),
             });
         }
     }
@@ -132,6 +155,7 @@ pub(super) fn pending_rows_for_image(
     height: u32,
     capabilities: IndexCapabilities,
     spent_coins: &dyn SpentCoins,
+    tail: &PreparedTail,
 ) -> Result<PendingRows, IndexError> {
     let mut rows = PendingRows::default();
     rows.header_rows.push(image.header_bytes());
@@ -140,31 +164,44 @@ pub(super) fn pending_rows_for_image(
     }
     let height_bytes = encode_height(height);
     let mut live_created: Vec<LiveCreation> = Vec::new();
-    let mut live_spent: Vec<([u8; 32], u32)> = Vec::new();
+    let mut live_spent: Vec<([u8; 32], u32, Option<[u8; 32]>)> = Vec::new();
+    let history = !tail.outputs.is_empty();
     for index in 0..image.tx_count() {
         let tx = image.tx(index);
         let txid = *tx.txid().as_bytes();
+        let input_digests = tail.inputs.get(index).map(Vec::as_slice).unwrap_or(&[]);
         for input in 0..tx.input_count() {
             let outpoint = tx.input_outpoint(input);
             let prevout_txid = *outpoint.txid.as_bytes();
             if is_null_prevout(&prevout_txid, outpoint.vout) {
                 continue;
             }
-            live_spent.push((prevout_txid, outpoint.vout));
+            let digest = input_digests.get(input).copied().flatten();
+            live_spent.push((prevout_txid, outpoint.vout, digest));
         }
         if height_bytes == [0_u8; crate::types::HEIGHT_SIZE] {
             continue;
         }
         let coinbase = tx.is_coinbase();
+        let output_digests = tail.outputs.get(index).map(Vec::as_slice).unwrap_or(&[]);
         for output in 0..tx.output_count() {
             let Ok(vout) = u32::try_from(output) else {
                 continue;
             };
-            let script = output_script_at(&tx, output);
+            let script = tx.output_script(output);
+            let digest = output_digests.get(output).copied().flatten();
+            let scripthash = match digest {
+                Some(bytes) if script.len() <= MAX_LIVE_SCRIPT_SIZE => {
+                    Some(ScriptHash::from_byte_array(bytes))
+                }
+                Some(_) => None,
+                None if history => None,
+                None => live_admission(script),
+            };
             live_created.push(LiveCreation {
                 txid,
                 vout,
-                scripthash: live_admission(script),
+                scripthash,
                 value: output_value_at(&tx, output),
                 coinbase,
             });
@@ -188,10 +225,12 @@ struct LiveCreation {
     value: u64,
     coinbase: bool,
 }
-
-fn output_script_at<'a>(tx: &TransactionView<'a>, vout: usize) -> &'a [u8] {
-    tx.output_script(vout)
-}
+pub(crate) const PROJECTION_LAYOUT_BYTES_PER_ELEMENT: usize = 4
+    * (core::mem::size_of::<LiveCreation>()
+        + core::mem::size_of::<LiveOp>()
+        + core::mem::size_of::<([u8; 32], u32, Option<[u8; 32]>)>() * 3
+        + core::mem::size_of::<(([u8; 32], u32), CreatedCoin)>()
+        + core::mem::size_of::<(([u8; 32], u32), SpentCoin<'static>)>());
 
 fn output_value_at(tx: &TransactionView<'_>, vout: usize) -> u64 {
     tx.output_value(vout).to_sat()
@@ -201,34 +240,46 @@ fn output_value_at(tx: &TransactionView<'_>, vout: usize) -> u64 {
 /// the block's own outputs never produce a delete for themselves.
 fn push_live_ops(
     rows: &mut PendingRows,
-    created: Vec<LiveCreation>,
-    spent: Vec<([u8; 32], u32)>,
+    mut created: Vec<LiveCreation>,
+    spent: Vec<([u8; 32], u32, Option<[u8; 32]>)>,
     height: u32,
     spent_coins: &dyn SpentCoins,
     created_lookup: &dyn SpentCoins,
 ) -> Result<(), IndexError> {
-    let created_keys: hashbrown::HashSet<([u8; 32], u32)> = created
-        .iter()
-        .map(|creation| (creation.txid, creation.vout))
-        .collect();
-    let mut cancelled = hashbrown::HashSet::new();
+    let mut created_index: hashbrown::HashMap<([u8; 32], u32), usize> =
+        hashbrown::HashMap::with_capacity(created.len());
+    let mut duplicates: Vec<(([u8; 32], u32), usize)> = Vec::new();
+    for (index, creation) in created.iter().enumerate() {
+        let key = (creation.txid, creation.vout);
+        match created_index.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(_) => duplicates.push((key, index)),
+            hashbrown::hash_map::Entry::Vacant(slot) => {
+                slot.insert(index);
+            }
+        }
+    }
     let mut deletes = Vec::new();
-    for (txid, vout) in spent {
-        if created_keys.contains(&(txid, vout)) {
-            cancelled.insert((txid, vout));
+    for (txid, vout, digest) in spent {
+        if let Some(&first) = created_index.get(&(txid, vout)) {
+            created[first].scripthash = None;
+            for (key, index) in &duplicates {
+                if *key == (txid, vout) {
+                    created[*index].scripthash = None;
+                }
+            }
             continue;
         }
         let coin = spent_coins
             .spent_coin(&txid, vout)
             .ok_or(IndexError::MissingSpentCoin { txid, vout, height })?;
         let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&txid)), vout);
+        let scripthash = digest
+            .map(ScriptHash::from_byte_array)
+            .unwrap_or_else(|| ScriptHash::from_script_bytes(coin.script));
         deletes.push(LiveOp::Delete {
-            row: crate::types::ScriptLiveRow::new(
-                ScriptHash::from_script_bytes(coin.script),
-                &outpoint,
-            ),
+            row: crate::types::ScriptLiveRow::new(scripthash, &outpoint),
             coin: crate::types::ScriptLiveCoin::new(
-                ScriptHash::from_script_bytes(coin.script),
+                scripthash,
                 coin.value,
                 coin.height,
                 coin.coinbase,
@@ -236,21 +287,16 @@ fn push_live_ops(
         });
     }
     for creation in created {
-        if cancelled.contains(&(creation.txid, creation.vout)) {
-            continue;
-        }
         let Some(scripthash) = creation.scripthash else {
             continue;
         };
         let outpoint = OutPoint::new(Txid(Hash256::from_le_bytes(&creation.txid)), creation.vout);
         if let Some(old_coin) = created_lookup.spent_coin(&creation.txid, creation.vout) {
+            let old_scripthash = ScriptHash::from_script_bytes(old_coin.script);
             rows.live_ops.push(LiveOp::Delete {
-                row: crate::types::ScriptLiveRow::new(
-                    ScriptHash::from_script_bytes(old_coin.script),
-                    &outpoint,
-                ),
+                row: crate::types::ScriptLiveRow::new(old_scripthash, &outpoint),
                 coin: crate::types::ScriptLiveCoin::new(
-                    ScriptHash::from_script_bytes(old_coin.script),
+                    old_scripthash,
                     old_coin.value,
                     old_coin.height,
                     old_coin.coinbase,
@@ -280,7 +326,7 @@ pub(super) fn is_op_return_script(script: &[u8]) -> bool {
     matches!(script.first(), Some(0x6a))
 }
 
-fn live_admission(script: &[u8]) -> Option<ScriptHash> {
+pub fn live_admission(script: &[u8]) -> Option<ScriptHash> {
     let admitted = !is_op_return_script(script) && script.len() <= MAX_LIVE_SCRIPT_SIZE;
     admitted.then(|| ScriptHash::from_script_bytes(script))
 }
@@ -422,7 +468,7 @@ fn committed_outputs(
         let Ok(vout) = u32::try_from(index) else {
             break;
         };
-        let script = bitcoin_rs_storage::FactsScript::copy_from_slice(output_script_at(tx, index));
+        let script = bitcoin_rs_storage::FactsScript::copy_from_slice(tx.output_script(index));
         let value = output_value_at(tx, index);
         created.insert(
             (txid, vout),
@@ -481,7 +527,10 @@ mod tests {
     #[test]
     fn disabled_projections_allocate_no_live_row_buffers() -> Result<(), crate::portable::TestError>
     {
-        let rows = pending_rows_for_facts(&block_with_spend(), IndexCapabilities::NONE)?;
+        let block = block_with_spend();
+        let tail =
+            crate::segment::tail::PreparedTail::for_capabilities(&block, IndexCapabilities::NONE);
+        let rows = pending_rows_for_facts(&block, IndexCapabilities::NONE, &tail)?;
         assert_eq!(
             rows.header_rows.len(),
             1,
@@ -499,7 +548,12 @@ mod tests {
     #[test]
     fn enabled_script_live_turns_the_spend_into_a_live_op() -> Result<(), crate::portable::TestError>
     {
-        let rows = pending_rows_for_facts(&block_with_spend(), IndexCapabilities::SCRIPT_LIVE)?;
+        let block = block_with_spend();
+        let tail = crate::segment::tail::PreparedTail::for_capabilities(
+            &block,
+            IndexCapabilities::SCRIPT_LIVE,
+        );
+        let rows = pending_rows_for_facts(&block, IndexCapabilities::SCRIPT_LIVE, &tail)?;
         assert!(
             !rows.live_ops.is_empty(),
             "the spend must produce a live delete when ScriptLive is enabled"

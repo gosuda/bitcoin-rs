@@ -9,6 +9,11 @@ pub trait BlockSyncObserver: Send + Sync {
         source: crate::PeerSource,
         items: &[bitcoin::p2p::message_blockdata::Inventory],
     ) -> bool;
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        item: &bitcoin::p2p::message_blockdata::Inventory,
+    ) -> bool;
     fn note_header_response_received(&self, source: crate::PeerSource);
     fn owns_body_fetch(
         &self,
@@ -46,6 +51,10 @@ pub trait IbdState: Send + Sync {
 }
 
 pub trait TxPolicyObserver: Send + Sync {
+    fn transaction_serving_sequence(&self, _source: crate::PeerSource) -> Option<u64> {
+        None
+    }
+
     fn announce_transactions(
         &self,
         source: crate::PeerSource,
@@ -173,6 +182,7 @@ pub struct ListenerExtras {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayOffers {
     pub package_relay: bool,
+    pub bip333_aliases: bool,
     pub stale_tip_relay: bool,
     pub stale_tip_prefers_blocks: bool,
 }
@@ -315,6 +325,9 @@ impl ConnectionShared {
                 crate::packages::PKG_RELAY_PKGTXNS | crate::packages::PKG_RELAY_ANC,
             );
         }
+        if self.relay_offers.bip333_aliases {
+            peer.offer_bip333_aliases();
+        }
         if self.relay_offers.stale_tip_relay {
             peer.offer_stale_tip_relay(self.relay_offers.stale_tip_prefers_blocks);
         }
@@ -438,6 +451,23 @@ impl ConnectionShared {
             return;
         };
         if sync.block_not_found(source, items) {
+            wake_sync(self.wake_tx.as_ref());
+        }
+    }
+
+    fn block_dropped_locally(
+        &self,
+        source: crate::PeerSource,
+        block: crate::peer::DroppedBlock,
+        reconstruction: &mut crate::compact_blocks::Reconstruction,
+    ) {
+        let Some(item) = reconstruction.discard_response(block, Instant::now()) else {
+            return;
+        };
+        let Some(sync) = self.block_sync.as_ref() else {
+            return;
+        };
+        if sync.block_dropped_locally(source, &item) {
             wake_sync(self.wake_tx.as_ref());
         }
     }
@@ -1558,23 +1588,24 @@ fn run_connected_session(
     loop_result
 }
 
+fn is_transaction_inventory(item: &bitcoin::p2p::message_blockdata::Inventory) -> bool {
+    use bitcoin::p2p::message_blockdata::Inventory;
+    matches!(
+        item,
+        Inventory::Transaction(_) | Inventory::WitnessTransaction(_) | Inventory::WTx(_)
+    ) || matches!(
+        item,
+        Inventory::Unknown { inv_type, .. } if *inv_type == crate::packages::MSG_ANCPKGINFO
+    )
+}
+
 fn enforce_relay_role(
     role: crate::peer_info::PeerRole,
     message: crate::Message,
 ) -> Result<Option<crate::Message>, crate::wire::PeerError> {
-    use bitcoin::p2p::message_blockdata::Inventory;
     if role.relays_transactions() {
         return Ok(Some(message));
     }
-    let is_transaction = |item: &Inventory| {
-        matches!(
-            item,
-            Inventory::Transaction(_) | Inventory::WitnessTransaction(_) | Inventory::WTx(_)
-        ) || matches!(
-            item,
-            Inventory::Unknown { inv_type, .. } if *inv_type == crate::packages::MSG_ANCPKGINFO
-        )
-    };
     if matches!(message, crate::Message::Tx(_)) {
         return Err(crate::wire::PeerError::Protocol(
             "transaction sent in violation of protocol",
@@ -1593,14 +1624,14 @@ fn enforce_relay_role(
         ));
     }
     if let crate::Message::Inv(items) = &message
-        && items.iter().any(&is_transaction)
+        && items.iter().any(is_transaction_inventory)
     {
         return Err(crate::wire::PeerError::Protocol(
             "transaction inv sent in violation of protocol",
         ));
     }
     if let crate::Message::GetData(mut items) = message {
-        items.retain(|item| !is_transaction(item));
+        items.retain(|item| !is_transaction_inventory(item));
         if items.is_empty() {
             tracing::trace!("p2p dropping transaction getdata from block-relay-only peer");
             return Ok(None);
@@ -1637,12 +1668,24 @@ enum KeepaliveAction {
     Expired,
 }
 
+#[derive(Clone, Copy)]
+enum PingProbe {
+    Unsent,
+    Awaiting {
+        nonce: std::num::NonZeroU64,
+        sent: Instant,
+    },
+    Settled {
+        sent: Instant,
+    },
+}
+
 struct Keepalive {
     ping_interval: Duration,
     timeout_interval: Duration,
     last_recv: Instant,
     last_send: Instant,
-    last_ping: Option<Instant>,
+    probe: PingProbe,
     stall: Option<Instant>,
     shared_refused: bool,
 }
@@ -1662,7 +1705,7 @@ impl Keepalive {
             timeout_interval,
             last_recv: now,
             last_send: now,
-            last_ping: None,
+            probe: PingProbe::Unsent,
             stall: None,
             shared_refused: false,
         }
@@ -1720,11 +1763,28 @@ impl Keepalive {
         }
     }
 
-    /// One probe's admission: it owes its cadence (`last_ping`) but is not
-    /// send activity — only actual socket writes feed the send-silence
-    /// clock, so a queued-but-unwritten probe cannot mask a stalled writer.
-    fn record_probe(&mut self, now: Instant) {
-        self.last_ping = Some(now);
+    fn record_probe(&mut self, nonce: std::num::NonZeroU64, now: Instant) {
+        assert!(!matches!(self.probe, PingProbe::Awaiting { .. }));
+        self.probe = PingProbe::Awaiting { nonce, sent: now };
+    }
+
+    fn record_pong(&mut self, nonce: u64, now: Instant) -> Option<Duration> {
+        let PingProbe::Awaiting {
+            nonce: expected,
+            sent,
+        } = self.probe
+        else {
+            return None;
+        };
+        if nonce == expected.get() {
+            self.probe = PingProbe::Settled { sent };
+            now.checked_duration_since(sent)
+        } else {
+            if nonce == 0 {
+                self.probe = PingProbe::Settled { sent };
+            }
+            None
+        }
     }
 
     fn next_action(&self, now: Instant) -> KeepaliveAction {
@@ -1746,13 +1806,14 @@ impl Keepalive {
         }
         let idle = now.saturating_duration_since(last_recv) >= self.ping_interval
             || now.saturating_duration_since(last_send) >= self.ping_interval;
-        let probe_owed = self
-            .last_ping
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.ping_interval);
-        // Core initializes a peer's `m_ping_start` to the clock epoch, so the
-        // first `MaybeSendPing` pass after VERACK owes a probe without waiting
-        // for silence (v31.1 net_processing.cpp); later probes stay idle-gated.
-        if probe_owed && (self.last_ping.is_none() || idle) {
+        let probe_owed = match self.probe {
+            PingProbe::Unsent => true,
+            PingProbe::Awaiting { .. } => false,
+            PingProbe::Settled { sent } => {
+                idle && now.saturating_duration_since(sent) >= self.ping_interval
+            }
+        };
+        if probe_owed {
             KeepaliveAction::Ping
         } else {
             KeepaliveAction::Idle
@@ -1760,10 +1821,137 @@ impl Keepalive {
     }
 }
 
+const RECEIVE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct ReceivePressureClock {
+    since: Option<(Instant, usize)>,
+}
+
+impl ReceivePressureClock {
+    fn stalled(&mut self, received: usize, now: Instant) -> bool {
+        match self.since {
+            Some((since, seen)) if received <= seen => {
+                now.saturating_duration_since(since) >= RECEIVE_STALL_TIMEOUT
+            }
+            _ => {
+                self.since = Some((now, received));
+                false
+            }
+        }
+    }
+
+    fn clear_if_progressed(&mut self, received: usize) {
+        if matches!(self.since, Some((_, seen)) if received > seen) {
+            self.since = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod receive_pressure_tests {
+    use super::{RECEIVE_STALL_TIMEOUT, ReceivePressureClock};
+    use std::time::{Duration, Instant};
+
+    // BUD-07, SYNC-03
+    #[test]
+    fn receive_stall_clock_restarts_on_progress_and_fires_without_it() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        let step = Duration::from_secs(1);
+        let mut now = start;
+        for received in (200..=1_000).step_by(100) {
+            now += step;
+            assert!(
+                !clock.stalled(received, now),
+                "a peer whose frame keeps growing is not stalled at {received} bytes"
+            );
+        }
+        assert!(now.saturating_duration_since(start) > RECEIVE_STALL_TIMEOUT);
+        assert!(!clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT.saturating_sub(step)));
+        assert!(clock.stalled(1_000, now + RECEIVE_STALL_TIMEOUT));
+    }
+
+    // P2P-01
+    #[test]
+    fn receive_stall_clock_preserves_deadline_across_empty_socket_polls() {
+        let start = Instant::now();
+        let mut clock = ReceivePressureClock::default();
+        assert!(!clock.stalled(100, start));
+        clock.clear_if_progressed(100);
+        assert!(clock.stalled(100, start + RECEIVE_STALL_TIMEOUT));
+
+        let mut progressed = ReceivePressureClock::default();
+        assert!(!progressed.stalled(100, start));
+        progressed.clear_if_progressed(101);
+        assert!(!progressed.stalled(101, start + RECEIVE_STALL_TIMEOUT));
+    }
+}
+
 #[cfg(test)]
 mod keepalive_tests {
     use super::{Keepalive, KeepaliveAction, PING_INTERVAL, TIMEOUT_INTERVAL};
+    use std::num::NonZeroU64;
     use std::time::{Duration, Instant};
+
+    // P2P-08
+    #[test]
+    fn only_the_outstanding_nonce_records_ping_time() {
+        let t0 = Instant::now();
+        let mut keepalive = Keepalive::starting(t0);
+        assert_eq!(keepalive.record_pong(1, t0), None);
+        keepalive.record_probe(NonZeroU64::MIN, t0);
+        assert_eq!(
+            keepalive.record_pong(2, t0 + Duration::from_millis(3)),
+            None
+        );
+        assert_eq!(
+            keepalive.next_action(t0 + PING_INTERVAL),
+            KeepaliveAction::Idle
+        );
+        assert_eq!(
+            keepalive.record_pong(1, t0 + Duration::from_millis(7)),
+            Some(Duration::from_millis(7))
+        );
+        assert_eq!(
+            keepalive.record_pong(1, t0 + Duration::from_millis(8)),
+            None
+        );
+        assert_eq!(
+            keepalive.next_action(t0 + PING_INTERVAL),
+            KeepaliveAction::Ping
+        );
+        let next_nonce = NonZeroU64::new(2).unwrap_or_else(|| panic!("nonzero fixture"));
+        keepalive.record_probe(next_nonce, t0 + PING_INTERVAL);
+        assert_eq!(keepalive.record_pong(1, t0 + PING_INTERVAL), None);
+        assert_eq!(
+            keepalive.record_pong(2, t0 + PING_INTERVAL + Duration::from_millis(5)),
+            Some(Duration::from_millis(5))
+        );
+    }
+
+    // P2P-08
+    #[test]
+    fn zero_and_negative_ping_times_follow_core_settlement() {
+        let t0 = Instant::now();
+        let mut keepalive = Keepalive::starting(t0);
+        keepalive.record_probe(NonZeroU64::MIN, t0);
+        assert_eq!(keepalive.record_pong(1, t0), Some(Duration::ZERO));
+        keepalive.record_probe(NonZeroU64::MIN, t0 + Duration::from_secs(1));
+        assert_eq!(keepalive.record_pong(1, t0), None);
+        assert_eq!(
+            keepalive.next_action(t0 + Duration::from_secs(1) + PING_INTERVAL),
+            KeepaliveAction::Ping
+        );
+        keepalive.record_probe(NonZeroU64::MIN, t0 + PING_INTERVAL);
+        assert_eq!(keepalive.record_pong(0, t0 + PING_INTERVAL), None);
+        assert_eq!(keepalive.record_pong(1, t0 + PING_INTERVAL), None);
+        assert_eq!(
+            keepalive.next_action(t0 + PING_INTERVAL * 2),
+            KeepaliveAction::Ping
+        );
+    }
 
     #[test]
     fn first_probe_is_owed_immediately() {
@@ -1774,7 +1962,7 @@ mod keepalive_tests {
             KeepaliveAction::Ping,
             "Core's m_ping_start initializes to the clock epoch, so the first pass after the handshake pings without waiting for silence"
         );
-        keepalive.record_probe(t0);
+        keepalive.record_probe(NonZeroU64::MIN, t0);
         assert_eq!(
             keepalive.next_action(t0 + PING_INTERVAL / 2),
             KeepaliveAction::Idle,
@@ -1786,7 +1974,8 @@ mod keepalive_tests {
     fn probes_owe_one_ping_per_idle_interval() {
         let t0 = Instant::now();
         let mut keepalive = Keepalive::starting(t0);
-        keepalive.record_probe(t0);
+        keepalive.record_probe(NonZeroU64::MIN, t0);
+        assert_eq!(keepalive.record_pong(1, t0), Some(Duration::ZERO));
         assert_eq!(
             keepalive.next_action(t0 + PING_INTERVAL / 2),
             KeepaliveAction::Idle,
@@ -1797,7 +1986,11 @@ mod keepalive_tests {
             KeepaliveAction::Ping,
             "one silent direction for an interval owes a probe"
         );
-        keepalive.record_probe(t0 + PING_INTERVAL);
+        keepalive.record_probe(NonZeroU64::MIN, t0 + PING_INTERVAL);
+        assert_eq!(
+            keepalive.record_pong(1, t0 + PING_INTERVAL),
+            Some(Duration::ZERO)
+        );
         assert_eq!(
             keepalive.next_action(t0 + PING_INTERVAL + PING_INTERVAL / 2),
             KeepaliveAction::Idle
@@ -1877,7 +2070,7 @@ mod keepalive_tests {
             keepalive.next_action(t0 + TIMEOUT_INTERVAL),
             KeepaliveAction::Ping
         );
-        keepalive.record_probe(t0 + TIMEOUT_INTERVAL);
+        keepalive.record_probe(NonZeroU64::MIN, t0 + TIMEOUT_INTERVAL);
         assert_eq!(
             keepalive.next_action(t0 + TIMEOUT_INTERVAL + PING_INTERVAL / 2),
             KeepaliveAction::Idle
@@ -1892,7 +2085,7 @@ mod keepalive_tests {
         // The probe is admitted to the queue minutes after the last actual
         // write; inbound traffic keeps the receive clock fresh the whole
         // time. Expiry is still judged from the last actual write.
-        keepalive.record_probe(t0 + PING_INTERVAL);
+        keepalive.record_probe(NonZeroU64::MIN, t0 + PING_INTERVAL);
         keepalive.record_recv(expired);
         assert_eq!(
             keepalive.next_action(expired),
@@ -1912,7 +2105,7 @@ mod keepalive_tests {
             KeepaliveAction::Ping,
             "a refused probe is retryable, not silently lost"
         );
-        keepalive.record_probe(t0 + PING_INTERVAL);
+        keepalive.record_probe(NonZeroU64::MIN, t0 + PING_INTERVAL);
         assert_eq!(
             keepalive.next_action(t0 + PING_INTERVAL + PING_INTERVAL / 2),
             KeepaliveAction::Idle
@@ -2136,6 +2329,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     }
     let budget = lease.budget_handle();
     let mut parked_since: Option<Instant> = None;
+    let mut receive_pressure = ReceivePressureClock::default();
     let mut compact_reconstruction = crate::compact_blocks::Reconstruction::new();
     let mut address_budget = 32_u64;
     let mut last_address_refill = crate::addrman::now();
@@ -2176,16 +2370,22 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 // lane or a dead writer is connection-local congestion that
                 // defers the probe — it stays owed — without pausing the
                 // silence clock.
-                let probe = crate::Message::Ping(generate_nonce(peer_addr));
+                let nonce = loop {
+                    if let Some(nonce) = std::num::NonZeroU64::new(generate_nonce(peer_addr)) {
+                        break nonce;
+                    }
+                };
+                let probe = crate::Message::Ping(nonce.get());
                 let Ok(wire_len) = crate::wire::wire_len(&probe) else {
                     lease.cancel();
                     return Err(closed_queue());
                 };
                 match budget.try_charge_control(wire_len) {
                     Ok(credit) => {
+                        let sent = Instant::now();
                         lease
                             .send_with(credit, probe)
-                            .map(|()| keepalive.record_probe(Instant::now()))
+                            .map(|()| keepalive.record_probe(nonce, sent))
                             .map_err(|_| closed_queue())?;
                     }
                     Err(refusal @ crate::connection::Refusal::Shared) => {
@@ -2246,9 +2446,14 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
             getaddr_answerable(lease, shared, answered_getaddr),
             Instant::now(),
         ) {
-            DeferredStep::NoneHeld => {
-                step_parked_getdata(peer, shared, lease, &mut keepalive, &mut parked_since)?
-            }
+            DeferredStep::NoneHeld => step_parked_getdata(
+                peer,
+                shared,
+                lease,
+                lease.source(endpoint),
+                &mut keepalive,
+                &mut parked_since,
+            )?,
             DeferredStep::Waiting => ParkedStep::StillParked,
             DeferredStep::Ended => ParkedStep::Ended,
             DeferredStep::Ready(message, reply) => {
@@ -2289,9 +2494,35 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 );
                 return Ok(());
             }
+            if let Err(crate::wire::PeerError::Io(error)) = &read_result
+                && crate::inbound::block_memory::IngressRefusal::ReceivePressure.is_cause_of(error)
+            {
+                if receive_pressure.stalled(peer.received_len(), Instant::now()) {
+                    return Err(std::io::Error::from(
+                        crate::inbound::block_memory::IngressRefusal::ReceiveStalled,
+                    )
+                    .into());
+                }
+                shared
+                    .block_memory
+                    .ledger()
+                    .wait_released(crate::inbound::block_memory::RECEIVE_PRESSURE_POLL);
+                continue;
+            }
+            if let Some(dropped) = peer.dropped_block.take() {
+                shared.block_dropped_locally(
+                    lease.source(endpoint),
+                    dropped,
+                    &mut compact_reconstruction,
+                );
+            }
             match read_result {
-                Ok(None) => continue,
+                Ok(None) => {
+                    receive_pressure = ReceivePressureClock::default();
+                    continue;
+                }
                 Ok(Some(received)) => {
+                    receive_pressure = ReceivePressureClock::default();
                     let (memory_credit, message, raw) = {
                         let (message, raw, memory_credit) = received;
                         (memory_credit, message, raw)
@@ -2339,9 +2570,11 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
+                    receive_pressure.clear_if_progressed(peer.received_len());
                     continue;
                 }
                 Err(error) if lease.ignores_protocol_error(&error) => {
+                    receive_pressure = ReceivePressureClock::default();
                     shared.note_misbehavior(peer_addr, lease, &error);
                     continue;
                 }
@@ -2360,11 +2593,25 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
             }
         }
         let sink = ProductionSink::new(lease, reply);
+        let reads_transaction_inventory = match &message {
+            crate::Message::GetData(items) => items.iter().any(is_transaction_inventory),
+            crate::Message::GetPkgTxns(_) => true,
+            _ => false,
+        };
+        let last_inv_sequence = if reads_transaction_inventory {
+            shared
+                .tx_policy
+                .as_ref()
+                .and_then(|policy| policy.transaction_serving_sequence(lease.source(endpoint)))
+        } else {
+            None
+        };
         let dispatched = crate::dispatch::dispatch_inbound_full(
             peer,
             &message,
             shared.chain_query.as_deref(),
             shared.tx_inventory.as_deref(),
+            last_inv_sequence,
             &tx_relay_open,
             &|| sink.headroom(),
             &mut |response| sink.send(response),
@@ -2525,6 +2772,13 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                     let _ = sink.send(reply);
                 }
             }
+            crate::Message::Pong(nonce) => {
+                if let Some(elapsed) = keepalive.record_pong(nonce, Instant::now()) {
+                    shared
+                        .peer_table
+                        .note_ping_time(lease.source(endpoint), elapsed);
+                }
+            }
             crate::Message::Headers(headers) => {
                 shared.send_headers_response(lease, lease.source(peer_addr.endpoint()), headers);
             }
@@ -2560,6 +2814,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                 }
             }
             crate::Message::Block(payload) => {
+                compact_reconstruction.note_full_block_received(payload.block_hash());
                 shared.send_block(lease, peer_addr, payload, memory_credit);
             }
             crate::Message::Tx(tx) => {
@@ -2638,6 +2893,7 @@ fn step_parked_getdata<S>(
     peer: &mut Peer<S>,
     shared: &ConnectionShared,
     lease: &crate::PeerLease,
+    source: crate::PeerSource,
     keepalive: &mut Keepalive,
     parked_since: &mut Option<Instant>,
 ) -> Result<ParkedStep, crate::wire::PeerError> {
@@ -2667,7 +2923,7 @@ fn step_parked_getdata<S>(
             }
         };
     }
-    match advance_parked_getdata(peer, shared, lease, keepalive, &budget) {
+    match advance_parked_getdata(peer, shared, lease, source, keepalive, &budget) {
         Err(_) if lease.is_cancelled() => Ok(ParkedStep::Ended),
         advanced => advanced.map(|()| ParkedStep::StillParked),
     }
@@ -2677,13 +2933,14 @@ fn advance_parked_getdata<S>(
     peer: &mut Peer<S>,
     shared: &ConnectionShared,
     lease: &crate::PeerLease,
+    source: crate::PeerSource,
     keepalive: &mut Keepalive,
     budget: &Arc<crate::connection::OutboundBudget>,
 ) -> Result<(), crate::wire::PeerError> {
     if !report_parked_misses(peer, lease, keepalive, budget)? {
         return Ok(());
     }
-    resume_parked_getdata(peer, shared, lease, keepalive, budget)
+    resume_parked_getdata(peer, shared, lease, source, keepalive, budget)
 }
 
 fn notfound_wire_bound(items: usize) -> usize {
@@ -2726,6 +2983,7 @@ fn resume_parked_getdata<S>(
     peer: &mut Peer<S>,
     shared: &ConnectionShared,
     lease: &crate::PeerLease,
+    source: crate::PeerSource,
     keepalive: &mut Keepalive,
     budget: &Arc<crate::connection::OutboundBudget>,
 ) -> Result<(), crate::wire::PeerError> {
@@ -2733,9 +2991,18 @@ fn resume_parked_getdata<S>(
     let mut send = |response: crate::Message| sink.send(response);
     let compact_version = peer.compact_blocks.servable_version();
     let mut not_found = Vec::new();
+    let last_inv_sequence = if peer.pending_getdata.iter().any(is_transaction_inventory) {
+        shared
+            .tx_policy
+            .as_ref()
+            .and_then(|policy| policy.transaction_serving_sequence(source))
+    } else {
+        None
+    };
     let tail = crate::dispatch::serve_getdata(
         shared.chain_query.as_deref(),
         shared.tx_inventory.as_deref(),
+        last_inv_sequence,
         compact_version,
         &peer.pending_getdata,
         &mut not_found,
@@ -2829,14 +3096,30 @@ fn reserve_compact_materialization(
             .sum::<usize>(),
         _ => 0,
     };
-    let peak_bytes = bitcoin_rs_consensus::primitives::layout::decode_reservation(
-        crate::compact_blocks::MAX_PENDING_RETAINED_BYTES.saturating_add(incoming_bytes),
-    );
+    let peak_bytes = crate::compact_blocks::materialization_reservation(incoming_bytes);
     let credit = shared.block_memory.try_reserve(peak_bytes);
     if credit.is_err() && reconstruction.pending_len() == 0 {
         reconstruction.memory_credit = None;
     }
     credit
+}
+
+fn retain_compact_image(
+    mut materialization: crate::inbound::block_memory::BlockMemoryCredit,
+    image: bitcoin_rs_consensus::primitives::BlockImage,
+) -> Result<
+    (
+        bitcoin_rs_consensus::primitives::BlockImage,
+        crate::inbound::block_memory::BlockMemoryCredit,
+    ),
+    crate::wire::PeerError,
+> {
+    if !image.bytes().is_unique() {
+        return Err(std::io::Error::other("compact block backing is not exclusively owned").into());
+    }
+    let image = image.with_owned_backing(|bytes| materialization.split_off(bytes))?;
+    materialization.retain(image.retained_heap_bytes())?;
+    Ok((image, materialization))
 }
 
 /// The caller retains the source decoder credit until its message and raw bytes are disposed.
@@ -2867,7 +3150,7 @@ pub fn process_compact_wire_message(
         return;
     }
 
-    let mut materialization = match reserve_compact_materialization(
+    let materialization = match reserve_compact_materialization(
         compact_reconstruction,
         message,
         shared,
@@ -2900,19 +3183,30 @@ pub fn process_compact_wire_message(
     if compact_reconstruction.pending_len() == 0 {
         compact_reconstruction.memory_credit = None;
     }
-    let produced_credit = if let crate::compact_blocks::Outcome::Complete(image) = &outcome {
-        if let Err(error) = materialization.retain(
-            image
-                .bytes()
-                .len()
-                .saturating_add(image.retained_heap_bytes()),
-        ) {
-            tracing::error!(peer_addr = %peer_addr, %error, "compact reconstruction exceeded ingress reservation");
-            return;
+    let (outcome, produced_credit) = match outcome {
+        crate::compact_blocks::Outcome::Complete(image) => {
+            match retain_compact_image(materialization, image) {
+                Ok((image, credit)) => (
+                    crate::compact_blocks::Outcome::Complete(image),
+                    Some(credit),
+                ),
+                Err(error) => {
+                    tracing::error!(peer_addr = %peer_addr, %error, "compact reconstruction image reservation refused");
+                    if let crate::Message::CmpctBlock(cmpct) = message
+                        && let Some(header) =
+                            crate::compact_blocks::native_header(&cmpct.compact_block.header)
+                    {
+                        shared.send_embedded_headers(
+                            lease,
+                            lease.source(peer_addr.endpoint()),
+                            vec![header],
+                        );
+                    }
+                    return;
+                }
+            }
         }
-        Some(materialization)
-    } else {
-        None
+        outcome => (outcome, None),
     };
     let announced_header = if let crate::Message::CmpctBlock(cmpct) = message
         && !matches!(outcome, crate::compact_blocks::Outcome::Complete(_))
@@ -2925,8 +3219,11 @@ pub fn process_compact_wire_message(
     if let Some((hash, follow_up)) =
         handle_compact_outcome(outcome, sink, peer_addr, shared, produced_credit)
         && let Some(sync) = shared.block_sync.as_ref()
+        && sync.enqueue_owned_body_fetch(source, hash, &mut || sink.send(follow_up.clone()).is_ok())
+        && matches!(follow_up, crate::Message::GetData(_))
     {
-        sync.enqueue_owned_body_fetch(source, hash, &mut || sink.send(follow_up.clone()).is_ok());
+        compact_reconstruction
+            .note_full_block_requested(bitcoin_rs_consensus::primitives::BlockHash::from(hash));
     }
     if let Some(header) = announced_header {
         shared.send_embedded_headers(lease, source, vec![header]);
@@ -3182,18 +3479,21 @@ mod transaction_poll_tests {
         fn get_tx(
             &self,
             _: bitcoin_rs_consensus::primitives::Txid,
+            _last_inv_sequence: u64,
         ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
             None
         }
         fn get_tx_by_wtxid(
             &self,
             _: bitcoin_rs_consensus::primitives::Wtxid,
+            _last_inv_sequence: u64,
         ) -> Option<bitcoin_rs_consensus::primitives::Tx> {
             None
         }
         fn resident_ancestor_package(
             &self,
             _: bitcoin_rs_consensus::primitives::Wtxid,
+            _last_inv_sequence: u64,
         ) -> Option<Vec<bitcoin_rs_consensus::primitives::Wtxid>> {
             None
         }
@@ -3203,12 +3503,37 @@ mod transaction_poll_tests {
         ) -> Option<Vec<Arc<bitcoin_rs_consensus::primitives::Tx>>> {
             None
         }
+
+        fn package_for_relay(
+            &self,
+            wtxids: &[bitcoin_rs_consensus::primitives::Wtxid],
+            _last_inv_sequence: u64,
+        ) -> Option<Vec<Arc<bitcoin_rs_consensus::primitives::Tx>>> {
+            self.resident_package(wtxids)
+        }
     }
     #[derive(Default)]
-    struct MockTxPolicy {
+    pub(super) struct MockTxPolicy {
         polls: AtomicUsize,
+        serving_sequence: Option<u64>,
+        pub(super) serving_reads: AtomicUsize,
     }
+    impl MockTxPolicy {
+        pub(super) fn with_serving_sequence(sequence: u64) -> Self {
+            Self {
+                polls: AtomicUsize::new(0),
+                serving_sequence: Some(sequence),
+                serving_reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
     impl crate::listener::TxPolicyObserver for MockTxPolicy {
+        fn transaction_serving_sequence(&self, _: crate::PeerSource) -> Option<u64> {
+            self.serving_reads.fetch_add(1, Ordering::Relaxed);
+            self.serving_sequence
+        }
+
         fn announce_transactions(
             &self,
             _: crate::PeerSource,
@@ -6202,12 +6527,11 @@ mod v2_transport_tests {
         Ok(stream)
     }
 
-    fn read_until(peer: &mut Peer<TcpStream>, wanted: &Message) -> Result<(), TestError> {
-        let deadline = deadline();
-        while Instant::now() < deadline {
+    fn next_message(peer: &mut Peer<TcpStream>, until: Instant) -> Result<Message, TestError> {
+        while Instant::now() < until {
             match peer.read_message() {
-                Ok(Some((message, _))) if &message == wanted => return Ok(()),
-                Ok(_) => {}
+                Ok(Some((message, _))) => return Ok(message),
+                Ok(None) => {}
                 Err(PeerError::Io(error))
                     if matches!(
                         error.kind(),
@@ -6217,6 +6541,15 @@ mod v2_transport_tests {
             }
         }
         Err(TestError::Missing("the wanted message never arrived"))
+    }
+
+    fn read_until(peer: &mut Peer<TcpStream>, wanted: &Message) -> Result<(), TestError> {
+        let until = deadline();
+        loop {
+            if &next_message(peer, until)? == wanted {
+                return Ok(());
+            }
+        }
     }
 
     fn handshake_and_ping(
@@ -6232,6 +6565,160 @@ mod v2_transport_tests {
         read_until(&mut peer, &Message::Pong(41))
     }
 
+    fn encrypted_peer(
+        addr: PeerEndpoint,
+        offers: super::RelayOffers,
+        nonce: u64,
+    ) -> Result<Peer<TcpStream>, TestError> {
+        let (mut shared, _) = v2_shared();
+        shared.relay_offers = offers;
+        let mut stream = connect(addr)?;
+        let mut handshake = Handshake::initiator(MAGIC, &mut StdRng::seed_from_u64(nonce));
+        let lease = lease();
+        let transport = establish(&mut stream, &mut handshake, MAGIC, &lease, deadline())?;
+        let mut peer = Peer::with_transport(stream, MAGIC, transport);
+        peer.account_message_bytes(Arc::new(crate::PeerCounters::default()));
+        shared.offer_relay_capabilities(&mut peer, PeerRole::FullRelay);
+        run_outbound_handshake(&mut peer, nonce, 0, &lease, deadline(), addr, &shared)?;
+        Ok(peer)
+    }
+
+    // P2P-01, P2P-04, P2P-11
+    #[test]
+    fn bip333_encrypted_writer_uses_only_negotiated_repeatable_commands() -> TestResult {
+        use bitcoin_rs_consensus::primitives::{Hash256, Wtxid};
+
+        for (server, client, relay) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let (mut shared, table) = v2_shared();
+            let offers = super::RelayOffers {
+                package_relay: relay,
+                stale_tip_relay: relay,
+                bip333_aliases: server,
+                ..super::RelayOffers::default()
+            };
+            shared.relay_offers = offers;
+            let (ready, published) = crossbeam_channel::bounded(1);
+            shared.peer_ready = Some(Arc::new(move |source| {
+                let _ = ready.try_send(source);
+            }));
+            let (addr, shutdown, handle) = listen(shared)?;
+            let result = (|| -> TestResult {
+                let mut peer = encrypted_peer(
+                    addr,
+                    super::RelayOffers {
+                        bip333_aliases: client,
+                        ..offers
+                    },
+                    333,
+                )?;
+                let source = published.recv_timeout(Duration::from_secs(5))?;
+                let negotiated = server && client && relay;
+                let until = deadline();
+                if negotiated {
+                    let Message::Set324Alias(aliases) = next_message(&mut peer, until)? else {
+                        return Err("expected set324alias immediately after verack".into());
+                    };
+                    assert_eq!(
+                        &aliases.payload()[..],
+                        b"\x04\x26ancpkginfo\0\0\x27getpkgtxns\0\0\x28pkgtxns\0\0\0\0\0\x29staletip\0\0\0\0"
+                    );
+                }
+                assert!(matches!(
+                    next_message(&mut peer, until)?,
+                    Message::SendCmpct(_)
+                ));
+                if !relay {
+                    peer.send(&Message::Ping(7))?;
+                    return read_until(&mut peer, &Message::Pong(7));
+                }
+                for tag in [1, 2] {
+                    let request = Message::GetPkgTxns(crate::packages::GetPkgTxns {
+                        wtxids: vec![Wtxid(Hash256::from_le_bytes(&[tag; 32]))],
+                    });
+                    table
+                        .send(source, request.clone())
+                        .map_err(|_| "queue closed")?;
+                    read_until(&mut peer, &request)?;
+                }
+                let counters = peer.counters.as_ref().ok_or("missing counters")?;
+                let received = counters.recv_per_message();
+                let bytes = if negotiated {
+                    2 * (20 + 1 + 33)
+                } else {
+                    2 * (20 + 13 + 33)
+                };
+                assert!(received.contains(&("getpkgtxns", bytes)), "{received:?}");
+                for totals in [received, counters.sent_per_message()] {
+                    let control = totals.iter().find(|(name, _)| *name == "set324alias");
+                    assert_eq!(control.copied(), negotiated.then_some(("set324alias", 86)));
+                }
+                Ok(())
+            })();
+            table.cancel_all();
+            shutdown.trigger();
+            handle.join().map_err(|_| "listener panicked")?;
+            result?;
+        }
+        Ok(())
+    }
+
+    // P2P-01, P2P-11
+    #[test]
+    fn bip333_encrypted_overrides_are_immediate_ordered_and_connection_local() -> TestResult {
+        use std::io::Write as _;
+
+        let (mut shared, table) = v2_shared();
+        shared.relay_offers.bip333_aliases = true;
+        let (addr, shutdown, handle) = listen(shared)?;
+        let result = (|| -> TestResult {
+            let mut first = encrypted_peer(addr, super::RelayOffers::default(), 334)?;
+            let mut second = encrypted_peer(addr, super::RelayOffers::default(), 335)?;
+            let Some(SendTransport::V2 { mut cipher, .. }) = first.take_send_transport() else {
+                return Err("expected encrypted sender".into());
+            };
+            let update = [
+                b"\0set324alias\0\x05".as_slice(),
+                b"\x12ping\0\0\0\0\0\0\0\0",
+                b"\x13ping\0\0\0\0\0\0\0\0",
+                b"\x25ping\0\0\0\0\0\0\0\0",
+                b"\xffset324alias\0",
+                b"\x12unknown\0\0\0\0\0",
+            ]
+            .concat();
+            let mut burst = Vec::new();
+            for contents in [
+                update.as_slice(),
+                b"\x13\x01\0\0\0\0\0\0\0",
+                b"\x12x",
+                b"\x25\x02\0\0\0\0\0\0\0",
+                b"\xff\x01\x63ping\0\0\0\0\0\0\0\0",
+                b"\x63\x03\0\0\0\0\0\0\0",
+                b"\0ping\0\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0",
+            ] {
+                burst.extend(
+                    cipher
+                        .seal(contents, &[], false)
+                        .map_err(std::io::Error::other)?,
+                );
+            }
+            first.stream.write_all(&burst)?;
+            for nonce in 1..=4 {
+                read_until(&mut first, &Message::Pong(nonce))?;
+            }
+            second.send(&Message::Ping(5))?;
+            read_until(&mut second, &Message::Pong(5))
+        })();
+        table.cancel_all();
+        shutdown.trigger();
+        handle.join().map_err(|_| "listener panicked")?;
+        result
+    }
+
     #[test]
     fn bip434_windows_preserve_bip332_and_package_negotiation_on_v1_and_v2() -> TestResult {
         use crate::feature::{FEATURE_VERSION, FeatureAnnouncement};
@@ -6241,6 +6728,7 @@ mod v2_transport_tests {
                 let (mut listener_shared, table) = if v2 { v2_shared() } else { v1_shared() };
                 listener_shared.relay_offers = super::RelayOffers {
                     package_relay: true,
+                    bip333_aliases: true,
                     stale_tip_relay: true,
                     stale_tip_prefers_blocks: true,
                 };
@@ -6265,13 +6753,19 @@ mod v2_transport_tests {
                     announcement.version = version;
                     peer.send(&Message::Version(announcement))?;
                     let until = deadline();
-                    let mut commands = Vec::new();
+                    let mut commands = Vec::<String>::new();
                     loop {
                         if Instant::now() >= until {
                             return Err("server handshake timed out".into());
                         }
                         match peer.read_message() {
                             Ok(Some((message, _))) => {
+                                if let Message::Feature(feature) = &message
+                                    && commands.last().is_some_and(|name| name == "feature")
+                                {
+                                    assert_eq!(feature.id.as_bytes(), b"BIP333");
+                                    assert!(feature.data.is_empty());
+                                }
                                 commands.push(message.command().to_string());
                                 crate::fsm::step(&mut peer, &message)?;
                                 if message == Message::Verack {
@@ -6286,6 +6780,9 @@ mod v2_transport_tests {
                     let mut expected = vec!["version", "wtxidrelay", "sendaddrv2", "sendheaders"];
                     if version >= FEATURE_VERSION {
                         expected.push("feature");
+                        if v2 {
+                            expected.push("feature");
+                        }
                     }
                     expected.extend(["sendpackages", "verack"]);
                     assert_eq!(commands, expected);
@@ -6553,7 +7050,7 @@ mod v2_transport_tests {
             )
             .map_err(|error| error.to_string())?;
             let mut cipher = match peer.take_send_transport() {
-                Some(SendTransport::V2(cipher)) => cipher,
+                Some(SendTransport::V2 { cipher, .. }) => cipher,
                 _ => return Err("expected a v2 send transport".into()),
             };
             for _ in 0..2 {
@@ -6565,7 +7062,7 @@ mod v2_transport_tests {
             }
             let payload =
                 wire::encode_payload(&Message::Ping(41)).map_err(|error| error.to_string())?;
-            let contents = msg_type::encode(&Message::Ping(41).command(), &payload);
+            let contents = msg_type::encode(&Message::Ping(41).command(), &payload, None);
             let ping = cipher
                 .seal(&contents, &[], false)
                 .map_err(|error| error.to_string())?;
@@ -6845,26 +7342,38 @@ mod getdata_pause_tests {
             })
         }
 
-        fn get_tx(&self, txid: Txid) -> Option<Tx> {
+        fn get_tx(&self, txid: Txid, _last_inv_sequence: u64) -> Option<Tx> {
             self.txs
                 .iter()
                 .find(|tx| tx.txid().as_bytes() == txid.as_bytes())
                 .cloned()
         }
 
-        fn get_tx_by_wtxid(&self, wtxid: Wtxid) -> Option<Tx> {
+        fn get_tx_by_wtxid(&self, wtxid: Wtxid, _last_inv_sequence: u64) -> Option<Tx> {
             self.txs
                 .iter()
                 .find(|tx| tx.wtxid().as_bytes() == wtxid.as_bytes())
                 .cloned()
         }
 
-        fn resident_ancestor_package(&self, _wtxid: Wtxid) -> Option<Vec<Wtxid>> {
+        fn resident_ancestor_package(
+            &self,
+            _wtxid: Wtxid,
+            _last_inv_sequence: u64,
+        ) -> Option<Vec<Wtxid>> {
             None
         }
 
         fn resident_package(&self, _wtxids: &[Wtxid]) -> Option<Vec<Arc<Tx>>> {
             None
+        }
+
+        fn package_for_relay(
+            &self,
+            _wtxids: &[Wtxid],
+            _last_inv_sequence: u64,
+        ) -> Option<Vec<Arc<Tx>>> {
+            self.resident_package(_wtxids)
         }
     }
 
@@ -6909,6 +7418,8 @@ mod getdata_pause_tests {
     fn shared_with_txs(chain: ScriptedChain, txs: ScriptedTxs) -> ConnectionShared {
         let mut shared = shared_with(chain);
         shared.tx_inventory = Some(Arc::new(txs));
+        let policy = super::transaction_poll_tests::MockTxPolicy::with_serving_sequence(0);
+        shared.tx_policy = Some(Arc::new(policy));
         shared
     }
 
@@ -7107,6 +7618,250 @@ mod getdata_pause_tests {
         Ok(received)
     }
 
+    // P2P-08
+    #[test]
+    fn matching_wire_pong_protects_the_live_inbound_connection() -> TestResult {
+        for matches_probe in [false, true] {
+            let shared = shared_with(ScriptedChain { blocks: Vec::new() });
+            let table = Arc::clone(&shared.peer_table);
+            let activity = Arc::clone(&shared.activity);
+            let now = Instant::now();
+            let older: Vec<_> = (1..40_u16)
+                .map(|port| {
+                    let mut lease = PeerLease::new_inbound(crossbeam_channel::unbounded().0);
+                    lease.backdate_for_test(
+                        now.checked_sub(Duration::from_millis(u64::from(40 - port)))
+                            .unwrap_or_else(|| panic!("the clock predates the fixture")),
+                    );
+                    table.register(PeerEndpoint::from(([127, 0, 0, 1], port)), lease.clone());
+                    lease
+                })
+                .collect();
+            let mut served = Served::start(
+                shared,
+                OutboundBudget::with_block_reserve(8, 1 << 20, 1024),
+                &WriterKind::Production {
+                    write_timeout: FAILSAFE,
+                },
+            )?;
+            table.register(served.client.stream.local_addr()?, served.lease.clone());
+            let received = read_messages(&mut served.client, 1)?;
+            let Some(Message::Ping(nonce)) = received.first() else {
+                return Err(TestError::Missing("initial ping"));
+            };
+            let pong = if matches_probe {
+                *nonce
+            } else if *nonce == 1 {
+                2
+            } else {
+                1
+            };
+            served.client.send(&Message::Pong(pong))?;
+            served.client.send(&Message::Ping(17))?;
+            assert_eq!(
+                read_messages(&mut served.client, 1)?,
+                vec![Message::Pong(17)]
+            );
+            assert!(
+                table
+                    .try_register_inbound(
+                        PeerEndpoint::from(([8, 8, 4, 4], 8333)),
+                        PeerLease::new_inbound(crossbeam_channel::unbounded().0),
+                        &[1, 8, 8],
+                        40,
+                        0,
+                        &activity,
+                    )
+                    .is_some()
+            );
+            assert_eq!(served.lease.is_cancelled(), !matches_probe);
+            assert_eq!(
+                older.iter().filter(|lease| lease.is_cancelled()).count(),
+                usize::from(matches_probe)
+            );
+        }
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn block_and_control_messages_do_not_read_transaction_serving_cutoff() -> TestResult {
+        let policy =
+            Arc::new(super::transaction_poll_tests::MockTxPolicy::with_serving_sequence(0));
+        let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
+        shared.tx_policy = Some(policy.clone());
+        let mut served = Served::start(
+            shared,
+            OutboundBudget::with_block_reserve(8, 1 << 20, 1024),
+            &WriterKind::Production {
+                write_timeout: FAILSAFE,
+            },
+        )?;
+        let block = Inventory::Block(bitcoin::BlockHash::from_byte_array([7; 32]));
+        for message in [
+            Message::Headers(Vec::new()),
+            Message::Inv(vec![block]),
+            Message::GetData(vec![block]),
+            Message::Ping(12),
+        ] {
+            served.client.send(&message)?;
+        }
+        let received = read_messages(&mut served.client, 3)?;
+        assert!(matches!(received.first(), Some(Message::Ping(_))));
+        assert_eq!(
+            &received[1..],
+            &[Message::NotFound(vec![block]), Message::Pong(12)]
+        );
+        assert_eq!(
+            policy
+                .serving_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        let tx = Inventory::WTx(bitcoin::Wtxid::from_byte_array([8; 32]));
+        served.client.send(&Message::GetData(vec![tx]))?;
+        served.client.send(&Message::Ping(13))?;
+        assert_eq!(
+            read_messages(&mut served.client, 2)?,
+            vec![Message::NotFound(vec![tx]), Message::Pong(13)]
+        );
+        assert_eq!(
+            policy
+                .serving_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(!served.lease.is_cancelled());
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn unannounced_transaction_requests_fail_closed_in_message_loop() -> TestResult {
+        for observer_installed in [false, true] {
+            let tx = tiny_tx(1);
+            let txid = bitcoin::Txid::from_byte_array(*tx.txid().as_bytes());
+            let items = vec![
+                Inventory::Transaction(txid),
+                Inventory::WitnessTransaction(txid),
+                Inventory::WTx(bitcoin::Wtxid::from_byte_array(*tx.wtxid().as_bytes())),
+            ];
+            let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
+            shared.tx_inventory = Some(Arc::new(ScriptedTxs { txs: vec![tx] }));
+            if observer_installed {
+                shared.tx_policy = Some(Arc::new(
+                    super::transaction_poll_tests::MockTxPolicy::default(),
+                ));
+            }
+            let mut served = Served::start(
+                shared,
+                OutboundBudget::with_block_reserve(8, 1 << 20, 1024),
+                &WriterKind::Production {
+                    write_timeout: FAILSAFE,
+                },
+            )?;
+            served.client.send(&Message::GetData(items.clone()))?;
+            served.client.send(&Message::Ping(12))?;
+            let received = read_messages(&mut served.client, 3)?;
+            assert!(matches!(received.first(), Some(Message::Ping(_))));
+            assert_eq!(
+                &received[1..],
+                &[Message::NotFound(items), Message::Pong(12)]
+            );
+            assert!(!served.lease.is_cancelled());
+        }
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn parked_inventory_tail_reads_only_transaction_cutoffs() -> TestResult {
+        for (is_transaction, announced_while_parked) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let tx = tiny_tx(1);
+            let held_block = block(6);
+            let item = if is_transaction {
+                tx_inventory_of(&tx)
+            } else {
+                inventory_of(&held_block)
+            };
+            let (outbound_tx, outbound_rx) = crate::test_support::message_channel();
+            let lease = PeerLease::new_with_budget(
+                outbound_tx,
+                true,
+                OutboundBudget::with_block_reserve(1, 1 << 20, 1024),
+            );
+            lease
+                .send(Message::Ping(1))
+                .map_err(|_| "fixture queue admits one frame")?;
+            let mut shared = shared_with(ScriptedChain {
+                blocks: vec![scripted(&held_block)],
+            });
+            shared.tx_inventory = Some(Arc::new(ScriptedTxs {
+                txs: vec![tx.clone()],
+            }));
+            let mut policy = Arc::new(super::transaction_poll_tests::MockTxPolicy::default());
+            shared.tx_policy = Some(policy.clone());
+            let mut peer = parked_peer(vec![item]);
+            let mut keepalive = Keepalive::starting(Instant::now());
+            let mut parked_since = None;
+            step_parked_getdata(
+                &mut peer,
+                &shared,
+                &lease,
+                lease.source(None),
+                &mut keepalive,
+                &mut parked_since,
+            )?;
+            assert_eq!(peer.pending_getdata, vec![item]);
+            assert_eq!(
+                policy
+                    .serving_reads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(is_transaction)
+            );
+            assert_eq!(outbound_rx.try_recv(), Ok(Message::Ping(1)));
+            if announced_while_parked {
+                policy =
+                    Arc::new(super::transaction_poll_tests::MockTxPolicy::with_serving_sequence(0));
+                shared.tx_policy = Some(policy.clone());
+            }
+            step_parked_getdata(
+                &mut peer,
+                &shared,
+                &lease,
+                lease.source(None),
+                &mut keepalive,
+                &mut parked_since,
+            )?;
+            assert!(peer.pending_getdata.is_empty());
+            assert_eq!(
+                policy
+                    .serving_reads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(is_transaction) * if announced_while_parked { 1 } else { 2 }
+            );
+            if !is_transaction {
+                assert_eq!(
+                    outbound_rx.try_recv(),
+                    Ok(Message::BlockBytes(scripted(&held_block).1))
+                );
+                assert!(peer.pending_notfound.is_empty());
+            } else if announced_while_parked {
+                assert_eq!(outbound_rx.try_recv(), Ok(Message::Tx(tx)));
+                assert!(peer.pending_notfound.is_empty());
+            } else {
+                assert_eq!(outbound_rx.try_recv(), Ok(Message::NotFound(vec![item])));
+                assert!(peer.pending_notfound.is_empty());
+            }
+            assert!(!lease.is_cancelled());
+        }
+        Ok(())
+    }
+
+    // P2P-01
     #[test]
     fn saturated_getdata_parks_tail_and_serves_it_after_drain() -> TestResult {
         let (block_a, block_b) = (block(1), block(2));
@@ -7122,7 +7877,11 @@ mod getdata_pause_tests {
         let chain = ScriptedChain {
             blocks: vec![entry_a, entry_b],
         };
-        let mut served = Served::start(shared_with(chain), budget, &WriterKind::Gated)?;
+        let policy =
+            Arc::new(super::transaction_poll_tests::MockTxPolicy::with_serving_sequence(0));
+        let mut shared = shared_with(chain);
+        shared.tx_policy = Some(policy.clone());
+        let mut served = Served::start(shared, budget, &WriterKind::Gated)?;
 
         served.client.send(&Message::GetData(vec![
             unknown_tx,
@@ -7144,6 +7903,12 @@ mod getdata_pause_tests {
         assert!(
             !served.lease.is_cancelled(),
             "saturation parks the peer instead of disconnecting it"
+        );
+        assert_eq!(
+            policy
+                .serving_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
 
         served.open_gate();
@@ -7168,6 +7933,12 @@ mod getdata_pause_tests {
                 Message::Pong(7),
             ],
             "request order, the miss before the tail, and the waiting ping last"
+        );
+        assert_eq!(
+            policy
+                .serving_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
         assert!(!served.lease.is_cancelled());
 
@@ -7403,6 +8174,7 @@ mod getdata_pause_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -7420,6 +8192,7 @@ mod getdata_pause_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -7486,6 +8259,7 @@ mod getdata_pause_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -7521,6 +8295,7 @@ mod getdata_pause_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -7547,6 +8322,7 @@ mod getdata_pause_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -7599,6 +8375,7 @@ mod getdata_pause_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -8030,6 +8807,7 @@ mod aggregate_budget_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -8053,6 +8831,7 @@ mod aggregate_budget_tests {
             &mut peer,
             &shared,
             &lease,
+            lease.source(None),
             &mut keepalive,
             &mut parked_since,
         )?;
@@ -8880,6 +9659,9 @@ mod aggregate_budget_tests {
         fn block_not_found(&self, _: crate::PeerSource, _: &[Inventory]) -> bool {
             false
         }
+        fn block_dropped_locally(&self, _: crate::PeerSource, _: &Inventory) -> bool {
+            false
+        }
         fn note_header_response_received(&self, _: crate::PeerSource) {}
         fn owns_body_fetch(
             &self,
@@ -8944,6 +9726,87 @@ mod aggregate_budget_tests {
         }
     }
 
+    // BUD-07, P2P-01, SYNC-04
+    #[test]
+    fn compact_retry_after_dropped_full_fallback_uses_same_peer() -> CompactTestResult {
+        let mut block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let coinbase = block
+            .txdata
+            .first()
+            .cloned()
+            .ok_or(CompactIngressTestError::Missing("genesis coinbase"))?;
+        block.txdata.extend((0..129).map(|vout| {
+            let mut tx = coinbase.clone();
+            tx.input[0].previous_output =
+                bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), vout);
+            tx
+        }));
+        block.header.merkle_root = block
+            .compute_merkle_root()
+            .ok_or(CompactIngressTestError::Missing("fixture merkle root"))?;
+        let message = Message::CmpctBlock(CmpctBlock {
+            compact_block: HeaderAndShortIds::from_block(&block, 7, 2, &[0])?,
+        });
+        let item = Inventory::WitnessBlock(block.block_hash());
+        let expected = Message::GetData(vec![item]);
+        let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
+        shared.block_sync = Some(Arc::new(CompactAdmissionObserver { forwarding: None }));
+        let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
+        shared.headers_tx = headers_tx;
+        let (queue, receiver) = crate::test_support::message_channel();
+        let lease = PeerLease::new(queue);
+        let endpoint = bitcoin_rs_consensus::primitives::PeerEndpoint::from(([127, 0, 0, 1], 8333));
+        let mut reconstruction = crate::compact_blocks::Reconstruction::new();
+        let process =
+            |reconstruction: &mut crate::compact_blocks::Reconstruction| -> CompactTestResult {
+                let bound = super::reply_bound(&message, false)
+                    .ok_or(CompactIngressTestError::Missing("compact reply bound"))?;
+                let credit = lease
+                    .try_reserve_reply(bound)
+                    .map_err(|_| CompactIngressTestError::Missing("compact reply credit"))?;
+                super::process_compact_wire_message(
+                    &message,
+                    reconstruction,
+                    Some(2),
+                    Some(&NoCompactTransactions),
+                    &ProductionSink::new(&lease, Some(credit)),
+                    endpoint,
+                    &shared,
+                );
+                Ok(())
+            };
+        process(&mut reconstruction)?;
+        assert_eq!(receiver.try_recv(), Ok(expected.clone()));
+        assert_eq!(reconstruction.pending_len(), 0);
+        process(&mut reconstruction)?;
+        assert_eq!(
+            receiver.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+        let full = Message::BlockBytes(bytes::Bytes::from(bitcoin::consensus::serialize(&block)));
+        let mut frame = Vec::new();
+        crate::wire::write_message(&mut frame, MAGIC, &full)?;
+        let mut peer = crate::Peer::new(std::io::Cursor::new(frame), MAGIC);
+        peer.state = crate::PeerState::Ready;
+        let hold = shared
+            .block_memory
+            .try_reserve(shared.block_memory.ledger().capacity())?;
+        assert!(
+            peer.read_message_bounded(&shared.block_memory, || false)?
+                .is_none()
+        );
+        let dropped = peer
+            .dropped_block
+            .take()
+            .ok_or(CompactIngressTestError::Missing("dropped fallback body"))?;
+        assert_eq!(dropped, crate::peer::DroppedBlock::Body(item));
+        shared.block_dropped_locally(lease.source(Some(endpoint)), dropped, &mut reconstruction);
+        drop(hold);
+        process(&mut reconstruction)?;
+        assert_eq!(receiver.try_recv(), Ok(expected));
+        Ok(())
+    }
+
     // BUD-03, BUD-07, P2P-06, SYNC-03
     #[test]
     fn compact_admission_refusal_preserves_header_for_ordinary_sync() -> CompactTestResult {
@@ -8991,6 +9854,50 @@ mod aggregate_budget_tests {
                 "refused optional work retains no reservation"
             );
             ledger.give_back(ledger.capacity());
+        }
+        Ok(())
+    }
+
+    // BUD-01, BUD-06
+    #[test]
+    fn compact_completion_refuses_shared_or_underestimated_backing() -> CompactTestResult {
+        for refusal in ["shared", "raw", "metadata"] {
+            let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+            let encoded = bitcoin::consensus::serialize(&block);
+            assert_eq!(encoded.len(), 285);
+            let mut backing = Vec::with_capacity(293);
+            backing.extend_from_slice(&encoded);
+            let raw = bytes::Bytes::from(backing);
+            let Message::Block(image) = crate::wire::decode_payload("block", &raw)? else {
+                return Err(CompactIngressTestError::UnexpectedCommand);
+            };
+            let alias = (refusal == "shared").then(|| raw.clone());
+            drop(raw);
+            assert_eq!(image.bytes().is_unique(), refusal != "shared");
+            let reserved = match refusal {
+                "shared" => 293 + image.retained_heap_bytes(),
+                "raw" => 292,
+                "metadata" => 292 + image.retained_heap_bytes(),
+                _ => unreachable!(),
+            };
+            let shared = shared_with(ScriptedChain { blocks: Vec::new() });
+            let ledger = shared.block_memory.ledger();
+            let credit = shared.block_memory.try_reserve(reserved)?;
+            let error = super::retain_compact_image(credit, image).err().ok_or(
+                CompactIngressTestError::Missing("compact allocation refusal"),
+            )?;
+            assert!(matches!(
+                crate::PeerError::inbound(error),
+                crate::PeerError::Io(_)
+            ));
+            assert!(
+                ledger.try_take(ledger.capacity()),
+                "{refusal}: refusal releases every part of the original reservation"
+            );
+            ledger.give_back(ledger.capacity());
+            if let Some(alias) = alias {
+                assert_eq!(alias.as_ref(), encoded.as_slice());
+            }
         }
         Ok(())
     }
@@ -9055,7 +9962,9 @@ mod aggregate_budget_tests {
             let Message::Block(image) = crate::wire::decode_payload("block", &payload)? else {
                 return Err(CompactIngressTestError::UnexpectedCommand);
             };
-            let image_bytes = image.bytes().len() + image.retained_heap_bytes();
+            assert_eq!(payload.len(), 285, "the regtest genesis wire length");
+            let backing_bytes = 293;
+            let image_bytes = backing_bytes + image.retained_heap_bytes();
             drop(image);
             let mut frame = Vec::new();
             crate::wire::write_message(&mut frame, MAGIC, &message)?;
@@ -9122,7 +10031,15 @@ mod aggregate_budget_tests {
                     "forwarding observer result",
                 ))??;
             let downstream_bytes = used_bytes();
+            let raw = inbound
+                .as_ref()
+                .map(|inbound| inbound.payload().bytes().clone());
+            let final_slice = raw.as_ref().map(|raw| raw.slice(80..81));
             drop(inbound);
+            let retained_raw_bytes = used_bytes();
+            drop(raw);
+            let retained_slice_bytes = used_bytes();
+            drop(final_slice);
             assert_eq!(
                 blocked_bytes,
                 source_bytes + image_bytes,
@@ -9132,6 +10049,16 @@ mod aggregate_budget_tests {
                 downstream_bytes,
                 if deliver { image_bytes } else { 0 },
                 "{completion}: source disposal leaves only the delivered image charged"
+            );
+            assert_eq!(
+                retained_raw_bytes,
+                if deliver { backing_bytes } else { 0 },
+                "{completion}: dropping the inbound wrapper releases only image metadata"
+            );
+            assert_eq!(
+                retained_slice_bytes,
+                if deliver { backing_bytes } else { 0 },
+                "{completion}: the final byte slice retains the full backing charge"
             );
             assert!(
                 ledger.try_take(ledger.capacity()),

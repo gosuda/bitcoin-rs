@@ -139,6 +139,15 @@ impl Sv2Service {
         }
         Ok(())
     }
+
+    pub(crate) fn abandon(&mut self) {
+        self.stop();
+        let _listener = self.listener.take();
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 impl Drop for Sv2Service {
@@ -449,6 +458,10 @@ fn serve_connection(
             ) {
                 last_progress = Instant::now();
             }
+            if close_for_consensus_quarantine(&mut connection, &services.core) {
+                let _ = flush_transmit(&mut transmit, &mut connection, &mut stream);
+                break;
+            }
             announce_current_job(&mut connection, &services.core)?;
             if flush_transmit(&mut transmit, &mut connection, &mut stream)? {
                 last_progress = Instant::now();
@@ -501,6 +514,17 @@ fn serve_connection(
     );
     services.core.with_job_book(|book| connection.release(book));
     result
+}
+
+fn close_for_consensus_quarantine(connection: &mut Connection, core: &PoolCore) -> bool {
+    if !core.is_quarantined() {
+        return false;
+    }
+    if let Some(group) = connection.session().group_channel_id() {
+        let _ = core
+            .with_job_book(|book| connection.close_channel(book, group, "consensus-quarantine"));
+    }
+    true
 }
 
 fn announce_current_job(connection: &mut Connection, core: &PoolCore) -> Result<(), RunError> {
@@ -834,7 +858,10 @@ mod tests {
     use noise_sv2::{INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE, Initiator};
     use zeroize::Zeroizing;
 
-    use super::{BlockPipeline, DeferredBlock, LedgerHost, announce_current_job, handle_events};
+    use super::{
+        BlockPipeline, DeferredBlock, LedgerHost, announce_current_job,
+        close_for_consensus_quarantine, handle_events,
+    };
 
     type TestResult = Result<(), FixtureError>;
 
@@ -905,6 +932,7 @@ mod tests {
             current_time: 1_700_000_600,
             locktime_cutoff: 1_700_000_000,
             staged_parent_mtp: 1_700_000_000,
+            coinbase_reserve: bitcoin_rs_wire::mining::CoinbaseReserve::EXACT,
             network: Network::Regtest,
             csv_active: true,
             segwit_active: true,
@@ -1304,6 +1332,31 @@ mod tests {
         }
     }
 
+    // POOL-10
+    #[test]
+    fn a_consensus_quarantine_closes_the_channel_group_and_ends_the_connection() -> TestResult {
+        let mut host = Host::new()?;
+        let _channel = host.open_channel()?;
+        assert!(!close_for_consensus_quarantine(
+            &mut host.connection,
+            &host.core
+        ));
+        *host.control.fail.lock() = Some(bitcoin_rs_wire::mining::MiningControlError::Quarantined);
+        assert!(host.core.refresh(None, Vec::new()).is_err());
+        assert!(
+            close_for_consensus_quarantine(&mut host.connection, &host.core),
+            "the connection loop must end"
+        );
+        let sent = host.connection.take_transmit();
+        let mut frames = host.miner.open(&sent)?;
+        let mut frame = take(&mut frames, mining_sv2::MESSAGE_TYPE_CLOSE_CHANNEL)?;
+        let close: mining_sv2::CloseChannel =
+            binary_sv2::from_bytes(&mut frame.payload).map_err(sv2("close decode"))?;
+        assert_eq!(close.reason_code.as_utf8_or_hex(), "consensus-quarantine");
+        assert_eq!(host.connection.session().channel_count(), 0);
+        Ok(())
+    }
+
     fn new_parent_work_is_accepted(host: &mut Host, channel: &Channel) -> TestResult {
         let next = host.core.install(candidate(101, 0xcd)?, Vec::new())?.job;
         let nonce = share_nonce(&next, &channel.prefix)?;
@@ -1386,6 +1439,55 @@ mod tests {
         assert!(
             waiter.is_none(),
             "Applied retry confirms and drops the waiter"
+        );
+        assert_eq!(
+            host.node_submissions(),
+            2,
+            "deferred retry re-queries node state"
+        );
+        let confirmed = host.miner.open(&host.connection.take_transmit())?;
+        assert!(has(&confirmed, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
+        Ok(())
+    }
+
+    // POOL-05
+    #[test]
+    fn memory_refusal_withholds_success_and_retries_authoritative_state() -> TestResult {
+        let mut host = Host::new()?;
+        let channel = host.open_channel()?;
+        let job = Arc::clone(&host.job);
+        let winner = block_nonces(&job, &channel.prefix, 1)?
+            .pop()
+            .ok_or(FixtureError::NonceSpace(1))?;
+
+        *host.control.fail.lock() = Some(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+            compact_str::CompactString::from("block memory exhausted"),
+        ));
+        let pending = host.submit(&channel, 1, &job, winner)?;
+        assert!(
+            !has(&pending, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS),
+            "memory refusal must be withheld, not confirmed"
+        );
+        let hash = header_hash(&job, &channel.prefix, winner)?;
+        assert!(host.ledger.found_block_recorded(hash)?);
+        assert_eq!(host.deferred.len(), 1, "refused work is retained");
+        assert_eq!(host.node_submissions(), 1);
+
+        *host.control.fail.lock() = None;
+        let entry = host
+            .deferred
+            .pop()
+            .ok_or(FixtureError::Missing("retained waiter"))?;
+        let waiter = super::settle_one_deferred(
+            entry,
+            &host.ledger,
+            host.control.as_ref(),
+            &mut host.connection,
+            &host.core,
+        );
+        assert!(
+            waiter.is_none(),
+            "retry after memory refusal confirms and drops the waiter"
         );
         assert_eq!(
             host.node_submissions(),

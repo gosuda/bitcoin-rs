@@ -19,11 +19,12 @@ workspace = true
 # library default stays kernel-free so a plain `cargo build` needs no C++
 # toolchain — see docs/contracts/validation-default.md.
 default = []
+prevout-prefetch = ["bitcoin-rs-storage/prevout-prefetch"]
 # Cross-crate tests and benchmarks that deliberately exercise low-level
 # follower-free mutation. Any downstream can enable this feature; the
 # production-build guarantee is in-workspace, where only dev-dependencies
 # select it and the g17 gate fails if it leaks into a shipped target.
-test-seam = ["bitcoin-rs-storage/test-seam"]
+test-seam = ["bitcoin-rs-consensus/test-seam", "bitcoin-rs-storage/test-seam"]
 kernel = ["bitcoin-rs-consensus/kernel"]
 surrealkv = [
     "bitcoin-rs-storage/surrealkv",
@@ -56,7 +57,7 @@ sonic-rs.workspace = true
 
 [dev-dependencies]
 bitcoin-rs-chain = { workspace = true, default-features = false, features = ["test-seam"] }
-bitcoin-rs-consensus = { workspace = true, features = ["test-seam"] }
+bitcoin-rs-consensus = { workspace = true, features = ["test-seam", "p2mr-pqsig"] }
 bitcoin.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

@@ -21,7 +21,8 @@ fn any_budget_state() -> BudgetState {
         owner_caps[i] = cap;
         i += 1;
     }
-    let block_staged: bool = kani::any();
+    let engine_cache_sample: u32 = kani::any();
+    kani::assume(engine_cache_sample <= 4);
     let block_refused: bool = kani::any();
     let is_mdbx: bool = kani::any();
     let foreground_reserve: u32 = 1;
@@ -33,7 +34,7 @@ fn any_budget_state() -> BudgetState {
     BudgetState {
         charges,
         reserved,
-        block_staged,
+        engine_cache_sample,
         block_refused,
         consensus_invalid,
         is_mdbx,
@@ -69,45 +70,181 @@ fn any_bg_owner() -> AllocationOwner {
     }
 }
 
-fn any_action() -> Action {
-    let tag: u8 = kani::any();
-    let amt: u32 = kani::any();
-    kani::assume(tag < 22);
-    kani::assume(amt <= 2);
-    match tag {
-        0 => Action::ReserveIngress(amt),
-        1 => Action::RefuseIngress(amt),
-        2 => Action::AllocateIngress(amt),
-        3 => Action::ApplyBlock(amt),
-        4 => Action::ReserveBackground(any_bg_owner(), amt),
-        5 => Action::AllocateBackground(any_bg_owner(), amt),
-        6 => Action::ReleaseBackground(any_bg_owner(), amt),
-        7 => Action::ReserveCoinCache(amt),
-        8 => Action::AllocateCoinCache(amt),
-        9 => Action::ReleaseCoinCache(amt),
-        10 => Action::GrowEngineCache(amt),
-        11 => Action::ShrinkEngineCache(amt),
-        12 => Action::ReserveEngineCache(amt),
-        13 => Action::AllocateEngineCache(amt),
-        14 => Action::ReleaseEngineCache(amt),
-        15 => Action::ReservePeerOutbound(amt),
-        16 => Action::AllocatePeerOutbound(amt),
-        17 => Action::ReleasePeerOutbound(amt),
-        18 => Action::ReservePeerReceive(amt),
-        19 => Action::AllocatePeerReceive(amt),
-        20 => Action::ReleasePeerReceive(amt),
-        _ => Action::Stutter,
+fn any_amount() -> u32 {
+    let amount: u32 = kani::any();
+    kani::assume(amount <= 2);
+    amount
+}
+
+fn prove_budget_step(a: Action) {
+    let s = any_budget_state();
+    kani::assume(safety(&s));
+    let s_next = step(&s, a);
+    assert!(safety(&s_next));
+    assert!(s_next.total_committed() <= u64::from(s_next.total_budget));
+    let image = AllocationOwner::StagedImages.index();
+    if matches!(a, Action::ReserveIngress(_)) && s_next.reserved[image] > s.reserved[image] {
+        assert!(
+            s_next.charged_at(image) + u64::from(s_next.reserved[image])
+                <= u64::from(s.ingress_cap)
+        );
     }
 }
 
 // BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
 #[kani::proof]
-fn harness_budget_step_inductive_safety() {
-    let s = any_budget_state();
-    kani::assume(safety(&s));
-    let a = any_action();
-    let s_next = step(&s, a);
-    assert!(safety(&s_next));
+fn harness_budget_step_inductive_safety_reserve_ingress() {
+    prove_budget_step(Action::ReserveIngress(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_refuse_ingress() {
+    prove_budget_step(Action::RefuseIngress(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_allocate_ingress() {
+    prove_budget_step(Action::AllocateIngress(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_apply_block() {
+    prove_budget_step(Action::ApplyBlock(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_reserve_background() {
+    prove_budget_step(Action::ReserveBackground(any_bg_owner(), any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_allocate_background() {
+    prove_budget_step(Action::AllocateBackground(any_bg_owner(), any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_release_background() {
+    prove_budget_step(Action::ReleaseBackground(any_bg_owner(), any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_reserve_coin_cache() {
+    prove_budget_step(Action::ReserveCoinCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_allocate_coin_cache() {
+    prove_budget_step(Action::AllocateCoinCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_release_coin_cache() {
+    prove_budget_step(Action::ReleaseCoinCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_grow_engine_cache() {
+    prove_budget_step(Action::GrowEngineCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_shrink_engine_cache() {
+    prove_budget_step(Action::ShrinkEngineCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_reserve_engine_cache() {
+    prove_budget_step(Action::ReserveEngineCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_allocate_engine_cache() {
+    prove_budget_step(Action::AllocateEngineCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_release_engine_cache() {
+    prove_budget_step(Action::ReleaseEngineCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_reserve_peer_outbound() {
+    prove_budget_step(Action::ReservePeerOutbound(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_allocate_peer_outbound() {
+    prove_budget_step(Action::AllocatePeerOutbound(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_release_peer_outbound() {
+    prove_budget_step(Action::ReleasePeerOutbound(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_reserve_peer_receive() {
+    prove_budget_step(Action::ReservePeerReceive(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_allocate_peer_receive() {
+    prove_budget_step(Action::AllocatePeerReceive(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_release_peer_receive() {
+    prove_budget_step(Action::ReleasePeerReceive(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_reserve_execution() {
+    prove_budget_step(Action::ReserveExecution(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_sample_engine_cache() {
+    prove_budget_step(Action::SampleEngineCache(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_set_mdbx() {
+    prove_budget_step(Action::SetMdbx(kani::any()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_transfer_receive_to_image() {
+    prove_budget_step(Action::TransferReceiveToImage(any_amount()));
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-06, BUD-07
+#[kani::proof]
+fn harness_budget_step_inductive_safety_stutter() {
+    prove_budget_step(Action::Stutter);
 }
 
 // BUD-01
@@ -123,6 +260,17 @@ fn harness_reservation_before_allocation() {
     let res = s.allocate(owner, amt);
     assert_eq!(res, Err(BudgetError::UnreservedAllocation));
     assert_eq!(s.charges[owner.index()], original_charge);
+}
+
+// BUD-06
+#[kani::proof]
+fn harness_engine_sampling_preserves_owned_charges() {
+    let s = any_budget_state();
+    kani::assume(safety(&s));
+    let amount: u32 = kani::any();
+    let next = step(&s, Action::SampleEngineCache(amount));
+    assert_eq!(next.charges, s.charges);
+    assert_eq!(next.reserved, s.reserved);
 }
 
 // BUD-03
@@ -155,26 +303,20 @@ fn harness_foreground_capacity_preserved() {
     );
 }
 
-// BUD-06, BUD-07
-#[kani::proof]
-fn harness_total_charges_and_reservations_bounded() {
-    let s = any_budget_state();
-    kani::assume(safety(&s));
-    let a = any_action();
-    let s_next = step(&s, a);
-    assert!(s_next.total_committed() <= u64::from(s_next.total_budget));
-}
-
 // BUD-06
 #[kani::proof]
-fn harness_mdbx_zero_engine_cache_reporting() {
+fn harness_mdbx_activation_preserves_owned_engine_receipts() {
     let s = any_budget_state();
-    kani::assume(s.is_mdbx);
     kani::assume(safety(&s));
-    let a = any_action();
-    let s_next = step(&s, a);
-    assert_eq!(s_next.charges[AllocationOwner::EngineCache.index()], 0);
-    assert_eq!(s_next.reserved[AllocationOwner::EngineCache.index()], 0);
+    let mut next = step(&s, Action::SetMdbx(true));
+    assert!(next.is_mdbx);
+    assert_eq!(next.engine_cache_sample, 0);
+    assert_eq!(next.charges, s.charges);
+    assert_eq!(next.reserved, s.reserved);
+    assert_eq!(
+        next.reserve(AllocationOwner::EngineCache, 1),
+        Err(BudgetError::EngineCacheUnsupported),
+    );
 }
 
 // BUD-06
@@ -186,9 +328,31 @@ fn harness_negative_control_mdbx_engine_cache_reporting() {
     kani::assume(safety(&s));
     let amt: u32 = kani::any();
     kani::assume(amt > 0 && amt <= 2);
-    let s_next = step_mutant_mdbx_engine_cache(&s, Action::GrowEngineCache(amt));
-    assert_eq!(s_next.charges[AllocationOwner::EngineCache.index()], 0);
-    assert_eq!(s_next.reserved[AllocationOwner::EngineCache.index()], 0);
+    let s_next = step_mutant_mdbx_engine_cache(&s, Action::SampleEngineCache(amt));
+    assert_eq!(s_next.engine_cache_sample, 0);
+}
+
+// BUD-01, BUD-02, BUD-05, BUD-07
+#[kani::proof]
+fn harness_receive_transfer_conserves_total_and_preserves_refused_source() {
+    let s = any_budget_state();
+    kani::assume(safety(&s));
+    let bytes: u32 = kani::any();
+    kani::assume(bytes > 0 && bytes <= 4);
+    let image = AllocationOwner::StagedImages.index();
+    let receive = AllocationOwner::PeerReceive.index();
+    let fits = bytes <= s.charges[receive]
+        && s.charged_at(image) + u64::from(s.reserved[image]) + u64::from(bytes)
+            <= u64::from(s.ingress_cap);
+    let next = step(&s, Action::TransferReceiveToImage(bytes));
+    assert_eq!(next.total_committed(), s.total_committed());
+    assert_eq!(next.reserved, s.reserved);
+    if fits {
+        assert_eq!(next.charges[receive], s.charges[receive] - bytes);
+        assert_eq!(next.charges[image], s.charges[image] + bytes);
+    } else {
+        assert_eq!(next.charges, s.charges);
+    }
 }
 
 // BUD-03

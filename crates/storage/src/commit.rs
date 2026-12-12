@@ -1,18 +1,140 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{Hash256, Header};
 use bytes::Bytes;
+use hashbrown::{HashMap, HashSet};
 
 use crate::block_file::BlockFilePosition;
 use crate::coins::{CoinStore, WindowDelta};
 use crate::durable_head::{
-    DURABLE_HEAD_KEY, DurableHead, SCRIPT_ATTESTATION_KEY, SCRIPT_ATTESTATION_SUFFIX_KEY,
-    ScriptAttestation,
+    DURABLE_HEAD_KEY, DurableHead, SCRIPT_ATTESTATION_KEY, ScriptAttestation,
 };
 use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
+use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
+
+const OPERATOR_KEY_PREFIX_LEN: usize = b"operator-invalid-root:".len();
+const OPERATOR_INVALID_ROOT_PREFIX: &[u8; OPERATOR_KEY_PREFIX_LEN] = b"operator-invalid-root:";
+const OPERATOR_HEADER_PREFIX: &[u8; OPERATOR_KEY_PREFIX_LEN] = b"operator-saved-header:";
+
+pub type OperatorHeader = (Hash256, [u8; Header::LEN]);
+
+fn operator_header_key(
+    prefix: &[u8; OPERATOR_KEY_PREFIX_LEN],
+    hash: Hash256,
+) -> [u8; OPERATOR_KEY_PREFIX_LEN + 32] {
+    let mut key = [0; OPERATOR_KEY_PREFIX_LEN + 32];
+    key[..prefix.len()].copy_from_slice(prefix);
+    key[prefix.len()..].copy_from_slice(hash.as_byte_array());
+    key
+}
+
+fn stage_operator_invalidation(
+    batch: &mut crate::BufferedWriteBatch,
+    hash: Hash256,
+    header: &[u8; Header::LEN],
+) {
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, hash),
+        header,
+    );
+}
+
+fn stage_operator_headers(batch: &mut crate::BufferedWriteBatch, headers: &[OperatorHeader]) {
+    for (hash, header) in headers {
+        batch.put(
+            ColumnFamily::UtxoMeta,
+            &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            header,
+        );
+    }
+}
+
+fn decode_operator_header(bytes: &[u8; Header::LEN]) -> Result<Header, StorageError> {
+    bitcoin_rs_consensus::primitives::deserialize(bytes)
+        .map_err(|_| StorageError::InvalidOperation("invalid operator header record"))
+}
+
+fn stage_unreferenced_operator_header_deletes(
+    batch: &mut crate::BufferedWriteBatch,
+    existing_roots: &[OperatorHeader],
+    saved_headers: &[OperatorHeader],
+    cleared: &[Hash256],
+    retained: &[OperatorHeader],
+) -> Result<(), StorageError> {
+    if saved_headers.is_empty() {
+        return Ok(());
+    }
+    let cleared_set: HashSet<Hash256> = cleared.iter().copied().collect();
+    let uncleared = existing_roots
+        .iter()
+        .filter(|(hash, _)| !cleared_set.contains(hash));
+    let mut keep = HashSet::new();
+    let mut surviving_roots = Vec::new();
+    for (hash, bytes) in retained.iter().rev().chain(uncleared) {
+        let parent = decode_operator_header(bytes)?.prev_blockhash.0;
+        if keep.insert(*hash) {
+            surviving_roots.push((*hash, parent));
+        }
+    }
+    if surviving_roots.is_empty() {
+        for (hash, _) in saved_headers {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            );
+        }
+        return Ok(());
+    }
+    let mut saved_parents = HashMap::with_capacity(saved_headers.len());
+    let mut children: HashMap<Hash256, Vec<Hash256>> = HashMap::new();
+    for (hash, bytes) in saved_headers {
+        let header = decode_operator_header(bytes)?;
+        let parent = header.prev_blockhash.0;
+        saved_parents.insert(*hash, parent);
+        children.entry(parent).or_default().push(*hash);
+    }
+    let mut stack = Vec::new();
+    for (root, mut parent) in surviving_roots {
+        while let Some(&grandparent) = saved_parents.get(&parent) {
+            if !keep.insert(parent) {
+                break;
+            }
+            parent = grandparent;
+        }
+        stack.push(root);
+        while let Some(current) = stack.pop() {
+            let Some(kids) = children.remove(&current) else {
+                continue;
+            };
+            for kid in kids {
+                keep.insert(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    for (hash, _) in saved_headers {
+        if !keep.contains(hash) {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum DisconnectMode<'a> {
+    Ordinary,
+    Invalidate {
+        root_header: &'a [u8; Header::LEN],
+        headers: &'a [OperatorHeader],
+    },
+}
 
 /// Receipt certifying that an accepted prefix has committed durably.
 ///
@@ -70,7 +192,8 @@ impl DurableReceipt {
     }
 }
 
-/// Staged data for a valid prefix of blocks ready for atomic commit.
+/// Staged rows of one epoch ready for atomic commit. The coin rows are the
+/// dirty records of the coin store.
 #[derive(Clone, Debug)]
 pub struct AcceptedPrefix {
     pub expected_head: Option<DurableHead>,
@@ -78,7 +201,6 @@ pub struct AcceptedPrefix {
     pub undo_rows: Vec<(u32, Hash256, Bytes)>,
     pub body_rows: Vec<(u32, Hash256, BlockFilePosition)>,
     pub attestation: Option<ScriptAttestation>,
-    pub coin_delta: WindowDelta,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +209,8 @@ pub enum CommitError {
     AdmissionClosed,
     #[error("durable head moved since it was read")]
     PreconditionFailed,
+    #[error("a direct coin write was requested while an epoch holds dirty coin records")]
+    EpochOpen,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -148,27 +272,6 @@ impl CommitAuthority {
         &self.store
     }
 
-    pub fn in_flight_snapshot_activation(
-        &self,
-    ) -> Result<Option<crate::snapshot_activation::SnapshotActivationMarker>, StorageError> {
-        use crate::snapshot_activation::{SNAPSHOT_ACTIVATION_KEY, SnapshotActivationMarker};
-
-        let Some(marker_bytes) = self
-            .store
-            .get(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY)?
-        else {
-            return Ok(None);
-        };
-        SnapshotActivationMarker::decode(&marker_bytes)
-            .map(Some)
-            .ok_or_else(|| {
-                StorageError::IncompatibleData(
-                    "snapshot activation marker is unreadable; refusing to treat it as absent"
-                        .to_owned(),
-                )
-            })
-    }
-
     #[cfg(any(test, feature = "test-seam"))]
     pub fn set_fault(&self, fault: Arc<dyn CommitFault>) {
         *self.fault.lock() = Some(fault);
@@ -188,11 +291,15 @@ impl CommitAuthority {
         }
     }
 
-    /// One atomic engine batch: head, attestation, undo rows, body index, coins
-    /// (TLA `CommitBatch`, RCV-02, CMT-01, CMT-02 step 4).
+    /// One atomic engine batch: head, attestation, undo rows, body index and
+    /// the dirty coin records of the epoch (TLA `CommitBatch`, RCV-02,
+    /// CMT-01, CMT-02 step 4), plus the coin statistics row of a new head
+    /// (RCV-19).
     ///
-    /// Cache install runs strictly after durable success (TLA `InstallCache`, CMT-02 step 5, CMT-03).
-    /// Ambiguous storage failures close admission permanently (TLA `FailAmbiguous`, CMT-04).
+    /// The dirty records become clean strictly after durable success (TLA
+    /// `InstallCache`, CMT-02 step 5, CMT-03). Every failure drops the dirty
+    /// records; ambiguous storage failures also close admission permanently
+    /// (TLA `FailAmbiguous`, CMT-04).
     ///
     /// The parameter is the accepted-prefix type, never a plain block (MOD-02):
     ///
@@ -206,15 +313,34 @@ impl CommitAuthority {
     /// }
     /// ```
     pub fn commit_prefix(&self, prefix: AcceptedPrefix) -> Result<DurableReceipt, CommitError> {
+        let committed = self.commit_epoch(&prefix);
+        if committed.is_err() {
+            self.coins.discard_dirty();
+        }
+        committed
+    }
+
+    fn commit_epoch(&self, prefix: &AcceptedPrefix) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
         }
         #[cfg(any(test, feature = "test-seam"))]
-        self.check_fault(&prefix)?;
+        self.check_fault(prefix)?;
 
+        #[cfg(debug_assertions)]
+        self.coins.validate_dirty_absence()?;
+        let coin_delta = self.coins.dirty_delta();
         let mut batch = self.store.new_batch();
-        self.stage_commit_rows(&mut batch, &prefix)?;
-        let stats_feed = self.coins.plan_stats_feed(&prefix.coin_delta)?;
+        self.stage_commit_rows(&mut batch, prefix)?;
+        self.coins.append_window(&mut batch, &coin_delta)?;
+        let new_head = prefix.expected_head != Some(prefix.next_head);
+        let stats = (new_head && self.coins.tracks_coin_stats())
+            .then(|| self.coins.dirty_stats_change())
+            .transpose()?;
+        if let Some(stats) = &stats {
+            self.coins
+                .append_stats(&mut batch, stats, &prefix.next_head);
+        }
         let fence = self.head_fence(prefix.expected_head.as_ref())?;
         batch.put(
             ColumnFamily::UtxoMeta,
@@ -226,8 +352,9 @@ impl CommitAuthority {
         match write_result {
             Ok(true) => {
                 #[cfg(any(test, feature = "test-seam"))]
-                self.notify_commit(&prefix);
-                self.coins.install_committed(&prefix.coin_delta, stats_feed);
+                self.notify_commit(prefix);
+                self.coins.install_committed(&coin_delta, stats.as_ref());
+                self.coins.discard_dirty();
                 Ok(DurableReceipt::from_head(&prefix.next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -238,180 +365,6 @@ impl CommitAuthority {
         }
     }
 
-    /// Commit the snapshot-activation head and clear the activation marker in
-    /// the same atomic batch (CMT-01).
-    ///
-    /// The staged snapshot coins were ingested under marker protection; this
-    /// batch is the only step that publishes them, so a crash either leaves
-    /// the marker (recovery wipes the coins) or lands head and marker clear
-    /// together.
-    pub fn commit_snapshot_activation(
-        &self,
-        prefix: AcceptedPrefix,
-        marker: &crate::snapshot_activation::SnapshotActivationMarker,
-    ) -> Result<DurableReceipt, CommitError> {
-        use crate::snapshot_activation::SNAPSHOT_ACTIVATION_KEY;
-
-        if self.is_admission_closed() {
-            return Err(CommitError::AdmissionClosed);
-        }
-        #[cfg(any(test, feature = "test-seam"))]
-        self.check_fault(&prefix)?;
-
-        let marker_frame = marker.encode();
-        let stored_marker = self
-            .store
-            .get(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY)?
-            .ok_or(CommitError::PreconditionFailed)?;
-        if stored_marker.as_slice() != marker_frame.as_slice() {
-            return Err(CommitError::PreconditionFailed);
-        }
-
-        let mut batch = self.store.new_batch();
-        self.stage_commit_rows(&mut batch, &prefix)?;
-        let stats_feed = self.coins.plan_stats_feed(&prefix.coin_delta)?;
-        let fence = self.head_fence(prefix.expected_head.as_ref())?;
-        batch.put(
-            ColumnFamily::UtxoMeta,
-            DURABLE_HEAD_KEY,
-            &prefix.next_head.encode(),
-        );
-        batch.delete(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY);
-
-        let conditions = [
-            fence.as_condition(),
-            WriteCondition::Equals {
-                cf: ColumnFamily::UtxoMeta,
-                key: SNAPSHOT_ACTIVATION_KEY,
-                expected: &marker_frame,
-            },
-        ];
-        let write_result = self.store.write_durable_if(&conditions, batch);
-        match write_result {
-            Ok(true) => {
-                #[cfg(any(test, feature = "test-seam"))]
-                self.notify_commit(&prefix);
-                self.coins.install_committed(&prefix.coin_delta, stats_feed);
-                Ok(DurableReceipt::from_head(&prefix.next_head))
-            }
-            Ok(false) => Err(CommitError::PreconditionFailed),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
-    }
-
-    /// Write the durable activation marker under the current-head fence.
-    ///
-    /// Must be called before any snapshot coin ingest so a restart can tell an
-    /// interrupted ingest from a completed activation.
-    pub fn begin_snapshot_activation(
-        &self,
-        expected: Option<&DurableHead>,
-        marker: &crate::snapshot_activation::SnapshotActivationMarker,
-    ) -> Result<(), CommitError> {
-        use crate::snapshot_activation::SNAPSHOT_ACTIVATION_KEY;
-
-        if self.is_admission_closed() {
-            return Err(CommitError::AdmissionClosed);
-        }
-        let fence = self.head_fence(expected)?;
-        let mut batch = self.store.new_batch();
-        batch.put(
-            ColumnFamily::UtxoMeta,
-            SNAPSHOT_ACTIVATION_KEY,
-            &marker.encode(),
-        );
-        match self.store.write_durable_if(&[fence.as_condition()], batch) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(CommitError::PreconditionFailed),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
-    }
-
-    /// Reconcile an interrupted snapshot activation at boot (CMT-03).
-    ///
-    /// A marker without its activation head means the coin ingest was
-    /// interrupted: the staged coins are wiped before anything reads the
-    /// coins keyspace and the marker is handed back to the caller. The
-    /// caller clears the marker with [`Self::clear_snapshot_activation_marker`]
-    /// only after the out-of-band rollback cleanup (the orphan snapshot-base
-    /// checkpoint removal) succeeds, so a failed cleanup keeps the marker
-    /// durable and the next restart re-runs the rollback instead of adopting
-    /// an uncommitted checkpoint. Calling this again after a partial
-    /// rollback is idempotent: the coins are wiped again and the same marker
-    /// is returned. A marker whose base hash matches the durable head is
-    /// corruption, because the head commit clears the marker atomically.
-    pub fn recover_snapshot_activation(
-        &self,
-    ) -> Result<Option<crate::snapshot_activation::SnapshotActivationMarker>, CommitError> {
-        let outcome = self.recover_snapshot_activation_inner();
-        if let Err(CommitError::Storage(_)) = &outcome {
-            self.close_admission();
-        }
-        outcome
-    }
-
-    /// Durably clear the activation marker after the rollback cleanup
-    /// succeeded. Absent-marker no-ops are fine: this runs only after
-    /// [`Self::recover_snapshot_activation`] returned a marker.
-    pub fn clear_snapshot_activation_marker(&self) -> Result<(), CommitError> {
-        use crate::snapshot_activation::SNAPSHOT_ACTIVATION_KEY;
-
-        let mut batch = self.store.new_batch();
-        batch.delete(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY);
-        match self.store.write_durable_if(&[], batch) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
-    }
-
-    fn recover_snapshot_activation_inner(
-        &self,
-    ) -> Result<Option<crate::snapshot_activation::SnapshotActivationMarker>, CommitError> {
-        use crate::snapshot_activation::{SNAPSHOT_ACTIVATION_KEY, SnapshotActivationMarker};
-
-        let Some(marker_bytes) = self
-            .store
-            .get(ColumnFamily::UtxoMeta, SNAPSHOT_ACTIVATION_KEY)?
-        else {
-            return Ok(None);
-        };
-        let marker = SnapshotActivationMarker::decode(&marker_bytes).ok_or_else(|| {
-            CommitError::Storage(StorageError::IncompatibleData(
-                "snapshot activation marker is unreadable; refusing to treat it as absent"
-                    .to_owned(),
-            ))
-        })?;
-        let fence = self.head_fence(None)?;
-        if let HeadFence {
-            expected: Some(bytes),
-            ..
-        } = &fence
-        {
-            let stored_head = DurableHead::decode(bytes).ok_or_else(|| {
-                CommitError::Storage(StorageError::IncompatibleData(
-                    "durable head row is unreadable; refusing to treat it as absent".to_owned(),
-                ))
-            })?;
-            if stored_head.tip == marker.base_hash {
-                return Err(CommitError::Storage(StorageError::IncompatibleData(
-                    "activation marker survived its own head commit".to_owned(),
-                )));
-            }
-        }
-        self.coins.wipe()?;
-        Ok(Some(marker))
-    }
-
-    /// The stored head bytes as a write fence, refusing a stale caller view.
     fn head_fence(&self, expected: Option<&DurableHead>) -> Result<HeadFence, CommitError> {
         let stored = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?;
         match (stored, expected) {
@@ -443,10 +396,10 @@ impl CommitAuthority {
         )?;
 
         for (height, hash, record) in &prefix.undo_rows {
-            batch.put(
+            batch.put_value(
                 ColumnFamily::UndoData,
                 &block_undo_key(*height, *hash),
-                record,
+                record.clone(),
             );
         }
 
@@ -481,8 +434,6 @@ impl CommitAuthority {
                 &crate::encode_block_file_max_height(maximum),
             );
         }
-
-        self.coins.append_window(batch, &prefix.coin_delta)?;
         Ok(())
     }
 
@@ -503,15 +454,6 @@ impl CommitAuthority {
             SCRIPT_ATTESTATION_KEY,
             &attestation.row(next_head.commit_id),
         );
-        if let Some((level, commit_id)) =
-            self.suffix_row(expected_head, next_head, batch_attestation)?
-        {
-            batch.put(
-                ColumnFamily::UtxoMeta,
-                SCRIPT_ATTESTATION_SUFFIX_KEY,
-                &level.row(commit_id),
-            );
-        }
         Ok(())
     }
 
@@ -523,15 +465,95 @@ impl CommitAuthority {
             fault.after_commit(prefix, &receipt);
         }
     }
+    pub fn operator_invalid_roots(&self) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.operator_header_rows(OPERATOR_INVALID_ROOT_PREFIX)
+    }
+
+    pub fn operator_headers(&self) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.operator_header_rows(OPERATOR_HEADER_PREFIX)
+    }
+
+    fn operator_header_rows(&self, prefix: &[u8]) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.store
+            .iter_prefix(ColumnFamily::UtxoMeta, prefix)?
+            .map(|row| {
+                let (key, value) = row?;
+                let hash: &[u8; 32] = key[prefix.len()..].try_into().map_err(|_| {
+                    StorageError::InvalidOperation("invalid operator invalidation key")
+                })?;
+                let header = value.as_slice().try_into().map_err(|_| {
+                    StorageError::InvalidOperation("invalid operator invalidation value")
+                })?;
+                Ok((Hash256::from_le_bytes(hash), header))
+            })
+            .collect()
+    }
+
+    pub fn invalidate_side_branch(
+        &self,
+        root: Hash256,
+        header: &[u8; Header::LEN],
+        headers: &[OperatorHeader],
+    ) -> Result<(), CommitError> {
+        let mut batch = self.store.new_batch();
+        stage_operator_invalidation(&mut batch, root, header);
+        stage_operator_headers(&mut batch, headers);
+        self.commit_operator_invalidations(batch)
+    }
+
+    pub fn reconsider_blocks(
+        &self,
+        cleared: &[Hash256],
+        retained: &[OperatorHeader],
+    ) -> Result<(), CommitError> {
+        let mut batch = self.store.new_batch();
+        for &root in cleared {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, root),
+            );
+        }
+        for (hash, header) in retained {
+            stage_operator_invalidation(&mut batch, *hash, header);
+        }
+        let existing_roots = self.operator_invalid_roots()?;
+        let saved_headers = self.operator_headers()?;
+        stage_unreferenced_operator_header_deletes(
+            &mut batch,
+            &existing_roots,
+            &saved_headers,
+            cleared,
+            retained,
+        )?;
+        self.commit_operator_invalidations(batch)
+    }
+
+    fn commit_operator_invalidations(
+        &self,
+        batch: crate::BufferedWriteBatch,
+    ) -> Result<(), CommitError> {
+        if self.is_admission_closed() {
+            return Err(CommitError::AdmissionClosed);
+        }
+        self.store
+            .write_durable(batch)
+            .inspect_err(|_| self.close_admission())?;
+        Ok(())
+    }
+
     /// Commit a chain disconnection durably.
     pub fn commit_disconnect(
         &self,
         expected_head: &DurableHead,
         next_head: &DurableHead,
         coin_delta: WindowDelta,
+        mode: DisconnectMode<'_>,
     ) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
+        }
+        if self.coins.has_dirty() {
+            return Err(CommitError::EpochOpen);
         }
         let stored_bytes = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?;
         let condition = match &stored_bytes {
@@ -557,12 +579,29 @@ impl CommitAuthority {
             DURABLE_HEAD_KEY,
             &next_head.encode(),
         );
+        if let DisconnectMode::Invalidate {
+            root_header,
+            headers,
+        } = mode
+        {
+            stage_operator_invalidation(&mut batch, expected_head.tip, root_header);
+            stage_operator_headers(&mut batch, headers);
+        }
         self.coins.append_window(&mut batch, &coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(&coin_delta)?;
+        let stats = self.batch_stats(&coin_delta)?;
+        if let Some(stats) = &stats {
+            self.coins.append_stats_at(
+                &mut batch,
+                stats,
+                next_head,
+                next_head.height,
+                next_head.chain_tx_count,
+            );
+        }
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(&coin_delta, stats_feed);
+                self.coins.install_committed(&coin_delta, stats.as_ref());
                 Ok(DurableReceipt::from_head(next_head))
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -576,10 +615,13 @@ impl CommitAuthority {
     /// Write a coin-only delta under the current head precondition.
     ///
     /// Used during boot rewind when the checkpoint image has coins ahead of
-    /// the durable head. The head row is unchanged.
+    /// the durable head. The head row and the coin statistics row are unchanged.
     pub fn rewind_coins(&self, coin_delta: &WindowDelta) -> Result<(), CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
+        }
+        if self.coins.has_dirty() {
+            return Err(CommitError::EpochOpen);
         }
         let Some(head_bytes) = self.store.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)? else {
             return Ok(());
@@ -592,11 +634,11 @@ impl CommitAuthority {
         let mut batch = self.store.new_batch();
         batch.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes);
         self.coins.append_window(&mut batch, coin_delta)?;
-        let stats_feed = self.coins.plan_stats_feed(coin_delta)?;
+        let stats = self.batch_stats(coin_delta)?;
         let write_result = self.store.write_durable_if(&[condition], batch);
         match write_result {
             Ok(true) => {
-                self.coins.install_committed(coin_delta, stats_feed);
+                self.coins.install_committed(coin_delta, stats.as_ref());
                 Ok(())
             }
             Ok(false) => Err(CommitError::PreconditionFailed),
@@ -607,50 +649,19 @@ impl CommitAuthority {
         }
     }
 
+    fn batch_stats(&self, coin_delta: &WindowDelta) -> Result<Option<StatsDelta>, StorageError> {
+        self.coins
+            .tracks_coin_stats()
+            .then(|| self.coins.stats_change(coin_delta))
+            .transpose()
+    }
+
     fn load_attestation(&self, head: &DurableHead) -> Result<ScriptAttestation, StorageError> {
         self.store
             .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_KEY)?
             .map_or(Ok(ScriptAttestation::Unattested), |row| {
                 ScriptAttestation::from_row(&row, head)
             })
-    }
-
-    fn load_suffix_attestation(
-        &self,
-        head: &DurableHead,
-    ) -> Result<ScriptAttestation, StorageError> {
-        self.store
-            .get(ColumnFamily::UtxoMeta, SCRIPT_ATTESTATION_SUFFIX_KEY)?
-            .map_or(Ok(ScriptAttestation::Unattested), |row| {
-                ScriptAttestation::from_row(&row, head)
-            })
-    }
-
-    fn suffix_row(
-        &self,
-        expected: Option<&DurableHead>,
-        next: &DurableHead,
-        attestation: Option<ScriptAttestation>,
-    ) -> Result<Option<(ScriptAttestation, u64)>, StorageError> {
-        if !matches!(
-            next.assumeutxo,
-            crate::assumeutxo::AssumeUtxoDiskStatus::Validating { .. }
-        ) {
-            return Ok(None);
-        }
-        let level = match expected {
-            Some(current)
-                if matches!(
-                    current.assumeutxo,
-                    crate::assumeutxo::AssumeUtxoDiskStatus::Validating { .. }
-                ) =>
-            {
-                let previous = self.load_suffix_attestation(current)?;
-                attestation.map_or(previous, |batch| previous.min(batch))
-            }
-            _ => ScriptAttestation::Full,
-        };
-        Ok(Some((level, next.commit_id)))
     }
 }
 
@@ -686,7 +697,6 @@ mod tests {
         let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
         let authority = CommitAuthority::new(Arc::clone(&store), coins);
         let next = DurableHead {
-            assumeutxo: crate::assumeutxo::AssumeUtxoDiskStatus::Uninitialized,
             commit_id: 1,
             height: 5,
             tip: Hash256::from_le_bytes(&[7_u8; 32]),
@@ -701,7 +711,6 @@ mod tests {
                 undo_rows: Vec::new(),
                 body_rows: Vec::new(),
                 attestation: None,
-                coin_delta: WindowDelta::default(),
             })
             .unwrap_or_else(|error| panic!("first commit: {error}"));
         assert_eq!(receipt.commit_id(), 1);
@@ -714,5 +723,177 @@ mod tests {
             .unwrap_or_else(|| panic!("head row is present"));
         let stored = DurableHead::decode(&row);
         assert_eq!(stored.as_ref(), Some(&next));
+    }
+
+    fn header_with_parent(prev: Hash256, nonce: u32) -> OperatorHeader {
+        let mut header: Header =
+            bitcoin_rs_consensus::primitives::deserialize(&[0_u8; Header::LEN])
+                .unwrap_or_else(|_| panic!("zeroed header bytes deserialize"));
+        header.prev_blockhash = bitcoin_rs_consensus::primitives::BlockHash(prev);
+        header.nonce = nonce;
+        (Hash256::from(header.compute_hash()), header.to_bytes())
+    }
+
+    #[test]
+    fn reconsider_blocks_removes_unreferenced_headers_and_preserves_shared_ancestors() {
+        let genesis = Hash256::from_le_bytes(&[0_u8; 32]);
+        let shared_parent = header_with_parent(genesis, 1);
+        let left_root = header_with_parent(shared_parent.0, 2);
+        let left_child = header_with_parent(left_root.0, 3);
+        let right_root = header_with_parent(shared_parent.0, 4);
+        let right_child = header_with_parent(right_root.0, 5);
+
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+
+        authority
+            .invalidate_side_branch(
+                left_root.0,
+                &left_root.1,
+                &[shared_parent, left_root, left_child],
+            )
+            .unwrap_or_else(|e| panic!("invalidate left root: {e}"));
+        authority
+            .invalidate_side_branch(
+                right_root.0,
+                &right_root.1,
+                &[shared_parent, right_root, right_child],
+            )
+            .unwrap_or_else(|e| panic!("invalidate right root: {e}"));
+
+        authority
+            .reconsider_blocks(&[left_root.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider left root: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        let invalid_root_hashes: HashSet<Hash256> =
+            invalid_roots.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(invalid_root_hashes, HashSet::from([right_root.0]));
+
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        let saved_hashes: HashSet<Hash256> = saved_headers.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            saved_hashes,
+            HashSet::from([shared_parent.0, right_root.0, right_child.0])
+        );
+
+        authority
+            .reconsider_blocks(&[right_root.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider right root: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        assert!(invalid_roots.is_empty());
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        assert!(saved_headers.is_empty());
+    }
+
+    #[test]
+    fn reconsider_blocks_preserves_nested_subtrees_in_both_root_orders() -> Result<(), CommitError>
+    {
+        let shared = header_with_parent(Hash256::from_le_bytes(&[0; 32]), 30);
+        let outer = header_with_parent(shared.0, 31);
+        let fork = header_with_parent(outer.0, 32);
+        let sibling = header_with_parent(fork.0, 35);
+        let discarded = header_with_parent(shared.0, 36);
+        let discarded_child = header_with_parent(discarded.0, 37);
+        let open = |store: Arc<dyn KvStore>| {
+            let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+            CommitAuthority::new(store, coins)
+        };
+
+        let earlier = header_with_parent(fork.0, 33);
+        let later = header_with_parent(fork.0, 34);
+        assert!(earlier.0.as_byte_array() < outer.0.as_byte_array());
+        assert!(outer.0.as_byte_array() < later.0.as_byte_array());
+        for nested in [earlier, later] {
+            let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+            let authority = open(Arc::clone(&store));
+            let expected = [shared, outer, fork, nested, sibling];
+            authority.invalidate_side_branch(outer.0, &outer.1, &expected)?;
+            authority.invalidate_side_branch(nested.0, &nested.1, &[nested])?;
+            authority.invalidate_side_branch(
+                discarded.0,
+                &discarded.1,
+                &[discarded, discarded_child],
+            )?;
+            authority.reconsider_blocks(&[discarded.0], &[])?;
+
+            let checkpoint = tempfile::tempdir().map_err(StorageError::Io)?;
+            store.checkpoint(checkpoint.path())?;
+            let image = crate::MemoryKvStore::open_checkpoint(checkpoint.path())?;
+            let reopened = open(Arc::new(image));
+            assert_eq!(
+                HashSet::<_>::from_iter(reopened.operator_invalid_roots()?),
+                HashSet::from([outer, nested])
+            );
+            assert_eq!(
+                HashSet::<_>::from_iter(reopened.operator_headers()?),
+                HashSet::from(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconsider_blocks_keeps_ancestors_and_subtree_of_retained_sibling_root() {
+        let genesis = Hash256::from_le_bytes(&[0_u8; 32]);
+        let parent = header_with_parent(genesis, 11);
+        let left_child = header_with_parent(parent.0, 12);
+        let right_sibling = header_with_parent(parent.0, 13);
+        let right_grandchild = header_with_parent(right_sibling.0, 14);
+
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+
+        authority
+            .invalidate_side_branch(
+                parent.0,
+                &parent.1,
+                &[parent, left_child, right_sibling, right_grandchild],
+            )
+            .unwrap_or_else(|e| panic!("invalidate parent: {e}"));
+
+        authority
+            .reconsider_blocks(&[parent.0], &[right_sibling])
+            .unwrap_or_else(|e| panic!("reconsider parent retaining sibling: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        let invalid_root_hashes: HashSet<Hash256> =
+            invalid_roots.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(invalid_root_hashes, HashSet::from([right_sibling.0]));
+
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        let saved_hashes: HashSet<Hash256> = saved_headers.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            saved_hashes,
+            HashSet::from([parent.0, right_sibling.0, right_grandchild.0])
+        );
+
+        authority
+            .reconsider_blocks(&[right_sibling.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider right sibling: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        assert!(invalid_roots.is_empty());
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        assert!(saved_headers.is_empty());
     }
 }

@@ -170,6 +170,57 @@ impl KvSnapshot for MemorySnapshot {
         Ok(self.cfs[cf.index()].get(key).cloned())
     }
 
+    fn get_bounded(
+        &self,
+        cf: ColumnFamily,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, crate::BoundedReadError> {
+        self.cfs[cf.index()]
+            .get(key)
+            .map(|value| crate::error::copy_bounded(value, max_bytes))
+            .transpose()
+    }
+
+    fn first_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<crate::KvPair>, crate::BoundedReadError> {
+        use core::ops::Bound::{Included, Unbounded};
+        self.cfs[cf.index()]
+            .range::<[u8], _>((Included(core::cmp::max(prefix, start)), Unbounded))
+            .next()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| crate::error::copy_row_bounded(key, value, max_bytes))
+            .transpose()
+    }
+
+    fn last_prefix_from_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        start: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<crate::KvPair>, crate::BoundedReadError> {
+        use core::ops::Bound::{Excluded, Included};
+        if start < prefix {
+            return Ok(None);
+        }
+        let end = crate::trait_::prefix_successor(prefix);
+        let bound = match end.as_deref() {
+            Some(end) if start >= end => Excluded(end),
+            _ => Included(start),
+        };
+        self.cfs[cf.index()]
+            .range::<[u8], _>((Included(prefix), bound))
+            .next_back()
+            .map(|(key, value)| crate::error::copy_row_bounded(key, value, max_bytes))
+            .transpose()
+    }
+
     fn iter_prefix<'a>(
         &'a self,
         cf: ColumnFamily,

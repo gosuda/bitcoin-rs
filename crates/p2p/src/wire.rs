@@ -9,7 +9,7 @@ use bitcoin::bip152::{
 use bitcoin::consensus::encode::{self, Decodable};
 use bitcoin::p2p::Magic;
 use bitcoin::p2p::address::{AddrV2Message, Address};
-use bitcoin::p2p::message::{CommandString, NetworkMessage};
+use bitcoin::p2p::message::CommandString;
 use bitcoin::p2p::message_blockdata::{GetBlocksMessage, GetHeadersMessage, Inventory};
 use bitcoin::p2p::message_bloom::{FilterAdd, FilterLoad};
 use bitcoin::p2p::message_compact_blocks::{BlockTxn, CmpctBlock, GetBlockTxn, SendCmpct};
@@ -18,7 +18,7 @@ use bitcoin::p2p::message_filter::{
 };
 use bitcoin::p2p::message_network::{Reject, VersionMessage};
 use bitcoin_rs_consensus::primitives::{
-    BlockImage, ConsensusDecode, ConsensusEncode, Header, Tx, deserialize,
+    BlockImage, ConsensusDecode, ConsensusEncode, Header, MAX_SUBVERSION_LENGTH, Tx, deserialize,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -92,6 +92,7 @@ pub enum Message {
     AddrV2(Vec<AddrV2Message>),
     SendAddrV2,
     Feature(crate::feature::FeatureAnnouncement),
+    Set324Alias(crate::aliases::Set324Alias),
     SendPackages(crate::packages::SendPackages),
     AncPkgInfo(crate::packages::AncPkgInfo),
     GetPkgTxns(crate::packages::GetPkgTxns),
@@ -144,6 +145,7 @@ impl Message {
             Self::AddrV2(_) => "addrv2",
             Self::SendAddrV2 => "sendaddrv2",
             Self::Feature(_) => crate::feature::FEATURE_COMMAND,
+            Self::Set324Alias(_) => "set324alias",
             Self::SendPackages(_) => "sendpackages",
             Self::AncPkgInfo(_) => "ancpkginfo",
             Self::GetPkgTxns(_) => "getpkgtxns",
@@ -154,6 +156,17 @@ impl Message {
         match CommandString::try_from_static(name) {
             Ok(command) => command,
             Err(_) => unreachable!("static P2P command name is valid"),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn requires_handshake_writer(&self) -> bool {
+        match self {
+            Self::Feature(_) | Self::Set324Alias(_) => true,
+            Self::Unknown { command, .. } => {
+                matches!(command.as_ref(), "feature" | "set324alias")
+            }
+            _ => false,
         }
     }
 
@@ -177,22 +190,26 @@ impl Message {
 }
 
 impl Message {
-    fn envelope(&self) -> NetworkMessage {
+    fn encode_bitcoin_payload<W: bitcoin::io::Write + ?Sized>(
+        &self,
+        writer: &mut W,
+    ) -> Result<usize, bitcoin::io::Error> {
+        use bitcoin::consensus::Encodable;
+
         match self {
-            Self::Version(message) => NetworkMessage::Version(message.clone()),
-            Self::Verack => NetworkMessage::Verack,
-            Self::Addr(addresses) => NetworkMessage::Addr(addresses.clone()),
-            Self::Inv(inventory) => NetworkMessage::Inv(inventory.clone()),
-            Self::GetData(inventory) => NetworkMessage::GetData(inventory.clone()),
-            Self::NotFound(inventory) => NetworkMessage::NotFound(inventory.clone()),
-            Self::GetBlocks(message) => NetworkMessage::GetBlocks(message.clone()),
-            Self::GetHeaders(message) => NetworkMessage::GetHeaders(message.clone()),
-            Self::MemPool => NetworkMessage::MemPool,
+            Self::Version(message) => message.consensus_encode(writer),
+            Self::Addr(addresses) => addresses.consensus_encode(writer),
+            Self::Inv(inventory) | Self::GetData(inventory) | Self::NotFound(inventory) => {
+                inventory.consensus_encode(writer)
+            }
+            Self::GetBlocks(message) => message.consensus_encode(writer),
+            Self::GetHeaders(message) => message.consensus_encode(writer),
             Self::Tx(_)
             | Self::Block(_)
             | Self::BlockBytes(_)
             | Self::Headers(_)
             | Self::Feature(_)
+            | Self::Set324Alias(_)
             | Self::SendPackages(_)
             | Self::AncPkgInfo(_)
             | Self::GetPkgTxns(_)
@@ -201,34 +218,32 @@ impl Message {
             | Self::StaleTip(_) => {
                 unreachable!("native payloads are encoded directly")
             }
-            Self::SendHeaders => NetworkMessage::SendHeaders,
-            Self::GetAddr => NetworkMessage::GetAddr,
-            Self::Ping(nonce) => NetworkMessage::Ping(*nonce),
-            Self::Pong(nonce) => NetworkMessage::Pong(*nonce),
-            Self::MerkleBlock(block) => NetworkMessage::MerkleBlock(block.clone()),
-            Self::FilterLoad(filter) => NetworkMessage::FilterLoad(filter.clone()),
-            Self::FilterAdd(filter) => NetworkMessage::FilterAdd(filter.clone()),
-            Self::FilterClear => NetworkMessage::FilterClear,
-            Self::GetCFilters(message) => NetworkMessage::GetCFilters(message.clone()),
-            Self::CFilter(message) => NetworkMessage::CFilter(message.clone()),
-            Self::GetCFHeaders(message) => NetworkMessage::GetCFHeaders(message.clone()),
-            Self::CFHeaders(message) => NetworkMessage::CFHeaders(message.clone()),
-            Self::GetCFCheckpt(message) => NetworkMessage::GetCFCheckpt(message.clone()),
-            Self::CFCheckpt(message) => NetworkMessage::CFCheckpt(message.clone()),
-            Self::SendCmpct(message) => NetworkMessage::SendCmpct(*message),
-            Self::CmpctBlock(message) => NetworkMessage::CmpctBlock(message.clone()),
-            Self::GetBlockTxn(message) => NetworkMessage::GetBlockTxn(message.clone()),
-            Self::BlockTxn(message) => NetworkMessage::BlockTxn(message.clone()),
-            Self::Alert(payload) => NetworkMessage::Alert(payload.clone()),
-            Self::Reject(message) => NetworkMessage::Reject(message.clone()),
-            Self::FeeFilter(rate) => NetworkMessage::FeeFilter(*rate),
-            Self::WtxidRelay => NetworkMessage::WtxidRelay,
-            Self::AddrV2(addresses) => NetworkMessage::AddrV2(addresses.clone()),
-            Self::SendAddrV2 => NetworkMessage::SendAddrV2,
-            Self::Unknown { command, payload } => NetworkMessage::Unknown {
-                command: command.clone(),
-                payload: payload.clone(),
-            },
+            Self::Ping(nonce) | Self::Pong(nonce) => nonce.consensus_encode(writer),
+            Self::MerkleBlock(block) => block.consensus_encode(writer),
+            Self::FilterLoad(filter) => filter.consensus_encode(writer),
+            Self::FilterAdd(filter) => filter.consensus_encode(writer),
+            Self::GetCFilters(message) => message.consensus_encode(writer),
+            Self::CFilter(message) => message.consensus_encode(writer),
+            Self::GetCFHeaders(message) => message.consensus_encode(writer),
+            Self::CFHeaders(message) => message.consensus_encode(writer),
+            Self::GetCFCheckpt(message) => message.consensus_encode(writer),
+            Self::CFCheckpt(message) => message.consensus_encode(writer),
+            Self::SendCmpct(message) => message.consensus_encode(writer),
+            Self::CmpctBlock(message) => message.consensus_encode(writer),
+            Self::GetBlockTxn(message) => message.consensus_encode(writer),
+            Self::BlockTxn(message) => message.consensus_encode(writer),
+            Self::Alert(payload) => payload.consensus_encode(writer),
+            Self::Reject(message) => message.consensus_encode(writer),
+            Self::FeeFilter(rate) => rate.consensus_encode(writer),
+            Self::AddrV2(addresses) => addresses.consensus_encode(writer),
+            Self::Verack
+            | Self::MemPool
+            | Self::SendHeaders
+            | Self::GetAddr
+            | Self::FilterClear
+            | Self::WtxidRelay
+            | Self::SendAddrV2 => Ok(0),
+            Self::Unknown { payload, .. } => writer.write(payload),
         }
     }
 }
@@ -245,6 +260,8 @@ pub enum PeerError {
     NativeDecode(#[from] bitcoin_rs_consensus::primitives::DecodeError),
     #[error("feature error: {0}")]
     Feature(#[from] crate::feature::FeatureError),
+    #[error("set324alias error: {0}")]
+    Alias(#[from] crate::aliases::AliasError),
     #[error("package error: {0}")]
     Package(#[from] crate::packages::PackageError),
     #[error("staletip error: {0}")]
@@ -301,6 +318,7 @@ impl PeerError {
                     | Self::Varint(_)
                     | Self::NativeDecode(_)
                     | Self::Feature(_)
+                    | Self::Alias(_)
                     | Self::Package(_)
                     | Self::StaleTip(_)
                     | Self::Misbehavior(_)
@@ -385,6 +403,7 @@ pub(crate) fn message_payload(message: &Message) -> Result<bytes::Bytes, PeerErr
     let payload = match message {
         Message::Block(block) => block.bytes().clone(),
         Message::BlockBytes(bytes) | Message::PkgTxnsPayload(bytes) => bytes.clone(),
+        Message::Set324Alias(aliases) => aliases.payload().clone(),
         other => bytes::Bytes::from(encode_payload(other)?),
     };
     if payload.len() > MAX_MESSAGE_PAYLOAD {
@@ -498,6 +517,20 @@ impl V1Receiver {
         self.body.is_some()
     }
 
+    pub(crate) fn received_len(&self) -> usize {
+        self.header_filled
+            + self
+                .body
+                .as_ref()
+                .map_or(0, |body| HEADER_LEN + body.payload.len())
+    }
+
+    pub(crate) fn memory(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::inbound::block_memory::BlockMemory>> {
+        self.memory.as_ref()
+    }
+
     pub(crate) fn bind_memory(
         &mut self,
         memory: &std::sync::Arc<crate::inbound::block_memory::BlockMemory>,
@@ -536,9 +569,21 @@ impl V1Receiver {
         &mut self,
         reader: &mut R,
         expected_magic: Magic,
+        account: impl FnMut(&str, &[u8], usize),
+        check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+    ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
+        self.read_message_or_drop(reader, expected_magic, account, check, admit, |_, _| {})
+    }
+
+    pub(crate) fn read_message_or_drop<R: Read>(
+        &mut self,
+        reader: &mut R,
+        expected_magic: Magic,
         mut account: impl FnMut(&str, &[u8], usize),
         check: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
         admit: impl FnOnce(&str, &[u8]) -> Result<(), PeerError>,
+        on_drop: impl FnOnce(&str, &[u8]),
     ) -> Result<Option<(Message, bytes::Bytes)>, PeerError> {
         let mut body = if let Some(body) = self.body.take() {
             body
@@ -567,6 +612,7 @@ impl V1Receiver {
         );
         check(&body.command, &body.payload)?;
         if body.command == "block" && !body.payload.transfer_to_image() {
+            on_drop(&body.command, &body.payload);
             return Ok(None);
         }
         admit(&body.command, &body.payload)?;
@@ -646,6 +692,7 @@ pub fn wire_len(message: &Message) -> Result<usize, PeerError> {
         Message::GetPkgTxns(request) => request.encode()?.len(),
         Message::PkgTxns(package) => pkgtxns_payload_len(package)?,
         Message::StaleTip(announcement) => crate::staletip::encode(announcement)?.len(),
+        Message::Set324Alias(aliases) => aliases.payload().len(),
         Message::Feature(feature) => {
             let id_len = feature.id.as_bytes().len();
             let data_len = feature.data.len();
@@ -663,11 +710,9 @@ pub fn wire_len(message: &Message) -> Result<usize, PeerError> {
                 .and_then(|l| l.checked_add(data_len))
                 .ok_or(PeerError::PayloadTooLarge(usize::MAX))?
         }
-        other => {
-            let envelope = other.envelope();
-            bitcoin::consensus::Encodable::consensus_encode(&envelope, &mut bitcoin::io::sink())
-                .map_err(encode::Error::from)?
-        }
+        other => other
+            .encode_bitcoin_payload(&mut bitcoin::io::sink())
+            .map_err(encode::Error::from)?,
     };
     HEADER_LEN
         .checked_add(payload_len)
@@ -691,6 +736,7 @@ pub fn encode_payload(message: &Message) -> Result<Vec<u8>, PeerError> {
                 payload.push(0);
             }
         }
+        Message::Set324Alias(aliases) => payload.extend_from_slice(aliases.payload()),
         Message::Feature(feature) => {
             let encoded = crate::feature::encode(feature)?;
             payload.extend_from_slice(&encoded);
@@ -702,7 +748,15 @@ pub fn encode_payload(message: &Message) -> Result<Vec<u8>, PeerError> {
         Message::StaleTip(announcement) => {
             payload.extend_from_slice(&crate::staletip::encode(announcement)?);
         }
-        other => payload.extend_from_slice(&encode::serialize(&other.envelope())),
+        other => {
+            let payload_len = other
+                .encode_bitcoin_payload(&mut bitcoin::io::sink())
+                .map_err(encode::Error::from)?;
+            payload.reserve_exact(payload_len);
+            other
+                .encode_bitcoin_payload(&mut payload)
+                .map_err(encode::Error::from)?;
+        }
     }
     Ok(payload)
 }
@@ -784,6 +838,7 @@ pub(crate) fn decode_payload(command: &str, payload: &bytes::Bytes) -> Result<Me
         "addrv2" => Message::AddrV2(decode_addrv2(payload)?),
         "sendaddrv2" => empty_payload(payload, Message::SendAddrV2)?,
         "feature" => Message::Feature(crate::feature::decode(payload)?),
+        "set324alias" => Message::Set324Alias(crate::aliases::Set324Alias::decode(payload)?),
         "sendpackages" => Message::SendPackages(crate::packages::SendPackages::decode(payload)?),
         "ancpkginfo" => Message::AncPkgInfo(crate::packages::AncPkgInfo::decode(payload)?),
         "getpkgtxns" => Message::GetPkgTxns(crate::packages::GetPkgTxns::decode(payload)?),
@@ -988,6 +1043,11 @@ fn decode_version(payload: &[u8]) -> Result<VersionMessage, PeerError> {
     } else {
         let len = bitcoin::consensus::encode::VarInt::consensus_decode(&mut reader)?.0;
         let len = usize::try_from(len).map_err(|_| PeerError::PayloadTooLarge(usize::MAX))?;
+        if len > MAX_SUBVERSION_LENGTH {
+            return Err(PeerError::Misbehavior(
+                "version user_agent exceeds 256 bytes",
+            ));
+        }
         if len > reader.len() {
             return Err(bitcoin::consensus::encode::Error::ParseFailed(
                 "version subversion exceeds the payload",
@@ -1972,6 +2032,33 @@ mod tests {
         assert!(version.user_agent.is_empty());
         assert_eq!(version.start_height, -1);
         assert!(version.relay);
+        Ok(())
+    }
+
+    #[test]
+    fn version_user_agent_capped_at_256_bytes() -> Result<(), PeerError> {
+        fn payload_with_agent(agent_len: usize) -> Result<Vec<u8>, PeerError> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&70_017u32.to_le_bytes());
+            payload.extend_from_slice(&0u64.to_le_bytes());
+            payload.extend_from_slice(&0i64.to_le_bytes());
+            payload.extend_from_slice(&[0u8; 26]);
+            payload.extend_from_slice(&[0u8; 26]);
+            payload.extend_from_slice(&1u64.to_le_bytes());
+            payload.extend_from_slice(&serialize(&bitcoin::consensus::encode::VarInt(
+                u64::try_from(agent_len).map_err(|_| PeerError::PayloadTooLarge(agent_len))?,
+            )));
+            payload.extend_from_slice(&vec![b'x'; agent_len]);
+            Ok(payload)
+        }
+
+        let version = read_version_payload(&payload_with_agent(256)?)?;
+        assert_eq!(version.user_agent.len(), 256);
+
+        assert!(matches!(
+            read_version_payload(&payload_with_agent(257)?),
+            Err(PeerError::Misbehavior(_))
+        ));
         Ok(())
     }
 

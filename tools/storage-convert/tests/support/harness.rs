@@ -47,11 +47,21 @@ pub(crate) struct NormalizedUndoRowReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct RecodedBlockFileReport {
+    pub(crate) path: String,
+    pub(crate) records: u64,
+    pub(crate) unframed_source_bytes: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct ConversionReport {
     pub(crate) source_epoch: u32,
     pub(crate) target_epoch: u32,
     pub(crate) namespaces: Vec<NamespaceReport>,
     pub(crate) copied_files: Vec<CopiedFileReport>,
+    #[serde(default)]
+    pub(crate) recoded_block_files: Vec<RecodedBlockFileReport>,
     #[serde(default)]
     pub(crate) checkpoint_stats: Option<CoinStatsReport>,
     #[serde(default)]
@@ -150,4 +160,49 @@ fn collect_files_recursive(
         }
     }
     Ok(())
+}
+
+// Inspect the checkpoint artifact produced by an older conversion step, without
+// giving the current node its legacy live engine or accepting the old schema.
+pub(crate) fn read_legacy_checkpoint_fixture(
+    old_target: &Path,
+) -> TestResult<(tempfile::TempDir, bitcoin_rs_chain::recovery::RestoredState)> {
+    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_storage::checkpoint::{CHECKPOINT_ROOT, CURRENT_SCHEMA_VERSION};
+    use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
+
+    fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let to = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &to)?;
+            } else {
+                fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    let stage = tempfile::tempdir()?;
+    super::oracle::write_schema_marker(stage.path(), CURRENT_SCHEMA_VERSION)?;
+    if old_target.join(CHECKPOINT_ROOT).is_dir() {
+        copy_tree(
+            &old_target.join(CHECKPOINT_ROOT),
+            &stage.path().join(CHECKPOINT_ROOT),
+        )?;
+    }
+    if old_target.join(FULL_REVALIDATION_MARKER).is_file() {
+        fs::copy(
+            old_target.join(FULL_REVALIDATION_MARKER),
+            stage.path().join(FULL_REVALIDATION_MARKER),
+        )?;
+    }
+    let state = bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
+        stage.path(),
+        Network::Regtest,
+    )
+    .map_err(|error| TestError::Assertion(error.to_string()))?;
+    Ok((stage, state))
 }

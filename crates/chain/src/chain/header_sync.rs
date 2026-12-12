@@ -85,8 +85,11 @@ pub fn accept_headers(
     };
     for header in headers {
         let hash = Hash256::from(header.compute_hash());
+        if tree.is_operator_invalid_root(hash) {
+            return Err(ChainError::KnownInvalidHeader { hash });
+        }
         if let Some(existing_id) = tree.lookup(hash) {
-            if matches!(tree.node(existing_id)?.status, NodeStatus::Invalid) {
+            if tree.node(existing_id)?.status == NodeStatus::Invalid {
                 return Err(ChainError::KnownInvalidHeader { hash });
             }
             accepted.ids.push(existing_id);
@@ -552,12 +555,13 @@ mod contextual_header_tests {
         *prev = header.compute_hash();
     }
 
+    // FLG-02
     #[test]
     fn rejects_outdated_versions_after_activation() -> Result<(), TestError> {
         let network = Network::Regtest;
         let genesis = network.genesis_block();
         let base_time = genesis.header.time;
-        let mut prev = genesis.block_hash();
+        let prev = genesis.block_hash();
         let mut tree = BlockTree::new();
         accept_headers(
             &mut tree,
@@ -567,15 +571,9 @@ mod contextual_header_tests {
             HeaderValidationMode::LiveAdmission,
         )?;
 
-        let mut filled = 0_u32;
-        for (activation, stale, required) in [(500_u32, 1_i32, 2_i32), (1251, 2, 3), (1351, 3, 4)] {
-            for height in filled + 1..activation {
-                extend_regtest(&mut tree, &mut prev, height, required, base_time);
-            }
-            filled = activation;
-
-            let now = base_time + activation * 600;
-            let rejected = mine_regtest(prev, activation, now, stale);
+        let now = base_time + 600;
+        for (stale, required) in [(1_i32, 2_i32), (2, 3), (3, 4)] {
+            let rejected = mine_regtest(prev, 1, now, stale);
             assert_eq!(
                 accept_headers(
                     &mut tree,
@@ -587,7 +585,7 @@ mod contextual_header_tests {
                 Err(ChainError::BadVersion {
                     version: stale,
                     required,
-                    height: activation
+                    height: 1
                 })
             );
             assert_eq!(
@@ -595,17 +593,15 @@ mod contextual_header_tests {
                 None,
                 "a rejected header must not enter the tree"
             );
-
-            let accepted = mine_regtest(prev, activation, now, required);
-            accept_headers(
-                &mut tree,
-                &[accepted],
-                network,
-                now,
-                HeaderValidationMode::LiveAdmission,
-            )?;
-            prev = accepted.compute_hash();
         }
+        let accepted = mine_regtest(prev, 1, now, 4);
+        accept_headers(
+            &mut tree,
+            &[accepted],
+            network,
+            now,
+            HeaderValidationMode::LiveAdmission,
+        )?;
         Ok(())
     }
 
@@ -732,9 +728,9 @@ mod contextual_header_tests {
     fn chain_with_median_five() -> (BlockTree, BlockHeader) {
         let mut tree = BlockTree::new();
         let mut prev = BlockHash::default();
-        let mut tip = mine_regtest(prev, 0, 0, 1);
+        let mut tip = mine_regtest(prev, 0, 0, 4);
         for height in 0_u32..11 {
-            let header = mine_regtest(prev, height, height, 1);
+            let header = mine_regtest(prev, height, height, 4);
             prev = header.compute_hash();
             let hash = Hash256::from(header.compute_hash());
             tree.insert_header_with_hash(header, hash, NodeStatus::HeaderValid)
@@ -794,7 +790,7 @@ mod contextual_header_tests {
         );
 
         for (name, seed, time, now, mode, accepted) in cases {
-            let header = mine_regtest(tip.compute_hash(), seed, time, 1);
+            let header = mine_regtest(tip.compute_hash(), seed, time, 4);
             let result =
                 validate_contextual_header(&tree, parent_id, &header, Network::Regtest, now, mode);
             if accepted {

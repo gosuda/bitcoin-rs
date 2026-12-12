@@ -1,6 +1,6 @@
 # Native LDK L1 adapter
 
-Experimental LDK consumer pinning `lightning = 0.2.7` and
+Experimental LDK consumer pinning `lightning = 0.2.9` and
 `lightning-block-sync = 0.2.0` with its own `Cargo.lock` and independent Cargo
 workspace. LDK stays out of the authoritative workspace dependency graph and
 default CI.

@@ -16,10 +16,11 @@ use bitcoin_rs_storage::budget::{
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const STAGED_IMAGE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES: u64 = 5 * STAGED_IMAGE_BUDGET_BYTES;
 pub const FACTS_QUEUE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub const INDEX_BUILDER_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const QUERY_VIEW_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
@@ -58,7 +59,7 @@ impl BudgetCaps {
 
     #[must_use]
     pub const fn receive_cap(self) -> u64 {
-        let ceiling = 64 * 1024 * 1024;
+        let ceiling = FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES / 8;
         let proportional = self.staged_images / 8;
         if proportional < ceiling {
             proportional
@@ -118,14 +119,41 @@ struct Ledger {
     charges: [u64; 8],
     reserved: [u64; 8],
     ingress_refused: bool,
+    engine_cache_sample: u64,
+    is_mdbx: bool,
+}
+
+impl Ledger {
+    fn charged(&self, owner: BudgetOwner) -> u64 {
+        let sample = if owner == BudgetOwner::EngineCache {
+            self.engine_cache_sample
+        } else {
+            0
+        };
+        self.charges[owner.index()] + sample
+    }
+
+    fn committed(&self, owner: BudgetOwner) -> u64 {
+        self.charged(owner) + self.reserved[owner.index()]
+    }
+
+    fn allocate(&mut self, owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+        let idx = owner.index();
+        if self.reserved[idx] < bytes {
+            return Err(BudgetError::UnreservedAllocation);
+        }
+        self.reserved[idx] -= bytes;
+        self.charges[idx] += bytes;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 enum BudgetPressure {
     RequestTooLarge,
-    Owner(BudgetOwner),
-    Background,
-    Total,
+    Owner(BudgetOwner, u64),
+    Background(u64),
+    Total(u64),
 }
 
 type EngineCacheSource = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -139,10 +167,10 @@ pub struct NodeBudget {
     caps: BudgetCaps,
     ledger: Mutex<Ledger>,
     released: Condvar,
-    is_mdbx: AtomicBool,
-    engine_cache_source: RwLock<Option<EngineCacheSource>>,
+    engine_cache_source: Mutex<Option<EngineCacheSource>>,
     reclaimers: RwLock<Vec<(BudgetOwner, Arc<dyn BudgetReclaimer>)>>,
     cpu: Arc<CpuShares>,
+    release_failures: AtomicU64,
 }
 
 impl NodeBudget {
@@ -154,10 +182,10 @@ impl NodeBudget {
             caps,
             ledger: Mutex::new(Ledger::default()),
             released: Condvar::new(),
-            is_mdbx: AtomicBool::new(false),
-            engine_cache_source: RwLock::new(None),
+            engine_cache_source: Mutex::new(None),
             reclaimers: RwLock::new(Vec::new()),
             cpu: Arc::new(CpuShares::new(total_workers, foreground_workers)),
+            release_failures: AtomicU64::new(0),
         }
     }
 
@@ -183,37 +211,45 @@ impl NodeBudget {
     }
 
     pub fn set_mdbx(&self, is_mdbx: bool) {
-        self.is_mdbx.store(is_mdbx, Ordering::Relaxed);
-        if is_mdbx {
-            let mut ledger = self.ledger.lock();
-            ledger.charges[BudgetOwner::EngineCache.index()] = 0;
-            ledger.reserved[BudgetOwner::EngineCache.index()] = 0;
+        let mut ledger = self.ledger.lock();
+        ledger.is_mdbx = is_mdbx;
+        if is_mdbx && ledger.engine_cache_sample != 0 {
+            ledger.engine_cache_sample = 0;
+            drop(ledger);
+            self.released.notify_all();
         }
     }
 
-    /// Polls the engine-held cache bytes through the storage seam.
-    ///
-    /// mdbx keeps the charge at zero because the operating system page cache
-    /// owns its bytes (`BUD-06` exception).
+    /// Samples only otherwise uncharged engine cache bytes, within the allowance
+    /// left by live receipts. Native cache admission itself belongs to the engine.
     pub fn sample_engine_cache(&self) {
-        if self.is_mdbx.load(Ordering::Relaxed) {
+        let source = self.engine_cache_source.lock();
+        let Some(sample) = source.as_ref() else {
+            return;
+        };
+        if self.ledger.lock().is_mdbx {
             return;
         }
-        let sampled = {
-            let source = self.engine_cache_source.read();
-            source.as_ref().map(|sample| sample())
-        };
-        let Some(bytes) = sampled else {
-            return;
-        };
+        let bytes = sample();
         let mut ledger = self.ledger.lock();
-        let idx = BudgetOwner::EngineCache.index();
-        ledger.charges[idx] =
-            bytes.min(self.caps.engine_cache.saturating_sub(ledger.reserved[idx]));
+        if ledger.is_mdbx {
+            return;
+        }
+        let prior = ledger.engine_cache_sample;
+        let other_engine = ledger.committed(BudgetOwner::EngineCache) - prior;
+        let other_total = total_committed_of(&ledger) - prior;
+        ledger.engine_cache_sample = bytes
+            .min(self.caps.engine_cache - other_engine)
+            .min(self.caps.total() - other_total);
+        let released = ledger.engine_cache_sample < prior;
+        drop(ledger);
+        if released {
+            self.released.notify_all();
+        }
     }
 
     pub fn set_engine_cache_source(&self, source: Option<EngineCacheSource>) {
-        *self.engine_cache_source.write() = source;
+        *self.engine_cache_source.lock() = source;
     }
 
     /// The callback must release only charges owned by `owner`.
@@ -228,7 +264,7 @@ impl NodeBudget {
 
     #[must_use]
     pub fn charged_bytes(&self, owner: BudgetOwner) -> u64 {
-        self.ledger.lock().charges[owner.index()]
+        self.ledger.lock().charged(owner)
     }
 
     #[cfg(test)]
@@ -240,8 +276,7 @@ impl NodeBudget {
     #[cfg(test)]
     pub fn note_ingress_refusal_when_exhausted(&self, bytes: u64) {
         let mut ledger = self.ledger.lock();
-        let committed = total_charges(&ledger).saturating_add(total_reserved(&ledger));
-        if committed.saturating_add(bytes) > self.caps.total() {
+        if bytes > self.caps.total() - total_committed_of(&ledger) {
             ledger.ingress_refused = true;
         }
     }
@@ -249,20 +284,13 @@ impl NodeBudget {
     #[cfg(test)]
     pub fn grow_engine_cache(&self, amount: u64) {
         let mut ledger = self.ledger.lock();
-        let idx = BudgetOwner::EngineCache.index();
-        if self.is_mdbx.load(Ordering::Relaxed) {
-            ledger.charges[idx] = 0;
-            ledger.reserved[idx] = 0;
-            return;
-        }
-        let committed = total_charges(&ledger).saturating_add(total_reserved(&ledger));
-        if committed.saturating_add(amount) <= self.caps.total()
-            && ledger.charges[idx]
-                .saturating_add(ledger.reserved[idx])
-                .saturating_add(amount)
-                <= self.caps.engine_cache
+        let owner = BudgetOwner::EngineCache;
+        if !ledger.is_mdbx
+            && self
+                .reservation_pressure(&ledger, owner, amount, self.caps.engine_cache)
+                .is_none()
         {
-            ledger.charges[idx] = ledger.charges[idx].saturating_add(amount);
+            ledger.charges[owner.index()] += amount;
         }
     }
 
@@ -270,20 +298,14 @@ impl NodeBudget {
     pub fn shrink_engine_cache(&self, amount: u64) {
         let mut ledger = self.ledger.lock();
         let idx = BudgetOwner::EngineCache.index();
-        if self.is_mdbx.load(Ordering::Relaxed) {
-            ledger.charges[idx] = 0;
-            ledger.reserved[idx] = 0;
-            return;
-        }
-        if ledger.charges[idx] >= amount {
+        if !ledger.is_mdbx && ledger.charges[idx] >= amount {
             ledger.charges[idx] -= amount;
         }
     }
 
     #[must_use]
     pub fn total_committed(&self) -> u64 {
-        let ledger = self.ledger.lock();
-        total_charges(&ledger).saturating_add(total_reserved(&ledger))
+        total_committed_of(&self.ledger.lock())
     }
 
     #[must_use]
@@ -295,30 +317,29 @@ impl NodeBudget {
     #[must_use]
     pub fn available(&self, owner: BudgetOwner) -> u64 {
         let ledger = self.ledger.lock();
-        let idx = owner.index();
-        self.caps
-            .owner_cap(owner)
-            .saturating_sub(ledger.charges[idx])
-            .saturating_sub(ledger.reserved[idx])
+        self.caps.owner_cap(owner) - ledger.committed(owner)
     }
 
     /// `BUD-01`: reserve before materializing.
     pub fn reserve(&self, owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
         let mut ledger = self.ledger.lock();
-        self.reserve_locked(&mut ledger, owner, bytes)
+        self.reserve_locked(&mut ledger, owner, bytes, self.caps.owner_cap(owner))
     }
 
+    #[cfg(test)]
     fn reserve_ingress(&self, bytes: u64) -> Result<(), BudgetError> {
+        self.reserve_locked(
+            &mut self.ledger.lock(),
+            BudgetOwner::StagedImages,
+            bytes,
+            self.caps.image_ingress_cap(),
+        )
+    }
+
+    fn charge(&self, owner: BudgetOwner, bytes: u64, owner_cap: u64) -> Result<(), BudgetError> {
         let mut ledger = self.ledger.lock();
-        let owner = BudgetOwner::StagedImages;
-        let idx = owner.index();
-        let committed = ledger.charges[idx].saturating_add(ledger.reserved[idx]);
-        let ceiling = self.caps.image_ingress_cap();
-        if bytes > ceiling.saturating_sub(committed) {
-            ledger.ingress_refused = true;
-            return Err(BudgetError::BudgetExhausted);
-        }
-        self.reserve_locked(&mut ledger, owner, bytes)
+        self.reserve_locked(&mut ledger, owner, bytes, owner_cap)?;
+        ledger.allocate(owner, bytes)
     }
 
     /// `BUD-07`: reclaim from optional owners, then reserve, then refuse.
@@ -339,20 +360,35 @@ impl NodeBudget {
             self.reservation_pressure(&ledger, owner, bytes, owner_cap)
         };
         if let Some(pressure) = pressure {
-            self.reclaim(pressure, bytes);
+            self.reclaim(pressure);
         }
     }
 
-    fn reclaim(&self, pressure: BudgetPressure, bytes: u64) {
-        for (owner, reclaimer) in self.reclaimers.read().iter() {
-            let applicable = match pressure {
-                BudgetPressure::RequestTooLarge => false,
-                BudgetPressure::Owner(required) => *owner == required,
-                BudgetPressure::Background => owner.is_background(),
-                BudgetPressure::Total => true,
+    fn reclaim(&self, pressure: BudgetPressure) {
+        let mut remaining = match pressure {
+            BudgetPressure::RequestTooLarge => return,
+            BudgetPressure::Owner(_, shortfall)
+            | BudgetPressure::Background(shortfall)
+            | BudgetPressure::Total(shortfall) => shortfall,
+        };
+        let count = self.reclaimers.read().len();
+        for index in 0..count {
+            let reclaimer = {
+                let reclaimers = self.reclaimers.read();
+                let (owner, reclaimer) = &reclaimers[index];
+                let applicable = match pressure {
+                    BudgetPressure::RequestTooLarge => false,
+                    BudgetPressure::Owner(required, _) => *owner == required,
+                    BudgetPressure::Background(_) => owner.is_background(),
+                    BudgetPressure::Total(_) => true,
+                };
+                applicable.then(|| Arc::clone(reclaimer))
             };
-            if applicable {
-                reclaimer.reclaim(bytes);
+            if let Some(reclaimer) = reclaimer {
+                remaining = remaining.saturating_sub(reclaimer.reclaim(remaining));
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -360,30 +396,42 @@ impl NodeBudget {
     /// the total (`BUD-07`): attempt under one lock, then reclaim with the
     /// ledger unlocked and retry once. A final refusal leaves the receive
     /// charge untouched.
-    pub(crate) fn transfer_receive_to_image(&self, bytes: u64) -> bool {
-        match self.try_transfer_receive_to_image(bytes) {
+    fn transfer_receive_to_image(&self, bytes: u64, ceiling: u64) -> bool {
+        match self.try_transfer_receive_to_image(bytes, ceiling) {
             Ok(()) => true,
-            Err(BudgetError::BudgetExhausted) if bytes <= self.caps.image_ingress_cap() => {
-                self.reclaim(BudgetPressure::Owner(BudgetOwner::StagedImages), bytes);
-                self.try_transfer_receive_to_image(bytes).is_ok()
+            Err(BudgetPressure::RequestTooLarge) => false,
+            Err(pressure) => {
+                self.reclaim(pressure);
+                self.try_transfer_receive_to_image(bytes, ceiling).is_ok()
             }
-            Err(_) => false,
         }
     }
 
-    fn try_transfer_receive_to_image(&self, bytes: u64) -> Result<(), BudgetError> {
+    fn try_transfer_receive_to_image(
+        &self,
+        bytes: u64,
+        ceiling: u64,
+    ) -> Result<(), BudgetPressure> {
         let mut ledger = self.ledger.lock();
         let image = BudgetOwner::StagedImages.index();
         let receive = BudgetOwner::PeerReceive.index();
+        if bytes == 0 {
+            return Ok(());
+        }
         if ledger.charges[receive] < bytes {
-            return Err(BudgetError::InsufficientCharge);
+            return Err(BudgetPressure::RequestTooLarge);
         }
-        let committed = ledger.charges[image].saturating_add(ledger.reserved[image]);
-        if bytes > self.caps.image_ingress_cap().saturating_sub(committed) {
+        let Some(allowed_existing) = ceiling.checked_sub(bytes) else {
             ledger.ingress_refused = true;
-            return Err(BudgetError::BudgetExhausted);
+            return Err(BudgetPressure::RequestTooLarge);
+        };
+        let owner = BudgetOwner::StagedImages;
+        let committed = ledger.committed(owner);
+        if committed > allowed_existing {
+            ledger.ingress_refused = true;
+            return Err(BudgetPressure::Owner(owner, committed - allowed_existing));
         }
-        ledger.charges[image] = ledger.charges[image].saturating_add(bytes);
+        ledger.charges[image] += bytes;
         ledger.charges[receive] -= bytes;
         drop(ledger);
         self.released.notify_all();
@@ -391,17 +439,7 @@ impl NodeBudget {
     }
 
     pub fn allocate(&self, owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
-        let mut ledger = self.ledger.lock();
-        let idx = owner.index();
-        if bytes == 0 {
-            return Ok(());
-        }
-        if ledger.reserved[idx] < bytes {
-            return Err(BudgetError::UnreservedAllocation);
-        }
-        ledger.reserved[idx] -= bytes;
-        ledger.charges[idx] = ledger.charges[idx].saturating_add(bytes);
-        Ok(())
+        self.ledger.lock().allocate(owner, bytes)
     }
 
     pub fn release(&self, owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
@@ -418,6 +456,23 @@ impl NodeBudget {
         self.released.notify_all();
         Ok(())
     }
+
+    #[must_use]
+    pub fn release_failure_count(&self) -> u64 {
+        self.release_failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn release_and_report(&self, owner: BudgetOwner, bytes: u64) {
+        if let Err(error) = self.release(owner, bytes) {
+            let charged = self.charged_bytes(owner);
+            log::warn!(
+                "failed to release {bytes} bytes for budget owner {owner:?}: {error:?} (charged: {charged})"
+            );
+            let _ = self.release_failures.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("node.budget.release_failures").increment(1);
+        }
+    }
+
     pub fn wait_released(&self, timeout: Duration) {
         let mut ledger = self.ledger.lock();
         self.released.wait_for(&mut ledger, timeout);
@@ -426,34 +481,14 @@ impl NodeBudget {
     #[must_use]
     pub fn is_safe(&self) -> bool {
         let ledger = self.ledger.lock();
-        let engine_idx = BudgetOwner::EngineCache.index();
-        let image_idx = BudgetOwner::StagedImages.index();
-        let receive_idx = BudgetOwner::PeerReceive.index();
         let total = self.caps.total();
-        total_charges(&ledger).saturating_add(total_reserved(&ledger)) <= total
+        total_committed_of(&ledger) <= total
             && background_committed_of(&ledger)
                 <= total.saturating_sub(self.caps.foreground_reserve)
-            && ledger.charges[engine_idx].saturating_add(ledger.reserved[engine_idx])
-                <= self.caps.engine_cache
-            && ledger.charges[image_idx].saturating_add(ledger.reserved[image_idx])
-                <= self.caps.image_cap()
-            && ledger.charges[receive_idx].saturating_add(ledger.reserved[receive_idx])
-                <= self.caps.receive_cap()
-            && (!self.is_mdbx.load(Ordering::Relaxed)
-                || (ledger.charges[engine_idx] == 0 && ledger.reserved[engine_idx] == 0))
-    }
-
-    #[must_use]
-    pub fn window_limits(&self) -> WindowLimits {
-        self.sample_engine_cache();
-        let defaults = WindowLimits::durable_head_defaults();
-        WindowLimits {
-            max_blocks: defaults.max_blocks,
-            max_bytes: limits_bytes(
-                self.available(BudgetOwner::StagedImages),
-                defaults.max_bytes,
-            ),
-        }
+            && ledger.committed(BudgetOwner::EngineCache) <= self.caps.engine_cache
+            && ledger.committed(BudgetOwner::StagedImages) <= self.caps.image_cap()
+            && ledger.committed(BudgetOwner::PeerReceive) <= self.caps.receive_cap()
+            && (!ledger.is_mdbx || ledger.engine_cache_sample == 0)
     }
 
     #[must_use]
@@ -474,15 +509,16 @@ impl NodeBudget {
         ledger: &mut Ledger,
         owner: BudgetOwner,
         bytes: u64,
+        owner_cap: u64,
     ) -> Result<(), BudgetError> {
         if bytes == 0 {
             return Ok(());
         }
-        if self.is_mdbx.load(Ordering::Relaxed) && owner == BudgetOwner::EngineCache {
+        if ledger.is_mdbx && owner == BudgetOwner::EngineCache {
             return Err(BudgetError::EngineCacheUnsupported);
         }
         if self
-            .reservation_pressure(ledger, owner, bytes, self.caps.owner_cap(owner))
+            .reservation_pressure(ledger, owner, bytes, owner_cap)
             .is_some()
         {
             if owner == BudgetOwner::StagedImages {
@@ -491,7 +527,7 @@ impl NodeBudget {
             return Err(BudgetError::BudgetExhausted);
         }
         let idx = owner.index();
-        ledger.reserved[idx] = ledger.reserved[idx].saturating_add(bytes);
+        ledger.reserved[idx] += bytes;
         Ok(())
     }
 
@@ -507,18 +543,27 @@ impl NodeBudget {
         if bytes > owner_cap || (owner.is_background() && bytes > background_cap) {
             return Some(BudgetPressure::RequestTooLarge);
         }
-        let idx = owner.index();
-        let owner_committed = ledger.charges[idx].saturating_add(ledger.reserved[idx]);
-        if bytes > owner_cap.saturating_sub(owner_committed) {
-            return Some(BudgetPressure::Owner(owner));
+        let owner_shortfall = ledger.committed(owner).saturating_sub(owner_cap - bytes);
+        let background_shortfall = if owner.is_background() {
+            background_committed_of(ledger).saturating_sub(background_cap - bytes)
+        } else {
+            0
+        };
+        let total_shortfall = total_committed_of(ledger).saturating_sub(total - bytes);
+        if owner_shortfall != 0 {
+            return Some(BudgetPressure::Owner(
+                owner,
+                owner_shortfall
+                    .max(background_shortfall)
+                    .max(total_shortfall),
+            ));
         }
-        if owner.is_background()
-            && background_committed_of(ledger).saturating_add(bytes) > background_cap
-        {
-            return Some(BudgetPressure::Background);
+        if background_shortfall != 0 {
+            return Some(BudgetPressure::Background(
+                background_shortfall.max(total_shortfall),
+            ));
         }
-        let committed = total_charges(ledger).saturating_add(total_reserved(ledger));
-        (committed.saturating_add(bytes) > total).then_some(BudgetPressure::Total)
+        (total_shortfall != 0).then_some(BudgetPressure::Total(total_shortfall))
     }
 }
 
@@ -532,7 +577,7 @@ impl BudgetCharge for NodeBudget {
     }
 
     fn release_bytes(&self, owner: BudgetOwner, bytes: u64) {
-        let _ = self.release(owner, bytes);
+        self.release_and_report(owner, bytes);
     }
 
     fn available_bytes(&self, owner: BudgetOwner) -> u64 {
@@ -546,44 +591,43 @@ impl BudgetCharge for NodeBudget {
 
 pub struct BudgetedIngressLedger {
     budget: Arc<NodeBudget>,
+    image_cap: u64,
 }
 
 impl BudgetedIngressLedger {
     #[must_use]
     pub fn new(budget: Arc<NodeBudget>) -> Self {
-        Self { budget }
+        let image_cap = budget.caps.image_ingress_cap();
+        Self { budget, image_cap }
     }
-    fn try_take_once(&self, bytes: usize) -> bool {
-        let bytes_u64 = u64::try_from(bytes).unwrap_or(u64::MAX);
-        self.budget.reserve_ingress(bytes_u64).is_ok()
-            && self
-                .budget
-                .allocate(BudgetOwner::StagedImages, bytes_u64)
-                .is_ok()
+
+    #[must_use]
+    pub(crate) fn for_execution(budget: Arc<NodeBudget>) -> Self {
+        let image_cap = budget.caps.image_cap();
+        Self { budget, image_cap }
     }
 }
 
 impl bitcoin_rs_p2p::inbound::block_memory::IngressLedger for BudgetedIngressLedger {
     fn capacity(&self) -> usize {
-        usize::try_from(self.budget.caps.image_ingress_cap()).unwrap_or(usize::MAX)
+        usize::try_from(self.image_cap).unwrap_or(usize::MAX)
     }
 
     fn try_take(&self, bytes: usize) -> bool {
-        if self.try_take_once(bytes) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let owner = BudgetOwner::StagedImages;
+        if self.budget.charge(owner, bytes, self.image_cap).is_ok() {
             return true;
         }
-        let bytes_u64 = u64::try_from(bytes).unwrap_or(u64::MAX);
-        self.budget.reclaim_for_reservation(
-            BudgetOwner::StagedImages,
-            bytes_u64,
-            self.budget.caps.image_ingress_cap(),
-        );
-        self.try_take_once(bytes)
+        self.budget
+            .reclaim_for_reservation(owner, bytes, self.image_cap);
+        self.budget.charge(owner, bytes, self.image_cap).is_ok()
     }
 
     fn give_back(&self, bytes: usize) {
         let bytes_u64 = u64::try_from(bytes).unwrap_or(0);
-        let _ = self.budget.release(BudgetOwner::StagedImages, bytes_u64);
+        self.budget
+            .release_and_report(BudgetOwner::StagedImages, bytes_u64);
     }
 
     fn wait_released(&self, timeout: Duration) {
@@ -596,28 +640,24 @@ impl bitcoin_rs_p2p::inbound::block_memory::IngressLedger for BudgetedIngressLed
 
     fn try_take_receive(&self, bytes: usize) -> bool {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let mut ledger = self.budget.ledger.lock();
-        if self
-            .budget
-            .reserve_locked(&mut ledger, BudgetOwner::PeerReceive, bytes)
-            .is_err()
-        {
-            return false;
-        }
-        let idx = BudgetOwner::PeerReceive.index();
-        ledger.reserved[idx] = ledger.reserved[idx].saturating_sub(bytes);
-        ledger.charges[idx] = ledger.charges[idx].saturating_add(bytes);
-        true
+        self.budget
+            .charge(
+                BudgetOwner::PeerReceive,
+                bytes,
+                self.budget.caps.receive_cap(),
+            )
+            .is_ok()
     }
 
     fn transfer_receive_to_image(&self, bytes: usize) -> bool {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        self.budget.transfer_receive_to_image(bytes)
+        self.budget.transfer_receive_to_image(bytes, self.image_cap)
     }
 
     fn give_back_receive(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(0);
-        let _ = self.budget.release(BudgetOwner::PeerReceive, bytes);
+        self.budget
+            .release_and_report(BudgetOwner::PeerReceive, bytes);
     }
 }
 
@@ -635,45 +675,38 @@ impl BudgetedOutboundLedger {
 
 impl bitcoin_rs_p2p::connection::OutboundLedger for BudgetedOutboundLedger {
     fn try_take(&self, bytes: usize) -> bool {
-        let bytes_u64 = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.budget
-            .reserve(BudgetOwner::PeerOutbound, bytes_u64)
+            .charge(
+                BudgetOwner::PeerOutbound,
+                bytes,
+                self.budget.caps.peer_outbound,
+            )
             .is_ok()
-            && self
-                .budget
-                .allocate(BudgetOwner::PeerOutbound, bytes_u64)
-                .is_ok()
     }
 
     fn give_back(&self, bytes: usize) {
         let bytes_u64 = u64::try_from(bytes).unwrap_or(0);
-        let _ = self.budget.release(BudgetOwner::PeerOutbound, bytes_u64);
+        self.budget
+            .release_and_report(BudgetOwner::PeerOutbound, bytes_u64);
     }
 }
 
 #[must_use]
-fn total_charges(ledger: &Ledger) -> u64 {
-    ledger.charges.iter().sum()
-}
-
-#[must_use]
-fn total_reserved(ledger: &Ledger) -> u64 {
-    ledger.reserved.iter().sum()
+fn total_committed_of(ledger: &Ledger) -> u64 {
+    ledger.charges.iter().chain(&ledger.reserved).sum::<u64>() + ledger.engine_cache_sample
 }
 
 #[must_use]
 fn background_committed_of(ledger: &Ledger) -> u64 {
-    let mut total: u64 = 0;
-    for owner in [
+    [
         BudgetOwner::FactsQueue,
         BudgetOwner::IndexBuilder,
         BudgetOwner::QueryViews,
-    ] {
-        let idx = owner.index();
-        total = total.saturating_add(ledger.charges[idx]);
-        total = total.saturating_add(ledger.reserved[idx]);
-    }
-    total
+    ]
+    .into_iter()
+    .map(|owner| ledger.committed(owner))
+    .sum()
 }
 
 #[must_use]
@@ -686,13 +719,14 @@ fn limits_bytes(headroom: u64, ceiling: usize) -> usize {
 mod tests {
     use super::{BudgetCaps, NodeBudget, STAGED_IMAGE_BUDGET_BYTES};
     use crate::budget_model::{self, Action, AllocationOwner};
-    use bitcoin_rs_chain::WindowLimits;
     use bitcoin_rs_storage::budget::{BudgetError, BudgetOwner, BudgetRefusal, ChargeHandle};
     use bitcoin_rs_storage::{
         CoinKey, CoinStore, MemoryKvStore, WindowDelta, split_chainstate_cache_budget,
     };
     use bytes::Bytes;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     const AMOUNT_CAP: u32 = 20_000;
     const OWNER_CAP: u64 = 20_000;
@@ -765,7 +799,7 @@ mod tests {
         for index in 0..ALL_OWNERS.len() {
             assert_eq!(
                 charges[index],
-                u64::from(state.charges[index]),
+                state.charged_at(index),
                 "charges diverge at owner {index} after {site}"
             );
             assert_eq!(
@@ -790,7 +824,7 @@ mod tests {
     }
 
     fn random_action(rng: &mut XorShift, background: bool) -> Action {
-        let pick = rng.next() % 20;
+        let pick = rng.next() % 24;
         let amount = rng.amount();
         match pick {
             0 => Action::ReserveIngress(amount),
@@ -823,6 +857,10 @@ mod tests {
             16 => Action::ReservePeerReceive(amount),
             17 => Action::AllocatePeerReceive(amount),
             18 => Action::ReleasePeerReceive(amount),
+            19 => Action::ReserveExecution(amount),
+            20 => Action::SampleEngineCache(amount),
+            21 => Action::SetMdbx(rng.next().is_multiple_of(2)),
+            22 => Action::TransferReceiveToImage(amount),
             _ if background => Action::Stutter,
             _ => match rng.next() % 2 {
                 0 => Action::Stutter,
@@ -835,6 +873,9 @@ mod tests {
         match *action {
             Action::ReserveIngress(amount) => {
                 let _ = budget.reserve_ingress(u64::from(amount));
+            }
+            Action::ReserveExecution(amount) => {
+                reserve(budget, BudgetOwner::StagedImages, amount);
             }
             Action::RefuseIngress(amount) => {
                 budget.note_ingress_refusal_when_exhausted(u64::from(amount));
@@ -865,6 +906,11 @@ mod tests {
             }
             Action::GrowEngineCache(amount) => budget.grow_engine_cache(u64::from(amount)),
             Action::ShrinkEngineCache(amount) => budget.shrink_engine_cache(u64::from(amount)),
+            Action::SampleEngineCache(amount) => {
+                budget.set_engine_cache_source(Some(Box::new(move || u64::from(amount))));
+                budget.sample_engine_cache();
+            }
+            Action::SetMdbx(is_mdbx) => budget.set_mdbx(is_mdbx),
             Action::ReserveEngineCache(amount) => {
                 reserve(budget, BudgetOwner::EngineCache, amount);
             }
@@ -891,6 +937,12 @@ mod tests {
             }
             Action::ReleasePeerReceive(amount) => {
                 release(budget, BudgetOwner::PeerReceive, amount);
+            }
+            Action::TransferReceiveToImage(amount) => {
+                let _ = budget.transfer_receive_to_image(
+                    u64::from(amount),
+                    budget.caps().image_ingress_cap(),
+                );
             }
             Action::Stutter => {}
         }
@@ -959,6 +1011,7 @@ mod tests {
         state.ingress_cap = u32::try_from(budget.caps().image_ingress_cap()).unwrap_or(u32::MAX);
         let mut variants = vec![
             Action::ReserveIngress(7),
+            Action::ReserveExecution(7),
             Action::RefuseIngress(7),
             Action::AllocateIngress(7),
             Action::ApplyBlock(7),
@@ -967,14 +1020,18 @@ mod tests {
             Action::ReleaseCoinCache(7),
             Action::GrowEngineCache(7),
             Action::ShrinkEngineCache(7),
+            Action::SampleEngineCache(7),
             Action::ReserveEngineCache(7),
+            Action::SetMdbx(true),
             Action::AllocateEngineCache(7),
             Action::ReleaseEngineCache(7),
+            Action::SetMdbx(false),
             Action::ReservePeerOutbound(7),
             Action::AllocatePeerOutbound(7),
             Action::ReleasePeerOutbound(7),
             Action::ReservePeerReceive(7),
             Action::AllocatePeerReceive(7),
+            Action::TransferReceiveToImage(7),
             Action::ReleasePeerReceive(7),
             Action::Stutter,
         ];
@@ -1040,6 +1097,70 @@ mod tests {
         assert!(budget.is_safe());
     }
 
+    // BUD-05, BUD-07
+    #[test]
+    fn owner_reclaim_satisfies_all_binding_ceilings() {
+        use bitcoin_rs_storage::budget::BudgetReclaimer;
+
+        struct ReclaimCharge {
+            budget: std::sync::Weak<NodeBudget>,
+            owner: BudgetOwner,
+        }
+
+        impl BudgetReclaimer for ReclaimCharge {
+            fn reclaim(&self, bytes: u64) -> u64 {
+                let Some(budget) = self.budget.upgrade() else {
+                    return 0;
+                };
+                let released = bytes.min(budget.charged_bytes(self.owner));
+                if budget.release(self.owner, released).is_ok() {
+                    released
+                } else {
+                    0
+                }
+            }
+        }
+
+        for (coin_cap, resident_coins, foreground, facts_remaining) in
+            [(0, 0, 2, 4), (u64::MAX, u64::MAX - 9, u64::MAX - 10, 3)]
+        {
+            let budget = Arc::new(NodeBudget::new(
+                BudgetCaps {
+                    staged_images: 0,
+                    engine_cache: 0,
+                    coin_cache: coin_cap,
+                    facts_queue: 10,
+                    index_builder: 2,
+                    query_views: 0,
+                    peer_outbound: 0,
+                    foreground_reserve: foreground,
+                },
+                4,
+            ));
+            let facts = BudgetOwner::FactsQueue;
+            let index = BudgetOwner::IndexBuilder;
+            let coins = BudgetOwner::CoinCache;
+            for (owner, bytes) in [(coins, resident_coins), (index, 2), (facts, 7)] {
+                let handle = ChargeHandle::new(budget.clone(), owner);
+                assert_eq!(handle.charge(bytes), Ok(()));
+            }
+            for owner in [index, facts] {
+                budget.add_reclaimer(
+                    owner,
+                    Arc::new(ReclaimCharge {
+                        budget: Arc::downgrade(&budget),
+                        owner,
+                    }),
+                );
+            }
+            assert_eq!(budget.ensure_available(facts, 4), Ok(()));
+            assert_eq!(budget.allocate(facts, 4), Ok(()));
+            assert_eq!(budget.charged_bytes(facts), facts_remaining + 4);
+            assert_eq!(budget.charged_bytes(index), 2);
+            assert_eq!(budget.charged_bytes(coins), resident_coins);
+        }
+    }
+
     // BUD-06
     #[test]
     fn engine_cache_charge_follows_the_model_gate_and_cap() {
@@ -1080,28 +1201,6 @@ mod tests {
             Err(BudgetError::EngineCacheUnsupported)
         );
         assert!(budget.is_safe());
-    }
-
-    #[test]
-    fn window_limits_shrink_with_staged_headroom() {
-        let budget = NodeBudget::from_chainstate_cache_budget(split_chainstate_cache_budget(16), 4);
-        assert_eq!(
-            budget.window_limits(),
-            WindowLimits::durable_head_defaults()
-        );
-        assert!(
-            budget
-                .reserve(BudgetOwner::StagedImages, budget.caps().image_cap() - 1)
-                .is_ok(),
-            "reservation inside the staged cap must be granted"
-        );
-        assert_eq!(
-            budget.window_limits(),
-            WindowLimits {
-                max_blocks: 64,
-                max_bytes: 1,
-            }
-        );
     }
 
     #[test]
@@ -1205,14 +1304,7 @@ mod tests {
         let budget = Arc::new(NodeBudget::new(caps, 4));
         let ingress = super::BudgetedIngressLedger::new(Arc::clone(&budget));
         let execution = ChargeHandle::new(budget.clone(), BudgetOwner::StagedImages);
-        let initial_limits = budget.window_limits();
         let held = ingress.capacity();
-        assert_eq!(
-            initial_limits.max_bytes,
-            usize::try_from(caps.image_cap())
-                .unwrap_or(usize::MAX)
-                .min(WindowLimits::durable_head_defaults().max_bytes)
-        );
         assert!(ingress.try_take(held));
         assert!(!ingress.try_take(1));
 
@@ -1240,15 +1332,8 @@ mod tests {
 
         execution.release(caps.image_foreground_reserve());
         assert!(!ingress.try_take(1));
-        assert_eq!(
-            budget.window_limits().max_bytes,
-            usize::try_from(caps.image_foreground_reserve())
-                .unwrap_or(usize::MAX)
-                .min(initial_limits.max_bytes)
-        );
         ingress.give_back(held);
         assert_eq!(budget.total_committed(), 0);
-        assert_eq!(budget.window_limits(), initial_limits);
         assert!(
             ingress.try_take(held),
             "released ingress credits must be reusable"
@@ -1290,6 +1375,20 @@ mod tests {
     }
 
     #[test]
+    fn over_release_reports_twice_and_leaves_charges_unchanged() {
+        use bitcoin_rs_p2p::inbound::block_memory::IngressLedger;
+
+        let budget = Arc::new(NodeBudget::new(differential_caps(), 4));
+        assert!(budget.reserve(BudgetOwner::StagedImages, 64).is_ok());
+        assert!(budget.allocate(BudgetOwner::StagedImages, 64).is_ok());
+        let ingress = super::BudgetedIngressLedger::new(Arc::clone(&budget));
+        ingress.give_back(65);
+        ingress.give_back(65);
+        assert_eq!(budget.release_failure_count(), 2);
+        assert_eq!(budget.charged_bytes(BudgetOwner::StagedImages), 64);
+    }
+
+    #[test]
     fn engine_sampling_leaves_room_for_outstanding_reservations() {
         let budget = NodeBudget::new(differential_caps(), 4);
         assert!(
@@ -1310,6 +1409,90 @@ mod tests {
         assert!(budget.is_safe());
     }
 
+    // BUD-02, BUD-06
+    #[test]
+    fn saturated_total_rejects_requests_that_fit_their_owner() {
+        let mut caps = differential_caps();
+        caps.coin_cache = u64::MAX;
+        let budget = NodeBudget::new(caps, 4);
+        let resident = u64::MAX - 5;
+        assert_eq!(budget.reserve(BudgetOwner::CoinCache, resident), Ok(()));
+        assert_eq!(budget.allocate(BudgetOwner::CoinCache, resident), Ok(()));
+        for (owner, bytes) in [
+            (BudgetOwner::EngineCache, 6),
+            (BudgetOwner::IndexBuilder, 6),
+            (BudgetOwner::StagedImages, 6),
+        ] {
+            assert_eq!(
+                budget.reserve(owner, bytes),
+                Err(BudgetError::BudgetExhausted)
+            );
+            assert_eq!(budget.total_committed(), resident);
+        }
+        budget.set_engine_cache_source(Some(Box::new(|| 6)));
+        budget.sample_engine_cache();
+        assert_eq!(budget.charged_bytes(BudgetOwner::EngineCache), 5);
+        assert_eq!(budget.total_committed(), u64::MAX);
+        assert_eq!(budget.release(BudgetOwner::CoinCache, resident), Ok(()));
+        assert_eq!(budget.total_committed(), 5);
+    }
+
+    // BUD-06
+    #[test]
+    fn engine_cache_observation_cannot_release_a_live_receipt() {
+        let budget = NodeBudget::new(differential_caps(), 4);
+        let engine = BudgetOwner::EngineCache;
+        assert_eq!(budget.reserve(engine, 4_000), Ok(()));
+        assert_eq!(budget.allocate(engine, 4_000), Ok(()));
+        assert_eq!(budget.reserve(engine, 3_000), Ok(()));
+        budget.set_engine_cache_source(Some(Box::new(|| 2_000)));
+        budget.sample_engine_cache();
+        assert_eq!(budget.charged_bytes(engine), 6_000);
+        assert_eq!(budget.total_committed(), 9_000);
+        assert_eq!(
+            budget.release(engine, 4_001),
+            Err(BudgetError::InsufficientCharge)
+        );
+        budget.set_mdbx(true);
+        assert_eq!(
+            budget.reserve(engine, 1),
+            Err(BudgetError::EngineCacheUnsupported)
+        );
+        assert_eq!(budget.allocate(engine, 3_000), Ok(()));
+        assert_eq!(budget.release(engine, 7_000), Ok(()));
+        assert_eq!(budget.total_committed(), 0);
+    }
+
+    // BUD-01, BUD-05, BUD-06
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn execution_bytes_stay_held_after_network_saturates_and_the_receipt_splits() {
+        use super::BudgetedIngressLedger;
+        use bitcoin_rs_p2p::inbound::block_memory::BlockMemory;
+
+        let mut caps = differential_caps();
+        caps.staged_images = 80;
+        caps.foreground_reserve = 20;
+        let budget = Arc::new(NodeBudget::new(caps, 4));
+        let peer_ledger = Arc::new(BudgetedIngressLedger::new(budget.clone()));
+        let execution_ledger = Arc::new(BudgetedIngressLedger::for_execution(budget.clone()));
+        let network = Arc::new(BlockMemory::new(peer_ledger));
+        let execution = Arc::new(BlockMemory::new(execution_ledger));
+        let ingress = network.try_reserve(50).expect("50 image ingress bytes fit");
+        assert!(network.try_reserve(1).is_err());
+        let mut local = execution
+            .try_reserve(20)
+            .expect("20 execution bytes remain");
+        let last = local.split_off(8).expect("suballocate the local backing");
+        drop(local);
+        drop(ingress);
+        assert_eq!(budget.total_committed(), 8);
+        assert!(execution.try_reserve(63).is_err());
+        drop(last);
+        assert_eq!(budget.total_committed(), 0);
+        assert!(execution.try_reserve(70).is_ok());
+    }
+
     // BUD-05
     #[test]
     fn receive_partition_preserves_total_for_default_small_and_zero_quotas() {
@@ -1318,6 +1501,11 @@ mod tests {
                 536_870_912,
                 67_108_864,
                 (67_108_864, 469_762_048, 402_653_184),
+            ),
+            (
+                2_684_354_560,
+                67_108_864,
+                (335_544_320, 2_348_810_240, 2_281_701_376),
             ),
             (4_096, 1_024, (512, 3_584, 2_560)),
             (20_000, 64_000, (2_500, 17_500, 2_500)),
@@ -1338,7 +1526,7 @@ mod tests {
             let model = budget_model::ingress_partition(
                 u32::try_from(staged).unwrap_or(u32::MAX),
                 u32::try_from(foreground).unwrap_or(u32::MAX),
-                64 * 1024 * 1024,
+                320 * 1024 * 1024,
             );
             assert_eq!(
                 actual,
@@ -1426,6 +1614,217 @@ mod tests {
         ingress.give_back(decoder);
         assert_eq!(budget.total_committed(), 0);
     }
+
+    #[test]
+    fn two_concurrent_compact_reconstructions_fit_the_default_image_lane()
+    -> crate::test_support::TestResult {
+        use bitcoin::bip152::HeaderAndShortIds;
+        use bitcoin::p2p::Magic;
+        use bitcoin::p2p::message_compact_blocks::CmpctBlock;
+        use bitcoin_rs_consensus::primitives::{PeerEndpoint, Tx, Txid, Wtxid};
+        use bitcoin_rs_p2p::compact_blocks::{CompactBlockHints, Reconstruction};
+        use bitcoin_rs_p2p::inbound::block_memory::BlockMemory;
+        use bitcoin_rs_p2p::listener::{
+            ConnectionShared, ListenerExtras, ProductionSink, process_compact_wire_message,
+        };
+        use bitcoin_rs_p2p::{Message, PeerLease};
+
+        struct ParkedHints {
+            entered: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+        }
+
+        impl CompactBlockHints for ParkedHints {
+            fn for_each_identity(&self, _: &mut dyn FnMut(Txid, Wtxid)) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(30));
+            }
+
+            fn get_tx_by_txid(&self, _: Txid) -> Option<Tx> {
+                None
+            }
+
+            fn get_tx_by_wtxid(&self, _: Wtxid) -> Option<Tx> {
+                None
+            }
+        }
+
+        struct AdmitCompact;
+
+        impl bitcoin_rs_p2p::listener::BlockSyncObserver for AdmitCompact {
+            fn announce_block(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+            ) {
+            }
+
+            fn block_not_found(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: &[bitcoin::p2p::message_blockdata::Inventory],
+            ) -> bool {
+                false
+            }
+
+            fn block_dropped_locally(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: &bitcoin::p2p::message_blockdata::Inventory,
+            ) -> bool {
+                false
+            }
+
+            fn note_header_response_received(&self, _: bitcoin_rs_p2p::PeerSource) {}
+
+            fn owns_body_fetch(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+            ) -> bool {
+                false
+            }
+
+            fn compact_reconstruction_admissible(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: &bitcoin_rs_consensus::primitives::Header,
+            ) -> bool {
+                true
+            }
+
+            fn enqueue_owned_body_fetch(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+                _: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                false
+            }
+
+            fn note_stale_tip_heard(
+                &self,
+                _: bitcoin_rs_p2p::PeerSource,
+                _: bitcoin_rs_consensus::primitives::Hash256,
+            ) {
+            }
+
+            fn allow_extra_full_relay_dial(&self) -> bool {
+                false
+            }
+
+            fn is_downloading_bodies(&self, _: bitcoin_rs_p2p::PeerSource) -> bool {
+                false
+            }
+        }
+
+        struct NoHints;
+
+        impl CompactBlockHints for NoHints {
+            fn for_each_identity(&self, _: &mut dyn FnMut(Txid, Wtxid)) {}
+
+            fn get_tx_by_txid(&self, _: Txid) -> Option<Tx> {
+                None
+            }
+
+            fn get_tx_by_wtxid(&self, _: Wtxid) -> Option<Tx> {
+                None
+            }
+        }
+
+        let caps = BudgetCaps::from_chainstate_cache_budget(split_chainstate_cache_budget(
+            64 * 1024 * 1024,
+        ));
+        let budget = Arc::new(NodeBudget::new(caps, 4));
+        let extras = ListenerExtras {
+            block_memory: Some(Arc::new(BlockMemory::new(Arc::new(
+                super::BudgetedIngressLedger::new(Arc::clone(&budget)),
+            )))),
+            block_sync: Some(Arc::new(AdmitCompact)),
+            ..Default::default()
+        };
+        let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
+        let (blocks_tx, blocks_rx) = crossbeam_channel::unbounded();
+        let shared = ConnectionShared::new(
+            Arc::new(bitcoin_rs_p2p::PeerTable::new()),
+            bitcoin_rs_p2p::BannedReader::fixture_empty(),
+            Arc::new(bitcoin_rs_p2p::NetworkActivity::from_shared(Arc::new(
+                AtomicBool::new(true),
+            ))),
+            bitcoin_rs_consensus::latch::LatchWriter::new().reader(),
+            None,
+            Magic::REGTEST,
+            headers_tx,
+            blocks_tx,
+            None,
+            None,
+            extras,
+        );
+        let parked = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let mut immediate = parked.clone();
+        immediate.header.nonce += 1;
+        let compact = |block: &bitcoin::Block| -> Result<Message, crate::test_support::TestError> {
+            Ok(Message::CmpctBlock(CmpctBlock {
+                compact_block: HeaderAndShortIds::from_block(block, 7, 2, &[0])
+                    .map_err(|_| crate::test_support::TestError::Missing("compact block"))?,
+            }))
+        };
+        let parked_message = compact(&parked)?;
+        let immediate_message = compact(&immediate)?;
+        let (parked_queue, _parked_frames) = bitcoin_rs_p2p::test_support::message_channel();
+        let parked_lease = PeerLease::new(parked_queue);
+        let (immediate_queue, _immediate_frames) = bitcoin_rs_p2p::test_support::message_channel();
+        let immediate_lease = PeerLease::new(immediate_queue);
+        let endpoint = PeerEndpoint::from(([127, 0, 0, 1], 8333));
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(0);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(0);
+        let parked_hints = ParkedHints {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        std::thread::scope(|scope| -> crate::test_support::TestResult {
+            scope.spawn(|| {
+                let mut reconstruction = Reconstruction::new();
+                process_compact_wire_message(
+                    &parked_message,
+                    &mut reconstruction,
+                    Some(2),
+                    Some(&parked_hints),
+                    &ProductionSink::new(&parked_lease, None),
+                    endpoint,
+                    &shared,
+                );
+            });
+            entered_rx.recv_timeout(Duration::from_secs(30))?;
+            let mut reconstruction = Reconstruction::new();
+            process_compact_wire_message(
+                &immediate_message,
+                &mut reconstruction,
+                Some(2),
+                Some(&NoHints),
+                &ProductionSink::new(&immediate_lease, None),
+                endpoint,
+                &shared,
+            );
+            assert_eq!(
+                blocks_rx.len(),
+                1,
+                "the second reconstruction must complete while the first holds its reservation"
+            );
+            release_tx
+                .send(())
+                .map_err(|_| crate::test_support::TestError::ChannelSend("release parked"))?;
+            Ok(())
+        })?;
+        drop(shared);
+        drop(immediate_lease);
+        drop(parked_lease);
+        assert_eq!(blocks_rx.len(), 2);
+        drop(blocks_rx);
+        assert_eq!(budget.total_committed(), 0);
+        Ok(())
+    }
+
     // BUD-07
     #[test]
     fn transfer_reclaims_staged_image_and_retries_once() {
@@ -1433,14 +1832,18 @@ mod tests {
         use bitcoin_rs_storage::budget::BudgetReclaimer;
 
         struct ReleaseStaged {
-            budget: Arc<NodeBudget>,
+            budget: std::sync::Weak<NodeBudget>,
             bytes: u64,
         }
 
         impl BudgetReclaimer for ReleaseStaged {
             fn reclaim(&self, bytes: u64) -> u64 {
                 let free = self.bytes.min(bytes);
-                if self.budget.release(BudgetOwner::StagedImages, free).is_ok() {
+                if self
+                    .budget
+                    .upgrade()
+                    .is_some_and(|budget| budget.release(BudgetOwner::StagedImages, free).is_ok())
+                {
                     free
                 } else {
                     0
@@ -1453,32 +1856,30 @@ mod tests {
         ));
 
         let image_ceiling = caps.image_ingress_cap();
+        let occupied = image_ceiling - 2 * 1024 * 1024;
         let transfer = 4 * 1024 * 1024usize;
         let budget = Arc::new(NodeBudget::new(caps, 4));
         let ingress = super::BudgetedIngressLedger::new(Arc::clone(&budget));
-        assert!(ingress.try_take(usize::try_from(image_ceiling).unwrap_or(usize::MAX)));
+        assert!(ingress.try_take(usize::try_from(occupied).unwrap_or(usize::MAX)));
         assert!(ingress.try_take_receive(transfer));
         assert!(!ingress.transfer_receive_to_image(transfer));
         assert_eq!(
             budget.charged_bytes(BudgetOwner::PeerReceive),
             u64::try_from(transfer).unwrap_or(u64::MAX)
         );
-        assert_eq!(
-            budget.charged_bytes(BudgetOwner::StagedImages),
-            image_ceiling
-        );
+        assert_eq!(budget.charged_bytes(BudgetOwner::StagedImages), occupied);
 
         budget.add_reclaimer(
             BudgetOwner::StagedImages,
             Arc::new(ReleaseStaged {
-                budget: Arc::clone(&budget),
+                budget: Arc::downgrade(&budget),
                 bytes: 8 * 1024 * 1024,
             }),
         );
         assert!(!ingress.try_take(usize::try_from(image_ceiling + 1).unwrap_or(usize::MAX)));
         assert_eq!(
             budget.charged_bytes(BudgetOwner::StagedImages),
-            image_ceiling,
+            occupied,
             "an oversized ingress request must retain staged images"
         );
         assert_eq!(
@@ -1487,7 +1888,7 @@ mod tests {
         );
         assert_eq!(
             budget.charged_bytes(BudgetOwner::StagedImages),
-            image_ceiling,
+            occupied,
             "an oversized execution request must retain staged images"
         );
         assert!(ingress.transfer_receive_to_image(transfer));
@@ -1498,5 +1899,41 @@ mod tests {
         );
         assert!(budget.ingress_refused());
         assert!(budget.is_safe());
+    }
+
+    // BUD-01, BUD-02, BUD-05, BUD-07
+    #[test]
+    fn receive_transfer_conserves_charges_at_the_full_node_total() {
+        use bitcoin_rs_p2p::inbound::block_memory::IngressLedger;
+
+        let mut caps = differential_caps();
+        caps.staged_images = 80;
+        caps.foreground_reserve = 20;
+        caps.coin_cache = u64::MAX;
+        let budget = Arc::new(NodeBudget::new(caps, 4));
+        let ingress = super::BudgetedIngressLedger::new(budget.clone());
+        let coins = ChargeHandle::new(budget.clone(), BudgetOwner::CoinCache);
+        let receive = BudgetOwner::PeerReceive;
+        let image = BudgetOwner::StagedImages;
+
+        assert_eq!(coins.charge(u64::MAX - 50), Ok(()));
+        assert!(ingress.try_take(42));
+        assert!(ingress.try_take_receive(8));
+        assert_eq!(budget.total_committed(), u64::MAX);
+        assert!(ingress.transfer_receive_to_image(8));
+        assert_eq!(budget.total_committed(), u64::MAX);
+        assert_eq!(budget.charged_bytes(image), 50);
+        assert_eq!(budget.charged_bytes(receive), 0);
+
+        coins.release(1);
+        assert!(ingress.try_take_receive(1));
+        assert!(!ingress.transfer_receive_to_image(1));
+        assert_eq!(budget.total_committed(), u64::MAX);
+        assert_eq!(budget.charged_bytes(image), 50);
+        assert_eq!(budget.charged_bytes(receive), 1);
+        ingress.give_back_receive(1);
+        ingress.give_back(50);
+        coins.release(u64::MAX - 51);
+        assert_eq!(budget.total_committed(), 0);
     }
 }

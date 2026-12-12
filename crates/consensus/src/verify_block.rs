@@ -29,19 +29,111 @@ pub fn is_sixty_four_byte_mutation(txs: &[Tx]) -> bool {
             .any(|tx| tx.base_size() == MERKLE_NODE_SERIALIZED_SIZE)
 }
 
+pub const BIP360_P2MR_PROFILE_NAME: &str = "bip360-p2mr-v0.13.0-pqsig";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleProfile {
+    bip360_p2mr: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ExperimentProfileError {
+    #[error("the {BIP360_P2MR_PROFILE_NAME} rule profile runs only on regtest, not on {network}")]
+    Network { network: &'static str },
+    #[error(
+        "the {BIP360_P2MR_PROFILE_NAME} rule profile needs the post-quantum signature verifiers: this build has none (enable the `p2mr-pqsig` feature)"
+    )]
+    VerifiersNotBuilt,
+}
+
+impl RuleProfile {
+    pub const BITCOIN: Self = Self { bip360_p2mr: false };
+
+    pub const fn bip360_p2mr(network: Network) -> Result<Self, ExperimentProfileError> {
+        match network {
+            Network::Regtest if crate::script::Verifiers::built().is_some() => {
+                Ok(Self { bip360_p2mr: true })
+            }
+            Network::Regtest => Err(ExperimentProfileError::VerifiersNotBuilt),
+            Network::Mainnet | Network::Testnet3 | Network::Testnet4 | Network::Signet => {
+                Err(ExperimentProfileError::Network {
+                    network: network.identity_name(),
+                })
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn enforces_bip360_p2mr(self) -> bool {
+        self.bip360_p2mr
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        if self.bip360_p2mr {
+            BIP360_P2MR_PROFILE_NAME
+        } else {
+            "bitcoin"
+        }
+    }
+}
+
+impl core::fmt::Display for RuleProfile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+const BIP16_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
+    0x22, 0x9c, 0x4f, 0xac, 0x88, 0xba, 0xb1, 0x94, 0xeb, 0x08, 0xf1, 0xa5, 0x28, 0xcc, 0x30, 0x8d,
+    0xed, 0x23, 0x97, 0xf4, 0xf4, 0xeb, 0x6e, 0x75, 0xdc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+
+const BIP16_EXCEPTION_TESTNET3: Hash256 = Hash256::from_le_bytes(&[
+    0x05, 0xb1, 0x32, 0xa4, 0xf7, 0x4a, 0x87, 0x99, 0xa5, 0x7a, 0x42, 0x02, 0xd0, 0xee, 0xb0, 0x96,
+    0x12, 0xcc, 0x08, 0xd2, 0x95, 0x40, 0x1f, 0x00, 0x7c, 0x45, 0x30, 0xdd, 0x00, 0x00, 0x00, 0x00,
+]);
+
+const TAPROOT_EXCEPTION_MAINNET: Hash256 = Hash256::from_le_bytes(&[
+    0xad, 0x95, 0xe3, 0xa1, 0x5e, 0xe5, 0xff, 0xd5, 0x85, 0xc5, 0xe8, 0x1d, 0x44, 0xb5, 0x6a, 0x98,
+    0x1e, 0x84, 0x2d, 0x5b, 0xc3, 0x14, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]);
+
+fn script_flag_exception(
+    network: Network,
+    block_hash: Hash256,
+) -> Option<crate::script::VerifyFlags> {
+    use crate::script::VerifyFlags;
+
+    match network {
+        Network::Mainnet if block_hash == BIP16_EXCEPTION_MAINNET => Some(VerifyFlags::NONE),
+        Network::Mainnet if block_hash == TAPROOT_EXCEPTION_MAINNET => {
+            Some(VerifyFlags::P2SH.union(VerifyFlags::WITNESS))
+        }
+        Network::Testnet3 if block_hash == BIP16_EXCEPTION_TESTNET3 => Some(VerifyFlags::NONE),
+        Network::Mainnet
+        | Network::Testnet3
+        | Network::Testnet4
+        | Network::Signet
+        | Network::Regtest => None,
+    }
+}
+
 #[must_use]
 pub fn verify_flags(
     network: Network,
+    rule_profile: RuleProfile,
     height: u32,
     block_hash: Hash256,
     softfork_state: SoftforkState,
 ) -> crate::script::VerifyFlags {
     use crate::script::VerifyFlags;
 
-    let mut flags = VerifyFlags::NONE;
-    if !network.is_bip16_p2sh_exception(block_hash) {
-        flags = flags.union(VerifyFlags::P2SH);
-    }
+    let mut flags = script_flag_exception(network, block_hash).unwrap_or(
+        VerifyFlags::P2SH
+            .union(VerifyFlags::WITNESS)
+            .union(VerifyFlags::TAPROOT),
+    );
     if network.is_bip66_active(height) {
         flags = flags.union(VerifyFlags::DERSIG);
     }
@@ -52,12 +144,12 @@ pub fn verify_flags(
         flags = flags.union(VerifyFlags::CHECKSEQUENCEVERIFY);
     }
     if softfork_state.segwit_active {
-        flags = flags
-            .union(VerifyFlags::WITNESS)
-            .union(VerifyFlags::NULLDUMMY);
+        flags = flags.union(VerifyFlags::NULLDUMMY);
     }
-    if network.is_taproot_active(height) {
-        flags = flags.union(VerifyFlags::TAPROOT);
+    if rule_profile.enforces_bip360_p2mr() && network == Network::Regtest {
+        flags = flags
+            .union(VerifyFlags::P2MR)
+            .union(VerifyFlags::P2MR_PQSIG);
     }
     flags
 }
@@ -186,13 +278,57 @@ fn verify_image_transactions_and_legacy_sigops(image: &BlockImage) -> Result<(),
     Ok(())
 }
 
+#[must_use]
+pub fn block_image_legacy_sigop_cost(image: &BlockImage) -> u32 {
+    let mut sigop_cost = 0_u32;
+    for index in 0..image.tx_count() {
+        sigop_cost = sigop_cost.saturating_add(
+            crate::script::sigops::count_tx_legacy_view(image.tx(index).into()).saturating_mul(4),
+        );
+    }
+    sigop_cost
+}
+
+/// The proven image entry of the same rules, for a block whose
+/// per-transaction work has already been done by the prove step.
+///
+/// The caller must guarantee that the prove step established the block's
+/// transaction structure and per-transaction checks for every transaction
+/// in `image`. This entry point skips those checks and reuses the carried
+/// `legacy_sigop_cost` only for the block sigop budget; that cost alone
+/// does not re-establish the transaction structure or per-transaction
+/// checks, so it must not be used for an image that has not been through
+/// the prove step.
+pub fn verify_block_image_rules_proven(
+    image: &BlockImage,
+    context: BlockRuleContext,
+    facts: &BlockFacts,
+    legacy_sigop_cost: u32,
+) -> Result<(), ConsensusError> {
+    verify_image_merkle_and_size(image, facts)?;
+    verify_image_coinbase_placement(image)?;
+    if legacy_sigop_cost > crate::MAX_BLOCK_SIGOPS_COST {
+        return Err(ConsensusError::SigopsLimit {
+            cost: legacy_sigop_cost,
+            max: crate::MAX_BLOCK_SIGOPS_COST,
+        });
+    }
+    verify_image_witness_rules(image, context, facts)?;
+    verify_block_weight(facts)
+}
+
 fn verify_image_witness_rules(
     image: &BlockImage,
     context: BlockRuleContext,
     facts: &BlockFacts,
 ) -> Result<(), ConsensusError> {
     if let Some(wtxids) = facts.wtxids() {
-        return check_image_witness_malleation(image, context, wtxids);
+        return check_image_witness_malleation(
+            image,
+            context,
+            wtxids,
+            facts.witness_merkle_root().as_ref(),
+        );
     }
     if context.segwit_active && image_witness_commitment(image).is_some() {
         return Err(ConsensusError::WitnessNonceSize);
@@ -225,6 +361,7 @@ fn check_image_witness_malleation(
     image: &BlockImage,
     context: BlockRuleContext,
     wtxids: &[Wtxid],
+    witness_root: Option<&Txid>,
 ) -> Result<(), ConsensusError> {
     if context.segwit_active {
         if let Some(commitment) = image_witness_commitment(image) {
@@ -238,6 +375,7 @@ fn check_image_witness_malleation(
             if !image_witness_commitment_hash_matches(
                 image,
                 wtxids,
+                witness_root,
                 commitment,
                 coinbase.witness_item(0, 0),
             ) {
@@ -255,28 +393,31 @@ fn check_image_witness_malleation(
 fn image_witness_commitment_hash_matches(
     image: &BlockImage,
     wtxids: &[Wtxid],
+    witness_root: Option<&Txid>,
     commitment: &[u8],
     reserved: &[u8],
 ) -> bool {
     if wtxids.len() != image.tx_count() {
         return false;
     }
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(image.tx_count());
-    for (index, wtxid) in wtxids.iter().enumerate() {
-        leaves.push(if index == 0 {
-            [0_u8; 32]
-        } else {
-            *wtxid.as_bytes()
-        });
-    }
-    let Some(root) = compute_merkle_root(&mut leaves) else {
-        return false;
+    let root = match witness_root {
+        Some(root) => *root.as_bytes(),
+        None => {
+            let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(image.tx_count());
+            for (index, wtxid) in wtxids.iter().enumerate() {
+                leaves.push(if index == 0 {
+                    [0_u8; 32]
+                } else {
+                    *wtxid.as_bytes()
+                });
+            }
+            let Some(root) = compute_merkle_root(&mut leaves) else {
+                return false;
+            };
+            root
+        }
     };
-
-    let mut buffer = [0_u8; 64];
-    buffer[..32].copy_from_slice(&root);
-    buffer[32..].copy_from_slice(reserved);
-    &double_sha256(&buffer).to_le_bytes()[..] == commitment
+    commitment_matches_root(commitment, &root, reserved)
 }
 
 fn verify_block_merkle_and_size(block: &Block, facts: &BlockFacts) -> Result<(), ConsensusError> {
@@ -413,20 +554,22 @@ fn hash_merkle_bytes(left: &[u8; 32], right: &[u8; 32]) -> Hash256 {
 }
 
 pub(crate) fn merkle_root_and_mutation_borrowed(txids: &[Txid]) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_iter(txids.iter().copied())
+}
+
+fn merkle_root_and_mutation_iter(
+    txids: impl ExactSizeIterator<Item = Txid>,
+) -> Option<(Txid, bool)> {
     if txids.len() >= AVX2_MERKLE_MIN_LEAVES && detect_avx2().is_some() {
-        let mut hashes = txids.to_vec();
-        return merkle_root_and_mutation(&mut hashes);
+        return merkle_root_and_mutation(&mut txids.collect());
     }
     merkle_root_spine(txids)
 }
 
-fn merkle_root_spine(txids: &[Txid]) -> Option<(Txid, bool)> {
-    if txids.is_empty() {
-        return None;
-    }
+fn merkle_root_spine(txids: impl Iterator<Item = Txid>) -> Option<(Txid, bool)> {
     let mut spine: [Option<Txid>; 64] = [None; 64];
     let mut mutated = false;
-    for leaf in txids.iter().copied() {
+    for leaf in txids {
         let mut current = leaf;
         let mut height = 0;
         while let Some(left) = spine[height] {
@@ -591,11 +734,16 @@ pub fn block_witness_commitment_matches(block: &Block, wtxids: &[Wtxid]) -> bool
     .is_ok()
 }
 
-#[must_use]
-pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
-    if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
-        return false;
-    }
+enum ImageWitnessBinding<'a> {
+    Absent,
+    Malformed,
+    Present {
+        commitment: &'a [u8],
+        nonce: &'a [u8],
+    },
+}
+
+fn image_witness_binding(image: &BlockImage) -> ImageWitnessBinding<'_> {
     let coinbase = image.tx(0);
     let mut commitment = None;
     for i in (0..coinbase.output_count()).rev() {
@@ -607,31 +755,63 @@ pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxi
             break;
         }
     }
-    if let Some(commitment) = commitment {
-        if coinbase.input_count() == 0 {
-            return false;
-        }
-        if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
-            return false;
-        }
-        let nonce = coinbase.witness_item(0, 0);
-        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
-        for (index, wtxid) in wtxids.iter().enumerate() {
-            leaves.push(if index == 0 {
-                [0_u8; 32]
-            } else {
-                *wtxid.as_bytes()
-            });
-        }
-        let Some(root) = compute_merkle_root(&mut leaves) else {
-            return false;
-        };
-        let mut buffer = [0_u8; 64];
-        buffer[..32].copy_from_slice(&root);
-        buffer[32..].copy_from_slice(nonce);
-        return &double_sha256(&buffer).to_le_bytes()[..] == commitment;
+    let Some(commitment) = commitment else {
+        return ImageWitnessBinding::Absent;
+    };
+    if coinbase.input_count() == 0 {
+        return ImageWitnessBinding::Malformed;
     }
-    !image.has_witness()
+    if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
+        return ImageWitnessBinding::Malformed;
+    }
+    ImageWitnessBinding::Present {
+        commitment,
+        nonce: coinbase.witness_item(0, 0),
+    }
+}
+
+fn commitment_matches_root(commitment: &[u8], root: &[u8; 32], nonce: &[u8]) -> bool {
+    let mut buffer = [0_u8; 64];
+    buffer[..32].copy_from_slice(root);
+    buffer[32..].copy_from_slice(nonce);
+    &double_sha256(&buffer).to_le_bytes()[..] == commitment
+}
+
+#[must_use]
+pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxid]) -> bool {
+    if image.tx_count() == 0 || wtxids.len() != image.tx_count() {
+        return false;
+    }
+    let (commitment, nonce) = match image_witness_binding(image) {
+        ImageWitnessBinding::Present { commitment, nonce } => (commitment, nonce),
+        ImageWitnessBinding::Absent => return !image.has_witness(),
+        ImageWitnessBinding::Malformed => return false,
+    };
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
+    for (index, wtxid) in wtxids.iter().enumerate() {
+        leaves.push(if index == 0 {
+            [0_u8; 32]
+        } else {
+            *wtxid.as_bytes()
+        });
+    }
+    let Some(root) = compute_merkle_root(&mut leaves) else {
+        return false;
+    };
+    commitment_matches_root(commitment, &root, nonce)
+}
+
+#[must_use]
+pub fn block_image_witness_commitment_matches_root(image: &BlockImage, root: &Txid) -> bool {
+    if image.tx_count() == 0 {
+        return false;
+    }
+    let (commitment, nonce) = match image_witness_binding(image) {
+        ImageWitnessBinding::Present { commitment, nonce } => (commitment, nonce),
+        ImageWitnessBinding::Absent => return !image.has_witness(),
+        ImageWitnessBinding::Malformed => return false,
+    };
+    commitment_matches_root(commitment, root.as_bytes(), nonce)
 }
 pub fn check_block_body_binding(
     block: &Block,
@@ -659,18 +839,11 @@ pub fn check_block_body_binding(
     check_witness_malleation(block, context, &wtxids)
 }
 
-/// The image entry of the same body-binding gate for the download window:
-/// identities supply the transaction ids and the witness commitment reads
-/// the coinbase through its view.
-pub fn check_image_body_binding(
-    image: &BlockImage,
-    context: BlockRuleContext,
-) -> Result<(), ConsensusError> {
-    let txids: Vec<Txid> = image.identities().iter().map(|id| id.txid()).collect();
-    let (root, mutated) = merkle_root_and_mutation_borrowed(&txids)
-        .map(|(root, mutated)| (Hash256::from(root), mutated))
-        .ok_or(ConsensusError::MerkleRoot)?;
-    if image.header().merkle_root != root {
+/// Checks the header commitment to the non-witness transactions without checking witness data.
+pub fn check_image_transaction_commitment(image: &BlockImage) -> Result<(), ConsensusError> {
+    let txids = image.identities().iter().map(|identity| identity.txid());
+    let (root, mutated) = merkle_root_and_mutation_iter(txids).ok_or(ConsensusError::MerkleRoot)?;
+    if image.header().merkle_root != Hash256::from(root) {
         return Err(ConsensusError::MerkleRoot);
     }
     if mutated {
@@ -679,6 +852,17 @@ pub fn check_image_body_binding(
     if is_image_sixty_four_byte_mutation(image) {
         return Err(ConsensusError::SixtyFourByteMutation);
     }
+    Ok(())
+}
+
+/// The image entry of the same body-binding gate for the download window:
+/// identities supply the transaction ids and the witness commitment reads
+/// the coinbase through its view.
+pub fn check_image_body_binding(
+    image: &BlockImage,
+    context: BlockRuleContext,
+) -> Result<(), ConsensusError> {
+    check_image_transaction_commitment(image)?;
 
     let commitment = image_witness_commitment(image);
     if commitment.is_none() && !image.has_witness() {
@@ -698,7 +882,7 @@ pub fn check_image_body_binding(
         .iter()
         .map(|identity| identity.wtxid().unwrap_or_else(|| Wtxid(identity.txid().0)))
         .collect();
-    check_image_witness_malleation(image, context, &wtxids)
+    check_image_witness_malleation(image, context, &wtxids, None)
 }
 
 fn witness_commitment_hash_matches(
@@ -747,21 +931,22 @@ pub fn compute_merkle_root(leaves: &mut Vec<[u8; 32]>) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use crate::primitives::{
-        Amount, Block, BlockHash, Hash256, Header, LockTime, Network, OutPoint, Script, Sequence,
-        Tx, TxIn, TxOut, Txid, Witness, encode::double_sha256,
+        Amount, Block, BlockHash, BlockImage, Hash256, Header, LockTime, Network, OutPoint, Script,
+        Sequence, Tx, TxIn, TxOut, Txid, Witness, encode::double_sha256,
     };
 
     use super::{
-        BlockRuleContext, WITNESS_COMMITMENT_PREFIX, block_merkle_root_matches_txids,
-        check_block_body_binding, compute_merkle_root, is_sixty_four_byte_mutation,
-        merkle_root_and_mutation, merkle_root_and_mutation_borrowed, merkle_root_spine,
+        BlockRuleContext, RuleProfile, WITNESS_COMMITMENT_PREFIX, block_image_legacy_sigop_cost,
+        block_merkle_root_matches_txids, check_block_body_binding, compute_merkle_root,
+        is_sixty_four_byte_mutation, merkle_root_and_mutation, merkle_root_and_mutation_borrowed,
+        merkle_root_spine, verify_block_image_rules, verify_block_image_rules_proven,
         verify_block_non_contextual, verify_block_rules, verify_block_rules_precomputed,
         verify_flags, verify_merkle_root_with_txids,
     };
     use crate::ConsensusError;
     use crate::bip9::SoftforkState;
     use crate::block_view::BlockFacts;
-    use crate::script::VerifyFlags;
+    use crate::script::{PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags};
 
     type BindingCase = (Vec<[u8; 32]>, Vec<Vec<u8>>, Result<(), ConsensusError>);
 
@@ -1074,44 +1259,341 @@ mod tests {
         .map(bitcoin::hashes::Hash::to_byte_array)
     }
 
-    #[test]
-    fn verify_flags_follow_activation_and_the_bip16_exception() {
-        let flags = verify_flags(
-            Network::Mainnet,
-            481_824,
-            Hash256::from_le_bytes(&[0x11; 32]),
-            SoftforkState {
-                csv_active: true,
-                segwit_active: true,
-            },
-        );
-        for expected in [
-            VerifyFlags::P2SH,
-            VerifyFlags::DERSIG,
-            VerifyFlags::CHECKLOCKTIMEVERIFY,
-            VerifyFlags::CHECKSEQUENCEVERIFY,
-            VerifyFlags::WITNESS,
-            VerifyFlags::NULLDUMMY,
-        ] {
-            assert!(flags.contains(expected), "missing {expected:?}");
-        }
-
-        let exception = match "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22"
-            .parse::<BlockHash>()
-        {
+    fn core_block_hash(hex: &str) -> Hash256 {
+        match hex.parse::<BlockHash>() {
             Ok(hash) => Hash256::from(hash),
-            Err(error) => panic!("invalid BIP16 exception hash: {error}"),
+            Err(error) => panic!("invalid Core block hash {hex}: {error}"),
+        }
+    }
+
+    const CORE_BIP16_EXCEPTION_MAINNET: &str =
+        "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22";
+    const CORE_TAPROOT_EXCEPTION_MAINNET: &str =
+        "0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad";
+    const CORE_BIP16_EXCEPTION_TESTNET3: &str =
+        "00000000dd30457c001f4095d208cc1296b0eed002427aa599874af7a432b105";
+
+    fn core_flags(names: &[&str]) -> VerifyFlags {
+        names.iter().fold(VerifyFlags::NONE, |flags, name| {
+            flags.union(match *name {
+                "CHECKLOCKTIMEVERIFY" => VerifyFlags::CHECKLOCKTIMEVERIFY,
+                "CHECKSEQUENCEVERIFY" => VerifyFlags::CHECKSEQUENCEVERIFY,
+                "DERSIG" => VerifyFlags::DERSIG,
+                "NULLDUMMY" => VerifyFlags::NULLDUMMY,
+                "P2SH" => VerifyFlags::P2SH,
+                "TAPROOT" => VerifyFlags::TAPROOT,
+                "WITNESS" => VerifyFlags::WITNESS,
+                other => panic!("unknown Core script flag {other}"),
+            })
+        })
+    }
+
+    const CORE_ALL_FLAGS: [&str; 7] = [
+        "CHECKLOCKTIMEVERIFY",
+        "CHECKSEQUENCEVERIFY",
+        "DERSIG",
+        "NULLDUMMY",
+        "P2SH",
+        "TAPROOT",
+        "WITNESS",
+    ];
+
+    // FLG-01
+    #[test]
+    fn verify_flags_equal_core_block_script_flags() {
+        let ordinary = Hash256::from_le_bytes(&[0x11; 32]);
+        let none = SoftforkState {
+            csv_active: false,
+            segwit_active: false,
         };
-        let exempt = verify_flags(
+        let csv_only = SoftforkState {
+            csv_active: true,
+            segwit_active: false,
+        };
+        let both = SoftforkState {
+            csv_active: true,
+            segwit_active: true,
+        };
+        let cases: [(Network, u32, Hash256, SoftforkState, &[&str]); 16] = [
+            (
+                Network::Mainnet,
+                0,
+                ordinary,
+                none,
+                &["P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Mainnet,
+                170_060,
+                core_block_hash(CORE_BIP16_EXCEPTION_MAINNET),
+                none,
+                &[],
+            ),
+            (
+                Network::Mainnet,
+                400_000,
+                ordinary,
+                none,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (
+                Network::Mainnet,
+                692_261,
+                core_block_hash(CORE_TAPROOT_EXCEPTION_MAINNET),
+                both,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "CHECKSEQUENCEVERIFY",
+                    "DERSIG",
+                    "NULLDUMMY",
+                    "P2SH",
+                    "WITNESS",
+                ],
+            ),
+            (Network::Mainnet, 692_261, ordinary, both, &CORE_ALL_FLAGS),
+            (
+                Network::Testnet3,
+                394,
+                core_block_hash(CORE_BIP16_EXCEPTION_TESTNET3),
+                none,
+                &[],
+            ),
+            (
+                Network::Testnet3,
+                330_775,
+                ordinary,
+                none,
+                &["P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Testnet3,
+                330_776,
+                ordinary,
+                none,
+                &["DERSIG", "P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Testnet3,
+                581_884,
+                ordinary,
+                none,
+                &["DERSIG", "P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Testnet3,
+                581_885,
+                ordinary,
+                none,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (
+                Network::Testnet3,
+                692_261,
+                core_block_hash(CORE_TAPROOT_EXCEPTION_MAINNET),
+                both,
+                &CORE_ALL_FLAGS,
+            ),
+            (
+                Network::Testnet4,
+                170_060,
+                core_block_hash(CORE_BIP16_EXCEPTION_MAINNET),
+                both,
+                &CORE_ALL_FLAGS,
+            ),
+            (
+                Network::Signet,
+                0,
+                ordinary,
+                none,
+                &["P2SH", "TAPROOT", "WITNESS"],
+            ),
+            (
+                Network::Signet,
+                1,
+                ordinary,
+                none,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (
+                Network::Regtest,
+                50,
+                ordinary,
+                csv_only,
+                &[
+                    "CHECKLOCKTIMEVERIFY",
+                    "CHECKSEQUENCEVERIFY",
+                    "DERSIG",
+                    "P2SH",
+                    "TAPROOT",
+                    "WITNESS",
+                ],
+            ),
+            (Network::Regtest, 1, ordinary, both, &CORE_ALL_FLAGS),
+        ];
+        for (network, height, hash, softforks, expected) in cases {
+            assert_eq!(
+                verify_flags(network, RuleProfile::BITCOIN, height, hash, softforks),
+                core_flags(expected),
+                "{network:?} at {height}"
+            );
+        }
+    }
+
+    fn spend_of(script_pubkey: Vec<u8>, witness: Vec<Vec<u8>>) -> (Tx, [(OutPoint, TxOut); 1]) {
+        let tx = spend_tx(7, witness);
+        let prevout = TxOut {
+            value: Amount::from_sat(100_000_000),
+            script_pubkey: Script::from_bytes(script_pubkey),
+        };
+        let rows = [(tx.inputs[0].previous_output, prevout)];
+        (tx, rows)
+    }
+
+    // FLG-01
+    #[test]
+    fn pre_activation_blocks_reject_the_witness_spends_core_rejects() {
+        let mut p2wsh = vec![0x00, 0x20];
+        p2wsh.extend_from_slice(&[0x4a; 32]);
+        let mut p2tr = vec![0x51, 0x20];
+        p2tr.extend_from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let ordinary = Hash256::from_le_bytes(&[0x11; 32]);
+        let pre_segwit = verify_flags(
             Network::Mainnet,
-            170_060,
-            exception,
+            RuleProfile::BITCOIN,
+            400_000,
+            ordinary,
             SoftforkState {
                 csv_active: false,
                 segwit_active: false,
             },
         );
-        assert!(!exempt.contains(VerifyFlags::P2SH));
+        let pre_taproot = verify_flags(
+            Network::Testnet3,
+            RuleProfile::BITCOIN,
+            1_000_000,
+            ordinary,
+            SoftforkState {
+                csv_active: true,
+                segwit_active: true,
+            },
+        );
+        for (name, script_pubkey, witness, flags, code) in [
+            (
+                "p2wsh without witness",
+                p2wsh,
+                Vec::new(),
+                pre_segwit,
+                ScriptErrCode::WitnessProgramWitnessEmpty,
+            ),
+            (
+                "p2tr bad key-path signature",
+                p2tr,
+                vec![vec![0x01; 64]],
+                pre_taproot,
+                ScriptErrCode::SchnorrSig,
+            ),
+        ] {
+            let (tx, rows) = spend_of(script_pubkey, witness);
+            let prepared = match PreparedTransaction::new(&tx, &rows) {
+                Ok(prepared) => prepared,
+                Err(error) => panic!("{name}: prevouts must bind: {error:?}"),
+            };
+            assert_eq!(
+                prepared.verify_input(0, flags, None),
+                Err(ScriptError::Invalid { code }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bip360_p2mr_profile_exists_only_on_regtest() {
+        for network in [
+            Network::Mainnet,
+            Network::Testnet3,
+            Network::Testnet4,
+            Network::Signet,
+        ] {
+            assert_eq!(
+                RuleProfile::bip360_p2mr(network),
+                Err(super::ExperimentProfileError::Network {
+                    network: network.identity_name(),
+                }),
+                "{network:?} must refuse the experiment"
+            );
+        }
+    }
+
+    // SCR-07
+    #[cfg(not(feature = "p2mr-pqsig"))]
+    #[test]
+    fn a_build_without_the_verifiers_refuses_the_bip360_p2mr_profile() {
+        assert_eq!(
+            RuleProfile::bip360_p2mr(Network::Regtest),
+            Err(super::ExperimentProfileError::VerifiersNotBuilt)
+        );
+    }
+
+    // FLG-01, SCR-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn only_the_bip360_p2mr_profile_adds_p2mr_and_its_signatures_from_genesis() {
+        let Ok(experiment) = RuleProfile::bip360_p2mr(Network::Regtest) else {
+            panic!("regtest must accept the experiment");
+        };
+        let state = SoftforkState {
+            csv_active: true,
+            segwit_active: true,
+        };
+        let hash = Hash256::from_le_bytes(&[0x22; 32]);
+        for height in [0, 1, 431, 1_000_000] {
+            let bitcoin = verify_flags(Network::Regtest, RuleProfile::BITCOIN, height, hash, state);
+            let enforced = verify_flags(Network::Regtest, experiment, height, hash, state);
+            assert!(!bitcoin.contains(VerifyFlags::P2MR), "height {height}");
+            assert!(
+                !bitcoin.contains(VerifyFlags::P2MR_PQSIG),
+                "height {height}"
+            );
+            assert_eq!(
+                enforced,
+                bitcoin.union(VerifyFlags::P2MR.union(VerifyFlags::P2MR_PQSIG)),
+                "height {height}"
+            );
+        }
+        for network in [
+            Network::Mainnet,
+            Network::Testnet3,
+            Network::Testnet4,
+            Network::Signet,
+        ] {
+            assert_eq!(
+                verify_flags(network, experiment, 1, hash, state),
+                verify_flags(network, RuleProfile::BITCOIN, 1, hash, state),
+                "{network:?} must not inherit regtest flags"
+            );
+        }
     }
 
     #[test]
@@ -1487,7 +1969,7 @@ mod tests {
                 }
                 let label = format!("leaf count {leaf_count} tail {tail}");
                 let mut in_place = leaves.clone();
-                let spine = merkle_root_spine(&leaves);
+                let spine = merkle_root_spine(leaves.iter().copied());
                 assert_eq!(merkle_root_and_mutation(&mut in_place), spine, "{label}");
                 assert_eq!(
                     merkle_root_and_mutation_borrowed(&leaves),
@@ -1530,7 +2012,10 @@ mod tests {
                 panic!("test Merkle tree must be nonempty");
             };
             assert_eq!(mutated, expected_mutated, "{leaves:?}");
-            assert_eq!(merkle_root_spine(&leaves), Some((root, mutated)));
+            assert_eq!(
+                merkle_root_spine(leaves.iter().copied()),
+                Some((root, mutated))
+            );
             assert_eq!(
                 merkle_root_and_mutation_borrowed(&leaves),
                 Some((root, mutated))
@@ -1611,5 +2096,76 @@ mod tests {
         assert!(coinbase_tx().is_coinbase());
         assert!(!witness_spend_tx().is_coinbase());
         assert!(!spend_tx(1, Vec::new()).is_coinbase());
+    }
+
+    #[test]
+    fn proven_image_rules_agree_with_full_rules_on_sigop_boundaries() {
+        let context = BlockRuleContext {
+            segwit_active: true,
+        };
+        for script_len in [19_999, 20_000, 20_001] {
+            let mut coinbase = coinbase_tx();
+            coinbase.outputs[0].script_pubkey =
+                Script::from_bytes(vec![crate::script::opcode::OP_CHECKSIG; script_len]);
+            let block = block_with_transactions(vec![coinbase]);
+            let image = BlockImage::from_local(block);
+            let facts = BlockFacts::from_image(&image);
+            let legacy_sigop_cost = block_image_legacy_sigop_cost(&image);
+            let full = verify_block_image_rules(&image, context, &facts);
+            let proven =
+                verify_block_image_rules_proven(&image, context, &facts, legacy_sigop_cost);
+            assert_eq!(
+                full, proven,
+                "proven and full image rules must agree for {script_len} OP_CHECKSIG bytes"
+            );
+            if script_len == 20_001 {
+                assert_eq!(
+                    proven,
+                    Err(ConsensusError::SigopsLimit {
+                        cost: 80_004,
+                        max: 80_000,
+                    }),
+                    "80,004 legacy sigop cost exceeds budget"
+                );
+            } else {
+                assert_eq!(proven, Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_witness_root_decides_the_image_commitment_like_a_recomputed_root() {
+        let context = BlockRuleContext {
+            segwit_active: true,
+        };
+        let reserved = vec![0u8; 32];
+        let valid = compute_witness_commitment(&[coinbase_tx(), witness_spend_tx()], &reserved);
+        let bogus = [0xff_u8; 32];
+        let build = |commitment: [u8; 32]| -> BlockImage {
+            let mut coinbase = coinbase_tx();
+            coinbase.inputs[0].witness = Witness::from_stack(vec![reserved.clone()]);
+            coinbase.outputs.push(commitment_output(commitment));
+            BlockImage::from_local(block_with_transactions(vec![coinbase, witness_spend_tx()]))
+        };
+
+        for (commitment, expected) in [
+            (valid, Ok(())),
+            (bogus, Err(ConsensusError::WitnessCommitment)),
+        ] {
+            let image = build(commitment);
+            let cached = BlockFacts::from_image(&image).with_witness_merkle_root();
+            let recomputed = BlockFacts::from_image(&image);
+            assert!(cached.witness_merkle_root().is_some());
+            assert!(recomputed.witness_merkle_root().is_none());
+            let legacy = block_image_legacy_sigop_cost(&image);
+            assert_eq!(
+                verify_block_image_rules_proven(&image, context, &cached, legacy),
+                expected
+            );
+            assert_eq!(
+                verify_block_image_rules_proven(&image, context, &recomputed, legacy),
+                expected
+            );
+        }
     }
 }
