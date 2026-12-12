@@ -78,6 +78,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--rpc-password` | text | unset | Sets the basic-auth password; the legacy default `bitcoin-rs` is refused. |
 | `--rpc-cookie` | path | unset | Reads basic-auth credentials from a `user:password` file. |
 | `--silent-payments` | `[bool]` | `false` | Enables the experimental BIP352 `getblocktweaks` extension when compiled. |
+| `--deprecatedrpc` | `bip125` | unset | Enables the deprecated `replaceable` argument of `createrawtransaction`; also accepts `-deprecatedrpc=bip125`. |
 | `--compressed-transactions` | `[bool]` | `false` | Enables the BIP337 compress and decompress RPCs. |
 
 ## Indexes

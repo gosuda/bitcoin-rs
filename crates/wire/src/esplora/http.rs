@@ -35,6 +35,7 @@ pub(super) fn dispatch_error(e: crate::RpcError) -> Response {
     match e {
         crate::RpcError::NotFound(_) | crate::RpcError::ClientNodeNotAdded(_) => not_found(),
         crate::RpcError::InvalidParams(_)
+        | crate::RpcError::Deprecated(_)
         | crate::RpcError::InvalidType(_)
         | crate::RpcError::Deserialization(_)
         | crate::RpcError::TxRejected(_)

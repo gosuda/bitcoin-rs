@@ -6667,7 +6667,10 @@ mod transaction_methods {
 
     #[test]
     fn createrawtransaction_creates_op_return_data_output() -> Result<(), TestError> {
-        let mut ctx = Context::new();
+        let mut ctx = Context::from_handles(bitcoin_rs_wire::context::ContextHandles {
+            allow_bip125_argument: true,
+            ..Default::default()
+        });
         ctx.chain.chain_network = bitcoin_rs_consensus::primitives::Network::Regtest;
         let handler = Handler::new(Arc::new(ctx));
 
@@ -6681,7 +6684,7 @@ mod transaction_methods {
 
         let result = handler.dispatch(
             "createrawtransaction",
-            &json!([inputs, outputs, 0_u64, true]),
+            &json!({"inputs": inputs, "outputs": outputs, "replaceable": true}),
         )?;
 
         let hex = result

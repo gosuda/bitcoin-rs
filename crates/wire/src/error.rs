@@ -19,6 +19,8 @@ pub enum RpcError {
     #[error("{0}")]
     MethodDisabled(&'static str),
     #[error("{0}")]
+    Deprecated(&'static str),
+    #[error("{0}")]
     InvalidParameter(String),
     #[error("{0}")]
     ScanInProgress(String),
@@ -68,6 +70,7 @@ impl RpcError {
         match self {
             Self::Parse(_) | Self::TopLevelParse(_) => Self::PARSE_ERROR,
             Self::Misc(_) => -1,
+            Self::Deprecated(_) => -32,
             Self::InvalidRequest(_) => Self::INVALID_REQUEST,
             Self::MethodNotFound(_) => Self::METHOD_NOT_FOUND,
             Self::InvalidParams(_) => Self::INVALID_PARAMS,

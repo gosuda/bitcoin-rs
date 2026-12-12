@@ -275,6 +275,7 @@ pub use bitcoin_rs_index::{
 
 pub struct ContextHandles {
     pub silent_payments: bool,
+    pub allow_bip125_argument: bool,
     pub compressed_transactions: bool,
     pub shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
     pub chain: ChainHandles,
@@ -459,6 +460,7 @@ pub struct MiningHandles {
 pub struct Context {
     #[cfg(feature = "silent-payments")]
     pub(crate) silent_payments: Option<Mutex<()>>,
+    pub(crate) allow_bip125_argument: bool,
     pub(crate) compressed_transactions: bool,
     pub(crate) shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
     pub chain: ChainHandles,
@@ -633,6 +635,7 @@ impl Default for ContextHandles {
     fn default() -> Self {
         Self {
             silent_payments: false,
+            allow_bip125_argument: false,
             compressed_transactions: false,
             shutdown_request: None,
             chain: ChainHandles::default(),
@@ -690,6 +693,7 @@ impl Context {
     pub fn from_handles(handles: ContextHandles) -> Self {
         let ContextHandles {
             silent_payments,
+            allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
             chain,
@@ -706,6 +710,7 @@ impl Context {
         Self {
             #[cfg(feature = "silent-payments")]
             silent_payments: silent_payments.then(|| Mutex::new(())),
+            allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
             chain,

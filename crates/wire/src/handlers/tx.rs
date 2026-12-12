@@ -769,6 +769,12 @@ const CREATE_TRANSACTION_MAX_ARGUMENTS: usize = 4;
 pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, CREATE_TRANSACTION_MAX_ARGUMENTS)?;
     let array = params_array(params)?;
+    let replaceable = optional_bool(params, 3, false)?;
+    if !ctx.allow_bip125_argument && array.get(3).is_some_and(|value| !value.is_null()) {
+        return Err(RpcError::Deprecated(
+            "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.",
+        ));
+    }
     let inputs = array
         .first()
         .and_then(|value| value.as_array())
@@ -787,7 +793,6 @@ pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result
             u32::try_from(locktime).map_err(|_| RpcError::InvalidParams("locktime exceeds u32"))?
         }
     };
-    let replaceable = optional_bool(params, 3, false)?;
 
     let default_sequence: u32 = if replaceable {
         0xFFFF_FFFD

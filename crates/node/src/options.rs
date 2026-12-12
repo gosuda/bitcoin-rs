@@ -661,6 +661,12 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_SILENT_PAYMENTS", parse_bool]
                         toml native("silent_payments")
                     }
+                    deprecated_rpc as deprecated_rpc: Option<String> {
+                        cli[#[arg(long = "deprecatedrpc", value_parser = ["bip125"])]]
+                        env["BITCOIN_RS_DEPRECATED_RPC", parse_text]
+                        toml native("deprecated_rpc")
+                        conf["deprecatedrpc"]
+                    }
                     compressed_transactions as compressed_transactions: Option<bool> {
                         cli[#[arg(long = "compressed-transactions", num_args = 0..=1, default_missing_value = "true")]]
                         env["BITCOIN_RS_COMPRESSED_TRANSACTIONS", parse_bool]

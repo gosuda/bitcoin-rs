@@ -52,10 +52,11 @@ wallet interoperability remain unverified.
 - An all-notification batch answers 204 with no body.
 - A batch drops a v2 notification member with a refused envelope, matching Core's `IsNotification` gate.
 - The same object sent alone reports its refusal.
-- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-25`, and `-26`.
+- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-25`, `-26`, and `-32`.
 - Excess positional or `args`-prefix arguments return Core `-1` (`RpcError::Misc`), matching Core `RPCHelpMan::IsValidNumArgs` -> `HelpResult` -> `RPC_MISC_ERROR`.
 - `createrawtransaction` consumes only `inputs`, `outputs`, `locktime`, and `replaceable`.
-- The version stays 2, and `replaceable` defaults to false.
+- The version stays 2.
+- Omitted or null `replaceable` defaults to false; an explicit boolean MUST return `-32` unless the operator enables `--deprecatedrpc=bip125` (Bitcoin Core #35433).
 - A named `version` is unknown (`-8`).
 - A fifth positional or `args`-prefix entry (including null) returns `-1`.
 - Duplicate, collision, and unknown-name validation precedes this arity check.

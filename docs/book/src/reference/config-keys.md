@@ -69,6 +69,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | TOML key | Environment | `bitcoin.conf` | Default |
 | --- | --- | --- | --- |
 | `silent_payments` | `BITCOIN_RS_SILENT_PAYMENTS` | no | `false` |
+| `deprecated_rpc` | `BITCOIN_RS_DEPRECATED_RPC` | `deprecatedrpc` | unset |
 | `compressed_transactions` | `BITCOIN_RS_COMPRESSED_TRANSACTIONS` | no | `false` |
 | `rpc_bind` | `BITCOIN_RS_RPC_BIND` | no | `127.0.0.1:<rpc port>` |
 | `public_bind` | `BITCOIN_RS_PUBLIC_BIND` | no | unset |
