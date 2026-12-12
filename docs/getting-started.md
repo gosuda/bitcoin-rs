@@ -369,7 +369,7 @@ Direct `bitcoin-rs-consensus` library callers have no config file, environment, 
 
 `--bip360-p2mr-experiment` (also `BITCOIN_RS_BIP360_P2MR_EXPERIMENT=true` or `bip360_p2mr_experiment = true` in TOML) makes a regtest node enforce the BIP360 Pay-to-Merkle-Root script-path rule from the genesis block. It is off by default. BIP360 is a proposed soft fork that no public network has activated, so this setting is only for tests on your own regtest network.
 
-The experiment follows BIP360 version 0.13.0. For a single-leaf tree, the control block is one byte. The node checks the commitment and applies the same script rules as for a deeper tree. A missing signature can now invalidate a block. The mempool still rejects these depth-zero spends as a relay policy.
+The experiment follows BIP360 version 0.13.0. For a single-leaf tree, the control block is one byte. The node checks the commitment and applies the same script rules as for a deeper tree. A failing depth-zero script, such as one with a missing required signature, now invalidates a block. The mempool still rejects these depth-zero spends as a relay policy.
 
 - It works only with `--network regtest`. With mainnet, testnet3, testnet4, or signet the node refuses to start.
 - It needs the native engine. With `--validation-engine kernel` the node refuses to start, because libbitcoinkernel does not check this rule.

@@ -17,7 +17,7 @@
 | Recorded profile differs from the configured profile, in either direction | Refuse open with `RuleProfileMismatch`, which names both profiles |
 | Other bytes | Refuse open with `RuleProfileUnrecognized` |
 
-The node treats the old markers `bip360-p2mr` and `bip360-p2mr-pqsig` as unrecognized under both profiles. The earlier rules could accept a depth-zero spend without executing the leaf. BIP360 version 0.13.0 requires script validation at every depth. Keep the old datadir unchanged. Use a new, empty regtest datadir. Do not copy a new marker into an old datadir.
+Startup refuses open with `RuleProfileUnrecognized` for the old markers `bip360-p2mr` and `bip360-p2mr-pqsig` under both the `bitcoin` and `bip360-p2mr-v0.13.0-pqsig` profiles. The earlier rules could accept a depth-zero spend without executing the leaf. BIP360 version 0.13.0 requires script validation at every depth. Keep the old datadir unchanged. Use a new, empty regtest datadir. Do not copy a new marker into an old datadir.
 
 These bytes are the complete format. There is no other version. The node never adds, removes, or rewrites the file in an existing datadir, and it does not migrate or reset data for a profile change. Use a separate datadir for each profile. If the node stops after it writes `CURRENT_SCHEMA` and before it writes `RULE_PROFILE`, the next start with the experiment profile refuses that datadir; use a new datadir. The node cannot detect a removed file: a removed file reads as the default `bitcoin` profile, so the datadir then opens under the default rules with no error. The operator MUST NOT remove, rename, or edit the file. `tools/storage-convert` copies the file byte-for-byte.
 

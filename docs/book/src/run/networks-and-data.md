@@ -50,7 +50,7 @@ A clean shutdown adds the checkpoint and the owner-local files:
 
 `CURRENT_SCHEMA` holds the authoritative chainstate format epoch. The current epoch is `8`, written as `8` followed by a newline, as defined by `CURRENT_SCHEMA_VERSION` in `crates/storage/src/checkpoint/fs.rs` and the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md). It is written and synced before any authoritative store opens. Owner-local artifact versions do not change this marker.
 
-A regtest data directory created with `--bip360-p2mr-experiment` also holds `RULE_PROFILE`. It identifies the exact rules that validated the chain. The node opens the directory only with the same experiment enabled. If the file contains `bip360-p2mr` or `bip360-p2mr-pqsig`, keep the directory unchanged. Start the BIP360 version 0.13.0 experiment in a new, empty directory.
+A regtest data directory created with `--bip360-p2mr-experiment` also holds `RULE_PROFILE`. It identifies the exact rules that validated the chain. The node opens the directory only with the same experiment enabled. Startup refuses the obsolete markers `bip360-p2mr` and `bip360-p2mr-pqsig` with or without `--bip360-p2mr-experiment`. Keep the old directory unchanged if you need it with the matching old build, and start the BIP360 version 0.13.0 experiment in a new, empty directory.
 
 `.lock` is the data-directory lock. `process-epoch` is a monotonically increasing number written at startup, and `.process-epoch.lock` guards it. A corrupt `process-epoch` refuses startup instead of reusing an epoch.
 
