@@ -7,7 +7,7 @@ On restart the node restores the newest clean checkpoint it holds, replays the c
 Headers and applied blocks are separate authorities. `getblockchaininfo` reports `headers` and `blocks` separately, and `sync progress` logs both:
 
 ```json
-{"message":"sync progress: applied_height=1 connected_height=1 header_height=1 peers=0 ibd=false"}
+{"timestamp":"...","level":"INFO","fields":{"message":"sync progress: applied_height=1 connected_height=1 header_height=1 peers=0 ibd=false"},"target":"bitcoin_rs_node::p2p::sync::telemetry"}
 ```
 
 An admitted header is not a validated block. Download-window cursors, scheduled requests, staged bodies, and peer claims are transient work; none of them is a chain authority. [`SYNC-01` and `SYNC-02`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/synchronization.md) own the distinction.

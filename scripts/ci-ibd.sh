@@ -76,8 +76,12 @@ if not isinstance(inner, dict):
     print("Baseline JSON is malformed: harness_result must be an object", file=sys.stderr)
     raise SystemExit(2)
 workloads = inner.get("workloads")
-if not isinstance(workloads, list) or not workloads:
-    print("Baseline JSON is malformed: workloads must be a non-empty array", file=sys.stderr)
+if (
+    not isinstance(workloads, list)
+    or not workloads
+    or any(not isinstance(workload, dict) for workload in workloads)
+):
+    print("Baseline JSON is malformed: workloads must be a non-empty array of objects", file=sys.stderr)
     raise SystemExit(2)
 PY
     fi

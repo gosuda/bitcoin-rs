@@ -38,6 +38,8 @@ pub(crate) enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot resolve RPC host {host} to an address")]
+    ResolveEmpty { host: String },
 }
 
 #[derive(Debug, Error)]
@@ -164,8 +166,8 @@ fn resolve_loopback_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Confi
         })?
         .collect::<Vec<_>>();
     if addresses.is_empty() {
-        return Err(ConfigError::Url {
-            url: format!("{host}:{port}"),
+        return Err(ConfigError::ResolveEmpty {
+            host: host.to_owned(),
         });
     }
     Ok(addresses)

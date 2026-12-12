@@ -31,7 +31,7 @@ This page states the end-state evidence roles.
 - This parameter is the input-size bound shared by QA import and scheduled corpus evolution.
 - The provenance document publishes the current value and MUST NOT own a second copy.
 - Maintainers MUST update provenance rows in the same commit as any corpus re-import via `scripts/import-qa-assets.sh` or `scripts/import-reference-corpora.sh`.
-- Proof: `scripts/tests/test_run_fuzz_campaign_publish.py::RunFuzzCampaignPublishTests::test_starter_seed_set_seeds_the_campaign` checks the campaign copies `fuzz/seeds/<target>/` when the companion corpus has no seed for that target. `fuzz/CORPUS_PROVENANCE.md` records each starter set and its transformation in the mapping table. `scripts/run-fuzz-campaign.sh` copies the starter set only when the campaign corpus holds no file for the target. `scripts/tests/test_run_fuzz_campaign_publish.py::RunFuzzCampaignPublishTests::test_populated_campaign_corpus_is_preserved_over_starter_seeds` checks that an existing campaign file is preserved.
+- Proof: The campaign-publish regression covers starter-set fallback when the companion corpus lacks a seed for the target and preservation of an existing campaign file. `fuzz/CORPUS_PROVENANCE.md` records each starter set and its transformation in the mapping table. `scripts/run-fuzz-campaign.sh` copies the starter set only when the campaign corpus holds no file for the target.
 
 ### `QAC-04`: Published seed-file permissions
 
