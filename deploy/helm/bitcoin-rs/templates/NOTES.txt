@@ -10,8 +10,8 @@ Reach RPC from this machine without exposing it:
 
 RPC uses unencrypted HTTP Basic authentication. Keep it inside the cluster.
 {{- if .Values.networkPolicy.enabled }}
-Only pods with the label bitcoin-rs/rpc-client={{ include "bitcoin-rs.fullname" . }} can reach RPC.
-Put that label in the pod template of each RPC client.
+When the cluster network plugin enforces NetworkPolicy, only pods with the label bitcoin-rs/rpc-client={{ include "bitcoin-rs.fullname" . }} can reach RPC.
+Put that label in the pod template of each RPC client. Without enforcement, the policy is only a desired-state object and does not block other pods.
 {{- end }}
 
 Stop the node cleanly before a backup or an upgrade, and wait until the pod is gone:

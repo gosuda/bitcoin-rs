@@ -18,7 +18,7 @@ This page states the end-state evidence roles.
 - The companion corpus repository is the primary seed home.
 - `fuzz/seeds/<target>/` holds authored starter sets for targets that the companion corpus does not supply.
 - The provenance mapping records each starter set and its transformation.
-- `scripts/run-fuzz-campaign.sh` copies `fuzz/seeds/<target>/` into the campaign corpus when the companion corpus has no seed for that target.
+- `scripts/run-fuzz-campaign.sh` copies `fuzz/seeds/<target>/` into the campaign corpus when the companion corpus has no seed for that target and the campaign corpus holds no file for it.
 - This repository keeps no committed `fuzz/corpus/`.
 - A local `fuzz/corpus/` overlay stays untracked for ad-hoc runs.
 - Each upstream source has its own record section in the provenance document.
@@ -31,7 +31,7 @@ This page states the end-state evidence roles.
 - This parameter is the input-size bound shared by QA import and scheduled corpus evolution.
 - The provenance document publishes the current value and MUST NOT own a second copy.
 - Maintainers MUST update provenance rows in the same commit as any corpus re-import via `scripts/import-qa-assets.sh` or `scripts/import-reference-corpora.sh`.
-- Proof: `scripts/tests/test_run_fuzz_campaign_publish.py::RunFuzzCampaignPublishTests::test_starter_seed_set_seeds_the_campaign` checks the campaign copies `fuzz/seeds/<target>/` when the companion corpus has no seed for that target. `fuzz/CORPUS_PROVENANCE.md` records each starter set and its transformation in the mapping table. `scripts/run-fuzz-campaign.sh` copies the starter set only when the campaign corpus holds no file for the target.
+- Proof: The campaign-publish regression covers starter-set fallback when the companion corpus lacks a seed for the target and preservation of an existing campaign file. `fuzz/CORPUS_PROVENANCE.md` records each starter set and its transformation in the mapping table. `scripts/run-fuzz-campaign.sh` copies the starter set only when the campaign corpus holds no file for the target.
 
 ### `QAC-04`: Published seed-file permissions
 

@@ -93,17 +93,13 @@ impl<'a> WindowCacheTakes<'a> {
         wtxids: impl ExactSizeIterator<Item = Wtxid>,
         flags: VerifyFlags,
     ) -> WindowCacheDecisions {
-        let mut hasher = Sha256::new();
-        let mut hits = Vec::with_capacity(wtxids.len());
-        for wtxid in wtxids {
-            hasher.update(wtxid.as_bytes());
-            hits.push(self.take(wtxid, flags));
-        }
-        WindowCacheDecisions {
-            order: hasher.finalize().into(),
-            flags,
-            hits,
-        }
+        let wtxids: Vec<_> = wtxids.collect();
+        let order = wtxid_order_hash(wtxids.iter().copied());
+        let hits = wtxids
+            .into_iter()
+            .map(|wtxid| self.take(wtxid, flags))
+            .collect();
+        WindowCacheDecisions { order, flags, hits }
     }
 
     pub fn rollback(self) {

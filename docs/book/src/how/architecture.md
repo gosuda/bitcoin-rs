@@ -38,7 +38,7 @@ index worker (crates/index/src/runtime) and RPC/ZMQ consumers
 
 Headers arrive before bodies and are admitted separately. `BlockSync::tick` retires timed-out requests, drains inbound headers, bootstraps genesis when needed, reconciles peer sessions, advances historical work, then drains inbound blocks.
 
-`request_headers_from_eligible` picks a usable peer, and `send_getheaders_tracked` records the request as `AwaitingResponse` with a 5 second timeout. A response before the deadline moves it to `ResponseQueued` without granting height credit (`P2P-05`). The headers pass through `HeadersSyncState::process`, the sole admission decider, and only then reach `Chainstate::admit_headers` (`P2P-10`, `ARCH-07`).
+`request_headers_from_eligible` picks a usable peer, and `send_getheaders_tracked` records the request as `AwaitingResponse` with a 5 second timeout. A response before the deadline moves it to `ResponseQueued` without granting height credit (`P2P-05`). A peer page that continues a live presync state passes through `HeadersSyncState::process`. `BlockSync::presync_fork` decides admission for every other nonempty peer page whose first parent is known and valid. A page whose first parent is unknown is refused. A page whose first parent is `Invalid` goes directly to `Chainstate::admit_headers`, which stores none of it. Pages admitted by either path reach `Chainstate::admit_headers`, the final admission check (`P2P-10`, `ARCH-07`).
 
 A body request follows the header. The header embedded in an inbound body also reaches header admission, so a body cannot arrive without its header (`P2P-06`).
 

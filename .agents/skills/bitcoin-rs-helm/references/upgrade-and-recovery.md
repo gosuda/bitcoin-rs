@@ -34,12 +34,12 @@ Then read the marker:
 ```sh
 kubectl -n <ns> run schema-check --rm --attach --quiet --restart=Never --image="$IMAGE" \
   --overrides='{"spec":{"securityContext":{"runAsUser":10001,"runAsGroup":10001},
-  "containers":[{"name":"schema-check","image":"'"$IMAGE"'","command":["cat","/data/CURRENT_SCHEMA"],
+  "containers":[{"name":"schema-check","image":"'"$IMAGE"'","command":["sh","-ec","if [ -f /data/CURRENT_SCHEMA ]; then cat /data/CURRENT_SCHEMA; else echo missing; fi"],
   "volumeMounts":[{"name":"data","mountPath":"/data","readOnly":true}]}],
   "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-<fullname>-0","readOnly":true}}]}}'
 ```
 
-Check: the output is one number, for example `6`.
+Check: the output is one number, for example `6`. If the output is `missing`, the datadir has no schema marker and is implicitly epoch 0. It needs a resync into a new volume; do not proceed to the upgrade.
 
 ## Upgrade
 
@@ -73,7 +73,27 @@ Ask the operator before a restore, because it replaces the current data. The res
 
 1. Run `helm uninstall <release> -n <ns>`.
 2. Delete the old claim `data-<fullname>-0`.
-3. Create a new claim with the same name. Its `dataSource` is the snapshot.
+3. Create a new claim with the same name. Its `dataSource` is the snapshot. Match `accessModes`, `storageClassName`, and size to the chart's `persistence` values:
+
+   ```yaml
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata:
+     name: data-<fullname>-0
+     namespace: <ns>
+   spec:
+     accessModes: [ReadWriteOnce]
+     storageClassName: <persistence.storageClassName>
+     resources:
+       requests:
+         storage: <persistence.size>
+     dataSource:
+       apiGroup: snapshot.storage.k8s.io
+       kind: VolumeSnapshot
+       name: <snapshot-name>
+   ```
+
+   Omit `storageClassName` when the chart value is empty.
 4. Run `helm install` with the same release name. The StatefulSet uses the new claim.
 
 Check: the pod becomes `Ready`, and the log has `restored chainstate checkpoint`.

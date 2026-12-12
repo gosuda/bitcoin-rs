@@ -23,10 +23,12 @@ cargo build --locked --release -p bitcoin-rs-divergence-monitor
 ```sh
 ./target/release/divergence-monitor \
   --local-url http://127.0.0.1:8332 --local-auth-file "$DATA/.cookie" \
-  --reference-url http://10.0.0.5:8332 --reference-auth-file /etc/monitor/core.auth
+  --reference-url http://127.0.0.1:18332 --reference-auth-file /etc/monitor/core.auth
 ```
 
 Add `--reference-url` and `--reference-auth-file` again for each extra reference, in the same order.
+
+Plain HTTP sends the RPC password without encryption. Keep every RPC endpoint on loopback. For a reference on another machine, use a protected tunnel, for example `ssh -N -L 18332:127.0.0.1:8332 core-host`, and point the monitor at `http://127.0.0.1:18332`. The monitor refuses a non-loopback plain-HTTP URL unless you pass `--allow-insecure-remote-rpc`; use that flag only when you accept the credential exposure and response-forgery risk.
 
 Useful options:
 
@@ -38,6 +40,7 @@ Useful options:
 | `--stall-polls` | 10 | How many polls in a row the reference must stay ahead of your node, with your tip still, before the monitor reports a stall. The finding stays until your tip moves or the reference is no longer ahead. Only polls in which both nodes answered count. |
 | `--request-timeout-secs` | 10 | Time limit for each RPC call, from connecting to the end of the reply. Looking up a host name is not counted, so use an IP address such as `127.0.0.1`. |
 | `--set-quarantine` | off | On a confirmed divergence, ask the local node to enter consensus quarantine. |
+| `--allow-insecure-remote-rpc` | off | Permit non-loopback plain-HTTP RPC endpoints. This exposes the password and lets a network attacker forge reference replies. |
 | `--verbose` | off | Also log clear polls. |
 
 ## Reading the output

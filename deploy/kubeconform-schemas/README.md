@@ -7,7 +7,7 @@ are stored, in kubeconform strict layout:
     v1.33.0-standalone-strict/<kind>-<group>-<version>.json (named groups)
 
 ServiceMonitor is not stored: lint skips that kind because it is a
-CustomResourceDefinition without a upstream standalone schema.
+CustomResourceDefinition without an upstream standalone schema.
 
 Refresh procedure. Kubeconform derives the schema subdirectory from the
 `-kubernetes-version` value. When the pinned version in

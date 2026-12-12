@@ -13,7 +13,7 @@ endpoint = "tcp://127.0.0.1:55555"
 topics = ["hashblock", "hashtx", "rawblock", "rawtx", "sequence"]
 ```
 
-`hwm` is optional and defaults to 1,000. An endpoint whose topics include `rawblock` and that does not set `hwm` uses at most 16 messages for the whole socket, because one raw block can approach 4 MB; `getzmqnotifications` reports that value for every topic on the socket. The endpoint must be nonempty, must have at least one topic, and may not repeat a topic. The high-water mark must be positive and fit a signed 32-bit send queue. A duplicate endpoint is refused at startup.
+`hwm` is optional and defaults to 1,000. An endpoint whose topics include `rawblock` and that does not set `hwm` uses a high-water mark of 16 messages for each subscriber, because one raw block can approach 4 MB; `getzmqnotifications` reports that value for every topic on the socket. The endpoint must be nonempty, must have at least one topic, and may not repeat a topic. The high-water mark must be positive and fit a signed 32-bit send queue. A duplicate endpoint is refused at startup.
 
 The node needs the `zmq` cargo feature. The default binary features include it. A build without it ignores the configured endpoints and reports no notifications.
 

@@ -378,7 +378,7 @@ impl TxPosition {
 
     #[must_use]
     pub fn try_new(offset: u32, byte_len: u32) -> Option<Self> {
-        if offset > U24_MAX || byte_len > U24_MAX {
+        if byte_len == 0 || offset > U24_MAX || byte_len > U24_MAX {
             return None;
         }
         let end = offset.checked_add(byte_len)?;
@@ -589,6 +589,8 @@ mod tests {
         let cap = u32::try_from(MAX_POSITION_END_BYTES).unwrap_or(0);
         assert!(TxPosition::try_new(cap - 100, 100).is_some());
         assert!(TxPosition::try_new(cap - 99, 100).is_none());
+        assert!(TxPosition::try_new(0, 0).is_none());
+        assert!(TxPosition::try_new(81, 0).is_none());
     }
 
     #[test]

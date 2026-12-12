@@ -324,7 +324,7 @@ fn scan_tx(reader: &mut Reader<'_>) -> Result<TxScan, PackageRefusal> {
             let items = reader.compact()?;
             reader.require_count(items, 1)?;
             witness = witness.saturating_add(varint_len(items));
-            heap = heap.saturating_add(items.saturating_mul(slot::<Vec<u8>>()));
+            heap = heap.saturating_add(items.saturating_mul(slot::<u32>()));
             for _ in 0..items {
                 let len = reader.compact()?;
                 reader.take(len)?;

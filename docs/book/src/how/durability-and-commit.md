@@ -58,7 +58,7 @@ Verified blocks collect in one epoch. Their coin changes stay in memory as dirty
 | Class | Examples | Effect |
 |---|---|---|
 | Fatal | `DurableHeadCommit`, `DurableHeadLineage`, `DurableHeadGapUnrecoverable`, `BlockBodyPersistence`, `UndoPersistence`, `UtxoCommit`, `RecoveryPublication` | Admission closes permanently, shutdown is requested, no retry is scheduled |
-| Operational | `Shutdown`, `ConcurrentChainChange`, `PrevHashMismatch`, `UndoLoad`, `DisconnectNotTip`, `PruneDuringHistoricalValidation` | The caller sees an error; the node keeps running or retries under its owning mechanism |
+| Operational | `Shutdown`, `ConcurrentChainChange`, `PrevHashMismatch`, `UndoLoad`, `DisconnectNotTip` | The caller sees an error; the node keeps running or retries under its owning mechanism |
 | Permanent | `ProofOfWork`, invalid chain or consensus outcomes | The block and its descendants are invalid; storage is untouched |
 
 The full mapping is `classify_apply_error` (`crates/chain/src/window.rs`). A failed disconnect after mutation began is separate: `DisconnectError::Fatal` and `MarkerStuck` also call `fail_closed_for_recovery`.

@@ -160,6 +160,10 @@ pub(crate) enum BootstrapError {
         capability: &'static str,
         reason: String,
     },
+    #[error(
+        "the source datadir has a RULE_PROFILE marker; snapshot export supports only the default bitcoin rule profile"
+    )]
+    NonDefaultRuleProfile,
     #[error("the source datadir has pending recovery state: {0}")]
     PendingRecovery(&'static str),
     #[error("the source datadir is pruned; a snapshot needs every block body and undo record")]
@@ -301,6 +305,7 @@ impl BootstrapError {
             Self::GenesisAnchor => "genesis_anchor",
             Self::CheckpointNotAtHead(_) => "checkpoint_not_at_head",
             Self::IndexNotAtAnchor { .. } => "index_not_at_anchor",
+            Self::NonDefaultRuleProfile => "non_default_rule_profile",
             Self::PendingRecovery(_) => "pending_recovery",
             Self::PrunedSource => "pruned_source",
             Self::UnsupportedEngine { .. } => "unsupported_engine",

@@ -399,7 +399,7 @@ const SCRAPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const SCRAPE_CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// accept(2) reports an already-pending failure of the peer connection with these errnos; Linux documents them as retryable, not as listener failures.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const PENDING_NETWORK_ERRNOS: [rustix::io::Errno; 8] = [
     rustix::io::Errno::PROTO,
     rustix::io::Errno::NOPROTOOPT,
@@ -408,6 +408,17 @@ const PENDING_NETWORK_ERRNOS: [rustix::io::Errno; 8] = [
     rustix::io::Errno::HOSTDOWN,
     rustix::io::Errno::HOSTUNREACH,
     rustix::io::Errno::NONET,
+    rustix::io::Errno::OPNOTSUPP,
+];
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const PENDING_NETWORK_ERRNOS: [rustix::io::Errno; 7] = [
+    rustix::io::Errno::PROTO,
+    rustix::io::Errno::NOPROTOOPT,
+    rustix::io::Errno::NETDOWN,
+    rustix::io::Errno::NETUNREACH,
+    rustix::io::Errno::HOSTDOWN,
+    rustix::io::Errno::HOSTUNREACH,
     rustix::io::Errno::OPNOTSUPP,
 ];
 
@@ -1237,6 +1248,7 @@ mod tests {
     #[test]
     fn pending_network_accept_errors_are_transient() {
         use std::io;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let expected = [
             rustix::io::Errno::PROTO,
             rustix::io::Errno::NOPROTOOPT,
@@ -1247,6 +1259,17 @@ mod tests {
             rustix::io::Errno::NONET,
             rustix::io::Errno::OPNOTSUPP,
         ];
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        let expected = [
+            rustix::io::Errno::PROTO,
+            rustix::io::Errno::NOPROTOOPT,
+            rustix::io::Errno::NETDOWN,
+            rustix::io::Errno::NETUNREACH,
+            rustix::io::Errno::HOSTDOWN,
+            rustix::io::Errno::HOSTUNREACH,
+            rustix::io::Errno::OPNOTSUPP,
+        ];
+        assert_eq!(super::PENDING_NETWORK_ERRNOS, expected);
         for errno in expected {
             let error = io::Error::from_raw_os_error(errno.raw_os_error());
             assert!(

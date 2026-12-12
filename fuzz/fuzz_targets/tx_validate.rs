@@ -141,13 +141,18 @@ fn validate_native(tx: Tx) {
         );
     }
     let p2mr_prevouts = p2mr_prevouts(&tx);
-    let p1 = is_standard_spend(&tx, &p2mr_prevouts, p2mr_rules);
-    let p2 = is_standard_spend(&tx, &p2mr_prevouts, p2mr_rules);
-    assert_eq!(
-        format!("{p1:?}"),
-        format!("{p2:?}"),
-        "is_standard_spend determinism"
-    );
+    for (prevouts, rules, label) in [
+        (&prevouts, VerifyFlags::STANDARD, "standard prevouts"),
+        (&p2mr_prevouts, p2mr_rules, "p2mr prevouts"),
+    ] {
+        let p1 = is_standard_spend(&tx, prevouts, rules);
+        let p2 = is_standard_spend(&tx, prevouts, rules);
+        assert_eq!(
+            format!("{p1:?}"),
+            format!("{p2:?}"),
+            "is_standard_spend determinism: {label}"
+        );
+    }
 }
 
 fn validate_tx(data: &[u8]) {
