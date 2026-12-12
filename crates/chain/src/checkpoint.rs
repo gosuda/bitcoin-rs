@@ -1421,7 +1421,7 @@ mod tests {
         }
 
         #[test]
-        fn publication_selects_applied_ancestry_and_forgets_competing_fork() -> TestResult {
+        fn checkpoint_retains_both_header_branches_and_the_applied_tip() -> TestResult {
             let dir = tempfile::tempdir()?;
             let (mut tree, main_best_id, applied_point) = chain_with_applied_height(3, 1)?;
             let main_best_hash = tree.node(main_best_id)?.hash;
@@ -1479,16 +1479,12 @@ mod tests {
 
             assert_eq!(
                 restored.tree.tip().map(|tip| (tip.height, tip.hash)),
-                Some((applied_point.height, applied_point.hash)),
-                "checkpoint must publish the coherent applied ancestry"
+                Some((4, fork_best_hash)),
+                "checkpoint must restore the best header target independently of applied ancestry"
             );
             assert!(
-                restored.tree.lookup(fork_best_hash).is_none(),
-                "the competing best-work fork must be rediscovered after restart"
-            );
-            assert!(
-                restored.tree.lookup(main_best_hash).is_none(),
-                "headers above the applied tip must be rediscovered after restart"
+                restored.tree.lookup(main_best_hash).is_some(),
+                "a known descendant of the applied tip must survive checkpoint restore"
             );
             assert_eq!(restored.applied_tip.height, applied_point.height);
             assert_eq!(restored.applied_tip.hash, applied_point.hash);
@@ -1602,7 +1598,7 @@ mod tests {
                 Some(&applied_tip),
             )?;
             mutate_authenticated_artifact(dir.path(), HEADERS_FILE, |bytes| {
-                bytes[8..12].copy_from_slice(&(headers::HEADER_VERSION + 1).to_le_bytes());
+                bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
             })?;
 
             assert!(matches!(
@@ -2970,6 +2966,39 @@ mod tests {
                 tree.tip_id(),
                 Some(fixture.best),
                 "the fixture interleaves learning, so active-first restore moves slab positions"
+            );
+            Ok(())
+        }
+
+        // RCV-10, SYNC-01
+        #[test]
+        fn equal_work_competing_header_survives_checkpoint_of_applied_spine() -> TestResult {
+            let dir = tempfile::tempdir()?;
+            let (mut tree, best, _) = chain_with_applied_height(1, 1)?;
+            let genesis = tree
+                .node_at_height_from(best, 0)
+                .ok_or(TestError::Missing("genesis missing"))?;
+            let applied = fork_header(&mut tree, genesis, 1, 0)?;
+            let best_hash = tree.node(best)?.hash;
+            let applied_tip = tip_snapshot(
+                &tree,
+                headers::HeaderCheckpointPoint {
+                    height: 1,
+                    hash: tree.node(applied)?.hash,
+                },
+            )?;
+            publish(
+                dir.path(),
+                tree,
+                &UtxoSet::new(),
+                applied_stats(1),
+                &applied_tip,
+            )?;
+            let restored = restore(dir.path())?;
+            assert_eq!(restored.applied_tip.hash, applied_tip.hash);
+            assert!(
+                restored.tree.lookup(best_hash).is_some(),
+                "the original best header must survive as a retained side branch"
             );
             Ok(())
         }

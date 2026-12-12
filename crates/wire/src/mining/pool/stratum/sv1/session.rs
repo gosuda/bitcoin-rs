@@ -1385,11 +1385,22 @@ impl Server {
     pub fn cancel_token(&self) -> LatchReader {
         self.cancel.reader()
     }
+
+    pub fn abandon(&mut self) {
+        self.cancel.trigger();
+        let _accept = self.accept.take();
+        self.pending.clear();
+        let _ = take_children(&self.shared);
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if self.accept.is_some() || !self.pending.is_empty() {
+            let _ = self.stop();
+        } else {
+            self.cancel.trigger();
+        }
     }
 }
 

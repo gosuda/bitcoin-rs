@@ -702,7 +702,8 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_request_waits_for_an_admitted_publication_and_refuses_later_ones() -> TestResult {
+    fn shutdown_request_returns_while_an_admitted_publication_finishes_and_refuses_later_ones()
+    -> TestResult {
         let dir = tempfile::tempdir()?;
         let network = Network::Regtest;
         let mut chain = crate::test_fixtures::handles(network, Arc::new(UtxoSet::new()));
@@ -732,22 +733,25 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| TestError::Missing("publication did not start"))?;
         let observer = chain.shutdown_reader();
-        let (triggered_during_publication, finished_during_publication) =
-            std::thread::scope(|scope| {
-                let request = scope.spawn(|| chain.request_shutdown());
-                std::thread::sleep(Duration::from_millis(50));
-                let snapshot = (observer.is_triggered(), request.is_finished());
-                let _ = release_tx.send(());
-                let _ = request.join();
-                snapshot
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let (request_returned, triggered_during_publication) = std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                chain.request_shutdown();
+                let _ = done_tx.send(());
             });
+            let request_returned = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+            let triggered_during_publication = observer.is_triggered();
+            let _ = release_tx.send(());
+            let _ = request.join();
+            (request_returned, triggered_during_publication)
+        });
         assert!(
-            !triggered_during_publication,
-            "shutdown must not trigger while a publication is admitted"
+            request_returned,
+            "shutdown request must not wait for an admitted publication's I/O"
         );
         assert!(
-            !finished_during_publication,
-            "shutdown request must wait for an admitted publication"
+            triggered_during_publication,
+            "shutdown must be observed while an admitted publication is in flight"
         );
         let first = publishing
             .join()

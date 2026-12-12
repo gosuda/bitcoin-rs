@@ -237,6 +237,12 @@ pub trait BlockBodyStore: Send + Sync {
 
     fn sync(&self) -> Result<(), StorageError>;
 
+    fn sync_extent(&self) -> Result<Option<BodyExtent>, StorageError> {
+        let cursor = self.append_cursor();
+        self.sync()?;
+        Ok(cursor)
+    }
+
     fn flush_index(&self) -> Result<(), StorageError> {
         Ok(())
     }
@@ -613,18 +619,12 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
             return Ok(());
         }
         let max_height_key = block_file_max_height_key(position.file_no);
-        let max_height = match self
+        let max_height = self
             .index
-            .get(crate::pruning::BLOCK_DATA_CF, &max_height_key)
-        {
-            Ok(value) => value
-                .as_deref()
-                .and_then(decode_block_file_max_height)
-                .map_or(height, |previous| previous.max(height)),
-            Err(source) => {
-                return Err(rollback_on_index_error(&self.files, &position, source));
-            }
-        };
+            .get(crate::pruning::BLOCK_DATA_CF, &max_height_key)?
+            .as_deref()
+            .and_then(decode_block_file_max_height)
+            .map_or(height, |previous| previous.max(height));
         let mut batch = self.index.new_batch();
         batch.put(crate::pruning::BLOCK_DATA_CF, &key, &position.encode());
         batch.put(
@@ -632,10 +632,7 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
             &max_height_key,
             &encode_block_file_max_height(max_height),
         );
-        match self.index.write_deferred(batch) {
-            Ok(()) => Ok(()),
-            Err(source) => Err(rollback_on_index_error(&self.files, &position, source)),
-        }
+        self.index.write_deferred(batch)
     }
 
     fn reader(&self) -> Result<Box<dyn BlockBodyReader + '_>, StorageError> {
@@ -723,10 +720,7 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
     }
 
     fn append_cursor(&self) -> Option<BodyExtent> {
-        Some(BodyExtent {
-            file_no: self.files.current_file_number(),
-            offset: self.files.append_offset(),
-        })
+        Some(self.files.append_cursor())
     }
 
     fn block_position(
@@ -741,22 +735,13 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         self.files.sync()
     }
 
+    fn sync_extent(&self) -> Result<Option<BodyExtent>, StorageError> {
+        self.files.sync_extent().map(Some)
+    }
+
     fn flush_index(&self) -> Result<(), StorageError> {
         self.index.flush()
     }
-}
-
-fn rollback_on_index_error(
-    files: &FlatFileBlockStore,
-    position: &BlockFilePosition,
-    source: StorageError,
-) -> StorageError {
-    if let Err(rollback) = files.truncate_record(position.file_no, position.offset) {
-        return StorageError::Backend(format!(
-            "failed to roll back block body after index failure ({source}): {rollback}"
-        ));
-    }
-    source
 }
 
 #[cfg(test)]
@@ -776,10 +761,13 @@ mod body_position_prefetch_tests {
         Forwarded,
     }
 
+    type BeforeIndexWrite = Box<dyn FnOnce() -> Result<(), StorageError> + Send>;
+
     #[derive(Default)]
     struct ReadCounts {
         unbounded_copies: AtomicUsize,
         bounded_locators: AtomicUsize,
+        before_write: parking_lot::Mutex<Option<BeforeIndexWrite>>,
     }
 
     struct AccountedReads<S>(S, Arc<ReadCounts>, BoundedSupport);
@@ -808,6 +796,10 @@ mod body_position_prefetch_tests {
         }
 
         fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            let before_write = self.1.before_write.lock().take();
+            if let Some(before_write) = before_write {
+                before_write()?;
+            }
             self.0.write(batch)
         }
 
@@ -1067,6 +1059,79 @@ mod body_position_prefetch_tests {
             admitted.as_deref(),
             Some(body.as_slice()),
             "a bounded read copies whatever its own limit admits"
+        );
+        Ok(())
+    }
+
+    // RCV-03
+    #[test]
+    fn failed_body_index_write_preserves_an_extent_certified_during_publication() -> TestResult {
+        use crate::{DurableHead, DurableHeadStore, KvDurableHeadStore};
+        use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+        let temp = tempfile::tempdir()?;
+        let index = RocksDbStore::open(temp.path().join("index"))?;
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let hooks: Arc<ReadCounts> = Arc::default();
+        let index = Arc::new(AccountedReads(
+            index,
+            Arc::clone(&hooks),
+            BoundedSupport::Forwarded,
+        ));
+        let store = IndexedBlockBodyStore::new(Arc::clone(&index), Arc::clone(&files));
+        let block = Network::Regtest.genesis_block();
+        let active_hash = block.block_hash().0;
+        let body = consensus_bytes(&block);
+        let orphan_hash = Hash256::from_le_bytes(&[1; 32]);
+        store.persist_block_body(0, active_hash, &body)?;
+        *hooks.before_write.lock() = Some(Box::new({
+            let index = Arc::clone(&index);
+            let files = Arc::clone(&files);
+            move || {
+                files.sync()?;
+                let head = DurableHead {
+                    commit_id: 1,
+                    tip: active_hash,
+                    height: 0,
+                    chain_tx_count: 1,
+                    body_extent: Some(files.append_cursor()),
+                    undo_extent: None,
+                };
+                let mut batch = index.0.new_batch();
+                batch.put(
+                    ColumnFamily::UtxoMeta,
+                    crate::durable_head::DURABLE_HEAD_KEY,
+                    &head.encode(),
+                );
+                index.0.write_durable(batch)?;
+                index.0.arm_persist_fault(PersistFault::FailApply);
+                Ok(())
+            }
+        }));
+        assert!(store.persist_block_body(1, orphan_hash, &body).is_err());
+        assert_eq!(store.load_block_body(1, orphan_hash)?, None);
+        drop(store);
+        drop(index);
+        drop(files);
+        let index = Arc::new(RocksDbStore::open(temp.path().join("index"))?);
+        let extent = KvDurableHeadStore::new(Arc::clone(&index))
+            .load()?
+            .and_then(|head| head.body_extent)
+            .ok_or(TestError::Missing("concurrently certified body extent"))?;
+        let files = Arc::new(FlatFileBlockStore::open_with_committed_extent(
+            temp.path(),
+            extent,
+            &*index,
+        )?);
+        let store = IndexedBlockBodyStore::new(index, files);
+        assert_eq!(
+            store.load_block_body(0, active_hash)?.as_deref(),
+            Some(body.as_slice())
+        );
+        assert_eq!(store.load_block_body(1, orphan_hash)?, None);
+        store.persist_block_body(1, orphan_hash, &body)?;
+        assert_eq!(
+            store.load_block_body(1, orphan_hash)?.as_deref(),
+            Some(body.as_slice())
         );
         Ok(())
     }
@@ -1398,39 +1463,8 @@ mod body_position_prefetch_tests {
 #[cfg(test)]
 mod persist_atomicity_tests {
     use super::*;
+    use crate::RocksDbStore;
     use crate::test_support::{TestError, TestResult};
-    use crate::{PersistFault, RocksDbStore};
-
-    #[test]
-    fn failed_index_write_rolls_back_the_append() -> TestResult {
-        use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
-
-        let temp = tempfile::tempdir()?;
-        let index = Arc::new(RocksDbStore::open(temp.path().join("index"))?);
-        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
-        let store = IndexedBlockBodyStore::new(Arc::clone(&index), Arc::clone(&files));
-        let block = Network::Regtest.genesis_block();
-        let hash = block.block_hash().0;
-        let body = consensus_bytes(&block);
-        let before = files.disk_usage();
-        index.arm_persist_fault(PersistFault::FailApply);
-        let failed = store.persist_block_body(0, hash, &body);
-        assert!(
-            failed.is_err(),
-            "an injected index failure must surface from persist"
-        );
-        assert_eq!(
-            files.disk_usage(),
-            before,
-            "a failed index write must not leave bytes behind"
-        );
-        store.persist_block_body(0, hash, &body)?;
-        assert_eq!(
-            store.load_block_body(0, hash)?.as_deref(),
-            Some(body.as_slice())
-        );
-        Ok(())
-    }
 
     #[test]
     fn concurrent_persists_keep_the_file_height_maximum() -> TestResult {
@@ -1509,6 +1543,14 @@ pub trait BlockBodySource: Send + Sync {
         height: u32,
         hash: bitcoin_rs_consensus::primitives::BlockHash,
     ) -> Result<Option<Vec<u8>>, BlockBodyReadError>;
+
+    fn has_block_body(
+        &self,
+        height: u32,
+        hash: bitcoin_rs_consensus::primitives::BlockHash,
+    ) -> Result<bool, BlockBodyReadError> {
+        self.block_body(height, hash).map(|body| body.is_some())
+    }
 
     fn block_body_metadata(
         &self,

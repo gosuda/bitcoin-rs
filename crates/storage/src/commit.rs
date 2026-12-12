@@ -1,8 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bitcoin_rs_consensus::primitives::Hash256;
+use bitcoin_rs_consensus::primitives::{Hash256, Header};
 use bytes::Bytes;
+use hashbrown::{HashMap, HashSet};
 
 use crate::block_file::BlockFilePosition;
 use crate::coins::{CoinStore, WindowDelta};
@@ -13,6 +14,127 @@ use crate::pruning::{BLOCK_DATA_CF, block_body_key};
 use crate::undo::block_undo_key;
 use crate::utxo::stats::StatsDelta;
 use crate::{ColumnFamily, KvStore, StorageError, WriteCondition};
+
+const OPERATOR_KEY_PREFIX_LEN: usize = b"operator-invalid-root:".len();
+const OPERATOR_INVALID_ROOT_PREFIX: &[u8; OPERATOR_KEY_PREFIX_LEN] = b"operator-invalid-root:";
+const OPERATOR_HEADER_PREFIX: &[u8; OPERATOR_KEY_PREFIX_LEN] = b"operator-saved-header:";
+
+pub type OperatorHeader = (Hash256, [u8; Header::LEN]);
+
+fn operator_header_key(
+    prefix: &[u8; OPERATOR_KEY_PREFIX_LEN],
+    hash: Hash256,
+) -> [u8; OPERATOR_KEY_PREFIX_LEN + 32] {
+    let mut key = [0; OPERATOR_KEY_PREFIX_LEN + 32];
+    key[..prefix.len()].copy_from_slice(prefix);
+    key[prefix.len()..].copy_from_slice(hash.as_byte_array());
+    key
+}
+
+fn stage_operator_invalidation(
+    batch: &mut crate::BufferedWriteBatch,
+    hash: Hash256,
+    header: &[u8; Header::LEN],
+) {
+    batch.put(
+        ColumnFamily::UtxoMeta,
+        &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, hash),
+        header,
+    );
+}
+
+fn stage_operator_headers(batch: &mut crate::BufferedWriteBatch, headers: &[OperatorHeader]) {
+    for (hash, header) in headers {
+        batch.put(
+            ColumnFamily::UtxoMeta,
+            &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            header,
+        );
+    }
+}
+
+fn decode_operator_header(bytes: &[u8; Header::LEN]) -> Result<Header, StorageError> {
+    bitcoin_rs_consensus::primitives::deserialize(bytes)
+        .map_err(|_| StorageError::InvalidOperation("invalid operator header record"))
+}
+
+fn stage_unreferenced_operator_header_deletes(
+    batch: &mut crate::BufferedWriteBatch,
+    existing_roots: &[OperatorHeader],
+    saved_headers: &[OperatorHeader],
+    cleared: &[Hash256],
+    retained: &[OperatorHeader],
+) -> Result<(), StorageError> {
+    if saved_headers.is_empty() {
+        return Ok(());
+    }
+    let cleared_set: HashSet<Hash256> = cleared.iter().copied().collect();
+    let uncleared = existing_roots
+        .iter()
+        .filter(|(hash, _)| !cleared_set.contains(hash));
+    let mut keep = HashSet::new();
+    let mut surviving_roots = Vec::new();
+    for (hash, bytes) in retained.iter().rev().chain(uncleared) {
+        let parent = decode_operator_header(bytes)?.prev_blockhash.0;
+        if keep.insert(*hash) {
+            surviving_roots.push((*hash, parent));
+        }
+    }
+    if surviving_roots.is_empty() {
+        for (hash, _) in saved_headers {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            );
+        }
+        return Ok(());
+    }
+    let mut saved_parents = HashMap::with_capacity(saved_headers.len());
+    let mut children: HashMap<Hash256, Vec<Hash256>> = HashMap::new();
+    for (hash, bytes) in saved_headers {
+        let header = decode_operator_header(bytes)?;
+        let parent = header.prev_blockhash.0;
+        saved_parents.insert(*hash, parent);
+        children.entry(parent).or_default().push(*hash);
+    }
+    let mut stack = Vec::new();
+    for (root, mut parent) in surviving_roots {
+        while let Some(&grandparent) = saved_parents.get(&parent) {
+            if !keep.insert(parent) {
+                break;
+            }
+            parent = grandparent;
+        }
+        stack.push(root);
+        while let Some(current) = stack.pop() {
+            let Some(kids) = children.remove(&current) else {
+                continue;
+            };
+            for kid in kids {
+                keep.insert(kid);
+                stack.push(kid);
+            }
+        }
+    }
+    for (hash, _) in saved_headers {
+        if !keep.contains(hash) {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_HEADER_PREFIX, *hash),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum DisconnectMode<'a> {
+    Ordinary,
+    Invalidate {
+        root_header: &'a [u8; Header::LEN],
+        headers: &'a [OperatorHeader],
+    },
+}
 
 /// Receipt certifying that an accepted prefix has committed durably.
 ///
@@ -343,12 +465,89 @@ impl CommitAuthority {
             fault.after_commit(prefix, &receipt);
         }
     }
+    pub fn operator_invalid_roots(&self) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.operator_header_rows(OPERATOR_INVALID_ROOT_PREFIX)
+    }
+
+    pub fn operator_headers(&self) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.operator_header_rows(OPERATOR_HEADER_PREFIX)
+    }
+
+    fn operator_header_rows(&self, prefix: &[u8]) -> Result<Vec<OperatorHeader>, StorageError> {
+        self.store
+            .iter_prefix(ColumnFamily::UtxoMeta, prefix)?
+            .map(|row| {
+                let (key, value) = row?;
+                let hash: &[u8; 32] = key[prefix.len()..].try_into().map_err(|_| {
+                    StorageError::InvalidOperation("invalid operator invalidation key")
+                })?;
+                let header = value.as_slice().try_into().map_err(|_| {
+                    StorageError::InvalidOperation("invalid operator invalidation value")
+                })?;
+                Ok((Hash256::from_le_bytes(hash), header))
+            })
+            .collect()
+    }
+
+    pub fn invalidate_side_branch(
+        &self,
+        root: Hash256,
+        header: &[u8; Header::LEN],
+        headers: &[OperatorHeader],
+    ) -> Result<(), CommitError> {
+        let mut batch = self.store.new_batch();
+        stage_operator_invalidation(&mut batch, root, header);
+        stage_operator_headers(&mut batch, headers);
+        self.commit_operator_invalidations(batch)
+    }
+
+    pub fn reconsider_blocks(
+        &self,
+        cleared: &[Hash256],
+        retained: &[OperatorHeader],
+    ) -> Result<(), CommitError> {
+        let mut batch = self.store.new_batch();
+        for &root in cleared {
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                &operator_header_key(OPERATOR_INVALID_ROOT_PREFIX, root),
+            );
+        }
+        for (hash, header) in retained {
+            stage_operator_invalidation(&mut batch, *hash, header);
+        }
+        let existing_roots = self.operator_invalid_roots()?;
+        let saved_headers = self.operator_headers()?;
+        stage_unreferenced_operator_header_deletes(
+            &mut batch,
+            &existing_roots,
+            &saved_headers,
+            cleared,
+            retained,
+        )?;
+        self.commit_operator_invalidations(batch)
+    }
+
+    fn commit_operator_invalidations(
+        &self,
+        batch: crate::BufferedWriteBatch,
+    ) -> Result<(), CommitError> {
+        if self.is_admission_closed() {
+            return Err(CommitError::AdmissionClosed);
+        }
+        self.store
+            .write_durable(batch)
+            .inspect_err(|_| self.close_admission())?;
+        Ok(())
+    }
+
     /// Commit a chain disconnection durably.
     pub fn commit_disconnect(
         &self,
         expected_head: &DurableHead,
         next_head: &DurableHead,
         coin_delta: WindowDelta,
+        mode: DisconnectMode<'_>,
     ) -> Result<DurableReceipt, CommitError> {
         if self.is_admission_closed() {
             return Err(CommitError::AdmissionClosed);
@@ -380,6 +579,14 @@ impl CommitAuthority {
             DURABLE_HEAD_KEY,
             &next_head.encode(),
         );
+        if let DisconnectMode::Invalidate {
+            root_header,
+            headers,
+        } = mode
+        {
+            stage_operator_invalidation(&mut batch, expected_head.tip, root_header);
+            stage_operator_headers(&mut batch, headers);
+        }
         self.coins.append_window(&mut batch, &coin_delta)?;
         let stats = self.batch_stats(&coin_delta)?;
         if let Some(stats) = &stats {
@@ -516,5 +723,177 @@ mod tests {
             .unwrap_or_else(|| panic!("head row is present"));
         let stored = DurableHead::decode(&row);
         assert_eq!(stored.as_ref(), Some(&next));
+    }
+
+    fn header_with_parent(prev: Hash256, nonce: u32) -> OperatorHeader {
+        let mut header: Header =
+            bitcoin_rs_consensus::primitives::deserialize(&[0_u8; Header::LEN])
+                .unwrap_or_else(|_| panic!("zeroed header bytes deserialize"));
+        header.prev_blockhash = bitcoin_rs_consensus::primitives::BlockHash(prev);
+        header.nonce = nonce;
+        (Hash256::from(header.compute_hash()), header.to_bytes())
+    }
+
+    #[test]
+    fn reconsider_blocks_removes_unreferenced_headers_and_preserves_shared_ancestors() {
+        let genesis = Hash256::from_le_bytes(&[0_u8; 32]);
+        let shared_parent = header_with_parent(genesis, 1);
+        let left_root = header_with_parent(shared_parent.0, 2);
+        let left_child = header_with_parent(left_root.0, 3);
+        let right_root = header_with_parent(shared_parent.0, 4);
+        let right_child = header_with_parent(right_root.0, 5);
+
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+
+        authority
+            .invalidate_side_branch(
+                left_root.0,
+                &left_root.1,
+                &[shared_parent, left_root, left_child],
+            )
+            .unwrap_or_else(|e| panic!("invalidate left root: {e}"));
+        authority
+            .invalidate_side_branch(
+                right_root.0,
+                &right_root.1,
+                &[shared_parent, right_root, right_child],
+            )
+            .unwrap_or_else(|e| panic!("invalidate right root: {e}"));
+
+        authority
+            .reconsider_blocks(&[left_root.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider left root: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        let invalid_root_hashes: HashSet<Hash256> =
+            invalid_roots.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(invalid_root_hashes, HashSet::from([right_root.0]));
+
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        let saved_hashes: HashSet<Hash256> = saved_headers.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            saved_hashes,
+            HashSet::from([shared_parent.0, right_root.0, right_child.0])
+        );
+
+        authority
+            .reconsider_blocks(&[right_root.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider right root: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        assert!(invalid_roots.is_empty());
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        assert!(saved_headers.is_empty());
+    }
+
+    #[test]
+    fn reconsider_blocks_preserves_nested_subtrees_in_both_root_orders() -> Result<(), CommitError>
+    {
+        let shared = header_with_parent(Hash256::from_le_bytes(&[0; 32]), 30);
+        let outer = header_with_parent(shared.0, 31);
+        let fork = header_with_parent(outer.0, 32);
+        let sibling = header_with_parent(fork.0, 35);
+        let discarded = header_with_parent(shared.0, 36);
+        let discarded_child = header_with_parent(discarded.0, 37);
+        let open = |store: Arc<dyn KvStore>| {
+            let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+            CommitAuthority::new(store, coins)
+        };
+
+        let earlier = header_with_parent(fork.0, 33);
+        let later = header_with_parent(fork.0, 34);
+        assert!(earlier.0.as_byte_array() < outer.0.as_byte_array());
+        assert!(outer.0.as_byte_array() < later.0.as_byte_array());
+        for nested in [earlier, later] {
+            let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+            let authority = open(Arc::clone(&store));
+            let expected = [shared, outer, fork, nested, sibling];
+            authority.invalidate_side_branch(outer.0, &outer.1, &expected)?;
+            authority.invalidate_side_branch(nested.0, &nested.1, &[nested])?;
+            authority.invalidate_side_branch(
+                discarded.0,
+                &discarded.1,
+                &[discarded, discarded_child],
+            )?;
+            authority.reconsider_blocks(&[discarded.0], &[])?;
+
+            let checkpoint = tempfile::tempdir().map_err(StorageError::Io)?;
+            store.checkpoint(checkpoint.path())?;
+            let image = crate::MemoryKvStore::open_checkpoint(checkpoint.path())?;
+            let reopened = open(Arc::new(image));
+            assert_eq!(
+                HashSet::<_>::from_iter(reopened.operator_invalid_roots()?),
+                HashSet::from([outer, nested])
+            );
+            assert_eq!(
+                HashSet::<_>::from_iter(reopened.operator_headers()?),
+                HashSet::from(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconsider_blocks_keeps_ancestors_and_subtree_of_retained_sibling_root() {
+        let genesis = Hash256::from_le_bytes(&[0_u8; 32]);
+        let parent = header_with_parent(genesis, 11);
+        let left_child = header_with_parent(parent.0, 12);
+        let right_sibling = header_with_parent(parent.0, 13);
+        let right_grandchild = header_with_parent(right_sibling.0, 14);
+
+        let store: Arc<dyn KvStore> = Arc::new(crate::MemoryKvStore::new());
+        let coins = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(Arc::clone(&store), coins);
+
+        authority
+            .invalidate_side_branch(
+                parent.0,
+                &parent.1,
+                &[parent, left_child, right_sibling, right_grandchild],
+            )
+            .unwrap_or_else(|e| panic!("invalidate parent: {e}"));
+
+        authority
+            .reconsider_blocks(&[parent.0], &[right_sibling])
+            .unwrap_or_else(|e| panic!("reconsider parent retaining sibling: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        let invalid_root_hashes: HashSet<Hash256> =
+            invalid_roots.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(invalid_root_hashes, HashSet::from([right_sibling.0]));
+
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        let saved_hashes: HashSet<Hash256> = saved_headers.iter().map(|(hash, _)| *hash).collect();
+        assert_eq!(
+            saved_hashes,
+            HashSet::from([parent.0, right_sibling.0, right_grandchild.0])
+        );
+
+        authority
+            .reconsider_blocks(&[right_sibling.0], &[])
+            .unwrap_or_else(|e| panic!("reconsider right sibling: {e}"));
+
+        let invalid_roots = authority
+            .operator_invalid_roots()
+            .unwrap_or_else(|e| panic!("operator invalid roots: {e}"));
+        assert!(invalid_roots.is_empty());
+        let saved_headers = authority
+            .operator_headers()
+            .unwrap_or_else(|e| panic!("operator headers: {e}"));
+        assert!(saved_headers.is_empty());
     }
 }

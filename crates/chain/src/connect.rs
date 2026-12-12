@@ -2646,7 +2646,8 @@ fn check_contextual_header(
 ) -> core::result::Result<(), ApplyError> {
     let contextual_header_started =
         tracing::enabled!(tracing::Level::DEBUG).then(quanta::Instant::now);
-    let contextual_header_result = validate_contextual_block_header(handles, header, height, prior);
+    let contextual_header_result =
+        validate_contextual_block_header(handles, header, height, prior, block_hash);
     tracing::debug!(
         height,
         %block_hash,
@@ -4116,6 +4117,7 @@ fn validate_contextual_block_header(
     header: &Header,
     height: u32,
     prior: Option<&TipSnapshot>,
+    block_hash: Hash256,
 ) -> Result<(), ApplyError> {
     if height == 0 {
         return Ok(());
@@ -4126,6 +4128,11 @@ fn validate_contextual_block_header(
         }));
     };
     let tree = handles.block_tree.read();
+    if tree.is_invalid_header(block_hash) {
+        return Err(ApplyError::Chain(
+            crate::chain::ChainError::KnownInvalidHeader { hash: block_hash },
+        ));
+    }
     crate::chain::validate_contextual_header(
         &tree,
         prior.tip_id,

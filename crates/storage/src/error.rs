@@ -8,6 +8,8 @@ pub enum StorageError {
     UnknownColumnFamily(ColumnFamily),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("block file append recovery did not complete: {0}")]
+    BodyAppendRecovery(#[source] std::io::Error),
     #[error("backend-specific: {0}")]
     Backend(String),
     #[error("invalid operation: {0}")]

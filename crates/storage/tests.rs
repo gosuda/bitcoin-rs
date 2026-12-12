@@ -2850,7 +2850,12 @@ mod durable_head_store {
         next: &DurableHead,
     ) -> Result<(), StorageError> {
         authority
-            .commit_disconnect(expected, next, WindowDelta::default())
+            .commit_disconnect(
+                expected,
+                next,
+                WindowDelta::default(),
+                bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+            )
             .map(|_receipt| ())
             .map_err(|error| match error {
                 CommitError::Storage(storage) => storage,

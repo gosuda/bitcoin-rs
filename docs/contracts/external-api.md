@@ -923,10 +923,10 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Owner: `getchaintips` in `crates/wire/src/handlers/chain.rs`.
 - The applied tip is `active`. A tip in an invalid subtree is `invalid`.
 - A non-active tip is `valid-fork` when two conditions hold. The node connected it at least once, so its chain transaction count is known. Its branch leaves the applied chain strictly below the applied tip.
-- Every other tip is `headers-only`. This includes a validated block that extends the applied tip. The node records the count of a block when it applies the block, before it publishes the block as the applied tip. Such a block extends the applied chain, and it is not a fork.
-- The node never reports `valid-headers`. It cannot tell a branch with all bodies stored from a branch with missing bodies without a walk of the branch. Thus it reports the weaker `headers-only`, never the stronger status.
-- After restart, a side branch that connected before the restart is `headers-only` until it connects again. The exception is a branch whose chain transaction count the restored block tree carries.
-- Proof: `getchaintips_tests::getchaintips_reports_a_connected_side_branch_as_valid_fork_and_an_unconnected_one_as_headers_only` and `getchaintips_tests::a_branch_left_behind_by_a_reorg_is_reported_as_a_valid_fork` check the `valid-fork` status. `getchaintips_tests::a_validated_block_staged_above_the_applied_tip_is_headers_only` checks a block that extends the applied tip.
+- For other tips, the node checks the block body index from the tip to the fork point. If the branch is not empty and every block after the fork point has an indexed body, the node reports `valid-headers`.
+- If the body source is absent or a body is missing, the node reports `headers-only`. If the index returns an error, the node returns an RPC error.
+- After restart, a side branch can lose its chain transaction count. Until the count is known again, the node reports its status from body availability.
+- Proof: `getchaintips_tests::getchaintips_reports_a_connected_side_branch_as_valid_fork_and_an_unconnected_one_as_headers_only` and `getchaintips_tests::a_branch_left_behind_by_a_reorg_is_reported_as_a_valid_fork` check the `valid-fork` status. `getchaintips_tests::a_validated_block_staged_above_the_applied_tip_is_headers_only` checks a block that extends the applied tip without a body source. `getchaintips_distinguishes_a_stored_unvalidated_fork_from_a_branch_with_a_body_gap` checks that a body gap gives `headers-only` and that a complete unvalidated branch gives `valid-headers`.
 
 ## RPC differential testing and in-process embedding status
 

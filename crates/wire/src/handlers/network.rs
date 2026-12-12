@@ -402,21 +402,19 @@ pub(crate) fn getaddednodeinfo(ctx: &Arc<Context>, params: &Value) -> Result<Val
         }
         let addresses = sessions
             .iter()
-            .filter(|session| {
-                !session.lease.is_cancelled()
-                    && session
-                        .endpoint
-                        .map(bitcoin_rs_p2p::PeerEndpoint::to_canonical)
-                        == Some(canonical)
-            })
-            .map(|session| v31::AddedNodeAddress {
-                address: record.endpoint.to_string(),
-                connected: if session.lease.is_inbound() {
-                    "inbound"
-                } else {
-                    "outbound"
-                }
-                .to_owned(),
+            .filter_map(|session| {
+                let endpoint = session.endpoint?;
+                (!session.lease.is_cancelled() && endpoint.to_canonical() == canonical).then(|| {
+                    v31::AddedNodeAddress {
+                        address: endpoint.to_string(),
+                        connected: if session.lease.is_inbound() {
+                            "inbound"
+                        } else {
+                            "outbound"
+                        }
+                        .to_owned(),
+                    }
+                })
             })
             .collect::<Vec<_>>();
         entries.push(v31::AddedNode {
@@ -535,13 +533,33 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
             "v2transport conflicts with this node's -v2transport setting; per-dial transport selection is not supported (see -v2transport)".to_owned(),
         ));
     }
+    if command == "remove" {
+        let addr = bitcoin_rs_p2p::PeerEndpoint::from_str(node).ok();
+        if !ctx.network.p2p.remove_node(node, addr) {
+            return Err(RpcError::ClientNodeNotAdded(
+                "Error: Node has not been added.",
+            ));
+        }
+        return Ok(Value::new_null());
+    }
+    if command == "add"
+        && ctx
+            .network
+            .p2p
+            .added_nodes()
+            .iter()
+            .any(|record| record.name.as_str() == node)
+    {
+        return Err(RpcError::ClientNodeAlreadyAdded(
+            "Error: Node already added.",
+        ));
+    }
     let addr = if let Ok(endpoint) = bitcoin_rs_p2p::PeerEndpoint::from_str(node) {
         endpoint
-    } else if command != "remove"
-        && node
-            .to_ascii_lowercase()
-            .rsplit_once(':')
-            .is_some_and(|(host, _)| host.ends_with(".i2p"))
+    } else if node
+        .to_ascii_lowercase()
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| host.ends_with(".i2p"))
     {
         ctx.network
             .p2p
@@ -568,9 +586,6 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
                 .add_node_onetry(addr, node)
                 .map_err(control_error_to_rpc_error)?;
         }
-        "remove" => {
-            ctx.network.p2p.remove_node(addr);
-        }
         _ => {
             return Err(RpcError::InvalidParams(
                 "command must be one of: add, remove, onetry",
@@ -586,6 +601,9 @@ fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcErro
             RpcError::InvalidParams("destination network disabled")
         }
         bitcoin_rs_p2p::P2pControlError::Banned => RpcError::InvalidParams("node is banned"),
+        bitcoin_rs_p2p::P2pControlError::AlreadyAdded => {
+            RpcError::ClientNodeAlreadyAdded("Error: Node already added.")
+        }
         bitcoin_rs_p2p::P2pControlError::QueueFull => {
             RpcError::Internal("p2p outbound queue full".to_owned())
         }
@@ -1988,15 +2006,22 @@ mod admin_rpc_tests {
     #[test]
     fn addnode_binds_named_arguments_in_cores_order() {
         let ctx = Arc::new(Context::new());
+        let add = || {
+            addnode(&ctx, &json!(["127.0.0.1:8333", "add"]))
+                .unwrap_or_else(|err| panic!("addnode add failed: {err}"))
+        };
+        add();
         let named = addnode(
             &ctx,
             &json!({"node": "127.0.0.1:8333", "command": "remove"}),
         )
         .unwrap_or_else(|err| panic!("named addnode failed: {err}"));
+        add();
         let positional = addnode(&ctx, &json!(["127.0.0.1:8333", "remove"]))
             .unwrap_or_else(|err| panic!("positional addnode failed: {err}"));
         assert_eq!(named, positional);
 
+        add();
         let prefixed = addnode(
             &ctx,
             &json!({"args": ["127.0.0.1:8333"], "command": "remove"}),
@@ -2306,6 +2331,164 @@ mod ban_state_tests {
             Some("[::ffff:127.0.0.1]:8333")
         );
         assert_eq!(canonical_arr[0], arr[0]);
+    }
+
+    #[test]
+    fn getaddednodeinfo_reports_one_entry_for_both_alias_spellings() {
+        let ctx = Arc::new(Context::new());
+        let _ = addnode(&ctx, &json!(["127.0.0.1:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        for spelling in ["[::ffff:127.0.0.1]:8333", "127.0.0.1:8333"] {
+            let err = addnode(&ctx, &json!([spelling, "add"]))
+                .err()
+                .unwrap_or_else(|| panic!("a duplicate endpoint must be refused: {spelling}"));
+            assert_eq!(err.code(), -23);
+        }
+        for spelling in ["127.0.0.1:8333", "[::ffff:127.0.0.1]:8333"] {
+            let result = getaddednodeinfo(&ctx, &json!([spelling]))
+                .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+            let Some(arr) = result.as_array() else {
+                panic!("expected array: {result:?}");
+            };
+            assert_eq!(arr.len(), 1, "one entry for {spelling}: {result}");
+        }
+        let _ = addnode(&ctx, &json!(["[::ffff:127.0.0.1]:8333", "remove"]))
+            .unwrap_or_else(|err| panic!("addnode remove failed: {err}"));
+        for spelling in ["127.0.0.1:8333", "[::ffff:127.0.0.1]:8333"] {
+            let err = getaddednodeinfo(&ctx, &json!([spelling]))
+                .err()
+                .unwrap_or_else(|| panic!("removed node must not be reported: {spelling}"));
+            assert_eq!(err.code(), -24);
+        }
+    }
+
+    #[test]
+    fn getaddednodeinfo_reports_the_connected_session_address() {
+        use bitcoin_rs_p2p::PeerLease;
+        use crossbeam_channel::unbounded;
+
+        let ctx = Context::new();
+        let session: SocketAddr = "127.0.0.1:8333"
+            .parse()
+            .unwrap_or_else(|error| panic!("session addr: {error}"));
+        let (tx, _rx) = unbounded();
+        let lease = PeerLease::new(tx);
+        let endpoint = bitcoin_rs_p2p::PeerEndpoint::Ip(session);
+        ctx.network.peer_table.register(endpoint, lease.clone());
+        let info = bitcoin_rs_p2p::PeerInfo {
+            addr: session.into(),
+            endpoint: Some(endpoint),
+            network: endpoint.net(),
+            version: 70016,
+            wtxid_relay: false,
+            relay_transactions: true,
+            compact_block_relay: false,
+            send_headers: false,
+            services: 9,
+            user_agent: String::new(),
+            start_height: 0,
+            best_known_height: 0,
+            conn_time: 0,
+            inbound: false,
+            addr_bind: bitcoin_rs_p2p::TransportRemote::new(session),
+            time_offset: 0,
+            counters: Arc::new(bitcoin_rs_p2p::PeerCounters::default()),
+            transport: bitcoin_rs_p2p::TransportProtocol::V1,
+        };
+        assert!(ctx.network.peer_table.publish_info(endpoint, &lease, info));
+        let ctx = Arc::new(ctx);
+        let _ = addnode(&ctx, &json!(["[::ffff:127.0.0.1]:8333", "add"]))
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+
+        let result = getaddednodeinfo(&ctx, &json!(["[::ffff:127.0.0.1]:8333"]))
+            .unwrap_or_else(|err| panic!("getaddednodeinfo failed: {err}"));
+        let Some(address) = result
+            .as_array()
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry.get("addresses"))
+            .and_then(|value| value.as_array())
+            .and_then(|addresses| addresses.first())
+            .and_then(|address| address.get("address"))
+            .and_then(JsonValueTrait::as_str)
+        else {
+            panic!("expected one connected address: {result:?}");
+        };
+        assert_eq!(address, "127.0.0.1:8333");
+        assert!(
+            disconnectnode(&ctx, &json!([address])).is_ok(),
+            "the reported address must name the live session"
+        );
+        assert!(lease.is_cancelled());
+    }
+
+    #[test]
+    fn addnode_removes_an_i2p_name_by_the_added_string() {
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                overlay: bitcoin_rs_p2p::overlay::OverlayConfig {
+                    i2p_sam: Some(
+                        "127.0.0.1:7656"
+                            .parse()
+                            .unwrap_or_else(|error| panic!("SAM addr: {error}")),
+                    ),
+                    ..bitcoin_rs_p2p::overlay::OverlayConfig::default()
+                },
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let endpoint =
+            bitcoin_rs_p2p::PeerEndpoint::new(bitcoin_rs_p2p::PeerAddress::I2p([7; 32]), 8333);
+        p2p.add_node(endpoint, "peername.i2p:8333")
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let mut ctx = Context::new();
+        ctx.network.p2p = Arc::clone(&p2p);
+        let ctx = Arc::new(ctx);
+
+        let _ = addnode(&ctx, &json!(["peername.i2p:8333", "remove"]))
+            .unwrap_or_else(|err| panic!("addnode remove failed: {err}"));
+        assert!(p2p.added_nodes().is_empty());
+        match getaddednodeinfo(&ctx, &json!(["peername.i2p:8333"])) {
+            Err(err) => assert_eq!(err.code(), -24),
+            Ok(value) => panic!("removed node must not be reported, got {value}"),
+        }
+        for absent in ["peername.i2p:8333", "never-added.invalid:8333"] {
+            let err = addnode(&ctx, &json!([absent, "remove"]))
+                .err()
+                .unwrap_or_else(|| panic!("removing an absent node must fail: {absent}"));
+            assert_eq!(err.code(), -24);
+        }
+    }
+
+    #[test]
+    fn addnode_rejects_a_stored_i2p_name_before_resolution() {
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                overlay: bitcoin_rs_p2p::overlay::OverlayConfig {
+                    i2p_sam: Some(
+                        "127.0.0.1:7656"
+                            .parse()
+                            .unwrap_or_else(|error| panic!("SAM addr: {error}")),
+                    ),
+                    ..bitcoin_rs_p2p::overlay::OverlayConfig::default()
+                },
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let endpoint =
+            bitcoin_rs_p2p::PeerEndpoint::new(bitcoin_rs_p2p::PeerAddress::I2p([7; 32]), 8333);
+        p2p.add_node(endpoint, "peername.i2p:8333")
+            .unwrap_or_else(|err| panic!("addnode failed: {err}"));
+        let mut ctx = Context::new();
+        ctx.network.p2p = Arc::clone(&p2p);
+        let ctx = Arc::new(ctx);
+
+        let err = addnode(&ctx, &json!(["peername.i2p:8333", "add"]))
+            .err()
+            .unwrap_or_else(|| panic!("adding a stored i2p name must fail"));
+        assert_eq!(err.code(), -23);
+        assert_eq!(p2p.added_nodes().len(), 1);
     }
 
     #[test]

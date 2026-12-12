@@ -2175,6 +2175,61 @@ mod handler_smoke {
         handler.dispatch("getblockhash", &json!([0]))?;
         handler.dispatch("estimaterawfee", &json!([2]))?;
         handler.dispatch("estimaterawfee", &json!([2, 0.95]))?;
+        {
+            let pool = ctx.mempool.gateway.pool();
+            let mut guard = pool.write();
+            let first = Arc::new(Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[1_u8; 32])), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: vec![0x51].into(),
+                }],
+                lock_time: LockTime::ZERO,
+            });
+            let second = Arc::new(Tx {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[2_u8; 32])), 0),
+                    script_sig: Script::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(1_001),
+                    script_pubkey: vec![0x51].into(),
+                }],
+                lock_time: LockTime::ZERO,
+            });
+            guard
+                .insert_entry(MempoolEntry::new(Arc::clone(&first), 100, 10_000, 1, 7, 0))
+                .expect("seeded entries must be admissible");
+            guard
+                .insert_entry(MempoolEntry::new(Arc::clone(&second), 100, 10_000, 1, 7, 0))
+                .expect("seeded entries must be admissible");
+            let _ = guard.remove_for_block(
+                &bitcoin_rs_mempool::TransitionFacts::from_txs(&[first.as_ref(), second.as_ref()]),
+                8,
+                1,
+            );
+        }
+        let named = handler.dispatch(
+            "estimaterawfee",
+            &json!({"conf_target": 2, "threshold": 0.9}),
+        )?;
+        let positional = handler.dispatch("estimaterawfee", &json!([2, 0.9]))?;
+        assert_eq!(named, positional);
+        assert_ne!(named, json!({}));
+        assert_err(
+            "estimaterawfee",
+            json!({"conf_target": 2, "threshold": 3}),
+            -8,
+        );
         assert_err("getblock", json!([genesis, 1]), -5);
         assert_err("getrawtransaction", json!([txid.clone(), 0, null]), -5);
         assert_err(
@@ -2329,6 +2384,14 @@ mod handler_smoke {
             }
         }
 
+        fn reconsider_block(&self, _hash: Hash256) -> Result<(), ChainControlError> {
+            self.called.store(true, Ordering::SeqCst);
+            match &self.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
         fn dump_txoutset(
             &self,
             _path: &std::path::Path,
@@ -2399,6 +2462,63 @@ mod handler_smoke {
             )
             .expect_err("unknown block should map to an error");
         assert_eq!(err.code(), RpcError::CORE_NOT_FOUND);
+    }
+
+    #[test]
+    fn reconsiderblock_rejects_trailing_positional_parameters() {
+        let called = Arc::new(AtomicBool::new(false));
+        let control = RecordingChainControl {
+            called: Arc::clone(&called),
+            error: None,
+            verify_error: None,
+        };
+        let mut ctx = Context::new().with_chain_control(Arc::new(control));
+        ctx.chain.chain_network = Network::Regtest;
+        let handler = Handler::new(Arc::new(ctx));
+        let result = handler.dispatch(
+            "reconsiderblock",
+            &json!([
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "extra"
+            ]),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(value) => panic!("trailing parameter must be rejected, got {value:?}"),
+        };
+        assert_eq!(err.code(), -1);
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "trailing parameters must fail before invoking chain control"
+        );
+    }
+
+    #[test]
+    fn reconsiderblock_preserves_chain_control_failure_message() {
+        let called = Arc::new(AtomicBool::new(false));
+        let control = RecordingChainControl {
+            called: Arc::clone(&called),
+            error: Some(ChainControlError::Failed(
+                "reorg body read failed".to_owned(),
+            )),
+            verify_error: None,
+        };
+        let mut ctx = Context::new().with_chain_control(Arc::new(control));
+        ctx.chain.chain_network = Network::Regtest;
+        let handler = Handler::new(Arc::new(ctx));
+        let result = handler.dispatch(
+            "reconsiderblock",
+            &json!(["0000000000000000000000000000000000000000000000000000000000000000"]),
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(value) => panic!("failed reconsideration must return an error, got {value:?}"),
+        };
+        assert_eq!(err.code(), RpcError::INTERNAL_ERROR);
+        assert!(
+            err.to_string().contains("reorg body read failed"),
+            "failure cause must not be replaced by a generic fallback: {err}"
+        );
     }
 
     #[test]

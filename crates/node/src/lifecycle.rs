@@ -84,6 +84,32 @@ fn quarantine_control_error(
     }
 }
 
+impl RpcChainControl {
+    fn apply_reorg_cleanup(
+        &self,
+        result: &core::result::Result<
+            bitcoin_rs_chain::chain::InvalidationOutcome,
+            crate::reorg::ReorgError,
+        >,
+    ) {
+        match result {
+            Ok(outcome) => {
+                self.sync.purge_invalidated(&outcome.invalid);
+                if let Some(demoted) = outcome.demoted_tip {
+                    self.sync.record_demoted_tip(demoted);
+                }
+            }
+            Err(error) => {
+                let (invalid, demoted) = error.invalidated_cleanup();
+                self.sync.purge_invalidated(&invalid);
+                if let Some(demoted) = demoted {
+                    self.sync.record_demoted_tip(demoted);
+                }
+            }
+        }
+    }
+}
+
 impl ChainControl for RpcChainControl {
     fn dump_txoutset(
         &self,
@@ -112,24 +138,22 @@ impl ChainControl for RpcChainControl {
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> core::result::Result<(), ChainControlError> {
         let result = crate::reorg::invalidate_block(&self.handles, &self.followers, hash);
-        match &result {
-            Ok(outcome) => {
-                self.sync.purge_invalidated(&outcome.invalid);
-                if let Some(demoted) = outcome.demoted_tip {
-                    self.sync.record_demoted_tip(demoted);
-                }
-            }
-            Err(error) => {
-                let (invalid, demoted) = error.invalidated_cleanup();
-                self.sync.purge_invalidated(&invalid);
-                if let Some(demoted) = demoted {
-                    self.sync.record_demoted_tip(demoted);
-                }
-            }
-        }
+        self.apply_reorg_cleanup(&result);
         result.map(|_| ()).map_err(|error| match error {
             crate::reorg::ReorgError::UnknownBlock(_) => ChainControlError::UnknownBlock,
             crate::reorg::ReorgError::CannotInvalidateGenesis => ChainControlError::Genesis,
+            other => ChainControlError::Failed(other.to_string()),
+        })
+    }
+
+    fn reconsider_block(
+        &self,
+        hash: bitcoin_rs_consensus::primitives::Hash256,
+    ) -> Result<(), ChainControlError> {
+        let result = crate::reorg::reconsider_block(&self.handles, &self.followers, hash);
+        self.apply_reorg_cleanup(&result);
+        result.map(|_| ()).map_err(|error| match error {
+            crate::reorg::ReorgError::UnknownBlock(_) => ChainControlError::UnknownBlock,
             other => ChainControlError::Failed(other.to_string()),
         })
     }
@@ -480,7 +504,21 @@ impl NodeServices {
             state.request_shutdown();
             state.p2p().shutdown();
         }
+        #[cfg(feature = "pool")]
+        if let Some(pool) = self.pool.as_ref() {
+            pool.request_shutdown();
+        }
         let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
+        #[cfg(feature = "pool")]
+        if let Some(mut pool) = self.pool.take() {
+            if producers_quiescent {
+                if let Err(error) = pool.shutdown(teardown_deadline) {
+                    set_first_error(&mut first_error, error);
+                }
+            } else {
+                pool.terminate_on_producer_timeout();
+            }
+        }
         let state = state.map(|state| {
             if producers_quiescent {
                 run_before_index_shutdown_hook();
@@ -489,16 +527,12 @@ impl NodeServices {
                 ) {
                     set_first_error(&mut first_error, error.into());
                 }
+            } else {
+                state.mark_commit_producer_abandoned();
             }
             &*state
         });
         shutdown::mark_shutdown_stage();
-        #[cfg(feature = "pool")]
-        if producers_quiescent && let Some(mut pool) = self.pool.take() {
-            if let Err(error) = pool.shutdown(std::time::Instant::now() + DRAIN_DEADLINE) {
-                set_first_error(&mut first_error, error);
-            }
-        }
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         if let Some(state) = state {
             if let Err(error) = state.shutdown_prune_worker(join_deadline) {
@@ -1265,6 +1299,9 @@ pub(crate) fn cap_global_thread_pool() {
 
 #[cfg(test)]
 mod tests {
+    mod chain_tip_body_status;
+    mod operator_regressions;
+
     use bitcoin_rs_consensus::ValidationEngine;
     use bitcoin_rs_consensus::primitives::{BlockBodyMetadata, BlockImage, Hash256};
     use bitcoin_rs_storage::block_body::{BlockBodyReader, BlockBodyStore};
@@ -1917,6 +1954,70 @@ mod tests {
         assert!(Arc::ptr_eq(&handles.p2p, &p2p));
         assert_eq!(handles.local_services, p2p.local_services().to_u64());
         assert_eq!(handles.v2_transport, state.config().p2p.v2_transport);
+        Ok(())
+    }
+
+    #[test]
+    fn reconsiderblock_restores_header_eligibility_after_restart() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let config = isolated_config(dir.path());
+        let state = NodeState::open(config.clone(), None)?;
+        let genesis = BlockImage::from_local(crate::Network::Regtest.genesis_block());
+        let child = BlockImage::from_local(
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?,
+        );
+        state.apply_block(&genesis)?;
+        state.apply_block(&child)?;
+        state.publish_checkpoint()?;
+        let control = RpcChainControl {
+            handles: state.chainstate(),
+            followers: state.chain_followers(),
+            sync: state.sync(),
+            snapshots: Arc::clone(&state.snapshots),
+        };
+        control
+            .invalidate_block(child.block_hash().0)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        drop(control);
+        drop(state);
+        let state = NodeState::open(config, None)?;
+        let control = RpcChainControl {
+            handles: state.chainstate(),
+            followers: state.chain_followers(),
+            sync: state.sync(),
+            snapshots: Arc::clone(&state.snapshots),
+        };
+        let mut context = bitcoin_rs_wire::context::Context::default();
+        context.chain.chain_control = Some(Arc::new(control));
+        let handler = bitcoin_rs_wire::handlers::Handler::new(Arc::new(context));
+        let params = sonic_rs::json!([child.block_hash().to_string()]);
+        assert_eq!(
+            handler
+                .dispatch("reconsiderblock", &params)
+                .map_err(|error| TestError::message(error.to_string()))?,
+            sonic_rs::Value::new_null()
+        );
+        state
+            .chainstate()
+            .admit_headers(&[child.header()])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        if state
+            .chainstate()
+            .applied_tip_snapshot()
+            .is_none_or(|tip| tip.hash != child.block_hash().0)
+        {
+            state.apply_block(&child)?;
+        }
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.hash),
+            Some(child.block_hash().0)
+        );
         Ok(())
     }
 
@@ -2625,6 +2726,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn teardown_stuck_chain_writer_times_out_and_preserves_checkpoint() -> Result<(), TestError> {
         let temp = tempfile::tempdir()?;
@@ -2693,6 +2795,117 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn abandoned_chain_writer_does_not_hold_state_drop() -> Result<(), TestError> {
+        struct StalledCommit {
+            stalled: mpsc::Sender<()>,
+            release: Receiver<()>,
+        }
+        impl bitcoin_rs_chain::mutation::ConnectObserver for StalledCommit {
+            type Change = ();
+            type Error = std::convert::Infallible;
+            fn begin(&self) -> Result<Self::Change, bitcoin_rs_chain::ApplyError> {
+                let _ = self.stalled.send(());
+                let _ = self.release.recv();
+                Ok(())
+            }
+            fn connected(
+                &self,
+                _: &BlockImage,
+                _: &bitcoin_rs_chain::ConnectOutcome,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn finish(&self, _: Self::Change) -> Result<(), bitcoin_rs_chain::ApplyError> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(
+            isolated_config(&temp.path().join("node-abandoned-writer")),
+            None,
+        )?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
+        let child = BlockImage::from_local(
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?,
+        );
+        let chain = state.chainstate();
+        let sync = state.sync();
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer = thread::Builder::new()
+            .name("bitcoin-rs-teardown-writer-probe".into())
+            .spawn(move || {
+                sync.hold_open_epoch_while(|| {
+                    let _ = chain.connect_window(
+                        &[&child],
+                        &StalledCommit {
+                            stalled: stalled_tx,
+                            release: release_rx,
+                        },
+                    );
+                });
+                drop(sync);
+                drop(chain);
+                let _ = finished_tx.send(());
+            })?;
+        stalled_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("the synthetic writer never stalled in its commit"))?;
+        let mut services = NodeServices::default();
+        services.chain_writer = Some(writer);
+        let (result_tx, result_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let teardown = thread::Builder::new()
+            .name("teardown-witness".into())
+            .spawn(move || {
+                let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+                drop(services);
+                let _ = result_tx.send(result);
+                drop(state);
+                let _ = dropped_tx.send(());
+            })?;
+        match result_rx.recv_timeout(DRAIN_DEADLINE + WITNESS_BOUND) {
+            Ok(Err(RunError::ShutdownJoinTimeout { worker })) => {
+                assert_eq!(worker, "chain writer");
+            }
+            Ok(Ok(())) => {
+                let _ = release_tx.send(());
+                teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+                return Err(TestError::UnexpectedSuccess(
+                    "teardown with a stalled chain writer succeeded",
+                ));
+            }
+            Ok(Err(error)) => {
+                let _ = release_tx.send(());
+                teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+                panic!("teardown with a stalled chain writer reported the wrong error: {error:?}");
+            }
+            Err(_) => {
+                let _ = release_tx.send(());
+                teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+                return Err(TestError::Timeout("teardown with a stalled chain writer"));
+            }
+        }
+        assert_eq!(std::fs::read(&current)?, previous);
+        let dropped = dropped_rx.recv_timeout(WITNESS_BOUND);
+        let _ = release_tx.send(());
+        teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+        finished_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("the released writer never finished"))?;
+        dropped
+            .map_err(|_| TestError::Timeout("state drop waited for the abandoned chain writer"))?;
         Ok(())
     }
 
@@ -2940,15 +3153,14 @@ mod tests {
             }
         }
 
-        fn require_initial_template_before_shutdown(
-            timing: ShutdownTiming,
-        ) -> Result<(), TestError> {
-            let temp = tempfile::tempdir()?;
-            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let mut config = isolated_config(&temp.path().join("node"));
+        fn pooled_config(
+            data_dir: &Path,
+            pool_listener: &std::net::TcpListener,
+        ) -> Result<NodeConfig, TestError> {
+            let mut config = isolated_config(data_dir);
             config.mining.payout_script = vec![0x51];
             config.pool = Some(crate::config::PoolConfig {
-                datadir: temp.path().join("pool"),
+                datadir: data_dir.with_file_name("pool"),
                 v1_bind: Some(pool_listener.local_addr()?),
                 sv2_bind: None,
                 sv2_authority_key: None,
@@ -2966,6 +3178,190 @@ mod tests {
                 min_payout_sat: 1_000,
                 max_payout_outputs: 10,
             });
+            Ok(config)
+        }
+
+        // POOL-09
+        #[test]
+        fn pool_drain_ends_at_the_shared_teardown_deadline() -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
+            let mut state = NodeState::open(config, None)?;
+            let control: Arc<dyn MiningControl> =
+                Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+            let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+                return Err(TestError::Missing("enabled pool must prepare a service"));
+            };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            pool.test_install_worker(
+                thread::Builder::new()
+                    .name("pool-reconcile-blocked".into())
+                    .spawn(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    })?,
+            );
+            entered_rx
+                .recv_timeout(WITNESS_BOUND)
+                .map_err(|_| TestError::Timeout("the synthetic pool worker never blocked"))?;
+            let mut services = NodeServices::default();
+            services.event_loop = Some(
+                thread::Builder::new()
+                    .name("bitcoin-rs-event-loop".into())
+                    .spawn(|| std::thread::sleep(Duration::from_secs(3)))?,
+            );
+            services.pool = Some(pool);
+            let started = std::time::Instant::now();
+            let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            let error = result.err().ok_or(TestError::UnexpectedSuccess(
+                "teardown with a pool worker blocked past the deadline succeeded",
+            ))?;
+            assert!(
+                matches!(error, RunError::PoolShutdownDeadlineExceeded),
+                "the pool must report its own deadline miss, not {error:?}"
+            );
+            assert!(
+                elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
+                "teardown spent {elapsed:?} before the core joins after a producer join that took three seconds"
+            );
+            Ok(())
+        }
+
+        // POOL-09
+        #[test]
+        fn producer_timeout_abandons_a_blocked_pool_worker() -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
+            let mut state = NodeState::open(config, None)?;
+            let control: Arc<dyn MiningControl> =
+                Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+            let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+                return Err(TestError::Missing("enabled pool must prepare a service"));
+            };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (pool_release_tx, pool_release_rx) = mpsc::channel::<()>();
+            pool.test_install_worker(
+                thread::Builder::new()
+                    .name("pool-reconcile-blocked".into())
+                    .spawn(move || {
+                        let _ = entered_tx.send(());
+                        let _ = pool_release_rx.recv();
+                    })?,
+            );
+            entered_rx
+                .recv_timeout(WITNESS_BOUND)
+                .map_err(|_| TestError::Timeout("the synthetic pool worker never blocked"))?;
+            let (event_loop_release_tx, event_loop_release_rx) = mpsc::channel::<()>();
+            let mut services = NodeServices::default();
+            services.event_loop = Some(
+                thread::Builder::new()
+                    .name("bitcoin-rs-event-loop".into())
+                    .spawn(move || {
+                        let _ = event_loop_release_rx.recv();
+                    })?,
+            );
+            services.pool = Some(pool);
+            let started = std::time::Instant::now();
+            let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+            let pool_detached = services.pool.is_none();
+            drop(services);
+            let elapsed = started.elapsed();
+            let _ = pool_release_tx.send(());
+            let _ = event_loop_release_tx.send(());
+            assert!(
+                matches!(
+                    result,
+                    Err(RunError::ShutdownJoinTimeout {
+                        worker: "event loop"
+                    })
+                ),
+                "teardown with a blocked event loop must report the event loop timeout, not {result:?}"
+            );
+            assert!(
+                elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
+                "teardown and drop spent {elapsed:?} with the pool worker and event loop still blocked"
+            );
+            assert!(
+                pool_detached,
+                "teardown must detach the pool from services when it abandons the pool after a producer timeout"
+            );
+            Ok(())
+        }
+
+        // POOL-09
+        #[test]
+        fn pool_cancels_before_producer_joins_and_drains_within_shared_deadline()
+        -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
+            let mut state = NodeState::open(config, None)?;
+            let (current, previous) = seed_checkpoint(&state)?;
+            let control: Arc<dyn MiningControl> = Arc::new(crate::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.mining_block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![0x51],
+                bitcoin_rs_wire::mining::CoinbaseReserve::external(0),
+            ));
+            let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+                return Err(TestError::Missing("enabled pool must prepare a service"));
+            };
+            pool.test_install_v1_listener(pool_listener);
+            pool.start()?;
+            let pool_cancel = pool.cancel_reader();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let mut services = NodeServices::default();
+            services.event_loop = Some(
+                thread::Builder::new()
+                    .name("bitcoin-rs-event-loop".into())
+                    .spawn(move || {
+                        let _ = release_rx.recv();
+                    })?,
+            );
+            services.pool = Some(pool);
+            let (result_tx, result_rx) = mpsc::channel();
+            let teardown = thread::Builder::new()
+                .name("teardown-witness".into())
+                .spawn(move || {
+                    let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+                    let _ = result_tx.send(result);
+                })?;
+            let cancelled_before_producer = pool_cancel
+                .closed()
+                .recv_timeout(DRAIN_DEADLINE.saturating_sub(Duration::from_secs(1)));
+            let _ = release_tx.send(());
+            let result = result_rx
+                .recv_timeout(DRAIN_DEADLINE + WITNESS_BOUND)
+                .map_err(|_| TestError::Timeout("teardown with healthy pool did not finish"))?;
+            teardown.join().map_err(|_| TestError::ThreadPanicked)?;
+            assert_eq!(
+                cancelled_before_producer,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                "pool cancellation must fire before waiting for commit producers to join"
+            );
+            result?;
+            assert_ne!(
+                std::fs::read(&current)?,
+                previous,
+                "a healthy pool that drained during producer join must allow the clean checkpoint"
+            );
+            Ok(())
+        }
+
+        fn require_initial_template_before_shutdown(
+            timing: ShutdownTiming,
+        ) -> Result<(), TestError> {
+            let temp = tempfile::tempdir()?;
+            let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let config = pooled_config(&temp.path().join("node"), &pool_listener)?;
             let genesis = config.network.genesis_block_hash();
             let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
             let send_at_witness = match timing {

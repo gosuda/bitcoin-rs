@@ -44,11 +44,13 @@ impl DurableReceipt {
     }
 }
 
-pub(super) fn sync_appended_blocks(handles: &Chainstate) -> Result<(), ApplyError> {
+pub(super) fn sync_appended_blocks(
+    handles: &Chainstate,
+) -> Result<Option<bitcoin_rs_storage::BodyExtent>, ApplyError> {
     let Some(store) = handles.block_body_store.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
-    store.sync().map_err(ApplyError::DurableHeadCommit)
+    store.sync_extent().map_err(ApplyError::DurableHeadCommit)
 }
 
 pub(super) fn stored_body_row(
@@ -71,6 +73,7 @@ pub(super) fn commit_disconnect_head(
     disconnected_hash: Hash256,
     chain_tx_count_after: u64,
     coin_delta: bitcoin_rs_storage::WindowDelta,
+    mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
 ) -> Result<DurableReceipt, ApplyError> {
     let prior = handles
         .durable_head
@@ -99,7 +102,7 @@ pub(super) fn commit_disconnect_head(
     };
     let _receipt = handles
         .commit_authority
-        .commit_disconnect(head, &next, coin_delta)
+        .commit_disconnect(head, &next, coin_delta, mode)
         .map_err(|error| match error {
             bitcoin_rs_storage::CommitError::Storage(s) => ApplyError::DurableHeadCommit(s),
             other => ApplyError::DurableHeadCommit(bitcoin_rs_storage::StorageError::backend(
