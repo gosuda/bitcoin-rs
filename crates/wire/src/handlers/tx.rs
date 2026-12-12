@@ -796,6 +796,8 @@ pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result
 
     let default_sequence: u32 = if replaceable {
         0xFFFF_FFFD
+    } else if locktime != 0 {
+        0xFFFF_FFFE
     } else {
         0xFFFF_FFFF
     };

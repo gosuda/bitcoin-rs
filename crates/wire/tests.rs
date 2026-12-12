@@ -6696,6 +6696,30 @@ mod transaction_methods {
     }
 
     #[test]
+    fn createrawtransaction_locktime_keeps_default_inputs_nonfinal() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+
+        let inputs = json!([{
+            "txid": "0000000000000000000000000000000000000000000000000000000000000001",
+            "vout": 0
+        }]);
+        let outputs = json!({
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT": 0.001
+        });
+
+        let result = handler.dispatch("createrawtransaction", &json!([inputs, outputs, 500]))?;
+        let hex = result
+            .as_str()
+            .ok_or("createrawtransaction should return a hex string")?;
+        let bytes = hex_decode(hex)?;
+        let tx: Tx = deserialize(&bytes)?;
+        assert_eq!(tx.lock_time.to_consensus(), 500);
+        assert_eq!(tx.inputs[0].sequence, Sequence::from_consensus(0xFFFF_FFFE));
+        Ok(())
+    }
+
+    #[test]
     fn createrawtransaction_creates_op_return_data_output() -> Result<(), TestError> {
         let mut ctx = Context::from_handles(bitcoin_rs_wire::context::ContextHandles {
             allow_bip125_argument: true,
