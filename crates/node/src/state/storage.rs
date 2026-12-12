@@ -277,6 +277,23 @@ impl BlockBodySource for StoredBlockBodySource {
             })
     }
 
+    fn has_block_body(
+        &self,
+        height: u32,
+        hash: bitcoin_rs_consensus::primitives::BlockHash,
+    ) -> Result<bool, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+        self.store
+            .load_block_body_range_bounded(height, hash.0, 0, 0)
+            .map(|bytes| bytes.is_some())
+            .map_err(|error| match error {
+                bitcoin_rs_storage::BoundedReadError::CorruptFrame(_)
+                | bitcoin_rs_storage::BoundedReadError::Limit { .. } => {
+                    bitcoin_rs_storage::block_body::BlockBodyReadError::Corrupt(error.to_string())
+                }
+                _ => bitcoin_rs_storage::block_body::BlockBodyReadError::Read(error.to_string()),
+            })
+    }
+
     fn disk_usage(&self) -> Option<u64> {
         self.store.disk_usage()
     }
@@ -920,6 +937,40 @@ mod body_read_tests {
                 tx_count: block.txs.len(),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn has_block_body_requires_a_valid_stored_frame_and_preserves_read_errors()
+    -> crate::test_support::TestResult {
+        use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+
+        let unreadable = StoredBlockBodySource::new(Arc::new(UnreadableStore));
+        assert!(matches!(
+            unreadable.has_block_body(1, Hash256::default().into()),
+            Err(bitcoin_rs_storage::block_body::BlockBodyReadError::Read(_))
+        ));
+
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(bitcoin_rs_storage::block_body::IndexedBlockBodyStore::new(
+            Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default()),
+            Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(dir.path())?),
+        ));
+        let block = Network::Regtest.genesis_block();
+        let body = consensus_bytes(&block);
+        let hash = block.block_hash();
+        store.persist_block_body(0, hash.0, &body)?;
+        let source = StoredBlockBodySource::new(store);
+        assert!(matches!(source.has_block_body(0, hash), Ok(true)));
+
+        let block_file = dir.path().join("blocks").join("blk00000.dat");
+        let mut damaged = std::fs::read(&block_file)?;
+        damaged[0] ^= 0xff;
+        std::fs::write(&block_file, damaged)?;
+        assert!(matches!(source.has_block_body(0, hash), Ok(false)));
+
+        std::fs::remove_file(&block_file)?;
+        assert!(matches!(source.has_block_body(0, hash), Ok(false)));
         Ok(())
     }
 }

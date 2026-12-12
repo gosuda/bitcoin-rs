@@ -74,12 +74,6 @@ def log_tail(path: pathlib.Path | str) -> str | None:
     return "\n".join(lines[-LOG_TAIL_LINES:]) if lines else None
 
 
-def tail_text(text: str | None) -> str | None:
-    if not text:
-        return None
-    return "\n".join(text.splitlines()[-LOG_TAIL_LINES:])
-
-
 def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[str, object]:
     """Run a single test file; return its result record."""
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
@@ -157,36 +151,41 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
         f"--cachedir={results_dir / 'cache'}",
     ]
     print("priming shared chain cache (create_cache.py, serial)", flush=True)
+    logs = results_dir / "cache-create-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    stdout_path = logs / "create_cache.stdout.log"
+    stderr_path = logs / "create_cache.stderr.log"
     started = time.monotonic()
-    proc = subprocess.Popen(command, cwd=test_dir, env=env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        stdout, stderr = proc.communicate(timeout=args.timeout)
-    except subprocess.TimeoutExpired:
+    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(
+            command, cwd=test_dir, env=env, start_new_session=True,
+            stdout=stdout_file, stderr=stderr_file)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            stdout, stderr = proc.communicate(timeout=POST_KILL_WAIT_SECS)
+            proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            stdout, stderr = proc.communicate()
-        sys.stderr.write(f"runner: create_cache.py timed out after {args.timeout}s; aborting before the parallel run\n")
-        if tail_text(stdout):
-            sys.stderr.write(tail_text(stdout) + "\n")
-        if tail_text(stderr):
-            sys.stderr.write(tail_text(stderr) + "\n")
-        return proc.returncode or 1
+            for _ in range(2):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=POST_KILL_WAIT_SECS)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            sys.stderr.write(f"runner: create_cache.py timed out after {args.timeout}s; aborting before the parallel run\n")
+            for path in (stdout_path, stderr_path):
+                tail = log_tail(path)
+                if tail:
+                    sys.stderr.write(tail + "\n")
+            return proc.returncode or 1
     if proc.returncode != 0:
         sys.stderr.write(f"runner: create_cache.py failed (exit {proc.returncode});"
                          " aborting before the parallel run\n")
-        if tail_text(stdout):
-            sys.stderr.write(tail_text(stdout) + "\n")
-        if tail_text(stderr):
-            sys.stderr.write(tail_text(stderr) + "\n")
+        for path in (stdout_path, stderr_path):
+            tail = log_tail(path)
+            if tail:
+                sys.stderr.write(tail + "\n")
         return proc.returncode or 1
     print(f"cache ready in {time.monotonic() - started:.1f}s", flush=True)
     return 0

@@ -69,7 +69,7 @@ excluded. Ordinary hostname peers are rejected with a general proxy; use
 numeric IP endpoints there. Onion destinations never use local DNS.
 Human-readable `.i2p` names from `--connect` or `addnode` use IVNP's SAM naming
 resolver when available; Bitcoin peer identity is the resulting Destination
-hash. Use canonical `*.b32.i2p:port` addresses for deterministic removal.
+hash. Removal matches the name given at add time (or the same numeric endpoint under another spelling).
 
 For Tor-only outbound operation, start external Tor with a SOCKS port and run:
 

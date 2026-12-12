@@ -279,7 +279,7 @@ The crash and error points produce exactly these results:
 
 - An incompatible change to authoritative chainstate bytes requires a `CURRENT_SCHEMA` increment.
 - Except for the same-schema exceptions below, the node MUST keep no translator, legacy reader, or in-place converter.
-- The version-1 checkpoint header artifact is an approved exception (see "Checkpoint header artifact and side branches").
+- The checkpoint header formats in "Checkpoint header artifact and side branches" are approved same-schema exceptions.
 - An incompatible datadir returns `incompatible_schema` at open.
 - Rejected authoritative data is not reset or upgraded in place.
 - Epoch 6 durable-head frame v4 keeps its length and checksum algorithm. The checksum covers the status area. The guarded retirement write recomputes the checksum in the same frame. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
@@ -510,23 +510,21 @@ The crash and error points produce exactly these results:
 - The checkpoint header artifact restores the block tree, not only the active chain.
 - `crates/chain/src/checkpoint/headers.rs` owns its layout.
 - The manifest-bound artifact SHA-256 authenticates every byte.
-- No other file persists branch state.
-- Version 2 is written: the active ancestry of the selected best tip, then non-`Invalid` tree nodes off that ancestry.
-- Tree nodes off that ancestry MUST not exceed the chainwork of the selected best tip.
-- Their parent MUST be retained (`BlockTree::replayable_side_nodes`), in insertion order.
-- Invalid subtrees and branches heavier than the selected tip are excluded whole.
-- The restored tree selects the same best and applied tips as an active-only restore.
-- Manifest `header_count` and both chain commitments still cover only the active ancestry.
-- Restore replays the side section after the authenticated active section through the same historical contextual header validation.
+- The header artifact excludes invalid subtrees. The durable operator invalidation records preserve operator-invalid roots and their known headers.
+- If the applied tip is on the best header chain, the writer uses version 2. The header spine is the ancestry of the best header tip.
+- If the applied tip is on a different chain, the writer uses version 3. The header spine is the ancestry of the applied tip.
+- Versions 2 and 3 have the same layout. They store valid side headers after the header spine. Each side header follows its parent and keeps its relative insertion order.
+- Manifest `header_count` and both chain commitments cover only the header spine.
+- Restore replays side headers after the authenticated header spine through the same historical contextual header validation.
 - Each side header MUST add one new node under a restored valid parent.
-- Each side header MUST not displace the best tip.
-- A wrong length, duplicate or orphan header, failed validation, displaced tip, or manifest/artifact version mismatch is a corrupt checkpoint.
+- In version 2, side replay MUST NOT change the best header tip.
+- In version 3, a better competing chain can change the best header tip. A descendant of the applied tip MUST NOT displace the spine tip. The applied tip MUST NOT change.
+- A wrong artifact length, duplicate or orphan header, failed header validation, unexpected tip change, or version mismatch is corruption.
 - Side nodes restore as header-valid with unknown chain transaction counts.
 - Replay keeps their relative insertion order, which the stale-tip retainer uses as learn order.
 - Version 1 (active ancestry only) remains readable and restores no side branches.
-- The next publication writes version 2.
 - No datadir epoch changes and no existing checkpoint is rewritten or deleted on load.
-- A binary that predates version 2 refuses a version-2 checkpoint as corrupt.
+- A binary that does not read a checkpoint version refuses that checkpoint as corrupt.
 - Downgrade needs a fresh resync into a separate datadir.
 - Replay reuses a restored node with the record hash and parent instead of inserting a duplicate, as block connection does.
 

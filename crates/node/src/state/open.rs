@@ -715,6 +715,8 @@ impl NodeState {
             }
             Err(error) => return Err(NodeOpenError::Apply(Box::new(error))),
         }
+        bitcoin_rs_chain::reorg::restore_operator_invalidations(&chainstate)
+            .map_err(|error| NodeOpenError::Apply(Box::new(error)))?;
         let chainstate = Arc::new(chainstate);
         if config.persist_mempool {
             let started = std::time::Instant::now();
@@ -925,6 +927,7 @@ impl NodeState {
             block_memory,
             mining_block_memory,
             budget,
+            commit_producer_abandoned: false,
         })
     }
 }

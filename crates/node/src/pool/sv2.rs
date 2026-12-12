@@ -139,6 +139,15 @@ impl Sv2Service {
         }
         Ok(())
     }
+
+    pub(crate) fn abandon(&mut self) {
+        self.stop();
+        let _listener = self.listener.take();
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 impl Drop for Sv2Service {

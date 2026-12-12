@@ -199,9 +199,32 @@ pub(crate) fn getchaintips(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
             {
                 ChainTipsStatus::ValidFork
             }
-            NodeStatus::Stale | NodeStatus::Active | NodeStatus::HeaderValid => {
-                ChainTipsStatus::HeadersOnly
+            _ if let Some(source) = &ctx.chain.block_body_source => {
+                let mut cursor = Some(leaf_id);
+                let mut all_bodies = branchlen != 0;
+                for _ in 0..branchlen {
+                    let Some(branch_node) = cursor.and_then(|id| tree.node(id).ok()) else {
+                        all_bodies = false;
+                        break;
+                    };
+                    if !source
+                        .has_block_body(branch_node.height, BlockHash(branch_node.hash))
+                        .map_err(|_| {
+                            RpcError::Internal("block body index unavailable".to_owned())
+                        })?
+                    {
+                        all_bodies = false;
+                        break;
+                    }
+                    cursor = branch_node.parent;
+                }
+                if all_bodies {
+                    ChainTipsStatus::ValidHeaders
+                } else {
+                    ChainTipsStatus::HeadersOnly
+                }
             }
+            _ => ChainTipsStatus::HeadersOnly,
         };
         tips.push(ChainTips {
             height: i64::from(node.height),
@@ -216,6 +239,7 @@ pub(crate) fn getchaintips(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
 
 pub(crate) fn getchaintxstats(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     const DEFAULT_WINDOW: u64 = 30 * 24 * 6;
+    super::ensure_at_most_params(params, 2)?;
 
     let array = params_array(params)?;
     let applied = ctx.chain.applied_view();
@@ -499,6 +523,7 @@ pub(crate) fn getblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
 }
 
 pub(crate) fn getblockheader(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
     let verbose = optional_bool(params, 1, true)?;
     let record = ctx
@@ -538,6 +563,7 @@ fn blockstats_record(ctx: &Context, params: &Value) -> Result<BlockRecord, RpcEr
 }
 
 pub(crate) fn getblockstats(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let record = blockstats_record(ctx, params)?;
 
     let (_bytes, block) = decode_block(ctx, &record)?;
@@ -866,6 +892,7 @@ fn utxo_size_inc_for_block(ctx: &Context, block: &Block) -> Result<i64, TxQueryE
 }
 
 pub(crate) fn pruneblockchain(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let requested = required_u64(params, 0, "height is required")?;
     let requested_height =
         u32::try_from(requested).map_err(|_| RpcError::InvalidParams("height exceeds u32"))?;
@@ -933,6 +960,7 @@ pub(crate) fn syncwithvalidationinterfacequeue(
 }
 
 pub(crate) fn invalidateblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
     let control = ctx
         .chain
@@ -953,6 +981,23 @@ pub(crate) fn invalidateblock(ctx: &Arc<Context>, params: &Value) -> Result<Valu
         )),
         Err(ChainControlError::Failed(message)) => Err(RpcError::Internal(message)),
         Err(ChainControlError::InvalidRequest(message)) => Err(RpcError::InvalidParameter(message)),
+    }
+}
+
+pub(crate) fn reconsiderblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
+    let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
+    let control = ctx
+        .chain
+        .chain_control
+        .as_ref()
+        .ok_or(RpcError::MethodDisabled("reconsiderblock is unavailable"))?;
+    match control.reconsider_block(hash) {
+        Ok(()) => Ok(Value::new_null()),
+        Err(ChainControlError::UnknownBlock) => Err(RpcError::NotFound("block not found")),
+        Err(ChainControlError::InvalidRequest(message)) => Err(RpcError::InvalidParameter(message)),
+        Err(ChainControlError::Failed(message)) => Err(RpcError::Internal(message)),
+        Err(_) => Err(RpcError::Internal("could not reconsider block".to_owned())),
     }
 }
 
@@ -1028,14 +1073,11 @@ struct TxOutSetScan {
 }
 
 fn parse_txoutsetinfo_params(params: &Value) -> Result<&str, RpcError> {
+    super::ensure_at_most_params(params, 3)?;
     let array = if params.is_null() {
         None
     } else {
-        let values = params_array(params)?;
-        if values.len() > 3 {
-            return Err(RpcError::InvalidParams("expected at most three parameters"));
-        }
-        Some(values)
+        Some(params_array(params)?)
     };
     let hash_type = match array.and_then(|values| values.first()) {
         None => "hash_serialized_3",
@@ -1202,6 +1244,7 @@ fn block_filter_index_message(error: TxQueryError) -> String {
 }
 
 pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 2)?;
     let hash =
         parse_hash(required_str(params, 0, "block hash is required")?).map_err(
             |error| match error {
@@ -1210,11 +1253,6 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
             },
         )?;
     let args = params_array(params)?;
-    if args.len() > 2 {
-        return Err(RpcError::InvalidParams(
-            "expected blockhash and optional filtertype",
-        ));
-    }
     if let Some(kind) = args.get(1).filter(|value| !value.is_null()) {
         let kind = kind
             .as_str()
@@ -1239,6 +1277,7 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
 }
 
 pub(crate) fn getindexinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
     let index_name = if params.is_null() {
         None
     } else if let Some(array) = params.as_array() {
@@ -1355,9 +1394,7 @@ pub(crate) fn scantxoutset(
 
 fn scan_arguments(params: &Value) -> Result<(&str, Option<&sonic_rs::Array>), RpcError> {
     let array = params_array(params)?;
-    if array.len() > 2 {
-        return Err(RpcError::InvalidParams("too many parameters"));
-    }
+    super::ensure_at_most_params(params, 2)?;
     let (action, objects) = (array.first(), array.get(1));
     let action = action
         .ok_or_else(|| RpcError::Misc("scantxoutset \"action\" ( [scanobjects,...] )".into()))?;
@@ -2806,7 +2843,7 @@ mod tests {
             &LatchReader::fixture_never(),
         )
         .expect_err("trailing parameters must be refused");
-        assert_eq!(trailing.code(), RpcError::INVALID_PARAMS, "{trailing}");
+        assert_eq!(trailing.code(), -1, "{trailing}");
     }
 
     #[test]
@@ -3896,11 +3933,8 @@ mod tests {
         let error = syncwithvalidationinterfacequeue(&ctx, &json!([1]), &never())
             .err()
             .unwrap_or_else(|| panic!("an argument must be refused"));
-        assert_eq!(error.code(), RpcError::INVALID_PARAMS);
-        assert_eq!(
-            error.to_string(),
-            "invalid params: method does not accept parameters"
-        );
+        assert_eq!(error.code(), -1);
+        assert_eq!(error.to_string(), "method does not accept parameters");
     }
 
     /// The call is a real barrier: while the chain-transition mutex is held (an
@@ -4887,7 +4921,7 @@ mod verifychain_tests {
                 .dispatch("verifychain", &json!([0, 0, 0]))
                 .unwrap_err()
                 .code(),
-            -32602
+            -1
         );
     }
 
@@ -7279,7 +7313,7 @@ mod dumptxoutset_tests {
             (json!([]), -32602),
             (json!([5, "latest"]), -3),
             (json!(["out.dat", 5]), -3),
-            (json!(["out.dat", "latest", {}]), -32602),
+            (json!(["out.dat", "latest", {}]), -1),
             (
                 json!({"path": "out.dat", "type": "latest", "rollback": 1}),
                 -8,

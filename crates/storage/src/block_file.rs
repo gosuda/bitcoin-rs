@@ -33,7 +33,7 @@ const CHUNK_BYTES: u32 = 64 * 1024;
 const CHUNK_ENTRY_LEN: u64 = 4;
 const RAW_CHUNK_FLAG: u32 = 1 << 31;
 const ZSTD_LEVEL: i32 = 3;
-const MIN_COMPRESSED_CHUNK_BYTES: usize = 1024;
+pub const MIN_COMPRESSED_CHUNK_BYTES: usize = 1024;
 const BLOCK_READER_BUFFER_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -265,14 +265,13 @@ impl FlatFileBlockStore {
                 .set_len(position.offset)
                 .and_then(|()| writer.file.seek(SeekFrom::Start(position.offset)).map(drop))
             {
-                return Err(io::Error::new(
+                return Err(StorageError::BodyAppendRecovery(io::Error::new(
                     rollback_error.kind(),
                     format!(
                         "failed to roll back block file after append error ({append_error}): \
                          {rollback_error}"
                     ),
-                )
-                .into());
+                )));
             }
             writer.rollback_offset = None;
             self.usage_dirty.store(false, Ordering::Release);
@@ -281,24 +280,6 @@ impl FlatFileBlockStore {
         writer.append_offset = next_offset;
         let _ = self.usage.fetch_add(record_len, Ordering::Relaxed);
         Ok(position)
-    }
-
-    /// Removes a record that was just appended but never indexed, restoring
-    /// the file end to `offset`. Only the current tail can be truncated, so a
-    /// stale position fails instead of deleting committed bytes.
-    pub(crate) fn truncate_record(&self, file_no: u32, offset: u64) -> Result<(), StorageError> {
-        let mut writer = self.writer.lock();
-        if writer.file_no != file_no || writer.append_offset < offset {
-            return Err(StorageError::InvalidOperation(
-                "block file rollback target is no longer the tail",
-            ));
-        }
-        let dropped = writer.append_offset.saturating_sub(offset);
-        writer.file.set_len(offset)?;
-        writer.file.seek(SeekFrom::Start(offset)).map(drop)?;
-        writer.append_offset = offset;
-        self.usage.fetch_sub(dropped, Ordering::Relaxed);
-        Ok(())
     }
 
     #[must_use]
@@ -333,13 +314,20 @@ impl FlatFileBlockStore {
     }
 
     pub fn sync(&self) -> Result<(), StorageError> {
+        self.sync_extent().map(drop)
+    }
+
+    pub(crate) fn sync_extent(&self) -> Result<BodyExtent, StorageError> {
         let mut writer = self.writer.lock();
         self.recover_failed_append(&mut writer)?;
         writer.sync_file()?;
         if writer.directory_dirty {
             writer.sync_directory(&self.blocks_dir)?;
         }
-        Ok(())
+        Ok(BodyExtent {
+            file_no: writer.file_no,
+            offset: writer.append_offset,
+        })
     }
 
     #[must_use]
@@ -392,6 +380,7 @@ impl FlatFileBlockStore {
         self.writer.lock().file_no
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn append_offset(&self) -> u64 {
         self.writer.lock().append_offset
@@ -426,8 +415,14 @@ impl FlatFileBlockStore {
             return Ok(());
         };
         self.usage_dirty.store(true, Ordering::Release);
-        writer.file.set_len(offset)?;
-        writer.file.seek(SeekFrom::Start(offset))?;
+        writer
+            .file
+            .set_len(offset)
+            .map_err(StorageError::BodyAppendRecovery)?;
+        writer
+            .file
+            .seek(SeekFrom::Start(offset))
+            .map_err(StorageError::BodyAppendRecovery)?;
         let usage = measure_blocks_dir(&self.blocks_dir)?;
         writer.append_offset = offset;
         writer.rollback_offset = None;
@@ -484,7 +479,6 @@ impl FlatFileBlockStore {
             file.set_len(recovered_offset)?;
         }
         file.seek(SeekFrom::Start(recovered_offset))?;
-
         #[cfg(feature = "test-seam")]
         let power_loss = PowerLoss::load(&blocks_dir)?;
 

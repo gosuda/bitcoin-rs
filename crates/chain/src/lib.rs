@@ -462,6 +462,8 @@ pub(crate) struct ApplyAdmission {
     barrier: Arc<RwLock<()>>,
     exclusive_waiters: core::sync::atomic::AtomicUsize,
     publication: Mutex<()>,
+    /// Orders shutdown triggers against publication admission; held only for the admission check and the trigger, never across storage I/O.
+    shutdown_gate: Mutex<()>,
     #[cfg(test)]
     close_attempted: AtomicBool,
 }
@@ -473,6 +475,7 @@ impl ApplyAdmission {
             barrier: Arc::new(RwLock::new(())),
             exclusive_waiters: core::sync::atomic::AtomicUsize::new(0),
             publication: Mutex::new(()),
+            shutdown_gate: Mutex::new(()),
             #[cfg(test)]
             close_attempted: AtomicBool::new(false),
         }
@@ -763,6 +766,7 @@ pub struct Chainstate {
     pub(crate) shutdown: Arc<LatchWriter>,
     pub(crate) tip_notification: Arc<tip_wait::TipNotification>,
     pub(crate) chain_transition: TransitionAuthority,
+    pub(crate) pending_reorg: Arc<Mutex<Option<reorg::PendingReorg>>>,
     pub(crate) assume_valid_height: u32,
     pub(crate) assume_valid_gate: Arc<AssumeValidGate>,
     pub(crate) validation_mode: ValidationMode,
@@ -841,8 +845,9 @@ impl<'a> ChainTransition<'a> {
     fn disconnect(
         &self,
         block: &Block,
+        mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
     ) -> core::result::Result<DisconnectOutcome, crate::DisconnectError> {
-        let result = disconnect_block_admitted(self.chainstate, block);
+        let result = disconnect_block_admitted(self.chainstate, block, mode);
         if matches!(
             result,
             Err(crate::DisconnectError::Fatal { .. } | crate::DisconnectError::MarkerStuck { .. })
@@ -931,6 +936,7 @@ impl Chainstate {
             self.applied_tip.store(Some(applied));
             self.tip_notification.changed.notify_all();
         }
+        self.retire_stale_reorg_preflight();
         self.chain_events.record(kind, tip.height, tip.hash);
     }
 
@@ -965,6 +971,7 @@ impl Chainstate {
             shutdown: Arc::new(LatchWriter::new()),
             tip_notification: Arc::default(),
             chain_transition: parts.chain_transition,
+            pending_reorg: Arc::default(),
             assume_valid_height: parts.assume_valid_height,
             assume_valid_gate,
             validation_mode: parts.validation_mode,
@@ -1001,10 +1008,12 @@ impl Chainstate {
 
     pub fn request_shutdown(&self) {
         let wake = {
-            let _publication = self.admission.publication.lock();
+            let _admission = self.admission.shutdown_gate.lock();
             self.shutdown.trigger_deferred()
         };
         wake();
+        let pending = self.pending_reorg.lock().take();
+        drop(pending);
         crate::chain::ActiveTipWait::wake_waiters(self);
     }
 
@@ -1306,6 +1315,7 @@ impl Chainstate {
             crate::chain::HeaderValidationMode::LiveAdmission,
         );
         self.assume_valid_gate.evaluate(&tree);
+        self.retire_stale_reorg_preflight_with(&tree);
         let crate::chain::AcceptHeaders { ids, demoted_tip } =
             acceptance.map_err(HeaderAdmissionError::Rejected)?;
         let announced_tip = ids
@@ -1357,6 +1367,7 @@ impl Chainstate {
 
     pub(crate) fn publish_chain_tip(&self, tip: Option<Arc<TipSnapshot>>, tree: &BlockTree) {
         self.chain_tip.store(tip);
+        self.retire_stale_reorg_preflight_with(tree);
         self.reevaluate_assume_valid_with(tree);
     }
 
@@ -1488,6 +1499,7 @@ impl Chainstate {
             shutdown: Arc::new(LatchWriter::new()),
             tip_notification: Arc::default(),
             chain_transition: TransitionDomain::new().authority(),
+            pending_reorg: Arc::default(),
             assume_valid_height: 0,
             assume_valid_gate,
             validation_mode: ValidationMode::AssumeValid,
@@ -1617,7 +1629,8 @@ impl Chainstate {
         let transition = self
             .begin_transition()
             .map_err(|error| crate::DisconnectError::Refused(Box::new(error)))?;
-        let result = transition.disconnect(block);
+        let result =
+            transition.disconnect(block, bitcoin_rs_storage::commit::DisconnectMode::Ordinary);
         drop(transition);
         result
     }
@@ -2187,6 +2200,8 @@ impl UtxoView for BlockLocalUtxoView<'_> {
 
 #[cfg(any(test, verification, kani))]
 pub(crate) mod admission_model;
+#[cfg(test)]
+mod chainstate_model;
 
 #[cfg(any(test, feature = "test-seam"))]
 pub(crate) mod test_support {
@@ -4970,7 +4985,9 @@ mod tests {
 
             handles.durable_head = Arc::new(InMemoryDurableHeadStore::new());
 
-            let outcome = handles.begin_transition()?.disconnect(&first);
+            let outcome = handles
+                .begin_transition()?
+                .disconnect(&first, bitcoin_rs_storage::commit::DisconnectMode::Ordinary);
             let Err(crate::DisconnectError::Refused(error)) = outcome else {
                 panic!("an uncertified disconnect must be refused, got {outcome:?}");
             };

@@ -4559,9 +4559,11 @@ mod mining {
             released: bool,
         }
 
+        type AfterBodySync = Box<dyn FnOnce(BodyExtent) -> Result<(), StorageError> + Send>;
         pub(crate) struct SyncGate {
             state: Mutex<GateState>,
             cvar: Condvar,
+            after_sync: Mutex<Option<AfterBodySync>>,
         }
 
         impl SyncGate {
@@ -4573,6 +4575,7 @@ mod mining {
                         released: false,
                     }),
                     cvar: Condvar::new(),
+                    after_sync: Mutex::new(None),
                 })
             }
 
@@ -4778,7 +4781,21 @@ mod mining {
 
             fn sync(&self) -> Result<(), StorageError> {
                 self.gate.hold();
-                self.inner.sync()
+                self.inner.sync()?;
+                let callback = self
+                    .gate
+                    .after_sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(callback) = callback {
+                    let cursor = self
+                        .inner
+                        .append_cursor()
+                        .ok_or(StorageError::InvalidOperation("missing synced cursor"))?;
+                    callback(cursor)?;
+                }
+                Ok(())
             }
 
             fn flush_index(&self) -> Result<(), StorageError> {
@@ -4811,6 +4828,61 @@ mod mining {
                 gate,
                 _dir: dir,
             })
+        }
+
+        // CMT-02, RCV-03
+        #[test]
+        fn reorg_pin_after_body_sync_cannot_extend_the_committed_extent() -> Result<()> {
+            use bitcoin_rs_consensus::primitives::BlockImage;
+            let node = open_barrier_node()?;
+            let genesis = Network::Regtest.genesis_block();
+            let child = BlockImage::from_local(regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?);
+            let orphan = BlockImage::from_local(regtest_fixture::mined_regtest_child_at_time(
+                genesis.block_hash(),
+                genesis.header.time + 20,
+                1,
+            )?);
+            node.state.apply_block(&BlockImage::from_local(genesis))?;
+            let store = node
+                .state
+                .chainstate()
+                .block_body_store_handle()
+                .ok_or(TestError::Missing("body store"))?;
+            let certified = Arc::new(Mutex::new(None));
+            let observed = Arc::clone(&certified);
+            *node
+                .gate
+                .after_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(Box::new(move |synced| {
+                    *observed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(synced);
+                    store.persist_block_body(1, orphan.block_hash().0, orphan.bytes())
+                }));
+            node.state.apply_block(&child)?;
+            let head = node
+                .state
+                .durable_head()
+                .load()?
+                .ok_or(TestError::Missing("durable head"))?;
+            assert_eq!(head.tip, child.block_hash().0);
+            let expected = *certified
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                expected.is_some(),
+                "the side body must append after the sync"
+            );
+            assert_eq!(
+                head.body_extent, expected,
+                "the committed extent may name only bytes covered by fsync"
+            );
+            Ok(())
         }
 
         pub(crate) fn fresh_child(
@@ -6657,9 +6729,12 @@ mod overhaul_durable_head {
             let mut removed = bitcoin_rs_storage::WindowDelta::default();
             removed.push_final(coin_key, None);
             family.store.arm_persist_fault(*fault);
-            let outcome = family
-                .authority
-                .commit_disconnect(&committed, &parent, removed);
+            let outcome = family.authority.commit_disconnect(
+                &committed,
+                &parent,
+                removed,
+                bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+            );
             drop(family);
 
             match fault {
@@ -7425,10 +7500,123 @@ mod reorg_durable_head {
 
     type Result<T, E = TestError> = core::result::Result<T, E>;
 
-    use bitcoin_rs_chain::chain::regtest_fixture;
+    use bitcoin_rs_chain::HeaderAdmissionError;
+    use bitcoin_rs_chain::chain::{ChainError, regtest_fixture};
     use bitcoin_rs_node::{Network, NodeConfig, state::NodeState};
 
     use bitcoin_rs_consensus::primitives::{BlockHash, Hash256};
+
+    // SYNC-01, SYNC-05
+    #[test]
+    fn invalidateblock_preserves_the_valid_applied_prefix_without_replacement_bodies() -> Result<()>
+    {
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        let dir = tempfile::tempdir()?;
+        let mut config = NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("invalidate-node");
+        config.p2p.listen.clear();
+        let state = NodeState::open(config.clone(), None)?;
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let mut main = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=6 {
+            let block = regtest_fixture::mined_regtest_child_at_time(prev, time + height, height)?;
+            prev = block.block_hash();
+            state.apply_block(&BlockImage::from_local(block.clone()))?;
+            main.push(block);
+        }
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=5 {
+            let block =
+                regtest_fixture::mined_regtest_child_at_time(prev, time + 20 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let chain = state.chainstate();
+        chain
+            .admit_headers(&fork.iter().map(|block| block.header).collect::<Vec<_>>())
+            .map_err(|error| TestError::message(error.to_string()))?;
+        chain
+            .block_body_store()
+            .ok_or(TestError::Missing("body store"))?
+            .persist_block_body(
+                1,
+                fork[0].block_hash().0,
+                BlockImage::from_local(fork[0].clone()).bytes(),
+            )?;
+        state.publish_checkpoint()?;
+        let a4 = main[3].block_hash().0;
+        let a5 = main[4].block_hash().0;
+        let a6 = main[5].block_hash().0;
+        let b5 = prev.0;
+        let side = regtest_fixture::mined_regtest_child_at_time(genesis_hash, time + 40, 1)?;
+        chain
+            .admit_headers(&[side.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        bitcoin_rs_node::reorg::invalidate_block(&chain, &state.chain_followers(), a5)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        assert_eq!(
+            chain
+                .applied_tip_snapshot()
+                .map(|tip| (tip.hash, tip.height)),
+            Some((a4, 4))
+        );
+        assert_eq!(
+            chain.header_tip_reader().load_full().map(|tip| tip.hash),
+            Some(b5)
+        );
+        for hash in [a5, a6] {
+            assert_eq!(
+                chain
+                    .block_tree()
+                    .read()
+                    .node_by_hash(hash)
+                    .map(|node| node.status),
+                Some(bitcoin_rs_chain::chain::NodeStatus::Invalid)
+            );
+        }
+        bitcoin_rs_node::reorg::invalidate_block(
+            &chain,
+            &state.chain_followers(),
+            side.block_hash().0,
+        )
+        .map_err(|error| TestError::message(error.to_string()))?;
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), Some(a4));
+        assert_eq!(
+            chain.header_tip_reader().load_full().map(|tip| tip.hash),
+            Some(b5)
+        );
+        drop(chain);
+        drop(state);
+        let reopened = NodeState::open(config, None)?;
+        let chain = reopened.chainstate();
+        assert_eq!(
+            chain
+                .applied_tip_snapshot()
+                .map(|tip| (tip.hash, tip.height)),
+            Some((a4, 4))
+        );
+        for block in [&main[4], &side] {
+            let hash = block.block_hash().0;
+            let result = chain.admit_headers(&[block.header]);
+            assert!(matches!(
+                result,
+                Err(HeaderAdmissionError::Rejected(ChainError::KnownInvalidHeader { hash: rejected }))
+                    if rejected == hash
+            ));
+        }
+        assert!(
+            reopened
+                .apply_block(&BlockImage::from_local(main[4].clone()))
+                .is_err()
+        );
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.hash), Some(a4));
+        Ok(())
+    }
 
     fn stable_utxo_hash(
         view: &bitcoin_rs_storage::utxo::UtxoSetView<'_>,
@@ -8919,11 +9107,11 @@ mod tx_ingress_e2e {
     }
 
     fn open_loopback_peer(
+        listener: &TcpListener,
         wiring: &PeerWiring,
         gateway: Arc<MempoolGateway>,
         name: &'static str,
     ) -> Result<LoopbackPeer> {
-        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let dialer = TcpStream::connect(listener.local_addr()?)?;
         let (accepted, peer_addr) = listener.accept()?;
 
@@ -8944,9 +9132,13 @@ mod tx_ingress_e2e {
             pump: None,
             service: None,
         };
-        wiring
+        let replaced = wiring
             .peer_table
             .register(bitcoin_rs_p2p::PeerEndpoint::Ip(peer_addr), lease.clone());
+        assert!(
+            !replaced,
+            "loopback peer {name} replaced a peer at {peer_addr}",
+        );
         let pump_lease = lease.clone();
         peer.pump = Some(
             std::thread::Builder::new()
@@ -9233,6 +9425,7 @@ mod tx_ingress_e2e {
         mining: Arc<FakeMiningControl>,
         shutdown: bitcoin_rs_consensus::latch::LatchWriter,
         stop: Arc<AtomicBool>,
+        listener: TcpListener,
         source: LoopbackPeer,
         bystander: LoopbackPeer,
         ingress: Option<std::thread::JoinHandle<()>>,
@@ -9266,8 +9459,10 @@ mod tx_ingress_e2e {
 
             fund_utxo(&state, parent_txid(source_marker), 50_000)?;
 
-            let source = open_loopback_peer(&wiring, Arc::clone(&gateway), "source")?;
-            let bystander = open_loopback_peer(&wiring, Arc::clone(&gateway), "bystander")?;
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+            let source = open_loopback_peer(&listener, &wiring, Arc::clone(&gateway), "source")?;
+            let bystander =
+                open_loopback_peer(&listener, &wiring, Arc::clone(&gateway), "bystander")?;
             dial_handshake(&source.dialer, magic, false)?;
             dial_handshake(&bystander.dialer, magic, false)?;
             wait_until(OBSERVE_TIMEOUT, || {
@@ -9288,6 +9483,7 @@ mod tx_ingress_e2e {
                 mining,
                 shutdown,
                 stop: wiring.stop,
+                listener,
                 source,
                 bystander,
                 ingress: None,
@@ -9324,7 +9520,8 @@ mod tx_ingress_e2e {
                 ingress_tx: self.state.inbound_tx_sender(),
                 stop: Arc::clone(&self.stop),
             };
-            let peer = open_loopback_peer(&wiring, Arc::clone(&self.gateway), name)?;
+            let peer =
+                open_loopback_peer(&self.listener, &wiring, Arc::clone(&self.gateway), name)?;
             dial_handshake(&peer.dialer, self.magic, wtxid_relay)?;
             wait_until(OBSERVE_TIMEOUT, || {
                 wiring
@@ -9706,7 +9903,7 @@ mod prune_target {
     use bitcoin_rs_node::test_support::{TestError, TestResult};
     use bitcoin_rs_node::{Network as NodeNetwork, NodeConfig, NodeOpenError};
     use bitcoin_rs_storage::block_body::BlockBodyStore;
-    use bitcoin_rs_storage::{BoundedReadError, StorageError};
+    use bitcoin_rs_storage::{BoundedReadError, MIN_COMPRESSED_CHUNK_BYTES, StorageError};
     use bitcoin_rs_wire::context::PruneService;
     use std::sync::{
         Arc,
@@ -9718,7 +9915,6 @@ mod prune_target {
     const TARGET_BYTES: u64 = 1024 * 1024;
     const PAD_BYTES: usize = 3072;
     const HEIGHTS: u32 = 400;
-    const RAW_STORED_BODY_LIMIT_BYTES: usize = 1024;
 
     fn large_child(prev: BlockHash, height: u32, time: u32) -> Result<Block, TestError> {
         let mut coinbase = regtest_fixture::coinbase(height);
@@ -9946,9 +10142,9 @@ mod prune_target {
             )));
         }
         let (_, _, damaged_body_len) = *applied.last().ok_or(TestError::Missing("applied"))?;
-        if damaged_body_len >= RAW_STORED_BODY_LIMIT_BYTES {
+        if damaged_body_len >= MIN_COMPRESSED_CHUNK_BYTES {
             return Err(TestError::message(format!(
-                "the damaged tip body must stay below {RAW_STORED_BODY_LIMIT_BYTES} bytes so the block file stores it without a content checksum; it is {damaged_body_len} bytes"
+                "the damaged tip body must stay below {MIN_COMPRESSED_CHUNK_BYTES} bytes so the block file stores it without a content checksum; it is {damaged_body_len} bytes"
             )));
         }
         state.publish_checkpoint()?;

@@ -38,7 +38,8 @@ pub(super) fn dispatch_error(e: crate::RpcError) -> Response {
         | crate::RpcError::InvalidType(_)
         | crate::RpcError::Deserialization(_)
         | crate::RpcError::TxRejected(_)
-        | crate::RpcError::TxVerifyError(_) => bad_request(e.to_string()),
+        | crate::RpcError::TxVerifyError(_)
+        | crate::RpcError::ClientNodeAlreadyAdded(_) => bad_request(e.to_string()),
         crate::RpcError::Parse(_)
         | crate::RpcError::InvalidRequest(_)
         | crate::RpcError::TopLevelParse(_)

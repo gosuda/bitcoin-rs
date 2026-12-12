@@ -23,126 +23,8 @@ pub trait ReorgObserver {
     fn reconsider_disconnected(&mut self, block: &BlockImage);
 }
 
-pub fn invalidate_block<O, S>(
-    handles: &Chainstate,
-    observer: &mut O,
-    hash: Hash256,
-    mut settle: S,
-) -> core::result::Result<InvalidationOutcome, ReorgError>
-where
-    O: ReorgObserver + ?Sized,
-    S: FnMut(&mut O, core::result::Result<(), ReorgError>) -> core::result::Result<(), ReorgError>,
-{
-    if let Err(error) = invalidation_root(handles, hash).map(|_| ()) {
-        return settle_reorg_without_transition(handles, observer, Err(error), &mut settle)
-            .map(|()| InvalidationOutcome::default());
-    }
-
-    let transition = match handles.begin_transition() {
-        Ok(transition) => transition,
-        Err(source) => {
-            return settle_reorg_without_transition(
-                handles,
-                observer,
-                Err(ReorgError::Unavailable(Box::new(source))),
-                &mut settle,
-            )
-            .map(|()| InvalidationOutcome::default());
-        }
-    };
-    if let Err(source) = observer.begin() {
-        return settle_reorg_transition(
-            transition,
-            observer,
-            Err(ReorgError::Unavailable(Box::new(source))),
-            &mut settle,
-        )
-        .map(|()| InvalidationOutcome::default());
-    }
-    let mut invalidated = InvalidationOutcome::default();
-    let outcome = (|| {
-        let target = {
-            let root = invalidation_root(handles, hash)?;
-            let tree = handles.block_tree.read();
-            tree.tip_after_invalidation(root)
-                .map_err(ReorgError::Plan)?
-                .ok_or(ReorgError::NoValidTip)?
-        };
-        let plan = current_reorg_plan(handles, target)?;
-        let mut no_staged_body = |_| None;
-        let prepared = prepare_branches(handles, plan.as_ref(), &mut no_staged_body)?;
-        let _retention = &prepared.retention;
-        let (progress, outcome) = execute_streamed_plan(
-            &transition,
-            observer,
-            &prepared.disconnect_nodes,
-            &prepared.connect_nodes[..prepared.connect_limit()],
-            &prepared.connect,
-            &mut no_staged_body,
-        );
-        if progress.disconnected == prepared.disconnect_nodes.len()
-            && !outcome.as_ref().is_err_and(ReorgError::requires_recovery)
-        {
-            invalidated = invalidate_and_republish(handles, hash)?;
-            handles.record_block_rejection(
-                hash,
-                None,
-                crate::quarantine::RejectionCategory::OperatorInvalidated,
-                "invalidateblock".to_owned(),
-            );
-        }
-        if outcome.as_ref().is_err_and(ReorgError::requires_recovery) {
-            outcome
-        } else {
-            let outcome = match (outcome, prepared.missing_connect) {
-                (Ok(()), Some((hash, height))) => Err(ReorgError::MissingBody { hash, height }),
-                (outcome, _) => outcome,
-            };
-            attach_reconsideration(
-                outcome,
-                revisit_disconnected_blocks(
-                    handles,
-                    observer,
-                    &prepared.disconnect_nodes,
-                    progress.disconnected,
-                    &mut no_staged_body,
-                ),
-            )
-        }
-    })();
-    let (outcome, invalidated) = match outcome {
-        Ok(()) => (Ok(()), invalidated),
-        Err(error) => {
-            let (extra, extra_demoted) = error.invalidated_cleanup();
-            let mut combined = invalidated.invalid;
-            for hash in extra {
-                if !combined.contains(&hash) {
-                    combined.push(hash);
-                }
-            }
-            let combined_demoted = invalidated.demoted_tip.or(extra_demoted);
-            if combined.is_empty() && combined_demoted.is_none() {
-                (Err(error), InvalidationOutcome::default())
-            } else {
-                let error = embed_cleanup(error, combined, combined_demoted);
-                let (combined, combined_demoted) = error.invalidated_cleanup();
-                (
-                    Err(error),
-                    InvalidationOutcome {
-                        invalid: combined,
-                        demoted_tip: combined_demoted,
-                    },
-                )
-            }
-        }
-    };
-    match settle_reorg_transition(transition, observer, outcome, &mut settle) {
-        Ok(()) => Ok(invalidated),
-        Err(error) => {
-            Err(error.with_fallback_cleanup(invalidated.invalid, invalidated.demoted_tip))
-        }
-    }
-}
+mod operator;
+pub use operator::{invalidate_block, reconsider_block, restore_operator_invalidations};
 
 fn embed_cleanup(
     error: ReorgError,
@@ -174,18 +56,6 @@ fn embed_cleanup(
             demoted_tip,
         },
     }
-}
-
-fn invalidation_root(
-    handles: &Chainstate,
-    hash: Hash256,
-) -> core::result::Result<NodeId, ReorgError> {
-    let tree = handles.block_tree.read();
-    let root = tree.lookup(hash).ok_or(ReorgError::UnknownBlock(hash))?;
-    if tree.node(root).map_err(ReorgError::Plan)?.height == 0 {
-        return Err(ReorgError::CannotInvalidateGenesis);
-    }
-    Ok(root)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -230,6 +100,10 @@ pub enum ReorgError {
     UnknownBlock(Hash256),
     #[error("cannot invalidate the genesis block")]
     CannotInvalidateGenesis,
+    #[error("could not commit operator invalidation: {0}")]
+    OperatorInvalidation(#[source] bitcoin_rs_storage::CommitError),
+    #[error("could not publish committed operator invalidation: {0}")]
+    OperatorPublication(#[source] crate::chain::ChainError),
     #[error("invalidation left no valid chain tip")]
     NoValidTip,
     #[error("no applied tip; the chain cannot be switched before genesis is applied")]
@@ -361,9 +235,12 @@ pub enum ReorgError {
 impl ReorgError {
     pub fn requires_recovery(&self) -> bool {
         match self {
-            Self::Fatal(_) | Self::RestorationFailed { .. } | Self::TransitionSettlement { .. } => {
-                true
-            }
+            Self::Fatal(_)
+            | Self::OperatorInvalidation(_)
+            | Self::OperatorPublication(_)
+            | Self::RestorationFailed { .. }
+            | Self::BodyPersist { .. }
+            | Self::TransitionSettlement { .. } => true,
             Self::ConnectFailed { source, .. } => {
                 crate::classify_apply_error(source) == crate::WindowApplyDisposition::Fatal
             }
@@ -374,7 +251,6 @@ impl ReorgError {
             | Self::Plan(_)
             | Self::MissingBody { .. }
             | Self::BodyStore { .. }
-            | Self::BodyPersist { .. }
             | Self::BodyDecode { .. }
             | Self::BodyHashMismatch { .. }
             | Self::BodyBytesMismatch { .. }
@@ -509,66 +385,107 @@ struct PreparedBranches {
     disconnect_nodes: Vec<(Hash256, u32)>,
     connect_nodes: Vec<(Hash256, u32)>,
     connect: Vec<LoadedBranchBody>,
-    missing_connect: Option<(Hash256, u32)>,
     retention: Option<bitcoin_rs_storage::RetentionLease>,
 }
 
-impl PreparedBranches {
-    fn connect_limit(&self) -> usize {
-        if self.missing_connect.is_some() {
-            self.connect.len()
-        } else {
-            self.connect_nodes.len()
+pub(crate) struct PendingReorg {
+    predecessor: Option<bitcoin_rs_storage::DurableHead>,
+    target: NodeId,
+    applied: Hash256,
+    chain_tip: Option<NodeId>,
+    plan: ReorgPlan,
+    branches: PreparedBranches,
+    pinned: usize,
+}
+
+impl PendingReorg {
+    fn new(
+        handles: &Chainstate,
+        predecessor: Option<bitcoin_rs_storage::DurableHead>,
+        target: NodeId,
+        applied: Hash256,
+        chain_tip: Option<NodeId>,
+        plan: ReorgPlan,
+    ) -> Result<Self, ReorgError> {
+        let disconnect_nodes = branch_nodes(handles, &plan.disconnect)?;
+        let connect_nodes = branch_nodes(handles, &plan.connect)?;
+        let retain_tail = handles.block_body_store.is_none();
+        if retain_tail && connect_nodes.len() > STORELESS_MAX_CONNECT_BODIES {
+            let (hash, height) = connect_nodes[STORELESS_MAX_CONNECT_BODIES];
+            return Err(ReorgError::MissingBody { hash, height });
         }
+        let retention = retention_lease_for(handles, &disconnect_nodes, &connect_nodes)?;
+        let limit = if retain_tail { connect_nodes.len() } else { 0 };
+        let branches = PreparedBranches {
+            disconnect_nodes,
+            connect_nodes,
+            connect: Vec::with_capacity(limit),
+            retention,
+        };
+        Ok(Self {
+            predecessor,
+            target,
+            applied,
+            chain_tip,
+            plan,
+            branches,
+            pinned: 0,
+        })
+    }
+
+    fn matches_tips(&self, handles: &Chainstate, tree: Option<&crate::chain::BlockTree>) -> bool {
+        handles.chain_tip.load().as_ref().map(|tip| tip.tip_id) == self.chain_tip
+            && handles
+                .applied_tip
+                .load()
+                .as_ref()
+                .is_some_and(|tip| tip.hash == self.applied)
+            && tree.is_none_or(|tree| {
+                tree.node(self.target)
+                    .is_ok_and(|node| node.status != crate::chain::NodeStatus::Invalid)
+            })
+    }
+
+    fn prepare<F: FnMut(Hash256) -> Option<BlockImage>>(
+        &mut self,
+        handles: &Chainstate,
+        staged_body: &mut F,
+    ) -> Result<(), ReorgError> {
+        let retain_tail = handles.block_body_store.is_none();
+        let prepared = &mut self.branches;
+        for &(hash, height) in &prepared.connect_nodes[self.pinned..] {
+            let body = load_and_pin_branch_body(handles, hash, height, staged_body)?;
+            if retain_tail {
+                prepared.connect.push(body);
+            }
+            self.pinned += 1;
+        }
+        preflight_disconnect_bodies(handles, &prepared.disconnect_nodes, staged_body)
     }
 }
 
-fn prepare_branches<F>(
-    handles: &Chainstate,
-    plan: Option<&ReorgPlan>,
-    staged_body: &mut F,
-) -> core::result::Result<PreparedBranches, ReorgError>
-where
-    F: FnMut(Hash256) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
-{
-    let Some(plan) = plan else {
-        return Ok(PreparedBranches {
-            disconnect_nodes: Vec::new(),
-            connect_nodes: Vec::new(),
-            connect: Vec::new(),
-            missing_connect: None,
-            retention: None,
-        });
-    };
-    let disconnect_nodes = branch_nodes(handles, &plan.disconnect)?;
-    let connect_nodes = branch_nodes(handles, &plan.connect)?;
-    if connect_nodes.len() > STORELESS_MAX_CONNECT_BODIES && handles.block_body_store().is_none() {
-        let (hash, height) = connect_nodes[STORELESS_MAX_CONNECT_BODIES];
-        return Err(ReorgError::MissingBody { hash, height });
+impl Chainstate {
+    pub(crate) fn retire_stale_reorg_preflight(&self) {
+        self.retire_stale_reorg_preflight_inner(None);
     }
-    let retention = retention_lease_for(handles, &disconnect_nodes, &connect_nodes)?;
-    let (mut connect, missing_connect) =
-        load_available_branch_prefix(handles, &connect_nodes, staged_body)?;
-    if let Some((hash, height)) = missing_connect {
-        return Err(ReorgError::MissingBody { hash, height });
+
+    pub(crate) fn retire_stale_reorg_preflight_with(&self, tree: &crate::chain::BlockTree) {
+        self.retire_stale_reorg_preflight_inner(Some(tree));
     }
-    let retain_tail = handles.block_body_store().is_none();
-    for &(hash, height) in &connect_nodes[connect.len()..] {
-        let body = load_and_pin_branch_body(handles, hash, height, staged_body)?;
-        if retain_tail {
-            connect.push(body);
-        }
+
+    fn retire_stale_reorg_preflight_inner(&self, tree: Option<&crate::chain::BlockTree>) {
+        let mut slot = self.pending_reorg.lock();
+        let retired = if slot
+            .as_ref()
+            .is_some_and(|preflight| !preflight.matches_tips(self, tree))
+        {
+            slot.take()
+        } else {
+            None
+        };
+        drop(slot);
+        drop(retired);
     }
-    if !disconnect_nodes.is_empty() {
-        preflight_disconnect_bodies(handles, &disconnect_nodes, staged_body)?;
-    }
-    Ok(PreparedBranches {
-        disconnect_nodes,
-        connect_nodes,
-        connect,
-        missing_connect,
-        retention,
-    })
 }
 
 pub fn switch_to_branch<F, O, S>(
@@ -587,22 +504,64 @@ where
         let predecessor = handles.durable_head.load().map_err(|source| {
             ReorgError::Unavailable(Box::new(ApplyError::CoinStoreRead(source)))
         })?;
-        let plan = match current_reorg_plan(handles, target) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                return settle_reorg_without_transition(handles, observer, Ok(()), &mut settle);
-            }
-            Err(error) => {
-                return settle_reorg_without_transition(handles, observer, Err(error), &mut settle);
+        let applied = handles.applied_tip_snapshot().map(|tip| tip.hash);
+        let chain_tip = handles.chain_tip.load().as_ref().map(|tip| tip.tip_id);
+        let cached = {
+            let tree = handles.block_tree.read();
+            let mut slot = handles.pending_reorg.lock();
+            let taken = slot.take();
+            let matches = taken.as_ref().is_some_and(|pending| {
+                pending.target == target
+                    && pending.predecessor == predecessor
+                    && Some(pending.applied) == applied
+                    && pending.matches_tips(handles, Some(&tree))
+            });
+            drop(slot);
+            drop(tree);
+            if matches { taken } else { None }
+        };
+        let mut pending = match cached {
+            Some(pending) => pending,
+            None => {
+                let result = current_reorg_plan(handles, target).and_then(|plan| {
+                    let applied = applied.ok_or(ReorgError::NoAppliedTip)?;
+                    PendingReorg::new(handles, predecessor, target, applied, chain_tip, plan)
+                });
+                match result {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        return settle_reorg_without_transition(
+                            handles,
+                            observer,
+                            Err(error),
+                            &mut settle,
+                        );
+                    }
+                }
             }
         };
-
-        let prepared = match prepare_branches(handles, Some(&plan), &mut staged_body) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return settle_reorg_without_transition(handles, observer, Err(error), &mut settle);
+        if let Err(error) = pending.prepare(handles, &mut staged_body) {
+            let settled =
+                settle_reorg_without_transition(handles, observer, Err(error), &mut settle);
+            if matches!(settled, Err(ReorgError::MissingBody { .. }))
+                && handles.block_body_store.is_some()
+            {
+                let tree = handles.block_tree.read();
+                let mut slot = handles.pending_reorg.lock();
+                let retired = if !handles.shutdown_reader().is_triggered()
+                    && pending.matches_tips(handles, Some(&tree))
+                {
+                    slot.replace(pending)
+                } else {
+                    None
+                };
+                drop(slot);
+                drop(tree);
+                drop(retired);
             }
-        };
+            return settled;
+        }
+        let prepared = pending.branches;
         let _retention = &prepared.retention;
 
         let lock = handles
@@ -616,11 +575,7 @@ where
         };
 
         let authoritative = match current_reorg_plan(handles, target) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
-                let transition = lock.into_transition();
-                return settle_reorg_transition(transition, observer, Ok(()), &mut settle);
-            }
+            Ok(plan) => plan,
             Err(error) => {
                 let transition = lock.into_transition();
                 return settle_reorg_transition(transition, observer, Err(error), &mut settle);
@@ -629,7 +584,12 @@ where
         let current = handles.durable_head.load().map_err(|source| {
             ReorgError::Unavailable(Box::new(ApplyError::CoinStoreRead(source)))
         })?;
-        if plan != authoritative || predecessor != current {
+        if pending.plan != authoritative
+            || predecessor != current
+            || handles
+                .applied_tip_snapshot()
+                .is_none_or(|tip| tip.hash != pending.applied)
+        {
             drop(lock);
             continue;
         }
@@ -647,7 +607,7 @@ where
             &transition,
             observer,
             &prepared.disconnect_nodes,
-            &prepared.connect_nodes[..prepared.connect_limit()],
+            &prepared.connect_nodes,
             &prepared.connect,
             &mut staged_body,
         );
@@ -700,10 +660,6 @@ where
     if outcome.as_ref().is_err_and(ReorgError::requires_recovery) {
         return outcome;
     }
-    let outcome = match (outcome, prepared.missing_connect) {
-        (Ok(()), Some((hash, height))) => Err(ReorgError::MissingBody { hash, height }),
-        (outcome, _) => outcome,
-    };
     attach_reconsideration(
         outcome,
         revisit_disconnected_blocks(
@@ -918,31 +874,65 @@ where
     F: FnMut(Hash256) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
     O: ReorgObserver + ?Sized,
 {
-    let handles = transition.chainstate();
     let mut progress = LoadedPlanProgress {
         disconnected: 0,
         connected: 0,
     };
+    let outcome = execute_disconnect_stream(
+        transition,
+        observer,
+        disconnect_nodes,
+        staged_body,
+        bitcoin_rs_storage::commit::DisconnectMode::Ordinary,
+        &mut progress,
+    )
+    .and_then(|()| {
+        execute_connect_stream(
+            transition,
+            observer,
+            connect_nodes,
+            connect_prefix,
+            staged_body,
+            &mut progress,
+        )
+    });
+    (progress, outcome)
+}
 
+fn execute_disconnect_stream<F, O>(
+    transition: &ChainTransition<'_>,
+    observer: &mut O,
+    disconnect_nodes: &[(Hash256, u32)],
+    staged_body: &mut F,
+    final_mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
+    progress: &mut LoadedPlanProgress,
+) -> Result<(), ReorgError>
+where
+    F: FnMut(Hash256) -> Option<BlockImage>,
+    O: ReorgObserver + ?Sized,
+{
+    let handles = transition.chainstate();
     for window in disconnect_nodes.chunks(DISCONNECT_STREAM_WINDOW) {
         let mut bodies = Vec::with_capacity(window.len());
         for (hash, height) in window {
             match load_branch_body(handles, *hash, *height, staged_body) {
                 Ok(body) => bodies.push(body),
                 Err(source) => {
-                    return (
-                        progress,
-                        Err(ReorgError::DisconnectBodyLost {
-                            disconnected: progress.disconnected,
-                            stopped_at: applied_tip_height(handles),
-                            source: Box::new(source),
-                        }),
-                    );
+                    return Err(ReorgError::DisconnectBodyLost {
+                        disconnected: progress.disconnected,
+                        stopped_at: applied_tip_height(handles),
+                        source: Box::new(source),
+                    });
                 }
             }
         }
         for body in bodies {
-            match transition.disconnect(&body.payload.materialize()) {
+            let mode = if progress.disconnected + 1 == disconnect_nodes.len() {
+                final_mode
+            } else {
+                bitcoin_rs_storage::commit::DisconnectMode::Ordinary
+            };
+            match transition.disconnect(&body.payload.materialize(), mode) {
                 Ok(outcome) => {
                     observer.disconnected(&outcome);
                     progress.disconnected += 1;
@@ -950,31 +940,19 @@ where
                 Err(
                     error @ (DisconnectError::Fatal { .. } | DisconnectError::MarkerStuck { .. }),
                 ) => {
-                    return (progress, Err(ReorgError::Fatal(Box::new(error))));
+                    return Err(ReorgError::Fatal(Box::new(error)));
                 }
                 Err(error) => {
-                    return (
-                        progress,
-                        Err(ReorgError::Refused {
-                            disconnected: progress.disconnected,
-                            stopped_at: body.height,
-                            source: Box::new(error),
-                        }),
-                    );
+                    return Err(ReorgError::Refused {
+                        disconnected: progress.disconnected,
+                        stopped_at: body.height,
+                        source: Box::new(error),
+                    });
                 }
             }
         }
     }
-
-    let outcome = execute_connect_stream(
-        transition,
-        observer,
-        connect_nodes,
-        connect_prefix,
-        staged_body,
-        &mut progress,
-    );
-    (progress, outcome)
+    Ok(())
 }
 
 fn execute_connect_stream<F, O>(
@@ -1109,8 +1087,16 @@ fn attach_reconsideration(
 fn current_reorg_plan(
     handles: &Chainstate,
     target: NodeId,
-) -> core::result::Result<Option<ReorgPlan>, ReorgError> {
+) -> core::result::Result<ReorgPlan, ReorgError> {
     let tree = handles.block_tree.read();
+    let target_node = tree.node(target).map_err(ReorgError::Plan)?;
+    if target_node.status == crate::chain::NodeStatus::Invalid {
+        return Err(ReorgError::Plan(
+            crate::chain::ChainError::KnownInvalidHeader {
+                hash: target_node.hash,
+            },
+        ));
+    }
     let Some(current) = handles.applied_tip.load_full() else {
         return Err(ReorgError::NoAppliedTip);
     };
@@ -1119,9 +1105,7 @@ fn current_reorg_plan(
             id: target,
         }));
     };
-    plan_reorg(&tree, current_id, target)
-        .map(Some)
-        .map_err(ReorgError::Plan)
+    plan_reorg(&tree, current_id, target).map_err(ReorgError::Plan)
 }
 
 fn settle_reorg_transition<O, S>(
@@ -1159,6 +1143,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    mod power_loss;
+
     use super::*;
 
     use crate::chain::regtest_fixture::{
@@ -1298,8 +1284,11 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
     struct MapBodyStore {
         bodies: Mutex<HashMap<(u32, Hash256), Vec<u8>>>,
+        reads: std::sync::atomic::AtomicUsize,
+        fail_read: Mutex<Option<Hash256>>,
     }
 
     impl BlockBodyStore for MapBodyStore {
@@ -1318,6 +1307,13 @@ mod tests {
             height: u32,
             hash: Hash256,
         ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail_read.lock().as_ref() == Some(&hash) {
+                return Err(bitcoin_rs_storage::StorageError::InvalidOperation(
+                    "injected reorg body read failure",
+                ));
+            }
             Ok(self.bodies.lock().get(&(height, hash)).cloned())
         }
 
@@ -1326,12 +1322,187 @@ mod tests {
         }
     }
 
+    // SYNC-03, SYNC-07
+    #[test]
+    fn receiving_one_fork_body_per_retry_does_not_reread_the_pinned_prefix() -> TestResult {
+        use std::sync::atomic::Ordering;
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.chain_tip = chain.block_tree.write().tip_handle();
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, time + 1, 1)?;
+        let applied_hash = applied.block_hash().0;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=12 {
+            let block = mined_regtest_child_at_time(prev, time + 20 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        apply_headers(&chain, &fork.iter().collect::<Vec<_>>())?;
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(prev.0)
+            .ok_or(TestError::Missing("fork tip"))?;
+        let mut observer = NoopObserver;
+        for pair in fork.windows(2) {
+            let body = BlockImage::from_local(pair[0].clone());
+            let next = pair[1].block_hash().0;
+            store.reads.store(0, Ordering::Relaxed);
+            let result = switch_to_branch(
+                &chain,
+                target,
+                |hash| (hash == body.block_hash().0).then(|| body.clone()),
+                &mut observer,
+                |_, outcome| outcome,
+            );
+            assert!(matches!(result, Err(ReorgError::MissingBody { hash, .. }) if hash == next));
+            assert_eq!(
+                chain.applied_tip_snapshot().map(|tip| tip.hash),
+                Some(applied_hash)
+            );
+            assert!(
+                store.reads.load(Ordering::Relaxed) <= 1,
+                "only the still-missing body needs a store read"
+            );
+        }
+        let last = fork.pop().ok_or(TestError::Missing("final fork body"))?;
+        let body = BlockImage::from_local(last);
+        switch_to_branch(
+            &chain,
+            target,
+            |hash| (hash == prev.0).then(|| body.clone()),
+            &mut observer,
+            |_, outcome| outcome,
+        )?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(prev.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn side_branch_preflight_reuses_pinned_prefix_when_best_header_tip_differs() -> TestResult {
+        use std::sync::atomic::Ordering;
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.chain_tip = chain.block_tree.write().tip_handle();
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, time + 1, 1)?;
+        let applied_hash = applied.block_hash().0;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+
+        let mut heaviest = Vec::new();
+        let mut heaviest_prev = genesis_hash;
+        for height in 1..=14 {
+            let block = mined_regtest_child_at_time(heaviest_prev, time + 100 + height, height)?;
+            heaviest_prev = block.block_hash();
+            heaviest.push(block);
+        }
+        apply_headers(&chain, &heaviest.iter().collect::<Vec<_>>())?;
+
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=12 {
+            let block = mined_regtest_child_at_time(prev, time + 20 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        apply_headers(&chain, &fork.iter().collect::<Vec<_>>())?;
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(prev.0)
+            .ok_or(TestError::Missing("side fork tip"))?;
+        assert_ne!(
+            chain.chain_tip.load().as_ref().map(|tip| tip.tip_id),
+            Some(target)
+        );
+        let mut observer = NoopObserver;
+        for pair in fork.windows(2) {
+            let body = BlockImage::from_local(pair[0].clone());
+            let next = pair[1].block_hash().0;
+            store.reads.store(0, Ordering::Relaxed);
+            let result = switch_to_branch(
+                &chain,
+                target,
+                |hash| (hash == body.block_hash().0).then(|| body.clone()),
+                &mut observer,
+                |_, outcome| outcome,
+            );
+            assert!(matches!(result, Err(ReorgError::MissingBody { hash, .. }) if hash == next));
+            assert_eq!(
+                chain.applied_tip_snapshot().map(|tip| tip.hash),
+                Some(applied_hash)
+            );
+            assert!(
+                store.reads.load(Ordering::Relaxed) <= 1,
+                "only the still-missing side-branch body needs a store read"
+            );
+        }
+        let last = fork.pop().ok_or(TestError::Missing("final fork body"))?;
+        let body = BlockImage::from_local(last);
+        switch_to_branch(
+            &chain,
+            target,
+            |hash| (hash == prev.0).then(|| body.clone()),
+            &mut observer,
+            |_, outcome| outcome,
+        )?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(prev.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalidating_a_side_tip_activates_its_heavier_available_parent() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let hash = genesis.block_hash();
+        let time = genesis.header.time;
+        let applied = mined_regtest_child_at_time(hash, time + 1, 1)?;
+        let b1 = mined_regtest_child_at_time(hash, time + 20, 1)?;
+        let b2 = mined_regtest_child_at_time(b1.block_hash(), time + 21, 2)?;
+        let b3 = mined_regtest_child_at_time(b2.block_hash(), time + 22, 3)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+        apply_headers(&chain, &[&b1, &b2, &b3])?;
+        for (height, block) in [(1, &b1), (2, &b2)] {
+            let image = BlockImage::from_local(block.clone());
+            store.persist_block_body(height, block.block_hash().0, image.bytes())?;
+        }
+        invalidate_block(
+            &chain,
+            &mut NoopObserver,
+            b3.block_hash().0,
+            |_, outcome| outcome,
+        )?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(b2.block_hash().0)
+        );
+        Ok(())
+    }
+
     #[test]
     fn failed_alternative_keeps_the_explicit_invalidation_cleanup_on_the_error() -> TestResult {
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-        let store = Arc::new(MapBodyStore {
-            bodies: Mutex::new(HashMap::new()),
-        });
+        let store = Arc::new(MapBodyStore::default());
         chain.block_body_store = Some(store.clone());
         let genesis = Network::Regtest.genesis_block();
         let genesis_time = genesis.header.time;
@@ -1373,6 +1544,55 @@ mod tests {
     }
 
     #[test]
+    fn retrying_reconsideration_activates_after_a_transient_body_read_failure() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(hash, time + 1, 1)?;
+        let applied_hash = applied.block_hash().0;
+        let b1 = mined_regtest_child_at_time(hash, time + 20, 1)?;
+        let b1_hash = b1.block_hash().0;
+        let b2 = mined_regtest_child_at_time(b1.block_hash(), time + 21, 2)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied))?;
+        apply_headers(&chain, &[&b1, &b2])?;
+        invalidate_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome)?;
+        let b1 = BlockImage::from_local(b1);
+        let b2 = BlockImage::from_local(b2);
+        store.persist_block_body(1, b1_hash, b1.bytes())?;
+        store.persist_block_body(2, b2.block_hash().0, b2.bytes())?;
+        *store.fail_read.lock() = Some(b1_hash);
+        let first =
+            super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome);
+        assert!(matches!(
+            &first,
+            Err(ReorgError::InvalidatedCleanup {
+                source,
+                invalidated,
+                demoted_tip,
+            }) if invalidated.is_empty()
+                && *demoted_tip == Some(applied_hash)
+                && matches!(source.as_ref(), ReorgError::BodyStore { hash, .. } if *hash == b1_hash)
+        ));
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(applied_hash)
+        );
+        *store.fail_read.lock() = None;
+        let second =
+            super::reconsider_block(&chain, &mut NoopObserver, b1_hash, |_, outcome| outcome)?;
+        assert_eq!(second.demoted_tip, None);
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(b2.block_hash().0)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cleanup_survives_settlement_wrappers() {
         let first = Hash256::from_le_bytes(&[1u8; 32]);
         let second = Hash256::from_le_bytes(&[2u8; 32]);
@@ -1398,6 +1618,51 @@ mod tests {
         assert_eq!(invalidated, vec![first, second]);
         assert_eq!(demoted_tip, Some(second));
         assert!(!wrapped.requires_recovery());
+    }
+
+    #[test]
+    fn reconsidering_a_child_preserves_the_invalidity_of_its_sibling_branch() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let store = Arc::new(MapBodyStore::default());
+        chain.block_body_store = Some(store.clone());
+        let genesis = Network::Regtest.genesis_block();
+        let time = genesis.header.time;
+        let parent = mined_regtest_child_at_time(genesis.block_hash(), time + 1, 1)?;
+        let left = mined_regtest_child_at_time(parent.block_hash(), time + 2, 2)?;
+        let right = mined_regtest_child_at_time(parent.block_hash(), time + 20, 2)?;
+        let right_child = mined_regtest_child_at_time(right.block_hash(), time + 21, 3)?;
+        for block in [&genesis, &parent, &left] {
+            chain.apply_block(&BlockImage::from_local(block.clone()))?;
+        }
+        apply_headers(&chain, &[&right, &right_child])?;
+        for (height, block) in [(2, &right), (3, &right_child)] {
+            let image = BlockImage::from_local(block.clone());
+            store.persist_block_body(height, block.block_hash().0, image.bytes())?;
+        }
+        invalidate_block(
+            &chain,
+            &mut NoopObserver,
+            parent.block_hash().0,
+            |_, outcome| outcome,
+        )?;
+        super::reconsider_block(
+            &chain,
+            &mut NoopObserver,
+            left.block_hash().0,
+            |_, outcome| outcome,
+        )?;
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(left.block_hash().0)
+        );
+        let tree = chain.block_tree.read();
+        for hash in [right.block_hash().0, right_child.block_hash().0] {
+            assert_eq!(
+                tree.node_by_hash(hash).map(|node| node.status),
+                Some(crate::chain::NodeStatus::Invalid)
+            );
+        }
+        Ok(())
     }
 
     struct CountingObserver {
@@ -1484,9 +1749,7 @@ mod tests {
     fn evicted_late_connect_body_survives_on_the_pinned_store() -> TestResult {
         use std::cell::Cell;
         let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
-        let store = Arc::new(MapBodyStore {
-            bodies: Mutex::new(HashMap::new()),
-        });
+        let store = Arc::new(MapBodyStore::default());
         chain.block_body_store = Some(store.clone());
         let genesis = Network::Regtest.genesis_block();
         let genesis_time = genesis.header.time;
@@ -1769,48 +2032,35 @@ mod tests {
         );
         Ok(())
     }
-    struct FailingBodyStore;
-
-    impl BlockBodyStore for FailingBodyStore {
-        fn persist_block_body(
-            &self,
-            _height: u32,
-            _hash: Hash256,
-            _body: &[u8],
-        ) -> Result<(), bitcoin_rs_storage::StorageError> {
-            Err(bitcoin_rs_storage::StorageError::backend(
-                "persist unavailable",
-            ))
-        }
-
-        fn load_block_body(
-            &self,
-            _height: u32,
-            _hash: Hash256,
-        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
-            Ok(None)
-        }
-
-        fn sync(&self) -> Result<(), bitcoin_rs_storage::StorageError> {
-            Ok(())
-        }
-    }
-
     // SYNC-04
     #[test]
-    fn failed_body_persist_stays_retryable_before_mutation() -> TestResult {
-        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+    fn unusable_body_store_persist_during_reorg_preflight_closes_for_recovery() -> TestResult {
+        use crate::test_fixtures::handles_with_store;
+        use bitcoin_rs_storage::block_body::IndexedBlockBodyStore;
+        use bitcoin_rs_storage::{FlatFileBlockStore, KvStore, PersistFault, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let index = Arc::new(RocksDbStore::open(dir.path().join("index"))?);
+        let files = Arc::new(FlatFileBlockStore::open(dir.path())?);
+        let mut chain = handles_with_store(
+            Network::Regtest,
+            Arc::new(UtxoSet::new()),
+            Arc::clone(&index),
+        );
+        chain.block_body_store = Some(Arc::new(IndexedBlockBodyStore::new(
+            Arc::clone(&index),
+            Arc::clone(&files),
+        )));
         let genesis = Network::Regtest.genesis_block();
         let genesis_time = genesis.header.time;
         let genesis_hash = genesis.block_hash();
         let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
         chain.apply_block(&BlockImage::from_local(genesis))?;
         chain.apply_block(&BlockImage::from_local(applied.clone()))?;
-        chain.block_body_store = Some(Arc::new(FailingBodyStore));
         let applied_hash = Hash256::from(applied.block_hash());
         let mut fork = Vec::new();
         let mut prev = genesis_hash;
-        for height in 1..=10u32 {
+        for height in 1..=2u32 {
             let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
             prev = block.block_hash();
             fork.push(block);
@@ -1835,6 +2085,8 @@ mod tests {
                 BlockImage::from_local(block.clone()),
             );
         }
+        let shutdown = chain.shutdown_reader();
+        index.arm_persist_fault(PersistFault::FailApply);
         let mut observer = CountingObserver {
             disconnected: 0,
             connected: 0,
@@ -1848,28 +2100,36 @@ mod tests {
         );
         let error = match result {
             Err(error) => error,
-            Ok(()) => panic!("a failed body persist must refuse the branch switch"),
+            Ok(()) => panic!("an unusable block body store must refuse the branch switch"),
         };
         assert!(
-            matches!(error, ReorgError::BodyPersist { .. }),
-            "a failed body persist must surface as a persist error, not a read error: {error:?}"
+            matches!(
+                error,
+                ReorgError::BodyPersist {
+                    source: StorageError::Io(_),
+                    ..
+                }
+            ),
+            "an injected index write failure during preflight must surface as BodyPersist(Io): {error:?}"
         );
         assert!(
-            !error.requires_recovery(),
-            "a pre-mutation persist failure must stay retryable: {error:?}"
+            error.requires_recovery(),
+            "an unusable storage body persist failure must require recovery: {error:?}"
         );
         assert!(
-            !chain.is_closed_for_recovery(),
-            "a pre-mutation persist failure must leave admission open"
+            chain.is_closed_for_recovery(),
+            "an unusable storage body persist failure must close chainstate admission"
+        );
+        assert!(
+            shutdown.is_triggered(),
+            "an unusable storage body persist failure must trip the shutdown latch"
         );
         assert_eq!(observer.disconnected, 0);
+        assert_eq!(observer.connected, 0);
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
             Some(applied_hash)
         );
-        chain.block_body_store = Some(Arc::new(MapBodyStore {
-            bodies: Mutex::new(HashMap::new()),
-        }));
         let mut retried = CountingObserver {
             disconnected: 0,
             connected: 0,
@@ -1882,12 +2142,16 @@ mod tests {
             |_, outcome| outcome,
         );
         assert!(
-            retried_result.is_ok(),
-            "a healed store must let the refused switch proceed: {retried_result:?}"
+            matches!(
+                retried_result,
+                Err(ReorgError::Unavailable(ref source))
+                    if matches!(**source, ApplyError::Shutdown)
+            ),
+            "a closed chainstate must refuse later branch switches without retrying storage: {retried_result:?}"
         );
         assert_eq!(
             chain.applied_tip_snapshot().map(|tip| tip.hash),
-            Some(target_hash)
+            Some(applied_hash)
         );
         Ok(())
     }
