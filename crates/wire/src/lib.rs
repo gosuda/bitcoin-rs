@@ -13,6 +13,7 @@ pub(crate) mod decimal;
 mod error;
 pub mod esplora;
 pub mod handlers;
+pub mod key_expression;
 pub mod manifest;
 pub mod mining;
 pub(crate) mod registry;
