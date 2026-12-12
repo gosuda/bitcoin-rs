@@ -412,13 +412,14 @@ mod core_compat {
         "sendaddrv2",
     ];
 
-    const EXTENSION_COMMANDS: [&str; 6] = [
+    const EXTENSION_COMMANDS: [&str; 7] = [
         "feature",
         "sendpackages",
         "ancpkginfo",
         "getpkgtxns",
         "pkgtxns",
         "staletip",
+        "set324alias",
     ];
 
     fn is_own_typed_empty_payload_outcome(
@@ -428,7 +429,8 @@ mod core_compat {
         match (command, outcome) {
             ("feature", Err(PeerError::Feature(_)))
             | ("sendpackages" | "ancpkginfo" | "getpkgtxns", Err(PeerError::Package(_)))
-            | ("staletip", Err(PeerError::StaleTip(_))) => true,
+            | ("staletip", Err(PeerError::StaleTip(_)))
+            | ("set324alias", Err(PeerError::Alias(_))) => true,
             ("pkgtxns", Ok((Message::PkgTxnsPayload(payload), _))) => payload.is_empty(),
             _ => false,
         }

@@ -34,6 +34,8 @@ The receive side bounds memory before any body arrives. `decrypt_length` decrypt
 
 Contents decode through a one-byte message-type table (`crates/p2p/src/bip324/msg_type.rs:6`). Short ids 1 through 28 are assigned exactly as the BIP324 table fixes them, long form `0` carries the 12-byte v1 command for every other command, and short id 37 belongs to the draft `feature` command (`crates/p2p/src/feature.rs:7`). An empty type or an unassigned id decodes to `None`, and the peer drops such a message without disconnecting (`msg_type.rs:75`). A v1 frame has no equivalent silence: it always carries a message.
 
+With `--p2p-bip333-aliases`, the node advertises `BIP333` on v2 between `version` and `verack`. After `verack`, a sender can use `set324alias` if the receiver advertised support. The very next packet can use a new ID, even one that replaces a fixed ID. Each direction has its own table. The long command form still works. The node assigns outbound aliases only for negotiated package and stale-tip messages that can repeat. This draft option is off by default and has no effect on v1.
+
 ## How v2 is chosen, and what a failed v2 attempt does
 
 The `v2transport` flag is covered in [p2p.md](p2p.md): the node defaults it on, the library defaults it off, and the node advertises `NODE_P2P_V2` only while it is on. Per connection, the choice is narrower than the flag. `run_outbound_connection` starts v2 only for a manual dial or an automatic dial whose address-book entry advertises `P2P_V2`; everything else pins `ForceV1` and never sends a v2 key (`crates/p2p/src/listener.rs`).
@@ -105,7 +107,7 @@ TCP_NODELAY is best effort through a proxy and required on a direct dial. `socks
 
 ## Relay and package policy hooks
 
-The handshake negotiates three optional relay behaviors, all default off, all confined to the version-to-verack window. `RelayOffers` (`crates/p2p/src/listener.rs`) carries `package_relay`, `stale_tip_relay`, and `stale_tip_prefers_blocks`, set from `--p2p-package-relay` and the stale-tip flags (`crates/node/src/config.rs`). `offer_relay_capabilities` offers `PKG_RELAY_PKGTXNS | PKG_RELAY_ANC` only on roles that relay transactions.
+The optional relay and alias offers default to off. `RelayOffers` (`crates/p2p/src/listener.rs`) carries the BIP333 switch, the package relay switch, and both stale-tip settings. `offer_relay_capabilities` offers `PKG_RELAY_PKGTXNS | PKG_RELAY_ANC` only on roles that relay transactions.
 
 Package relay is the BIP331 draft with no Core 31.1 equivalent. The hooks sit in the tx relay layer, not the transport: a transaction held for missing parents requests `ancpkginfo` with `getdata(MSG_ANCPKGINFO)` (`crates/node/src/p2p/tx_policy.rs:993`); a `notfound` for that type releases the solicitation and falls back to `getdata` of the parent txids (`transaction_not_found`, `tx_policy.rs:942`); `getdata` of `MSG_PKGTXNS` is misbehavior on every connection because that type is notfound-only, and list messages without the negotiated bit are misbehavior too (`crates/p2p/src/dispatch.rs:416` and `:423`).
 

@@ -1047,6 +1047,7 @@ fn materialize_p2p(
         v2_transport: settings.v2_transport.unwrap_or(true),
         relay_offers: bitcoin_rs_p2p::RelayOffers {
             package_relay: settings.package_relay.unwrap_or(false),
+            bip333_aliases: settings.bip333_aliases.unwrap_or(false),
             stale_tip_relay: settings.stale_tip_relay.unwrap_or(false),
             stale_tip_prefers_blocks: settings.stale_tip_prefers_blocks.unwrap_or(false),
         },

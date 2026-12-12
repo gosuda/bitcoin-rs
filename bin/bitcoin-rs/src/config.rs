@@ -1109,6 +1109,7 @@ mod feature_option_tests {
         let off = load(&[], &[])?.p2p;
         assert!(
             !off.relay_offers.package_relay
+                && !off.relay_offers.bip333_aliases
                 && !off.relay_offers.stale_tip_relay
                 && !off.relay_offers.stale_tip_prefers_blocks
         );
@@ -1116,6 +1117,7 @@ mod feature_option_tests {
         let on = load(
             &[
                 "--p2p-package-relay",
+                "--p2p-bip333-aliases",
                 "--p2p-stale-tip-relay",
                 "--p2p-stale-tip-prefers-blocks",
             ],
@@ -1124,6 +1126,7 @@ mod feature_option_tests {
         .p2p;
         assert!(
             on.relay_offers.package_relay
+                && on.relay_offers.bip333_aliases
                 && on.relay_offers.stale_tip_relay
                 && on.relay_offers.stale_tip_prefers_blocks
         );

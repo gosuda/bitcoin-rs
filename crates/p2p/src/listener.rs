@@ -182,6 +182,7 @@ pub struct ListenerExtras {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayOffers {
     pub package_relay: bool,
+    pub bip333_aliases: bool,
     pub stale_tip_relay: bool,
     pub stale_tip_prefers_blocks: bool,
 }
@@ -323,6 +324,9 @@ impl ConnectionShared {
             peer.offer_package_relay(
                 crate::packages::PKG_RELAY_PKGTXNS | crate::packages::PKG_RELAY_ANC,
             );
+        }
+        if self.relay_offers.bip333_aliases {
+            peer.offer_bip333_aliases();
         }
         if self.relay_offers.stale_tip_relay {
             peer.offer_stale_tip_relay(self.relay_offers.stale_tip_prefers_blocks);
@@ -6523,12 +6527,11 @@ mod v2_transport_tests {
         Ok(stream)
     }
 
-    fn read_until(peer: &mut Peer<TcpStream>, wanted: &Message) -> Result<(), TestError> {
-        let deadline = deadline();
-        while Instant::now() < deadline {
+    fn next_message(peer: &mut Peer<TcpStream>, until: Instant) -> Result<Message, TestError> {
+        while Instant::now() < until {
             match peer.read_message() {
-                Ok(Some((message, _))) if &message == wanted => return Ok(()),
-                Ok(_) => {}
+                Ok(Some((message, _))) => return Ok(message),
+                Ok(None) => {}
                 Err(PeerError::Io(error))
                     if matches!(
                         error.kind(),
@@ -6538,6 +6541,15 @@ mod v2_transport_tests {
             }
         }
         Err(TestError::Missing("the wanted message never arrived"))
+    }
+
+    fn read_until(peer: &mut Peer<TcpStream>, wanted: &Message) -> Result<(), TestError> {
+        let until = deadline();
+        loop {
+            if &next_message(peer, until)? == wanted {
+                return Ok(());
+            }
+        }
     }
 
     fn handshake_and_ping(
@@ -6553,6 +6565,160 @@ mod v2_transport_tests {
         read_until(&mut peer, &Message::Pong(41))
     }
 
+    fn encrypted_peer(
+        addr: PeerEndpoint,
+        offers: super::RelayOffers,
+        nonce: u64,
+    ) -> Result<Peer<TcpStream>, TestError> {
+        let (mut shared, _) = v2_shared();
+        shared.relay_offers = offers;
+        let mut stream = connect(addr)?;
+        let mut handshake = Handshake::initiator(MAGIC, &mut StdRng::seed_from_u64(nonce));
+        let lease = lease();
+        let transport = establish(&mut stream, &mut handshake, MAGIC, &lease, deadline())?;
+        let mut peer = Peer::with_transport(stream, MAGIC, transport);
+        peer.account_message_bytes(Arc::new(crate::PeerCounters::default()));
+        shared.offer_relay_capabilities(&mut peer, PeerRole::FullRelay);
+        run_outbound_handshake(&mut peer, nonce, 0, &lease, deadline(), addr, &shared)?;
+        Ok(peer)
+    }
+
+    // P2P-01, P2P-04, P2P-11
+    #[test]
+    fn bip333_encrypted_writer_uses_only_negotiated_repeatable_commands() -> TestResult {
+        use bitcoin_rs_consensus::primitives::{Hash256, Wtxid};
+
+        for (server, client, relay) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let (mut shared, table) = v2_shared();
+            let offers = super::RelayOffers {
+                package_relay: relay,
+                stale_tip_relay: relay,
+                bip333_aliases: server,
+                ..super::RelayOffers::default()
+            };
+            shared.relay_offers = offers;
+            let (ready, published) = crossbeam_channel::bounded(1);
+            shared.peer_ready = Some(Arc::new(move |source| {
+                let _ = ready.try_send(source);
+            }));
+            let (addr, shutdown, handle) = listen(shared)?;
+            let result = (|| -> TestResult {
+                let mut peer = encrypted_peer(
+                    addr,
+                    super::RelayOffers {
+                        bip333_aliases: client,
+                        ..offers
+                    },
+                    333,
+                )?;
+                let source = published.recv_timeout(Duration::from_secs(5))?;
+                let negotiated = server && client && relay;
+                let until = deadline();
+                if negotiated {
+                    let Message::Set324Alias(aliases) = next_message(&mut peer, until)? else {
+                        return Err("expected set324alias immediately after verack".into());
+                    };
+                    assert_eq!(
+                        &aliases.payload()[..],
+                        b"\x04\x26ancpkginfo\0\0\x27getpkgtxns\0\0\x28pkgtxns\0\0\0\0\0\x29staletip\0\0\0\0"
+                    );
+                }
+                assert!(matches!(
+                    next_message(&mut peer, until)?,
+                    Message::SendCmpct(_)
+                ));
+                if !relay {
+                    peer.send(&Message::Ping(7))?;
+                    return read_until(&mut peer, &Message::Pong(7));
+                }
+                for tag in [1, 2] {
+                    let request = Message::GetPkgTxns(crate::packages::GetPkgTxns {
+                        wtxids: vec![Wtxid(Hash256::from_le_bytes(&[tag; 32]))],
+                    });
+                    table
+                        .send(source, request.clone())
+                        .map_err(|_| "queue closed")?;
+                    read_until(&mut peer, &request)?;
+                }
+                let counters = peer.counters.as_ref().ok_or("missing counters")?;
+                let received = counters.recv_per_message();
+                let bytes = if negotiated {
+                    2 * (20 + 1 + 33)
+                } else {
+                    2 * (20 + 13 + 33)
+                };
+                assert!(received.contains(&("getpkgtxns", bytes)), "{received:?}");
+                for totals in [received, counters.sent_per_message()] {
+                    let control = totals.iter().find(|(name, _)| *name == "set324alias");
+                    assert_eq!(control.copied(), negotiated.then_some(("set324alias", 86)));
+                }
+                Ok(())
+            })();
+            table.cancel_all();
+            shutdown.trigger();
+            handle.join().map_err(|_| "listener panicked")?;
+            result?;
+        }
+        Ok(())
+    }
+
+    // P2P-01, P2P-11
+    #[test]
+    fn bip333_encrypted_overrides_are_immediate_ordered_and_connection_local() -> TestResult {
+        use std::io::Write as _;
+
+        let (mut shared, table) = v2_shared();
+        shared.relay_offers.bip333_aliases = true;
+        let (addr, shutdown, handle) = listen(shared)?;
+        let result = (|| -> TestResult {
+            let mut first = encrypted_peer(addr, super::RelayOffers::default(), 334)?;
+            let mut second = encrypted_peer(addr, super::RelayOffers::default(), 335)?;
+            let Some(SendTransport::V2 { mut cipher, .. }) = first.take_send_transport() else {
+                return Err("expected encrypted sender".into());
+            };
+            let update = [
+                b"\0set324alias\0\x05".as_slice(),
+                b"\x12ping\0\0\0\0\0\0\0\0",
+                b"\x13ping\0\0\0\0\0\0\0\0",
+                b"\x25ping\0\0\0\0\0\0\0\0",
+                b"\xffset324alias\0",
+                b"\x12unknown\0\0\0\0\0",
+            ]
+            .concat();
+            let mut burst = Vec::new();
+            for contents in [
+                update.as_slice(),
+                b"\x13\x01\0\0\0\0\0\0\0",
+                b"\x12x",
+                b"\x25\x02\0\0\0\0\0\0\0",
+                b"\xff\x01\x63ping\0\0\0\0\0\0\0\0",
+                b"\x63\x03\0\0\0\0\0\0\0",
+                b"\0ping\0\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0",
+            ] {
+                burst.extend(
+                    cipher
+                        .seal(contents, &[], false)
+                        .map_err(std::io::Error::other)?,
+                );
+            }
+            first.stream.write_all(&burst)?;
+            for nonce in 1..=4 {
+                read_until(&mut first, &Message::Pong(nonce))?;
+            }
+            second.send(&Message::Ping(5))?;
+            read_until(&mut second, &Message::Pong(5))
+        })();
+        table.cancel_all();
+        shutdown.trigger();
+        handle.join().map_err(|_| "listener panicked")?;
+        result
+    }
+
     #[test]
     fn bip434_windows_preserve_bip332_and_package_negotiation_on_v1_and_v2() -> TestResult {
         use crate::feature::{FEATURE_VERSION, FeatureAnnouncement};
@@ -6562,6 +6728,7 @@ mod v2_transport_tests {
                 let (mut listener_shared, table) = if v2 { v2_shared() } else { v1_shared() };
                 listener_shared.relay_offers = super::RelayOffers {
                     package_relay: true,
+                    bip333_aliases: true,
                     stale_tip_relay: true,
                     stale_tip_prefers_blocks: true,
                 };
@@ -6586,13 +6753,19 @@ mod v2_transport_tests {
                     announcement.version = version;
                     peer.send(&Message::Version(announcement))?;
                     let until = deadline();
-                    let mut commands = Vec::new();
+                    let mut commands = Vec::<String>::new();
                     loop {
                         if Instant::now() >= until {
                             return Err("server handshake timed out".into());
                         }
                         match peer.read_message() {
                             Ok(Some((message, _))) => {
+                                if let Message::Feature(feature) = &message
+                                    && commands.last().is_some_and(|name| name == "feature")
+                                {
+                                    assert_eq!(feature.id.as_bytes(), b"BIP333");
+                                    assert!(feature.data.is_empty());
+                                }
                                 commands.push(message.command().to_string());
                                 crate::fsm::step(&mut peer, &message)?;
                                 if message == Message::Verack {
@@ -6607,6 +6780,9 @@ mod v2_transport_tests {
                     let mut expected = vec!["version", "wtxidrelay", "sendaddrv2", "sendheaders"];
                     if version >= FEATURE_VERSION {
                         expected.push("feature");
+                        if v2 {
+                            expected.push("feature");
+                        }
                     }
                     expected.extend(["sendpackages", "verack"]);
                     assert_eq!(commands, expected);
@@ -6874,7 +7050,7 @@ mod v2_transport_tests {
             )
             .map_err(|error| error.to_string())?;
             let mut cipher = match peer.take_send_transport() {
-                Some(SendTransport::V2(cipher)) => cipher,
+                Some(SendTransport::V2 { cipher, .. }) => cipher,
                 _ => return Err("expected a v2 send transport".into()),
             };
             for _ in 0..2 {
@@ -6886,7 +7062,7 @@ mod v2_transport_tests {
             }
             let payload =
                 wire::encode_payload(&Message::Ping(41)).map_err(|error| error.to_string())?;
-            let contents = msg_type::encode(&Message::Ping(41).command(), &payload);
+            let contents = msg_type::encode(&Message::Ping(41).command(), &payload, None);
             let ping = cipher
                 .seal(&contents, &[], false)
                 .map_err(|error| error.to_string())?;

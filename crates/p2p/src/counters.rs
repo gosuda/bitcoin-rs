@@ -21,13 +21,13 @@ use parking_lot::Mutex;
 ///   folds into `Other`, the bucket every unknown command lands in.
 ///
 /// `alert` and `reject` are decoded but never processed inbound, so they
-/// stay `send_only`. The BIP331/BIP332 extension rows (`sendpackages`,
-/// `ancpkginfo`, `getpkgtxns`, `pkgtxns`, `staletip`) are classified `both`
-/// even though Core v31.1's known-command list omits them: this node
-/// processes their inbound frames, so their received bytes keep their own
-/// buckets — a deliberate divergence from Core's internal whitelist that
-/// preserves the observable contract (Core-known names, the `*other*`
-/// fallback, and the fixed map size all stay as they were).
+/// stay `send_only`. The BIP331/BIP332/BIP333 extension rows (`sendpackages`,
+/// `ancpkginfo`, `getpkgtxns`, `pkgtxns`, `staletip`, `set324alias`) are
+/// classified `both` even though Core v31.1's known-command list omits
+/// them: this node processes their inbound frames, so their received bytes
+/// keep their own buckets — a deliberate divergence from Core's internal
+/// whitelist that preserves the observable contract (Core-known names, the
+/// `*other*` fallback, and the fixed map size all stay as they were).
 ///
 /// The enum variants, the declaration-order bucket array, the command
 /// lookup, the reporting names, and the receive-side fold are all derived
@@ -145,6 +145,7 @@ message_accounts! {
     both GetPkgTxns = "getpkgtxns",
     both PkgTxns = "pkgtxns",
     both StaleTip = "staletip",
+    both Set324Alias = "set324alias",
     send_only Alert = "alert",
     send_only Reject = "reject",
 }

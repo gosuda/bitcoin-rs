@@ -92,6 +92,7 @@ pub enum Message {
     AddrV2(Vec<AddrV2Message>),
     SendAddrV2,
     Feature(crate::feature::FeatureAnnouncement),
+    Set324Alias(crate::aliases::Set324Alias),
     SendPackages(crate::packages::SendPackages),
     AncPkgInfo(crate::packages::AncPkgInfo),
     GetPkgTxns(crate::packages::GetPkgTxns),
@@ -144,6 +145,7 @@ impl Message {
             Self::AddrV2(_) => "addrv2",
             Self::SendAddrV2 => "sendaddrv2",
             Self::Feature(_) => crate::feature::FEATURE_COMMAND,
+            Self::Set324Alias(_) => "set324alias",
             Self::SendPackages(_) => "sendpackages",
             Self::AncPkgInfo(_) => "ancpkginfo",
             Self::GetPkgTxns(_) => "getpkgtxns",
@@ -154,6 +156,17 @@ impl Message {
         match CommandString::try_from_static(name) {
             Ok(command) => command,
             Err(_) => unreachable!("static P2P command name is valid"),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn requires_handshake_writer(&self) -> bool {
+        match self {
+            Self::Feature(_) | Self::Set324Alias(_) => true,
+            Self::Unknown { command, .. } => {
+                matches!(command.as_ref(), "feature" | "set324alias")
+            }
+            _ => false,
         }
     }
 
@@ -196,6 +209,7 @@ impl Message {
             | Self::BlockBytes(_)
             | Self::Headers(_)
             | Self::Feature(_)
+            | Self::Set324Alias(_)
             | Self::SendPackages(_)
             | Self::AncPkgInfo(_)
             | Self::GetPkgTxns(_)
@@ -246,6 +260,8 @@ pub enum PeerError {
     NativeDecode(#[from] bitcoin_rs_consensus::primitives::DecodeError),
     #[error("feature error: {0}")]
     Feature(#[from] crate::feature::FeatureError),
+    #[error("set324alias error: {0}")]
+    Alias(#[from] crate::aliases::AliasError),
     #[error("package error: {0}")]
     Package(#[from] crate::packages::PackageError),
     #[error("staletip error: {0}")]
@@ -302,6 +318,7 @@ impl PeerError {
                     | Self::Varint(_)
                     | Self::NativeDecode(_)
                     | Self::Feature(_)
+                    | Self::Alias(_)
                     | Self::Package(_)
                     | Self::StaleTip(_)
                     | Self::Misbehavior(_)
@@ -386,6 +403,7 @@ pub(crate) fn message_payload(message: &Message) -> Result<bytes::Bytes, PeerErr
     let payload = match message {
         Message::Block(block) => block.bytes().clone(),
         Message::BlockBytes(bytes) | Message::PkgTxnsPayload(bytes) => bytes.clone(),
+        Message::Set324Alias(aliases) => aliases.payload().clone(),
         other => bytes::Bytes::from(encode_payload(other)?),
     };
     if payload.len() > MAX_MESSAGE_PAYLOAD {
@@ -674,6 +692,7 @@ pub fn wire_len(message: &Message) -> Result<usize, PeerError> {
         Message::GetPkgTxns(request) => request.encode()?.len(),
         Message::PkgTxns(package) => pkgtxns_payload_len(package)?,
         Message::StaleTip(announcement) => crate::staletip::encode(announcement)?.len(),
+        Message::Set324Alias(aliases) => aliases.payload().len(),
         Message::Feature(feature) => {
             let id_len = feature.id.as_bytes().len();
             let data_len = feature.data.len();
@@ -717,6 +736,7 @@ pub fn encode_payload(message: &Message) -> Result<Vec<u8>, PeerError> {
                 payload.push(0);
             }
         }
+        Message::Set324Alias(aliases) => payload.extend_from_slice(aliases.payload()),
         Message::Feature(feature) => {
             let encoded = crate::feature::encode(feature)?;
             payload.extend_from_slice(&encoded);
@@ -818,6 +838,7 @@ pub(crate) fn decode_payload(command: &str, payload: &bytes::Bytes) -> Result<Me
         "addrv2" => Message::AddrV2(decode_addrv2(payload)?),
         "sendaddrv2" => empty_payload(payload, Message::SendAddrV2)?,
         "feature" => Message::Feature(crate::feature::decode(payload)?),
+        "set324alias" => Message::Set324Alias(crate::aliases::Set324Alias::decode(payload)?),
         "sendpackages" => Message::SendPackages(crate::packages::SendPackages::decode(payload)?),
         "ancpkginfo" => Message::AncPkgInfo(crate::packages::AncPkgInfo::decode(payload)?),
         "getpkgtxns" => Message::GetPkgTxns(crate::packages::GetPkgTxns::decode(payload)?),

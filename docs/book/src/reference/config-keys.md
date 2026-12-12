@@ -59,6 +59,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `fast_sync` | `BITCOIN_RS_FAST_SYNC` | no | `false` |
 | `v2_transport` | `BITCOIN_RS_V2_TRANSPORT` | `v2transport` | `true` |
 | `p2p_package_relay` | `BITCOIN_RS_P2P_PACKAGE_RELAY` | no | `false` |
+| `p2p_bip333_aliases` | `BITCOIN_RS_P2P_BIP333_ALIASES` | no | `false` |
 | `p2p_stale_tip_relay` | `BITCOIN_RS_P2P_STALE_TIP_RELAY` | no | `false` |
 | `p2p_stale_tip_prefers_blocks` | `BITCOIN_RS_P2P_STALE_TIP_PREFERS_BLOCKS` | no | `false` |
 
