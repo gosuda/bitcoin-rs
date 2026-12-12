@@ -17605,6 +17605,103 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-04
+    #[test]
+    fn reorg_preflight_body_persist_failure_closes_for_recovery_and_requests_shutdown() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().join("node");
+        let state = crate::state::NodeState::open(config, None)?;
+        let chain = state.chainstate();
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_hash = genesis.block_hash();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let diverged = regtest_fixture::mined_block_with_prev_hash(
+            genesis_hash,
+            1,
+            vec![regtest_fixture::coinbase(1)],
+        )?;
+        let fork_first = regtest_fixture::mined_block_with_prev_hash(
+            genesis_hash,
+            1,
+            vec![regtest_fixture::coinbase(101)],
+        )?;
+        let fork_second = regtest_fixture::mined_block_with_prev_hash(
+            fork_first.block_hash(),
+            2,
+            vec![regtest_fixture::coinbase(102)],
+        )?;
+        state.apply_block(&BlockImage::from_local(diverged.clone()))?;
+        chain
+            .admit_headers(&[fork_first.header, fork_second.header])
+            .map_err(|error| TestError::message(error.to_string()))?;
+        let sync = state.sync();
+        stage_body(&sync, &fork_first);
+        stage_body(&sync, &fork_second);
+        let shutdown = chain.shutdown_reader();
+        sync.chain.fail_next_commit();
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert!(
+            chain.is_closed_for_recovery(),
+            "an unusable store during reorg preflight must close chainstate admission"
+        );
+        assert!(
+            sync.closed_for_recovery(),
+            "block sync must observe the recovery closure"
+        );
+        assert!(
+            shutdown.is_triggered(),
+            "reorg preflight storage failure must trip the chainstate shutdown latch"
+        );
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(diverged.block_hash().0)
+        );
+        assert_eq!(sync.switch_branch_if_outweighed(), None);
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(diverged.block_hash().0),
+            "a closed chainstate must not retry or apply the heavier branch on later ticks"
+        );
+
+        let latch = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
+        let loop_reader = latch.reader();
+        let verify_reader = latch.reader();
+        let shutdown_for_request = Arc::clone(&latch);
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let (requested_tx, requested_rx) = crossbeam_channel::bounded::<()>(1);
+        let (writer_wake, _writer_rx) = crossbeam_channel::bounded(1);
+        let loop_handle =
+            crate::event_loop::EventLoop::with_sync_wake(Arc::clone(&sync), wake_rx, writer_wake);
+        let spinner = std::thread::Builder::new()
+            .name("reorg-persist-halt-spinner".into())
+            .spawn(move || {
+                loop_handle.spin(&loop_reader, move || {
+                    shutdown_for_request.trigger();
+                    let _ = requested_tx.try_send(());
+                });
+            })?;
+        wake_tx
+            .send(())
+            .map_err(|_| TestError::message("event loop stopped before wake"))?;
+        match requested_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => {}
+            Err(_) => {
+                latch.trigger();
+                let _ = spinner.join();
+                return Err(TestError::message(
+                    "the reorg preflight storage halt never reached the event loop shutdown latch",
+                ));
+            }
+        }
+        spinner
+            .join()
+            .map_err(|_| TestError::message("event loop thread panicked"))?;
+        assert!(verify_reader.is_triggered());
+        Ok(())
+    }
+
     // SYNC-06
     #[test]
     fn forward_extension_forgets_stored_pins_for_redownload() -> TestResult {

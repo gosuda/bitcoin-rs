@@ -45,7 +45,11 @@ impl BlockSync {
             Err(ReorgError::MissingBody { height, .. }) => {
                 tracing::trace!(height, "block sync: heavier branch still downloading");
             }
-            Err(error @ (ReorgError::Fatal(_) | ReorgError::RestorationFailed { .. })) => {
+            Err(
+                error @ (ReorgError::Fatal(_)
+                | ReorgError::RestorationFailed { .. }
+                | ReorgError::BodyPersist { .. }),
+            ) => {
                 tracing::error!(
                     %error,
                     "block sync: branch switch requires chainstate recovery, shutting down"

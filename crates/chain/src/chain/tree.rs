@@ -13,6 +13,7 @@ use crate::chain::{
 use bitcoin_rs_consensus::header_rules::BlockHeader;
 
 mod active_index;
+mod operator_invalidation;
 use active_index::ActiveHeightIndex;
 
 #[derive(Default)]
@@ -56,6 +57,8 @@ pub struct BlockTree {
     active_by_height: ActiveHeightIndex,
     tip: Arc<ArcSwapOption<TipSnapshot>>,
     bip9_cache: Bip9Cache,
+    operator_roots: hashbrown::HashSet<Hash256>,
+    operator_invalid: hashbrown::HashSet<NodeId>,
 }
 
 impl BlockTree {
@@ -67,6 +70,8 @@ impl BlockTree {
             active_by_height: ActiveHeightIndex::new(),
             tip: Arc::new(ArcSwapOption::empty()),
             bip9_cache: Bip9Cache::default(),
+            operator_roots: hashbrown::HashSet::new(),
+            operator_invalid: hashbrown::HashSet::new(),
         }
     }
 
@@ -495,6 +500,9 @@ impl BlockTree {
         hash: Hash256,
         status: NodeStatus,
     ) -> Result<Inserted, ChainError> {
+        if self.operator_roots.contains(&hash) {
+            return Err(ChainError::KnownInvalidHeader { hash });
+        }
         let parent = if self.nodes.is_empty() {
             None
         } else {
@@ -528,7 +536,6 @@ impl BlockTree {
         if self.lookup(hash).is_some() {
             return Err(ChainError::DuplicateHeader { hash });
         }
-
         let block_work = crate::chain::block_work(&header);
         let (height, chainwork, status) = match parent {
             Some(parent_id) => {
@@ -558,6 +565,15 @@ impl BlockTree {
             }
             None => (0, block_work, status),
         };
+        let inherited_operator_invalid =
+            parent.is_some_and(|id| self.operator_invalid.contains(&id));
+        let operator_invalid = inherited_operator_invalid
+            || (status != NodeStatus::Invalid && self.operator_roots.contains(&hash));
+        let status = if operator_invalid {
+            NodeStatus::Invalid
+        } else {
+            status
+        };
 
         let index = self.nodes.insert(BlockTreeNode {
             parent,
@@ -570,6 +586,9 @@ impl BlockTree {
         });
         let id_u32 = u32::try_from(index).map_err(|_| ChainError::NodeIdOverflow { index })?;
         let node_id = NodeId::new(id_u32);
+        if operator_invalid {
+            self.operator_invalid.insert(node_id);
+        }
         let nodes = &self.nodes;
         self.by_hash
             .insert_unique(hash_table_key(hash), node_id, |id| {
@@ -609,6 +628,9 @@ impl BlockTree {
         let mut hashes = Vec::with_capacity(invalid.iter().filter(|&&b| b).count());
         for (index, node) in &mut self.nodes {
             if invalid[index] {
+                self.operator_invalid.remove(&NodeId::new(
+                    u32::try_from(index).map_err(|_| ChainError::NodeIdOverflow { index })?,
+                ));
                 node.status = NodeStatus::Invalid;
                 hashes.push(node.hash);
             }
@@ -623,10 +645,6 @@ impl BlockTree {
             invalid: hashes,
             demoted_tip,
         })
-    }
-
-    pub fn tip_after_invalidation(&self, root: NodeId) -> Result<Option<NodeId>, ChainError> {
-        self.invalidation_plan(root).map(|(_, best)| best)
     }
 
     fn invalidation_plan(&self, root: NodeId) -> Result<(Vec<bool>, Option<NodeId>), ChainError> {
@@ -703,7 +721,6 @@ impl BlockTree {
     }
 
     pub fn replayable_side_nodes(&self, tip: NodeId) -> Result<Vec<NodeId>, ChainError> {
-        let tip_work = self.node(tip)?.chainwork;
         let mut kept = vec![false; self.nodes.capacity()];
         let mut cursor = Some(tip);
         while let Some(id) = cursor {
@@ -721,7 +738,6 @@ impl BlockTree {
                 .ok_or(ChainError::UnknownNode { id: parent })?;
             if kept[index]
                 || node.status == NodeStatus::Invalid
-                || node.chainwork > tip_work
                 || !kept.get(parent_index).copied().unwrap_or(false)
             {
                 continue;
@@ -1392,7 +1408,6 @@ mod tests {
         assert_eq!(tree.tip_id(), Some(side_ids[2]));
         assert_eq!(tree.active_by_height.get(1), Some(side_ids[0]));
 
-        assert_eq!(tree.tip_after_invalidation(side_ids[0])?, Some(a2_id));
         assert_eq!(tree.tip_id(), Some(side_ids[2]));
         assert_eq!(tree.node(side_ids[0])?.status, NodeStatus::HeaderValid);
 

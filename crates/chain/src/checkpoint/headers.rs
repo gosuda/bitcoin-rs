@@ -1,20 +1,3 @@
-//! Canonical header-checkpoint representation and validation.
-//!
-//! Version 2 (written) layout, all integers little-endian:
-//!
-//! - 56-byte prefix: magic, version, network magic, genesis hash, and the
-//!   active header count.
-//! - The active ancestry of the selected best tip, genesis first, as
-//!   80-byte headers. The manifest commitments cover only this section.
-//! - `u64` side-header count, then that many 80-byte headers: every valid
-//!   tree node off the active ancestry whose chainwork does not exceed the
-//!   selected best tip, in tree insertion order, so each parent precedes its
-//!   children and the restored slab keeps the original learn order.
-//!
-//! Version 1 (read only) is the same prefix and active section with no side
-//! section; it restores the active ancestry alone. The artifact SHA-256 in
-//! the manifest authenticates every byte of either version.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::chain::{BlockTree, NodeId, accept_headers};
@@ -25,6 +8,7 @@ use thiserror::Error;
 
 const HEADER_MAGIC: [u8; 8] = *b"BRSHEAD\0";
 pub(super) const HEADER_VERSION: u32 = 2;
+pub(super) const SELECTED_SPINE_HEADER_VERSION: u32 = 3;
 pub(super) const ACTIVE_ONLY_HEADER_VERSION: u32 = 1;
 pub(super) const HEADER_PREFIX_LEN: usize = 56;
 const HEADER_LEN: usize = Header::LEN;
@@ -139,7 +123,7 @@ pub(crate) fn write_headers<W: Write + ?Sized>(
     if tree.tip_id() != Some(best_tip_id) {
         return Err(HeaderCheckpointError::BestTipNotActive);
     }
-    write_headers_inner(writer, tree, config, best_tip_id, applied)
+    write_headers_inner(writer, tree, config, best_tip_id, applied, HEADER_VERSION)
 }
 
 pub(super) fn write_selected_headers<W: Write + ?Sized>(
@@ -150,7 +134,14 @@ pub(super) fn write_selected_headers<W: Write + ?Sized>(
     applied: HeaderCheckpointPoint,
 ) -> Result<HeaderCheckpointWrite, HeaderCheckpointError> {
     validate_config(config)?;
-    write_headers_inner(writer, tree, config, best_tip_id, applied)
+    write_headers_inner(
+        writer,
+        tree,
+        config,
+        best_tip_id,
+        applied,
+        SELECTED_SPINE_HEADER_VERSION,
+    )
 }
 
 fn write_headers_inner<W: Write + ?Sized>(
@@ -159,6 +150,7 @@ fn write_headers_inner<W: Write + ?Sized>(
     config: HeaderCheckpointConfig,
     best_tip_id: NodeId,
     applied: HeaderCheckpointPoint,
+    version: u32,
 ) -> Result<HeaderCheckpointWrite, HeaderCheckpointError> {
     let mut ancestry = tree.ancestor_chain(best_tip_id)?;
     ancestry.reverse();
@@ -195,7 +187,7 @@ fn write_headers_inner<W: Write + ?Sized>(
         .map_err(|_| HeaderCheckpointError::SizeOverflow { count: u64::MAX })?;
     let bytes_written = side_section_end(count, side_count)?;
 
-    writer.write_all(&prefix(config, count))?;
+    writer.write_all(&prefix(config, count, version))?;
     let mut best_hasher = Sha256::new();
     best_hasher.update(BEST_CHAIN_DOMAIN);
     let mut applied_hasher = Sha256::new();
@@ -222,7 +214,7 @@ fn write_headers_inner<W: Write + ?Sized>(
 
     Ok(HeaderCheckpointWrite {
         metadata: HeaderCheckpointMetadata {
-            version: HEADER_VERSION,
+            version,
             header_count: count,
             best,
             applied,
@@ -254,14 +246,22 @@ pub(crate) fn read_headers<R: Read + Seek>(
         active.best_chain_commitment,
         active.applied_prefix_commitment,
     )?;
-    restore_side_branches(
-        reader,
-        &mut active.tree,
-        config,
-        sizes.active_end,
-        sizes.side_count,
-        active.best_tip_id,
-    )?;
+    if sizes.side_count != 0 {
+        reader.seek(SeekFrom::Start(sizes.active_end + SIDE_COUNT_LEN))?;
+        replay_side_headers(reader, &mut active.tree, config, sizes.side_count)?;
+    }
+    match (expected.version, active.tree.tip_id()) {
+        (SELECTED_SPINE_HEADER_VERSION, Some(tip))
+            if active.best_tip_id == applied_tip_id
+                && sizes.side_count != 0
+                && (tip == applied_tip_id
+                    || active
+                        .tree
+                        .node_at_height_from(tip, expected.applied.height)
+                        != Some(applied_tip_id)) => {}
+        (ACTIVE_ONLY_HEADER_VERSION | HEADER_VERSION, Some(tip)) if tip == active.best_tip_id => {}
+        _ => return Err(HeaderCheckpointError::SideBranchDisplacedBestTip),
+    }
     Ok(RestoredHeaders {
         tree: active.tree,
         applied_tip_id,
@@ -429,27 +429,10 @@ fn verify_active_against_manifest(
     Ok(applied_tip_id)
 }
 
-fn restore_side_branches<R: Read + Seek>(
-    reader: &mut R,
-    tree: &mut BlockTree,
-    config: HeaderCheckpointConfig,
-    active_end: u64,
-    side_count: u64,
-    best_tip_id: NodeId,
-) -> Result<(), HeaderCheckpointError> {
-    if side_count == 0 {
-        return Ok(());
-    }
-    reader.seek(SeekFrom::Start(active_end + SIDE_COUNT_LEN))?;
-    replay_side_headers(reader, tree, config, side_count)?;
-    if tree.tip_id() != Some(best_tip_id) {
-        return Err(HeaderCheckpointError::SideBranchDisplacedBestTip);
-    }
-    Ok(())
-}
-
 pub(super) const fn is_readable_version(version: u32) -> bool {
-    version == HEADER_VERSION || version == ACTIVE_ONLY_HEADER_VERSION
+    version == HEADER_VERSION
+        || version == ACTIVE_ONLY_HEADER_VERSION
+        || version == SELECTED_SPINE_HEADER_VERSION
 }
 
 fn replay_side_headers<R: Read>(
@@ -533,10 +516,10 @@ fn checkpoint_size(count: u64) -> Result<u64, HeaderCheckpointError> {
         .ok_or(HeaderCheckpointError::SizeOverflow { count })
 }
 
-pub(super) fn prefix(config: HeaderCheckpointConfig, count: u64) -> [u8; HEADER_PREFIX_LEN] {
+fn prefix(config: HeaderCheckpointConfig, count: u64, version: u32) -> [u8; HEADER_PREFIX_LEN] {
     let mut out = [0_u8; HEADER_PREFIX_LEN];
     out[..8].copy_from_slice(&HEADER_MAGIC);
-    out[8..12].copy_from_slice(&HEADER_VERSION.to_le_bytes());
+    out[8..12].copy_from_slice(&version.to_le_bytes());
     out[12..16].copy_from_slice(&config.network.magic());
     out[16..48].copy_from_slice(&config.genesis.to_le_bytes());
     out[48..].copy_from_slice(&count.to_le_bytes());

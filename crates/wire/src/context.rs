@@ -178,6 +178,13 @@ pub trait ChainControl: Send + Sync {
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<(), ChainControlError>;
 
+    fn reconsider_block(
+        &self,
+        _hash: bitcoin_rs_consensus::primitives::Hash256,
+    ) -> Result<(), ChainControlError> {
+        Err(ChainControlError::Unavailable)
+    }
+
     fn set_consensus_quarantine(
         &self,
         _evidence: bitcoin_rs_storage::recovery_evidence::ConsensusQuarantineEvidence,

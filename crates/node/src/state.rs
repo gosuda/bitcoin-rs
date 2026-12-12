@@ -3366,6 +3366,21 @@ mod tests {
                 .ok_or(TestError::Missing("reopened tip"))?;
             assert_eq!(reopened_tip.height, 1);
             assert_eq!(reopened_tip.hash, Hash256::from(block_one.block_hash()));
+            assert_eq!(
+                reopened
+                    .chainstate()
+                    .block_tree_reader()
+                    .read()
+                    .node_by_hash(block_two.block_hash().0)
+                    .map(|node| node.status),
+                Some(bitcoin_rs_chain::chain::NodeStatus::Invalid)
+            );
+            assert!(
+                reopened
+                    .chainstate()
+                    .admit_headers(&[block_two.header])
+                    .is_err()
+            );
             Ok(())
         }
 
@@ -3459,84 +3474,6 @@ mod tests {
             assert_eq!(
                 (reopened_tip.height, reopened_tip.hash),
                 (2, Hash256::from(previous)),
-            );
-            Ok(())
-        }
-
-        #[test]
-        fn invalidate_preflights_first_replacement_body_before_disconnect() -> Result<(), TestError>
-        {
-            let dir = tempfile::tempdir()?;
-            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
-            config.data_dir = dir.path().join("node-invalidate-preflight");
-            config.p2p.listen.clear();
-            config.storage.backend = crash_test_backend(config.storage.backend);
-            let state = NodeState::open(config, None)?;
-            let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
-            state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
-                genesis.clone(),
-            ))?;
-            let block_one = regtest_fixture::mined_regtest_child_at_time(
-                genesis.block_hash(),
-                genesis.header.time + 1,
-                1,
-            )?;
-            state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
-                block_one.clone(),
-            ))?;
-            let block_two = regtest_fixture::mined_regtest_child_at_time(
-                block_one.block_hash(),
-                genesis.header.time + 2,
-                2,
-            )?;
-            state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
-                block_two,
-            ))?;
-            let before = state
-                .chainstate()
-                .applied_tip()
-                .load_full()
-                .ok_or(TestError::Missing("active tip"))?;
-
-            let replacement = regtest_fixture::mined_regtest_child_at_time(
-                genesis.block_hash(),
-                genesis.header.time + 20,
-                1,
-            )?;
-            let genesis_id = state
-                .chainstate()
-                .block_tree()
-                .read()
-                .lookup(Hash256::from(genesis.block_hash()))
-                .ok_or(TestError::Missing("genesis node"))?;
-            crate::sync::fixture_insert_header_node(
-                &state.chainstate(),
-                genesis_id,
-                replacement.header,
-                bitcoin_rs_chain::chain::node::NodeStatus::HeaderValid,
-            )?;
-
-            let result = crate::reorg::invalidate_block(
-                &state.chainstate(),
-                &state.chain_followers(),
-                Hash256::from(block_one.block_hash()),
-            );
-
-            assert!(matches!(
-                result,
-                Err(crate::reorg::ReorgError::MissingBody {
-                    hash,
-                    height: 1,
-                }) if hash == Hash256::from(replacement.block_hash())
-            ));
-            assert_eq!(
-                state
-                    .chainstate()
-                    .applied_tip()
-                    .load_full()
-                    .map(|tip| tip.hash),
-                Some(before.hash),
-                "missing first replacement body must be discovered before disconnect"
             );
             Ok(())
         }

@@ -107,6 +107,7 @@ pub(super) fn plan_disconnect(
 pub(super) fn disconnect_block_admitted(
     handles: &Chainstate,
     block: &Block,
+    mode: bitcoin_rs_storage::commit::DisconnectMode<'_>,
 ) -> core::result::Result<DisconnectOutcome, crate::DisconnectError> {
     let block_hash = block.block_hash().0;
     let DisconnectPlan {
@@ -149,6 +150,7 @@ pub(super) fn disconnect_block_admitted(
         block_hash,
         parent_tip.chain_tx_count.to_wire(),
         coin_delta,
+        mode,
     )
     .map_err(fatal)?;
     handles

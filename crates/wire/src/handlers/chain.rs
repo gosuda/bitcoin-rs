@@ -199,9 +199,32 @@ pub(crate) fn getchaintips(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
             {
                 ChainTipsStatus::ValidFork
             }
-            NodeStatus::Stale | NodeStatus::Active | NodeStatus::HeaderValid => {
-                ChainTipsStatus::HeadersOnly
+            _ if let Some(source) = &ctx.chain.block_body_source => {
+                let mut cursor = Some(leaf_id);
+                let mut all_bodies = branchlen != 0;
+                for _ in 0..branchlen {
+                    let Some(branch_node) = cursor.and_then(|id| tree.node(id).ok()) else {
+                        all_bodies = false;
+                        break;
+                    };
+                    if !source
+                        .has_block_body(branch_node.height, BlockHash(branch_node.hash))
+                        .map_err(|_| {
+                            RpcError::Internal("block body index unavailable".to_owned())
+                        })?
+                    {
+                        all_bodies = false;
+                        break;
+                    }
+                    cursor = branch_node.parent;
+                }
+                if all_bodies {
+                    ChainTipsStatus::ValidHeaders
+                } else {
+                    ChainTipsStatus::HeadersOnly
+                }
             }
+            _ => ChainTipsStatus::HeadersOnly,
         };
         tips.push(ChainTips {
             height: i64::from(node.height),
@@ -958,6 +981,23 @@ pub(crate) fn invalidateblock(ctx: &Arc<Context>, params: &Value) -> Result<Valu
         )),
         Err(ChainControlError::Failed(message)) => Err(RpcError::Internal(message)),
         Err(ChainControlError::InvalidRequest(message)) => Err(RpcError::InvalidParameter(message)),
+    }
+}
+
+pub(crate) fn reconsiderblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 1)?;
+    let hash = parse_hash(required_str(params, 0, "block hash is required")?)?;
+    let control = ctx
+        .chain
+        .chain_control
+        .as_ref()
+        .ok_or(RpcError::MethodDisabled("reconsiderblock is unavailable"))?;
+    match control.reconsider_block(hash) {
+        Ok(()) => Ok(Value::new_null()),
+        Err(ChainControlError::UnknownBlock) => Err(RpcError::NotFound("block not found")),
+        Err(ChainControlError::InvalidRequest(message)) => Err(RpcError::InvalidParameter(message)),
+        Err(ChainControlError::Failed(message)) => Err(RpcError::Internal(message)),
+        Err(_) => Err(RpcError::Internal("could not reconsider block".to_owned())),
     }
 }
 
