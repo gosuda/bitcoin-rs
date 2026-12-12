@@ -1253,7 +1253,7 @@ fn trim_header_value(value: &str) -> &str {
 struct ParsedHeaders {
     content_length: Option<usize>,
     authorization: Option<String>,
-    keep_alive: bool,
+    keep_alive: Option<bool>,
     host: Option<String>,
     origin: Option<String>,
 }
@@ -1264,7 +1264,7 @@ fn read_headers(reader: &mut impl BufRead, mut header_bytes: usize) -> io::Resul
     let mut authorization = None;
     let mut host = None;
     let mut origin = None;
-    let mut keep_alive = false;
+    let mut keep_alive = None;
     let mut header_count = 0;
     loop {
         let (line, read) = read_head_line(reader, MAX_HEADER_BYTES - header_bytes)?;
@@ -1333,7 +1333,8 @@ fn read_headers(reader: &mut impl BufRead, mut header_bytes: usize) -> io::Resul
                 origin = Some(value.to_owned());
             }
         } else if name.eq_ignore_ascii_case("connection") {
-            keep_alive = value.eq_ignore_ascii_case("keep-alive");
+            keep_alive =
+                Some(keep_alive.unwrap_or(true) && value.eq_ignore_ascii_case("keep-alive"));
         }
     }
 }
@@ -1414,7 +1415,9 @@ pub(crate) fn read_request_head(
         method: method.to_owned(),
         path: path.to_owned(),
         authorization: headers.authorization,
-        keep_alive: headers.keep_alive,
+        keep_alive: headers.keep_alive.unwrap_or_else(|| {
+            version == "HTTP/1.1" && classify(method, path) == HttpRoute::JsonRpc
+        }),
         content_length,
         host: headers.host,
         origin: headers.origin,
@@ -2589,6 +2592,42 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        #[test]
+        fn authenticated_rpc_reuses_http11_until_close() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let rpc = RunningServer::start(&context, RpcSurface::Management, 8)?;
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+            let mut stream = rpc.connect()?;
+            for (version, extra, expected) in [
+                ("1.1", "", "keep-alive"),
+                (
+                    "1.1",
+                    "Connection: close\r\nConnection: keep-alive\r\n",
+                    "close",
+                ),
+                ("1.0", "", "close"),
+            ] {
+                if version == "1.0" {
+                    stream = rpc.connect()?;
+                }
+                write!(
+                    stream,
+                    "POST / HTTP/{version}\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+                    body.len()
+                )?;
+                let response = read_response(&mut stream)?;
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert!(
+                    response.contains(&format!("Connection: {expected}")),
+                    "{response}"
+                );
+                if expected == "close" {
+                    assert_eq!(stream.read(&mut [0; 1])?, 0);
+                }
+            }
+            Ok(())
         }
 
         #[test]

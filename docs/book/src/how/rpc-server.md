@@ -42,7 +42,7 @@ Validation compares both the username and a SHA-256 digest of the password with 
 - A request with credentials that fail pays a 250 ms delay before the 401 (`WRONG_CREDENTIALS_DELAY`); a request with no header fails immediately. The 401 carries `WWW-Authenticate: Basic realm="jsonrpc"` and `Connection: close` (`write_unauthorized`), and the server then drains the declared body up to 64 KiB within a 1 second budget before closing, so a pipelined request behind a refused one is never interpreted (`reject_unauthenticated_json_rpc`, `drain_request`).
 - Bitcoin Core's salted `rpcauth=` line is not implemented; the compatibility surface is `rpcuser`, `rpcpassword`, and `rpccookiefile` in `bitcoin.conf` format ([RPC chapter, Authenticate](../use/rpc.md)).
 
-One framing quirk follows from the parser: keep-alive requires the client to send `Connection: keep-alive` explicitly (`read_headers`, `server.rs`). An HTTP/1.1 client that omits the header gets one response with `Connection: close`. The keep-alive trace below shows both requests answered on one socket once the header is present.
+Authenticated HTTP/1.1 JSON-RPC requests keep the connection open by default. Read each response by its `Content-Length`, or send `Connection: close` if the client reads until EOF. HTTP/1.0 and non-RPC routes still require explicit `Connection: keep-alive` for reuse. A close request takes precedence over a repeated keep-alive field. The request cap and deadlines still apply.
 
 ## Envelope validation, batches, and the 16 MiB body
 
