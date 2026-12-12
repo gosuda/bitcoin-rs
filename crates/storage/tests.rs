@@ -4564,6 +4564,38 @@ mod prune_then_reorg {
         Ok(())
     }
 
+    #[test]
+    fn frontier_reclaim_keeps_scanning_past_an_unlinkable_orphan() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(&store, &block_files, &[(10, b"block-body")])?;
+        let retention = Arc::new(RetentionRegistry::new());
+        prune_at(&store, &block_files, &retention, 11)?;
+
+        let stuck_path = block_files.file_path(1);
+        let reclaimable_path = block_files.file_path(2);
+        std::fs::create_dir(&stuck_path)?;
+        std::fs::write(&reclaimable_path, b"orphaned-block-file")?;
+        let mut orphan_batch = store.new_batch();
+        for file_number in [1, 2] {
+            orphan_batch.put(
+                BLOCK_DATA_CF,
+                &block_file_max_height_key(file_number),
+                &encode_block_file_max_height(10),
+            );
+        }
+        store.write(orphan_batch)?;
+
+        assert!(reclaim_pruned_flat_block_files(&*store, &block_files).is_err());
+
+        assert!(
+            std::fs::metadata(&reclaimable_path).is_err(),
+            "an unlinkable orphan must not stop the reclaim of the other files"
+        );
+        assert!(!row_stored(&store, &block_file_max_height_key(2))?);
+        assert!(row_stored(&store, &block_file_max_height_key(1))?);
+        Ok(())
+    }
+
     // SYNC-07
     #[test]
     fn prune_to_height_respects_an_active_retention_lease() -> TestResult {

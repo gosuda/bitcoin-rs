@@ -519,45 +519,52 @@ impl NodeServices {
                 pool.terminate_on_producer_timeout();
             }
         }
+        let prune_quiescent = if let Some(state) = state.as_deref() {
+            match state.shutdown_prune_worker(teardown_deadline) {
+                Ok(()) => true,
+                Err(crate::state::PruneWorkerError::Panicked) => {
+                    set_first_error(&mut first_error, RunError::PruneWorkerPanicked);
+                    true
+                }
+                Err(crate::state::PruneWorkerError::JoinTimeout) => {
+                    set_first_error(
+                        &mut first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "automatic prune worker",
+                        },
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let chain_quiescent = producers_quiescent && prune_quiescent;
         let state = state.map(|state| {
-            if producers_quiescent {
+            if !producers_quiescent {
+                state.mark_commit_producer_abandoned();
+            }
+            if chain_quiescent {
                 run_before_index_shutdown_hook();
                 if let Err(error) = state.bounded_index_shutdown(
                     teardown_deadline.saturating_duration_since(std::time::Instant::now()),
                 ) {
                     set_first_error(&mut first_error, error.into());
                 }
-            } else {
-                state.mark_commit_producer_abandoned();
             }
             &*state
         });
         shutdown::mark_shutdown_stage();
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
-        if let Some(state) = state {
-            if let Err(error) = state.shutdown_prune_worker(join_deadline) {
-                set_first_error(
-                    &mut first_error,
-                    match error {
-                        crate::state::PruneWorkerError::Panicked => RunError::PruneWorkerPanicked,
-                        crate::state::PruneWorkerError::JoinTimeout => {
-                            RunError::ShutdownJoinTimeout {
-                                worker: "automatic prune worker",
-                            }
-                        }
-                    },
-                );
-            }
-        }
         self.join_core_services(state, &mut first_error, join_deadline);
         self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
-        if producers_quiescent && let Some(state) = state {
+        if chain_quiescent && let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
         run_before_recovery_recheck_hook();
-        let closed_for_recovery = producers_quiescent
+        let closed_for_recovery = chain_quiescent
             && state.is_some_and(|state| state.chainstate().is_closed_for_recovery());
-        if producers_quiescent {
+        if chain_quiescent {
             publish_clean_checkpoint_if_eligible(
                 state,
                 mode,
@@ -4182,6 +4189,132 @@ mod tests {
         assert_eq!(super::final_payout_script(&config), vec![0x52]);
         config.pool = None;
         assert_eq!(super::final_payout_script(&config), vec![0x51]);
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn teardown_shuts_down_pool_when_prune_worker_times_out() -> Result<(), TestError> {
+        use bitcoin_rs_wire::context::{PruneResult, PruneService, PruneServiceError, PruneStatus};
+        use bitcoin_rs_wire::mining::pool::ShareTarget;
+
+        struct StalledPruneService {
+            entered_tx: crossbeam_channel::Sender<()>,
+            release_rx: crossbeam_channel::Receiver<()>,
+        }
+
+        impl PruneService for StalledPruneService {
+            fn prune_to_height(
+                &self,
+                _requested_height: u32,
+            ) -> core::result::Result<PruneResult, PruneServiceError> {
+                Ok(PruneResult { pruneheight: 0 })
+            }
+
+            fn prune_to_target(
+                &self,
+            ) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.recv();
+                Ok(None)
+            }
+
+            fn status(&self) -> PruneStatus {
+                PruneStatus {
+                    pruned: true,
+                    pruneheight: None,
+                    automatic_pruning: Some(true),
+                    prune_target_size: None,
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let pool_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let pool_addr = pool_listener.local_addr()?;
+        let pool_datadir = temp.path().join("pool");
+        let mut config = isolated_config(&temp.path().join("node-prune-timeout-pool"));
+        config.mining.payout_script = vec![0x51];
+        config.pool = Some(crate::config::PoolConfig {
+            datadir: pool_datadir.clone(),
+            v1_bind: Some(pool_addr),
+            sv2_bind: None,
+            sv2_authority_key: None,
+            allow_non_loopback: false,
+            max_connections: 128,
+            max_connections_per_ip: 8,
+            share_difficulty: "1".to_owned(),
+            share_target: ShareTarget::from_pool_difficulty_decimal("1")?,
+            window_work: 1_000,
+            fee_bps: 0,
+            reward_script: vec![0x51],
+            maturity: 100,
+            payout_confirmations: 6,
+            reorg_watch_depth: 1_000,
+            min_payout_sat: 1_000,
+            max_payout_outputs: 10,
+        });
+        let mut state = NodeState::open(config, None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let coordinator = Arc::new(crate::MiningCoordinator::new(
+            state.mempool_reader(),
+            state.chainstate(),
+            state.mining_block_memory(),
+            state.stable_read(),
+            state.chain_followers(),
+            final_payout_script(state.config()),
+            state.config().mining.coinbase_reserve,
+        ));
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> = coordinator;
+        let Some(mut pool) = crate::pool::PoolService::prepare(&state, &control)? else {
+            return Err(TestError::Missing("enabled pool service"));
+        };
+        drop(pool_listener);
+        pool.start()?;
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let stalled: Arc<dyn PruneService> = Arc::new(StalledPruneService {
+            entered_tx,
+            release_rx,
+        });
+        state.install_prune_trigger_for_test(&stalled)?;
+        entered_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("stalled prune worker did not start"))?;
+
+        let mut services = NodeServices::default();
+        services.pool = Some(pool);
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+
+        let pool_left_live = services.pool.is_some();
+        let pool_lock = crate::state::lock_pool_directory(&pool_datadir);
+        let listener_closed = std::net::TcpStream::connect(pool_addr).is_err();
+        let checkpoint_bytes = std::fs::read(&current)?;
+
+        let _ = release_tx.send(());
+        drop(stalled);
+        drop(services);
+        drop(state);
+
+        assert!(
+            matches!(
+                result,
+                Err(RunError::ShutdownJoinTimeout {
+                    worker: "automatic prune worker"
+                })
+            ),
+            "unexpected teardown result: {result:?}"
+        );
+        assert!(
+            !pool_left_live,
+            "teardown must shut down the pool even when the automatic prune worker times out"
+        );
+        assert!(
+            pool_lock.is_ok(),
+            "pool datadir lock must be released during teardown, not deferred to Drop: {pool_lock:?}"
+        );
+        assert!(listener_closed, "pool listener must close during teardown");
+        assert_eq!(checkpoint_bytes, previous);
+        Ok(())
     }
 
     #[test]

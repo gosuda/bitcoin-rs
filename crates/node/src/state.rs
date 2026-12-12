@@ -117,16 +117,18 @@ impl Drop for NodeState {
             tracing::warn!(%error, "failed to shut down derived index during node state drop");
         }
         self.chainstate.request_shutdown();
-        if self.commit_producer_abandoned {
-            self.chainstate.fail_closed_for_recovery();
-        } else {
-            let _admission = self.chainstate.close();
-        }
-        if let Err(error) = self
+        self.chainstate.fail_closed_for_recovery();
+        let prune_timed_out = match self
             .shutdown_prune_worker(std::time::Instant::now() + core::time::Duration::from_secs(5))
         {
-            log::warn!("failed to join automatic prune worker during node state drop: {error}");
-        }
+            Ok(()) => false,
+            Err(error) => {
+                log::warn!("failed to join automatic prune worker during node state drop: {error}");
+                matches!(error, PruneWorkerError::JoinTimeout)
+            }
+        };
+        let _admission =
+            (!self.commit_producer_abandoned && !prune_timed_out).then(|| self.chainstate.close());
         self.p2p.shutdown();
         if let Err(error) = self
             .p2p
@@ -324,6 +326,9 @@ impl NodeState {
     pub fn request_shutdown(&self) {
         self.shutdown.trigger();
         self.chainstate.request_shutdown();
+        if let Some(trigger) = &self.prune_trigger {
+            trigger.request_close();
+        }
     }
 
     pub(crate) fn shutdown_prune_worker(
@@ -334,6 +339,19 @@ impl NodeState {
             Some(trigger) => trigger.close_and_join(deadline),
             None => Ok(()),
         }
+    }
+
+    #[cfg(all(test, feature = "pool"))]
+    pub(crate) fn install_prune_trigger_for_test(
+        &mut self,
+        service: &Arc<dyn PruneService>,
+    ) -> std::io::Result<()> {
+        let trigger = Arc::new(storage::AutomaticPruneTrigger::spawn(Arc::downgrade(
+            service,
+        ))?);
+        trigger.request();
+        self.prune_trigger = Some(trigger);
+        Ok(())
     }
 
     #[must_use]
@@ -2906,6 +2924,127 @@ mod tests {
         }
 
         #[test]
+        fn prune_one_keeps_manual_pruning_without_an_automatic_target() -> Result<(), TestError> {
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.prune_target_mb = 1;
+            let state = NodeState::open(config, None)?;
+            assert!(
+                state.prune_trigger.is_none(),
+                "manual pruning must not spawn an automatic prune worker"
+            );
+            let Some(service) = state.prune_service() else {
+                return Err(TestError::message(
+                    "manual pruning must serve pruneblockchain",
+                ));
+            };
+            let status = service.status();
+            assert!(status.pruned);
+            assert_eq!(status.automatic_pruning, Some(false));
+            assert_eq!(status.prune_target_size, None);
+            assert!(
+                matches!(service.prune_to_target(), Ok(None)),
+                "manual pruning must run no automatic pass"
+            );
+            assert_eq!(service.status().pruneheight, status.pruneheight);
+            Ok(())
+        }
+
+        #[test]
+        fn manual_prune_open_reclaims_orphaned_flat_block_files() -> Result<(), TestError> {
+            use bitcoin_rs_storage::ColumnFamily;
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.prune_target_mb = 1;
+
+            let blocks_dir = config.data_dir.join("blocks");
+            let reclaimable_path = blocks_dir.join("blk00001.dat");
+            let stuck_path = blocks_dir.join("blk00002.dat");
+            let retained_path = blocks_dir.join("blk00003.dat");
+            let current_path = blocks_dir.join("blk00004.dat");
+            let reclaimable_key = bitcoin_rs_storage::block_file_max_height_key(1);
+            let stuck_key = bitcoin_rs_storage::block_file_max_height_key(2);
+            let retained_key = bitcoin_rs_storage::block_file_max_height_key(3);
+
+            {
+                let seeded = NodeState::open(config.clone(), None)?;
+                let authority = seeded.storage.commit_authority();
+                let store = authority.store();
+                let mut batch = store.new_batch();
+                batch.put(
+                    ColumnFamily::UtxoMeta,
+                    b"node:pruneheight",
+                    &60_u32.to_be_bytes(),
+                );
+                batch.put(
+                    ColumnFamily::UtxoMeta,
+                    b"node:prune_executed",
+                    &60_u32.to_be_bytes(),
+                );
+                batch.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &reclaimable_key,
+                    &bitcoin_rs_storage::encode_block_file_max_height(59),
+                );
+                batch.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &stuck_key,
+                    &bitcoin_rs_storage::encode_block_file_max_height(58),
+                );
+                batch.put(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &retained_key,
+                    &bitcoin_rs_storage::encode_block_file_max_height(60),
+                );
+                store.write(batch)?;
+                std::fs::write(&reclaimable_path, b"orphaned-flat-file")?;
+                std::fs::create_dir(&stuck_path)?;
+                std::fs::write(&retained_path, b"retained-flat-file")?;
+                std::fs::write(&current_path, b"")?;
+            }
+
+            let reopened = NodeState::open(config, None)?;
+            assert!(
+                reopened.prune_trigger.is_none(),
+                "manual pruning must not spawn an automatic prune worker"
+            );
+            assert!(
+                std::fs::metadata(&reclaimable_path).is_err(),
+                "manual prune open must reclaim orphaned flat block files below the executed frontier"
+            );
+            assert!(
+                retained_path.exists(),
+                "files at or above the executed frontier must remain"
+            );
+            let authority = reopened.storage.commit_authority();
+            let store = authority.store();
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &reclaimable_key)?
+                    .is_none(),
+                "reclaimed orphan metadata must be deleted"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &stuck_key)?
+                    .is_some(),
+                "unlinkable orphan metadata must remain queued for retry"
+            );
+            assert!(
+                store
+                    .get(bitcoin_rs_storage::pruning::BLOCK_DATA_CF, &retained_key)?
+                    .is_some(),
+                "retained file metadata must remain"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn preserved_bytes_apply_matches_lazy_serialization() -> Result<(), TestError> {
             let local = BlockImage::from_local(
                 bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block(),
@@ -3090,7 +3229,7 @@ mod tests {
             store.write(seed)?;
             let service = Arc::new(super::super::storage::NodePruneService::new(
                 Arc::clone(&store),
-                block_files,
+                Arc::clone(&block_files),
                 authority_state.chainstate(),
                 Arc::new(AtomicU32::new(11 + CORE_REORG_SAFETY_MARGIN)),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
@@ -3107,6 +3246,14 @@ mod tests {
 
             assert_eq!(service.status().pruneheight, Some(12));
             assert_eq!(load_pruneheight(&*store)?, Some(12));
+            let reopened = super::super::storage::NodePruneService::new(
+                store,
+                block_files,
+                authority_state.chainstate(),
+                Arc::new(AtomicU32::new(11 + CORE_REORG_SAFETY_MARGIN)),
+                Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+            )?;
+            assert_eq!(reopened.status().pruneheight, Some(12));
             Ok(())
         }
 
@@ -3152,7 +3299,7 @@ mod tests {
                 authority_state.chainstate(),
                 Arc::clone(&durable_tip_height),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
-                1,
+                Some(1024 * 1024),
             )?);
             let manual = service.prune_to_height(100).map_err(|error| {
                 TestError::message(format!("capped manual prune failed: {error}"))
@@ -3164,6 +3311,7 @@ mod tests {
                 .map_err(|error| TestError::message(format!("automatic prune failed: {error}")))?
                 .ok_or_else(|| TestError::message("automatic prune selected nothing"))?;
             assert_eq!(automatic.pruneheight, 52);
+            assert_eq!(service.status().pruneheight, Some(52));
             let body_key = |height| bitcoin_rs_storage::pruning::block_body_key(height, hash);
             assert!(
                 store
@@ -3222,7 +3370,7 @@ mod tests {
                 authority_state.chainstate(),
                 Arc::new(std::sync::atomic::AtomicU32::new(400)),
                 Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
-                1,
+                Some(1024 * 1024),
             )?);
             service
                 .prune_to_height(60)
@@ -3265,6 +3413,108 @@ mod tests {
                 bitcoin_rs_storage::pruning::load_pruneheight(&*store)?,
                 Some(60)
             );
+            Ok(())
+        }
+
+        #[test]
+        fn drop_bounds_shutdown_while_a_pass_holds_the_prune_fence() -> Result<(), TestError> {
+            use bitcoin_rs_wire::context::{PruneResult, PruneServiceError, PruneStatus};
+            use std::time::Duration;
+
+            struct StalledPruneService {
+                chainstate: Arc<bitcoin_rs_chain::Chainstate>,
+                entered_tx: crossbeam_channel::Sender<()>,
+                release_rx: crossbeam_channel::Receiver<()>,
+            }
+
+            impl PruneService for StalledPruneService {
+                fn prune_to_height(
+                    &self,
+                    _requested_height: u32,
+                ) -> core::result::Result<PruneResult, PruneServiceError> {
+                    Ok(PruneResult { pruneheight: 0 })
+                }
+
+                fn prune_to_target(
+                    &self,
+                ) -> core::result::Result<Option<PruneResult>, PruneServiceError> {
+                    let _ = self.chainstate.prune_at_applied_tip(|_tip| {
+                        let _ = self.entered_tx.send(());
+                        let _ = self.release_rx.recv();
+                    });
+                    Ok(None)
+                }
+
+                fn status(&self) -> PruneStatus {
+                    PruneStatus {
+                        pruned: true,
+                        pruneheight: None,
+                        automatic_pruning: Some(true),
+                        prune_target_size: None,
+                    }
+                }
+            }
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.prune_target_mb = 0;
+            let mut state = NodeState::open(config, None)?;
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            let chainstate = state.chainstate();
+            let stalled = Arc::new(StalledPruneService {
+                chainstate,
+                entered_tx,
+                release_rx,
+            });
+            let stalled_erase: Arc<dyn PruneService> = stalled.clone();
+            let trigger = Arc::new(super::super::storage::AutomaticPruneTrigger::spawn(
+                Arc::downgrade(&stalled_erase),
+            )?);
+            drop(stalled_erase);
+            trigger.request();
+            state.prune_trigger = Some(Arc::clone(&trigger));
+            if entered_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = release_tx.send(());
+                drop(state);
+                drop(stalled);
+                return Err(TestError::message(
+                    "stalled prune pass did not enter prune fence",
+                ));
+            }
+
+            let (dropped_tx, dropped_rx) = crossbeam_channel::bounded::<()>(1);
+            let drop_thread = std::thread::spawn(move || {
+                drop(state);
+                let _ = dropped_tx.send(());
+            });
+            let completed = matches!(dropped_rx.recv_timeout(Duration::from_secs(9)), Ok(()));
+            let _ = release_tx.send(());
+            let drop_joined = drop_thread.join();
+            drop_joined.map_err(|_| TestError::message("node state drop thread panicked"))?;
+            let release_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if Arc::strong_count(&stalled) == 1 {
+                    let _ = Arc::try_unwrap(stalled).map_err(|_| {
+                        TestError::message("automatic prune worker did not release its reference")
+                    })?;
+                    break;
+                }
+                if std::time::Instant::now() >= release_deadline {
+                    drop(stalled);
+                    return Err(TestError::message(
+                        "automatic prune worker did not release its reference",
+                    ));
+                }
+                std::thread::yield_now();
+            }
+            if !completed {
+                return Err(TestError::message(
+                    "NodeState::drop waited past the shutdown deadline on a stalled prune pass",
+                ));
+            }
             Ok(())
         }
     }

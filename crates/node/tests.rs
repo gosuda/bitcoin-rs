@@ -9911,7 +9911,7 @@ mod prune_target {
     };
     use std::time::{Duration, Instant};
 
-    const TARGET_MB: u64 = 1;
+    const AUTOMATIC_TARGET_MB: u64 = 550;
     const TARGET_BYTES: u64 = 1024 * 1024;
     const PAD_BYTES: usize = 3072;
     const HEIGHTS: u32 = 400;
@@ -9945,8 +9945,9 @@ mod prune_target {
         let mut config = NodeConfig::default_for_network(NodeNetwork::Regtest);
         config.data_dir = dir.path().join("node");
         config.p2p.listen.clear();
-        config.storage.prune_target_mb = TARGET_MB;
-        let state = NodeState::open(config, None)?;
+        config.storage.prune_target_mb = AUTOMATIC_TARGET_MB;
+        let state =
+            NodeState::open_with_prune_target_bytes(config, None, TARGET_BYTES, |store| store)?;
         let genesis = Network::Regtest.genesis_block();
         let mut applied: Vec<(u32, Hash256, usize)> = Vec::new();
         let tip0 = state.apply_block(&BlockImage::from_local(genesis.clone()))?;
@@ -10148,7 +10149,7 @@ mod prune_target {
         }
         state.publish_checkpoint()?;
         drop(state);
-        config.storage.prune_target_mb = TARGET_MB;
+        config.storage.prune_target_mb = AUTOMATIC_TARGET_MB;
         let blk_path = config.data_dir.join("blocks/blk00000.dat");
         let pristine_bytes = std::fs::read(&blk_path)?;
         let mut corrupted_bytes = pristine_bytes.clone();
@@ -10159,15 +10160,20 @@ mod prune_target {
         corrupted_bytes[last_byte] ^= 0xff;
         std::fs::write(&blk_path, &corrupted_bytes)?;
         let (probe_height, probe_hash) = (applied[0].0, applied[0].1);
-        let error = NodeState::open_with_body_store(config.clone(), None, move |inner| {
-            let gated: Arc<dyn BlockBodyStore> = Arc::new(PruneGateBodies {
-                inner,
-                probe_height,
-                probe_hash,
-                released: AtomicBool::new(false),
-            });
-            gated
-        })
+        let error = NodeState::open_with_prune_target_bytes(
+            config.clone(),
+            None,
+            TARGET_BYTES,
+            move |inner| {
+                let gated: Arc<dyn BlockBodyStore> = Arc::new(PruneGateBodies {
+                    inner,
+                    probe_height,
+                    probe_hash,
+                    released: AtomicBool::new(false),
+                });
+                gated
+            },
+        )
         .err()
         .ok_or(TestError::UnexpectedSuccess(
             "reopening corrupted chain unexpectedly succeeded",

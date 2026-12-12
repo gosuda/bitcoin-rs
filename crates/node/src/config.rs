@@ -217,6 +217,13 @@ pub enum ConfigError {
         prune_target_mb: u64,
         max_prune_target_mb: u64,
     },
+    #[error(
+        "prune target {prune_target_mb} MiB is below the automatic minimum of {minimum_prune_target_mb} MiB; use 1 for manual pruning or a higher number"
+    )]
+    PruneTargetBelowMinimum {
+        prune_target_mb: u64,
+        minimum_prune_target_mb: u64,
+    },
     #[error(transparent)]
     RpcAuth(#[from] bitcoin_rs_wire::auth::AuthError),
     #[error("failed to generate RPC cookie randomness: {randomness_error}")]
@@ -540,11 +547,48 @@ fn resolve_pool(settings: &UserConfig) -> Result<Option<PoolConfig>, ConfigError
     }))
 }
 
+pub const MIN_PRUNE_TARGET_MB: u64 = 550;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PruneMode {
+    Disabled,
+    Manual,
+    Automatic { target_bytes: u64 },
+}
+
+impl PruneMode {
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    #[must_use]
+    pub const fn automatic_target_bytes(self) -> Option<u64> {
+        match self {
+            Self::Automatic { target_bytes } => Some(target_bytes),
+            Self::Disabled | Self::Manual => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StorageConfig {
     pub backend: StorageBackend,
     pub dbcache_mb: u64,
     pub prune_target_mb: u64,
+}
+
+impl StorageConfig {
+    #[must_use]
+    pub const fn prune_mode(&self) -> PruneMode {
+        match self.prune_target_mb {
+            0 => PruneMode::Disabled,
+            1 => PruneMode::Manual,
+            mb => PruneMode::Automatic {
+                target_bytes: mb.saturating_mul(1024 * 1024),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -814,6 +858,12 @@ impl NodeConfig {
         if self.p2p.relay_offers.stale_tip_prefers_blocks && !self.p2p.relay_offers.stale_tip_relay
         {
             return Err(ConfigError::StaleTipPrefersBlocks);
+        }
+        if (2..MIN_PRUNE_TARGET_MB).contains(&self.storage.prune_target_mb) {
+            return Err(ConfigError::PruneTargetBelowMinimum {
+                prune_target_mb: self.storage.prune_target_mb,
+                minimum_prune_target_mb: MIN_PRUNE_TARGET_MB,
+            });
         }
         const MAX_PRUNE_TARGET_MB: u64 = i64::MAX.unsigned_abs() / (1024 * 1024);
         if self.storage.prune_target_mb > MAX_PRUNE_TARGET_MB {
@@ -1320,8 +1370,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Auth, ConfigError, NetworkSelection, NodeConfig, ScriptIndexMode, ValidationEngine,
-        ValidationMode,
+        Auth, ConfigError, MIN_PRUNE_TARGET_MB, NetworkSelection, NodeConfig, PruneMode,
+        ScriptIndexMode, ValidationEngine, ValidationMode,
     };
     use crate::options::{
         P2pOverrides, RpcOverrides, StorageOverrides, UserConfig, ValidationOverrides,
@@ -2987,6 +3037,51 @@ mod tests {
                     result,
                     Err(ConfigError::PruneTargetTooLarge { .. })
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn prune_below_the_automatic_minimum_is_refused() {
+        for (prune_target_mb, expected_mode) in [
+            (0, Some(PruneMode::Disabled)),
+            (1, Some(PruneMode::Manual)),
+            (2, None),
+            (MIN_PRUNE_TARGET_MB - 1, None),
+            (
+                MIN_PRUNE_TARGET_MB,
+                Some(PruneMode::Automatic {
+                    target_bytes: MIN_PRUNE_TARGET_MB * 1024 * 1024,
+                }),
+            ),
+        ] {
+            let user = UserConfig {
+                storage: StorageOverrides {
+                    prune_target_mb: Some(prune_target_mb),
+                    ..StorageOverrides::default()
+                },
+                ..UserConfig::default()
+            };
+            let result = super::resolve(&[&user]);
+            match expected_mode {
+                Some(mode) => {
+                    let config = result.unwrap_or_else(|error| {
+                        panic!("prune={prune_target_mb} must be accepted: {error}")
+                    });
+                    assert_eq!(config.storage.prune_mode(), mode);
+                }
+                None => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ConfigError::PruneTargetBelowMinimum {
+                                prune_target_mb: rejected,
+                                minimum_prune_target_mb: MIN_PRUNE_TARGET_MB,
+                            }) if rejected == prune_target_mb
+                        ),
+                        "prune={prune_target_mb} must be refused: {result:?}"
+                    );
+                }
             }
         }
     }

@@ -53,15 +53,17 @@ impl AutomaticPruneTrigger {
         self.signal.wake.notify_one();
     }
 
+    pub(in crate::state) fn request_close(&self) {
+        let mut pending = self.signal.pending.lock();
+        pending.closed = true;
+        self.signal.wake.notify_one();
+    }
+
     pub(in crate::state) fn close_and_join(
         &self,
         deadline: Instant,
     ) -> Result<(), PruneWorkerError> {
-        {
-            let mut pending = self.signal.pending.lock();
-            pending.closed = true;
-            self.signal.wake.notify_one();
-        }
+        self.request_close();
         if self.timed_out.load(Ordering::SeqCst) {
             return Err(PruneWorkerError::JoinTimeout);
         }
@@ -82,9 +84,7 @@ impl AutomaticPruneTrigger {
 
 impl Drop for AutomaticPruneTrigger {
     fn drop(&mut self) {
-        let mut pending = self.signal.pending.lock();
-        pending.closed = true;
-        self.signal.wake.notify_one();
+        self.request_close();
     }
 }
 
