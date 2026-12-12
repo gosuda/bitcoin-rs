@@ -552,6 +552,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - Contents above 1 + 12 + 4,000,000 bytes are refused pre-body.
 - v2 payloads send at most 4,000,000 bytes.
 - Stalled packets retain only received bytes.
+- Proof: Known untyped commands from `CORE_UNTYPED_COMMANDS` keep distinct receive buckets, as the long form does. Truly unknown names map to generic `unknown` and do not reject the alias vector. `crates/p2p/src/transport.rs::bip333_known_untyped_and_unknown_aliases_resolve_for_accounting` sends an alias vector with `sendtxrcncl` and a truly unknown name through the encrypted reader. It checks distinct `sendtxrcncl` accounting against generic `unknown` accounting. `crates/p2p/src/transport.rs::bip333_block_overrides_resolve_before_image_lane_admission` checks that aliased commands resolve before image lane admission. The `test: bitcoin-rs-p2p` profile in `scripts/ci-pr.sh` runs both tests.
 
 ## P2P synchronization and inbound eviction scope limits
 

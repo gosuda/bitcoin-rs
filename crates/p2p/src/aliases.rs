@@ -1,14 +1,14 @@
 use bitcoin_rs_consensus::primitives::varint;
 use bytes::Bytes;
 
-use crate::compat::COMMANDS;
+use crate::compat::{COMMANDS, CORE_UNTYPED_COMMANDS};
 use crate::feature::BIP332_ID;
 use crate::packages::{PKG_RELAY_ANC, PKG_RELAY_PKGTXNS};
 use crate::peer::Peer;
 use crate::wire::read_command;
 
 const ENTRY_LEN: usize = 13;
-const _: () = assert!(COMMANDS.len() <= 255);
+const _: () = assert!(COMMANDS.len() + CORE_UNTYPED_COMMANDS.len() <= 255);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AliasError {
@@ -128,6 +128,7 @@ impl ReceiveAliases {
         for (id, name) in aliases.entries() {
             let command = COMMANDS
                 .iter()
+                .chain(CORE_UNTYPED_COMMANDS)
                 .position(|known| known.as_bytes() == name)
                 .and_then(|index| u8::try_from(index).ok())
                 .unwrap_or(u8::MAX);
@@ -136,10 +137,12 @@ impl ReceiveAliases {
     }
 
     pub(crate) fn resolve(&self, id: u8) -> Option<&'static str> {
-        let command = self.0[usize::from(id)]?;
+        let index = usize::from(self.0[usize::from(id)]?);
         Some(
             COMMANDS
-                .get(usize::from(command))
+                .iter()
+                .chain(CORE_UNTYPED_COMMANDS)
+                .nth(index)
                 .copied()
                 .unwrap_or("unknown"),
         )

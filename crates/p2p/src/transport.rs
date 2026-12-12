@@ -422,6 +422,89 @@ mod tests {
         );
     }
 
+    // P2P-01, P2P-11
+    #[test]
+    fn bip333_known_untyped_and_unknown_aliases_resolve_for_accounting() {
+        use crate::aliases::{ReceiveAliases, Set324Alias};
+
+        let aliases = Set324Alias::decode(&bytes::Bytes::from_static(
+            b"\x02\x05sendtxrcncl\0\x06frobnicate\0\0",
+        ))
+        .expect("canonical alias vector with known untyped and unknown names");
+        let mut table = ReceiveAliases::new();
+        table.apply(&aliases);
+        assert_eq!(table.resolve(5), Some("sendtxrcncl"));
+        assert_eq!(table.resolve(6), Some("unknown"));
+
+        let mut transport = v2_receiver();
+        let RecvTransport::V2(reader) = &mut transport else {
+            panic!("encrypted fixture");
+        };
+        reader.aliases = Some(Box::new(table));
+
+        let mut cipher = SendCipher::new([1; 32], [2; 32]);
+        let mut frames = Vec::new();
+        for (id, payload) in [(5_u8, [0xAA; 8]), (6_u8, [0xBB; 8])] {
+            let mut contents = vec![id];
+            contents.extend_from_slice(&payload);
+            frames.extend(cipher.seal(&contents, &[], false).expect("seal"));
+        }
+
+        let counters = Arc::new(PeerCounters::default());
+        let mut observed = Vec::new();
+        let mut stream = Cursor::new(frames);
+        let mut messages = Vec::new();
+        for _ in [5_u8, 6_u8] {
+            let (message, raw) = transport
+                .read_message(
+                    &mut stream,
+                    Magic::BITCOIN,
+                    |command, payload, len| {
+                        counters.record_msg_recv(command, len);
+                        observed.push((command.to_owned(), payload.to_vec(), len));
+                    },
+                    |_, _| Ok(()),
+                    |_, _| Ok(()),
+                )
+                .expect("aliased frame decodes")
+                .expect("aliased frame delivers a message");
+            messages.push((message, raw));
+        }
+
+        assert!(matches!(
+            &messages[0].0,
+            crate::Message::Unknown { command, .. }
+            if command.as_ref() == "sendtxrcncl"
+        ));
+        assert_eq!(&messages[0].1[..], &[0xAA; 8][..]);
+        assert!(matches!(
+            &messages[1].0,
+            crate::Message::Unknown { command, .. }
+            if command.as_ref() == "unknown"
+        ));
+        assert_eq!(&messages[1].1[..], &[0xBB; 8][..]);
+        assert_eq!(
+            observed,
+            vec![
+                ("sendtxrcncl".to_owned(), vec![0xAA; 8], PACKET_OVERHEAD + 9),
+                ("unknown".to_owned(), vec![0xBB; 8], PACKET_OVERHEAD + 9),
+            ]
+        );
+        assert_eq!(
+            counters.recv_per_message(),
+            vec![
+                (
+                    "sendtxrcncl",
+                    u64::try_from(PACKET_OVERHEAD + 9).expect("fits u64")
+                ),
+                (
+                    "*other*",
+                    u64::try_from(PACKET_OVERHEAD + 9).expect("fits u64")
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn a_v2_decoy_packet_charges_nothing() {
         let mut cipher = SendCipher::new([1; 32], [2; 32]);
