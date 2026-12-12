@@ -644,6 +644,11 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_P2P_PACKAGE_RELAY", parse_bool]
                         toml native("p2p_package_relay")
                     }
+                    bip333_aliases as p2p_bip333_aliases: Option<bool> {
+                        cli[#[arg(long = "p2p-bip333-aliases", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_P2P_BIP333_ALIASES", parse_bool]
+                        toml native("p2p_bip333_aliases")
+                    }
                     stale_tip_relay as p2p_stale_tip_relay: Option<bool> {
                         cli[#[arg(long = "p2p-stale-tip-relay", num_args = 0..=1, default_missing_value = "true")]]
                         env["BITCOIN_RS_P2P_STALE_TIP_RELAY", parse_bool]

@@ -734,6 +734,17 @@ p2p_noban = ["192.0.2.99/24", "::1"]
     fn relay_features_are_opt_in_per_flag_and_follow_layer_precedence() -> Result<()> {
         let off = resolve(&[])?.p2p.relay_offers;
         assert!(!off.package_relay && !off.stale_tip_relay && !off.stale_tip_prefers_blocks);
+        assert!(!off.bip333_aliases);
+        let aliases: UserConfig = toml::from_str("p2p_bip333_aliases = true")?;
+        let offers = resolve(&[&aliases])?.p2p.relay_offers;
+        assert!(offers.bip333_aliases && !offers.package_relay && !offers.stale_tip_relay);
+        let disabled = environment("BITCOIN_RS_P2P_BIP333_ALIASES", "false")?;
+        assert!(
+            !resolve(&[&aliases, &disabled])?
+                .p2p
+                .relay_offers
+                .bip333_aliases
+        );
 
         let package: UserConfig = toml::from_str("p2p_package_relay = true")?;
         let offers = resolve(&[&package])?.p2p.relay_offers;

@@ -759,7 +759,7 @@ mod tests {
         let command = "block"
             .parse::<bitcoin::p2p::message::CommandString>()
             .map_err(std::io::Error::other)?;
-        let contents = crate::bip324::msg_type::encode(&command, block.bytes());
+        let contents = crate::bip324::msg_type::encode(&command, block.bytes(), None);
         let mut sender = crate::bip324::SendCipher::new([1; 32], [2; 32]);
         let bytes = sender
             .seal(&contents, &[], false)
@@ -773,7 +773,10 @@ mod tests {
                         Vec::new(),
                     ),
                 )),
-                send: crate::transport::SendTransport::V2(Box::new(sender)),
+                send: crate::transport::SendTransport::V2 {
+                    cipher: Box::new(sender),
+                    aliases: None,
+                },
                 protocol: crate::transport::TransportProtocol::V2 {
                     session_id: [0; 32],
                 },

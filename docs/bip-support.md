@@ -52,8 +52,9 @@ Linked capability names lead to code or tests; notes link scope and evidence own
 | 159 | [Limited-network service](../crates/node/src/state/open.rs) | ✅ | - | Pruned nodes advertise NETWORK_LIMITED + WITNESS |
 | 324 | [v2 transport](../crates/p2p/src/transport.rs) | ✅ | ✓ | On by default (`--v2transport=false` opts out); [Core 31.1 interop in both directions](api/ecosystem-compat.toml) under [CORE-06](contracts/core-differential.md); [vectors](../testdata/wire/data/bip324) and [negotiation tests](../crates/p2p/src/listener.rs) |
 | 330 | [Erlay](https://github.com/gosuda/bitcoin-rs/issues/1501) | ❌ | - | Explicitly deferred backlog (#1501 tracks the deferral, so the policy keeps it `Unsupported` rather than `Planned`); sendtxrcncl ignored |
+| 333 | [BIP324 command aliases](../crates/p2p/src/aliases.rs) | 🧪 | - | [Pinned draft](https://github.com/bitcoin/bips/blob/fdcd8024595bc1e97db73883e716dbb91627c371/bip-0333.md); `--p2p-bip333-aliases` enables per-direction aliases on v2 only; off by default; in-tree tests only |
 | 339 | [Wtxid relay](../crates/p2p/src/peer.rs) | ✅ | - | Negotiation, announcements and getdata |
-| 434 | [Feature negotiation](../crates/p2p/src/feature.rs) | 🧪 | - | Draft-pinned `feature` codec and pre-`verack` negotiation at protocol 70017; no feature is announced; local proof pending; Core 31.1 does not support BIP434 ([policy §7](policies/p2p-compatibility.md#7-deviation-ledger)) |
+| 434 | [Feature negotiation](../crates/p2p/src/feature.rs) | 🧪 | - | Draft-pinned `feature` codec and pre-`verack` negotiation at protocol 70017; BIP332 and BIP333 offers are off by default; Core 31.1 does not support BIP434 ([policy §7](policies/p2p-compatibility.md#7-deviation-ledger)) |
 | 35 | [Mempool request](../crates/p2p/src/dispatch.rs) | ❌ | - | Command decoded then ignored |
 
 ## Mining

@@ -5,6 +5,7 @@
 pub mod addrman;
 #[cfg(not(feature = "fuzzing"))]
 pub(crate) mod addrman;
+pub mod aliases;
 #[cfg(feature = "fuzzing")]
 pub mod bip324;
 #[cfg(not(feature = "fuzzing"))]

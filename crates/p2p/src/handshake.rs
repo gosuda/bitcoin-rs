@@ -50,6 +50,7 @@ pub fn negotiated_features<S>(peer: &Peer<S>, remote_version: u32) -> Vec<Featur
         peer.stale_tip_offer
             .map(FeatureAnnouncement::bip332)
             .into_iter()
+            .chain(peer.bip333_offer.then(FeatureAnnouncement::bip333))
             .collect(),
     )
 }
@@ -75,6 +76,7 @@ const fn post_verack_messages() -> [Message; 1] {
 pub(crate) fn send_post_verack_messages<S: Read + Write>(
     peer: &mut Peer<S>,
 ) -> Result<(), PeerError> {
+    peer.send_bip333_aliases()?;
     for message in post_verack_messages() {
         peer.send(&message)?;
     }

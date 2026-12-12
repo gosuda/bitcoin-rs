@@ -57,6 +57,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--fast-sync` | `[bool]` | `false` | Enables the fast-sync path. |
 | `--v2transport` | `[bool]` | `true` | Negotiates BIP324 v2 transport; `--v2transport=false` keeps v1. |
 | `--p2p-package-relay` | `[bool]` | `false` | Offers package relay. |
+| `--p2p-bip333-aliases` | `[bool]` | `false` | Enables experimental BIP333 message aliases on encrypted v2 connections only. |
 | `--p2p-stale-tip-relay` | `[bool]` | `false` | Offers stale-tip relay. |
 | `--p2p-stale-tip-prefers-blocks` | `[bool]` | `false` | Prefers block announcements for stale tips; requires stale-tip relay. |
 

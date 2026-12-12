@@ -43,7 +43,10 @@ pub(crate) enum RecvTransport {
 #[derive(Debug)]
 pub(crate) enum SendTransport {
     V1(Magic),
-    V2(Box<SendCipher>),
+    V2 {
+        cipher: Box<SendCipher>,
+        aliases: Option<crate::aliases::Set324Alias>,
+    },
 }
 
 #[derive(Debug)]
@@ -159,18 +162,21 @@ impl RecvTransport {
                 let Some(contents) = contents else {
                     return Ok(None);
                 };
-                let Some((command, payload)) = msg_type::decode(&contents) else {
+                let Some((command, offset)) =
+                    msg_type::split(&contents, packets.aliases.as_deref())
+                else {
                     account("", &[], crate::bip324::PACKET_OVERHEAD + contents.len());
                     return Ok(None);
                 };
+                let payload = contents.slice(offset..);
                 account(
-                    &command,
+                    command,
                     &payload,
                     crate::bip324::PACKET_OVERHEAD + contents.len(),
                 );
-                check(&command, &payload)?;
-                admit(&command, &payload)?;
-                let message = decode_payload(&command, &payload)?;
+                check(command, &payload)?;
+                admit(command, &payload)?;
+                let message = decode_payload(command, &payload)?;
                 Ok(Some((message, payload)))
             }
         }
@@ -181,9 +187,9 @@ impl SendTransport {
     pub(crate) fn encode(&mut self, message: &Message) -> Result<FramedMessage, PeerError> {
         match self {
             Self::V1(magic) => encode_frame(*magic, message),
-            Self::V2(cipher) => {
+            Self::V2 { cipher, aliases } => {
                 let payload = message_payload(message)?;
-                let contents = msg_type::encode(&message.command(), &payload);
+                let contents = msg_type::encode(&message.command(), &payload, aliases.as_ref());
                 let packet = cipher
                     .seal(&contents, &[], false)
                     .map_err(|error| transport_error(error.into()))?;
@@ -230,7 +236,10 @@ pub(crate) fn establish<S: Read + Write>(
                 } = *session;
                 return Ok(Negotiated {
                     recv: RecvTransport::V2(Box::new(recv)),
-                    send: SendTransport::V2(Box::new(send)),
+                    send: SendTransport::V2 {
+                        cipher: Box::new(send),
+                        aliases: None,
+                    },
                     protocol: TransportProtocol::V2 { session_id },
                 });
             }
@@ -319,7 +328,7 @@ mod tests {
         let command = "block"
             .parse::<bitcoin::p2p::message::CommandString>()
             .expect("block command");
-        let contents = msg_type::encode(&command, &payload);
+        let contents = msg_type::encode(&command, &payload, None);
         let mut cipher = SendCipher::new([1; 32], [2; 32]);
         let packet = cipher.seal(&contents, &[], false).expect("seal");
 
@@ -362,6 +371,137 @@ mod tests {
                 u64::try_from(PACKET_OVERHEAD + contents.len()).expect("fits u64")
             )],
             "the refused block's wire bytes land in the block bucket"
+        );
+    }
+
+    // P2P-01, P2P-11
+    #[test]
+    fn bip333_block_overrides_resolve_before_image_lane_admission() {
+        use crate::aliases::{ReceiveAliases, Set324Alias};
+        use crate::inbound::block_memory::{BLOCK_INGRESS_BYTES, BlockMemory};
+
+        let mut transport = v2_receiver();
+        let RecvTransport::V2(reader) = &mut transport else {
+            panic!("encrypted fixture");
+        };
+        let mut table = ReceiveAliases::new();
+        let aliases = Set324Alias::decode(&bytes::Bytes::from_static(
+            b"\x02\x02ping\0\0\0\0\0\0\0\0\x12block\0\0\0\0\0\0\0",
+        ))
+        .expect("canonical alias vector");
+        table.apply(&aliases);
+        reader.aliases = Some(Box::new(table));
+        let memory = Arc::new(BlockMemory::default());
+        let _held = memory
+            .try_reserve(BLOCK_INGRESS_BYTES - 1)
+            .expect("hold the image lane");
+        transport.bind_memory(&memory).expect("bind memory");
+        let mut cipher = SendCipher::new([1; 32], [2; 32]);
+        let mut frames = Vec::new();
+        for id in [2, 18] {
+            let mut contents = vec![id];
+            contents.extend_from_slice(&123_u64.to_le_bytes());
+            frames.extend(cipher.seal(&contents, &[], false).expect("seal"));
+        }
+        let mut stream = Cursor::new(frames);
+        let mut accounted = Vec::new();
+        let mut read = || {
+            transport.read_message(
+                &mut stream,
+                Magic::BITCOIN,
+                |command, _, size| accounted.push((command.to_owned(), size)),
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            )
+        };
+        assert!(matches!(read(), Ok(Some((crate::Message::Ping(123), _)))));
+        assert_eq!(read().expect("drop before block decode"), None);
+        assert_eq!(
+            accounted,
+            [("ping".to_owned(), 29), ("block".to_owned(), 29)]
+        );
+    }
+
+    // P2P-01, P2P-11
+    #[test]
+    fn bip333_known_untyped_and_unknown_aliases_resolve_for_accounting() {
+        use crate::aliases::{ReceiveAliases, Set324Alias};
+
+        let aliases = Set324Alias::decode(&bytes::Bytes::from_static(
+            b"\x02\x05sendtxrcncl\0\x06frobnicate\0\0",
+        ))
+        .expect("canonical alias vector with known untyped and unknown names");
+        let mut table = ReceiveAliases::new();
+        table.apply(&aliases);
+        assert_eq!(table.resolve(5), Some("sendtxrcncl"));
+        assert_eq!(table.resolve(6), Some("unknown"));
+
+        let mut transport = v2_receiver();
+        let RecvTransport::V2(reader) = &mut transport else {
+            panic!("encrypted fixture");
+        };
+        reader.aliases = Some(Box::new(table));
+
+        let mut cipher = SendCipher::new([1; 32], [2; 32]);
+        let mut frames = Vec::new();
+        for (id, payload) in [(5_u8, [0xAA; 8]), (6_u8, [0xBB; 8])] {
+            let mut contents = vec![id];
+            contents.extend_from_slice(&payload);
+            frames.extend(cipher.seal(&contents, &[], false).expect("seal"));
+        }
+
+        let counters = Arc::new(PeerCounters::default());
+        let mut observed = Vec::new();
+        let mut stream = Cursor::new(frames);
+        let mut messages = Vec::new();
+        for _ in [5_u8, 6_u8] {
+            let (message, raw) = transport
+                .read_message(
+                    &mut stream,
+                    Magic::BITCOIN,
+                    |command, payload, len| {
+                        counters.record_msg_recv(command, len);
+                        observed.push((command.to_owned(), payload.to_vec(), len));
+                    },
+                    |_, _| Ok(()),
+                    |_, _| Ok(()),
+                )
+                .expect("aliased frame decodes")
+                .expect("aliased frame delivers a message");
+            messages.push((message, raw));
+        }
+
+        assert!(matches!(
+            &messages[0].0,
+            crate::Message::Unknown { command, .. }
+            if command.as_ref() == "sendtxrcncl"
+        ));
+        assert_eq!(&messages[0].1[..], &[0xAA; 8][..]);
+        assert!(matches!(
+            &messages[1].0,
+            crate::Message::Unknown { command, .. }
+            if command.as_ref() == "unknown"
+        ));
+        assert_eq!(&messages[1].1[..], &[0xBB; 8][..]);
+        assert_eq!(
+            observed,
+            vec![
+                ("sendtxrcncl".to_owned(), vec![0xAA; 8], PACKET_OVERHEAD + 9),
+                ("unknown".to_owned(), vec![0xBB; 8], PACKET_OVERHEAD + 9),
+            ]
+        );
+        assert_eq!(
+            counters.recv_per_message(),
+            vec![
+                (
+                    "sendtxrcncl",
+                    u64::try_from(PACKET_OVERHEAD + 9).expect("fits u64")
+                ),
+                (
+                    "*other*",
+                    u64::try_from(PACKET_OVERHEAD + 9).expect("fits u64")
+                ),
+            ]
         );
     }
 
