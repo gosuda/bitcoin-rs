@@ -57,12 +57,14 @@ unsafe impl GlobalAlloc for TrackingAllocator {
         let reallocated = unsafe { System.realloc(ptr, layout, size) };
         if !reallocated.is_null() {
             record(size);
-            let _ = DEALLOCATIONS.try_with(|deallocations| {
-                let (deallocated, count) = deallocations.get();
-                if deallocated == Some(layout.size()) {
-                    deallocations.set((deallocated, count.saturating_add(1)));
-                }
-            });
+            if reallocated != ptr {
+                let _ = DEALLOCATIONS.try_with(|deallocations| {
+                    let (deallocated, count) = deallocations.get();
+                    if deallocated == Some(layout.size()) {
+                        deallocations.set((deallocated, count.saturating_add(1)));
+                    }
+                });
+            }
         }
         reallocated
     }
@@ -114,7 +116,7 @@ fn realloc_counts_the_replaced_allocation() -> Result<(), std::alloc::LayoutErro
     let new_size = 256;
     let new_layout = Layout::from_size_align(new_size, 8)?;
     let allocator = TrackingAllocator;
-    let (deallocated, deallocations) = count_deallocations(old_layout.size(), || {
+    let ((original, reallocated), deallocations) = count_deallocations(old_layout.size(), || {
         // SAFETY: The layout is valid and the allocation is not used before deallocation.
         let ptr = unsafe { allocator.alloc(old_layout) };
         assert!(!ptr.is_null());
@@ -123,10 +125,10 @@ fn realloc_counts_the_replaced_allocation() -> Result<(), std::alloc::LayoutErro
         assert!(!reallocated.is_null());
         // SAFETY: `reallocated` is the live allocation returned for `new_layout`.
         unsafe { allocator.dealloc(reallocated, new_layout) };
-        reallocated
+        (ptr, reallocated)
     });
-    assert!(!deallocated.is_null());
-    assert_eq!(deallocations, 1);
+    assert!(!reallocated.is_null());
+    assert_eq!(deallocations, usize::from(reallocated != original));
     Ok(())
 }
 
