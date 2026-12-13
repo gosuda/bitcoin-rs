@@ -320,21 +320,30 @@ implement BIP-based capabilities in `bitcoin-rs`. The
 lifecycle decisions; contributors can follow this lightweight path:
 
 1. **Propose:** Open an ordinary GitHub issue (or join an existing discussion)
-   with a link to the BIP or pinned draft revision, the intended node-facing
-   use case, and an initial validation or interoperability idea. Non-consensus
-   BIPs are explicitly welcome **before Bitcoin Core merges or ships them**; a
-   Core merge is not a prerequisite for proposing or exploring an idea here.
-2. **Experiment:** Small, reversible, opt-in (default-off) implementation PRs
-   are welcome. State which existing crate and state owner the implementation
-   extends, and provide the first bounded proof (such as reference vectors,
-   codecs, or a regtest prototype). Full production interoperability evidence
-   is not required just to explore or merge an isolated experiment.
-3. **Validate and promote:** Merging an experimental implementation is distinct
-   from declaring production or `Shipped` compatibility. Promotion requires the
-   policy's stronger external-consumer evidence, sync safety, and measured
-   resource costs. Review is grounded in consensus invariance, synchronization
-   safety, clean ownership, and bounded overhead, not whether Core accepted the
-   idea first.
+   with the `research` label, a link to the BIP or pinned draft revision, the
+   intended node-facing use case, and an initial validation or interoperability
+   idea. Non-consensus BIPs are explicitly welcome **before Bitcoin Core merges
+   or ships them**; a Core merge is not a prerequisite for proposing or
+   exploring an idea here.
+2. **Isolate and experiment:** Place unactivated consensus changes,
+   experimental historical-validation paths, and unstable relay protocols in a
+   dedicated `research/<topic>` branch cut from a recorded `dev` commit rather
+   than merging them into `dev`. Keep competing proposals in separate topic
+   branches, sync `dev` into `research/<topic>` by controlled merge or rebase,
+   and target topic PRs at `research/<topic>` (CI rejects direct `research/*`
+   PRs against `dev` or `main`). Read-only analytics and justified
+   non-consensus extensions may target `dev` behind small, reversible,
+   default-off PRs with zero consensus impact. State which existing crate and
+   state owner the implementation extends, and provide the first bounded proof
+   (reference vectors, codecs, or a regtest prototype).
+3. **Backport, promote, or retire:** Return generally useful fixes or
+   performance gains from a research branch through focused production PRs
+   targeting `dev` under ordinary production gates. Promotion of a protocol
+   capability requires explicit PRs reviewed against the
+   [BIP adoption policy](docs/policies/bip-adoption.md#8-branch-release-and-promotion-isolation)
+   (`Shipped` external-consumer evidence, sync safety, and measured resource
+   costs). Record negative results in the tracking issue and retire obsolete
+   research branches (`archive/research/<topic>` tag, then delete branch).
 
 This workflow is intentionally lightweight: there is no separate BIP registry,
 governance committee, scorecard, mandatory proposal template, or custom CI gate.

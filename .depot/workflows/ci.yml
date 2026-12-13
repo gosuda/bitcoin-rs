@@ -33,6 +33,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Branch boundary
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [[ "$HEAD_REF" == research/* && ( "$BASE_REF" == "dev" || "$BASE_REF" == "main" ) ]]; then
+            echo "::error::Research branch ${HEAD_REF} must not target ${BASE_REF}. Open a focused production PR instead (docs/policies/bip-adoption.md#8-branch-release-and-promotion-isolation)."
+            exit 1
+          fi
       - run: bash scripts/ci-setup.sh deny
       - run: ./scripts/ci-pr.sh fmt
       - run: ./scripts/ci-pr.sh deny
