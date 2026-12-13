@@ -183,6 +183,7 @@ skip = [
     # windows-only metadata targets; multiple versions pinned by different win crates.
     { crate = "windows-sys@0.59.0", reason = "windows-only split" },
     { crate = "windows-sys@0.60.2", reason = "windows-only split" },
+    { crate = "windows-sys@0.101.0", reason = "generator 0.8.13 via loom pulls the windows 0.101 line" },
     { crate = "windows-targets@0.52.6", reason = "windows-only split" },
     { crate = "windows_aarch64_gnullvm@0.52.6", reason = "windows-only split" },
     { crate = "windows_aarch64_msvc@0.52.6", reason = "windows-only split" },
@@ -193,6 +194,7 @@ skip = [
     { crate = "windows_x86_64_gnullvm@0.52.6", reason = "windows-only split" },
     { crate = "windows_x86_64_msvc@0.52.6", reason = "windows-only split" },
     { crate = "windows-link@0.100.0", reason = "generator 0.8.12 via loom pulls the windows 0.100 line" },
+    { crate = "windows-link@0.101.0", reason = "generator 0.8.13 via loom pulls the windows 0.101 line" },
 ]
 
 [sources]
