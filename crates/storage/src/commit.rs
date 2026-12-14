@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bitcoin_rs_consensus::primitives::{Hash256, Header};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
+use smallvec::SmallVec;
 
-use crate::block_file::BlockFilePosition;
+use crate::block_body::indexed_position_matches;
+use crate::block_file::{BlockFilePosition, stage_block_file_max_height};
 use crate::coins::{CoinStore, WindowDelta};
 use crate::durable_head::{
     DURABLE_HEAD_KEY, DurableHead, SCRIPT_ATTESTATION_KEY, ScriptAttestation,
@@ -207,7 +209,7 @@ pub struct AcceptedPrefix {
 pub enum CommitError {
     #[error("mutation admission is closed due to a prior ambiguous storage failure")]
     AdmissionClosed,
-    #[error("durable head moved since it was read")]
+    #[error("durable head or body index moved since it was read")]
     PreconditionFailed,
     #[error("a direct coin write was requested while an epoch holds dirty coin records")]
     EpochOpen,
@@ -294,7 +296,7 @@ impl CommitAuthority {
     /// One atomic engine batch: head, attestation, undo rows, body index and
     /// the dirty coin records of the epoch (TLA `CommitBatch`, RCV-02,
     /// CMT-01, CMT-02 step 4), plus the coin statistics row of a new head
-    /// (RCV-19).
+    /// (RCV-22).
     ///
     /// The dirty records become clean strictly after durable success (TLA
     /// `InstallCache`, CMT-02 step 5, CMT-03). Every failure drops the dirty
@@ -331,7 +333,20 @@ impl CommitAuthority {
         self.coins.validate_dirty_absence()?;
         let coin_delta = self.coins.dirty_delta();
         let mut batch = self.store.new_batch();
-        self.stage_commit_rows(&mut batch, prefix)?;
+        self.stage_attestation_rows(
+            &mut batch,
+            prefix.expected_head.as_ref(),
+            &prefix.next_head,
+            prefix.attestation,
+        )?;
+
+        for (height, hash, record) in &prefix.undo_rows {
+            batch.put_value(
+                ColumnFamily::UndoData,
+                &block_undo_key(*height, *hash),
+                record.clone(),
+            );
+        }
         self.coins.append_window(&mut batch, &coin_delta)?;
         let new_head = prefix.expected_head != Some(prefix.next_head);
         let stats = (new_head && self.coins.tracks_coin_stats())
@@ -341,28 +356,12 @@ impl CommitAuthority {
             self.coins
                 .append_stats(&mut batch, stats, &prefix.next_head);
         }
-        let fence = self.head_fence(prefix.expected_head.as_ref())?;
-        batch.put(
-            ColumnFamily::UtxoMeta,
-            DURABLE_HEAD_KEY,
-            &prefix.next_head.encode(),
-        );
-
-        let write_result = self.store.write_durable_if(&[fence.as_condition()], batch);
-        match write_result {
-            Ok(true) => {
-                #[cfg(any(test, feature = "test-seam"))]
-                self.notify_commit(prefix);
-                self.coins.install_committed(&coin_delta, stats.as_ref());
-                self.coins.discard_dirty();
-                Ok(DurableReceipt::from_head(&prefix.next_head))
-            }
-            Ok(false) => Err(CommitError::PreconditionFailed),
-            Err(err) => {
-                self.close_admission();
-                Err(CommitError::Storage(err))
-            }
-        }
+        self.write_fenced_batch(batch, prefix)?;
+        #[cfg(any(test, feature = "test-seam"))]
+        self.notify_commit(prefix);
+        self.coins.install_committed(&coin_delta, stats.as_ref());
+        self.coins.discard_dirty();
+        Ok(DurableReceipt::from_head(&prefix.next_head))
     }
 
     fn head_fence(&self, expected: Option<&DurableHead>) -> Result<HeadFence, CommitError> {
@@ -383,58 +382,71 @@ impl CommitAuthority {
         }
     }
 
-    fn stage_commit_rows(
+    fn write_fenced_batch(
         &self,
-        batch: &mut crate::batch::BufferedWriteBatch,
+        mut batch: crate::BufferedWriteBatch,
         prefix: &AcceptedPrefix,
     ) -> Result<(), CommitError> {
-        self.stage_attestation_rows(
-            batch,
-            prefix.expected_head.as_ref(),
-            &prefix.next_head,
-            prefix.attestation,
-        )?;
-
-        for (height, hash, record) in &prefix.undo_rows {
-            batch.put_value(
-                ColumnFamily::UndoData,
-                &block_undo_key(*height, *hash),
-                record.clone(),
-            );
-        }
-
+        let mut locators = SmallVec::<[_; 1]>::with_capacity(prefix.body_rows.len());
         let mut file_heights = std::collections::BTreeMap::<u32, u32>::new();
-        for (height, hash, position) in &prefix.body_rows {
-            batch.put(
-                BLOCK_DATA_CF,
-                &block_body_key(*height, *hash),
-                &position.encode(),
-            );
+        let unique_heights = prefix.body_rows.is_sorted_by(|a, b| a.0 < b.0);
+        for &(height, hash, position) in &prefix.body_rows {
+            let key = block_body_key(height, hash);
+            let value = position.encode();
+            if unique_heights && indexed_position_matches(&*self.store, &key, height, position)? {
+                locators.push((key, value));
+            } else {
+                batch.put(BLOCK_DATA_CF, &key, &value);
+            }
             file_heights
                 .entry(position.file_no)
-                .and_modify(|maximum| *maximum = (*maximum).max(*height))
-                .or_insert(*height);
+                .and_modify(|maximum| *maximum = (*maximum).max(height))
+                .or_insert(height);
         }
+
+        let mut maxima = SmallVec::<[_; 1]>::with_capacity(file_heights.len());
         for (file_no, maximum) in file_heights {
             let key = crate::block_file_max_height_key(file_no);
-            let prior = self.store.get(BLOCK_DATA_CF, &key)?;
-            let maximum = match prior {
-                Some(bytes) => crate::decode_block_file_max_height(&bytes)
-                    .ok_or_else(|| {
-                        StorageError::IncompatibleData(
-                            "invalid block-file maximum height".to_owned(),
-                        )
-                    })?
-                    .max(maximum),
-                None => maximum,
-            };
-            batch.put(
-                BLOCK_DATA_CF,
-                &key,
-                &crate::encode_block_file_max_height(maximum),
-            );
+            let prior = stage_block_file_max_height(&*self.store, &mut batch, &key, maximum)?;
+            maxima.push((key, prior));
         }
-        Ok(())
+
+        let fence = self.head_fence(prefix.expected_head.as_ref())?;
+        batch.put(
+            ColumnFamily::UtxoMeta,
+            DURABLE_HEAD_KEY,
+            &prefix.next_head.encode(),
+        );
+        let mut conditions = SmallVec::<[_; 3]>::with_capacity(1 + locators.len() + maxima.len());
+        conditions.push(fence.as_condition());
+        for (key, expected) in &locators {
+            conditions.push(WriteCondition::Equals {
+                cf: BLOCK_DATA_CF,
+                key,
+                expected,
+            });
+        }
+        for (key, prior) in &maxima {
+            conditions.push(match prior {
+                Some(expected) => WriteCondition::Equals {
+                    cf: BLOCK_DATA_CF,
+                    key,
+                    expected,
+                },
+                None => WriteCondition::Absent {
+                    cf: BLOCK_DATA_CF,
+                    key,
+                },
+            });
+        }
+        match self.store.write_durable_if(&conditions, batch) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(CommitError::PreconditionFailed),
+            Err(error) => {
+                self.close_admission();
+                Err(CommitError::Storage(error))
+            }
+        }
     }
 
     fn stage_attestation_rows(
