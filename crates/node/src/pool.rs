@@ -25,6 +25,7 @@ pub(crate) struct PoolService {
     #[cfg(feature = "pool-sv2")]
     control: Arc<dyn MiningControl>,
     chain: Arc<ledger::NodeChainView>,
+    generation: Arc<crate::mining::MiningGenerationSignal>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
     abandoned: Arc<AtomicBool>,
@@ -89,6 +90,15 @@ fn composed_core_config(max_connections: u32) -> Result<ComposedCore, RunError> 
     })
 }
 
+fn attach_worker(
+    generation: &crate::mining::MiningGenerationSignal,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> bitcoin_rs_consensus::latch::HookGuard {
+    let current = Arc::new(std::thread::current());
+    generation.attach_pool_worker(&current);
+    cancel.on_cancel(move || current.unpark())
+}
+
 impl PoolService {
     pub(crate) fn prepare(
         state: &crate::state::NodeState,
@@ -137,6 +147,7 @@ impl PoolService {
             #[cfg(feature = "pool-sv2")]
             control: Arc::clone(control),
             chain,
+            generation: state.mining_generation_signal(),
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
             abandoned: Arc::new(AtomicBool::new(false)),
@@ -227,13 +238,13 @@ impl PoolService {
         let core = Arc::clone(&self.core);
         let host = Arc::clone(&self.host);
         let chain = Arc::clone(&self.chain);
+        let generation = Arc::clone(&self.generation);
         let cancel = self.cancel.reader();
         self.worker = Some(
             std::thread::Builder::new()
                 .name("pool-reconcile".into())
                 .spawn(move || {
-                    let current = std::thread::current();
-                    let _guard = cancel.on_cancel(move || current.unpark());
+                    let _guard = attach_worker(&generation, &cancel);
                     while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
                         match core.refresh(None, Vec::new()) {
                             Ok(_) => {
@@ -1474,6 +1485,50 @@ mod tests {
         );
         drop(service);
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
+        Ok(())
+    }
+
+    // POOL-09, API-11
+    #[test]
+    fn generation_publications_wake_the_pool_worker_without_a_timer() -> TestResult {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let (state, mut service) = prepared_service(directory.path(), 1)?;
+        let generation = state.mining_generation_signal();
+        let (ready, attached) = mpsc::sync_channel(1);
+        let (woke, refresh) = mpsc::sync_channel(1);
+        let signal = Arc::clone(&service.generation);
+        let cancel = service.cancel_reader();
+        service.worker = Some(std::thread::Builder::new().spawn(move || {
+            let _guard = super::attach_worker(&signal, &cancel);
+            let _ = ready.send(());
+            while !cancel.is_triggered() {
+                std::thread::park();
+                let _ = woke.try_send(());
+            }
+        })?);
+        let deadline = Duration::from_secs(5);
+        attached
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("worker did not attach"))?;
+        generation.publish_generation();
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost generation wake"))?;
+        generation.publish_generation_from(11);
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost membership wake"))?;
+        generation.publish_block_generation(
+            Hash256::from_le_bytes(&[1; 32]),
+            &bitcoin_rs_mempool::MutationResult::empty(),
+        );
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost tip wake"))?;
+        service.shutdown(std::time::Instant::now() + deadline)?;
         Ok(())
     }
 
