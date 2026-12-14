@@ -619,6 +619,33 @@ class ModelEvidenceTests(unittest.TestCase):
         self.assertEqual(result["native_rc"], 0)
         self.assertEqual(result["evidence_rc"], 0)
 
+    def test_tlc_shares_worker_budget_across_active_lanes(self) -> None:
+        tlc_output = (
+            'print("Model checking completed. No error has been found.\\n'
+            'Checking 1 temporal properties for the complete state graph with 2 states.\\n'
+            '2 states generated, 2 distinct states found, 0 states left on queue.")\n'
+            "sys.exit(0)"
+        )
+        java_cmd = self.write_tlc_tool(tlc_output)
+        with (
+            patch.dict(os.environ, {"JAVA": str(java_cmd)}),
+            patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
+        ):
+            for budget, lanes, expected in ((1, 1, 1), (4, 1, 4), (None, 1, 8), (5, 2, 2)):
+                jobs = [
+                    check_models.TlcJob(dataclasses.replace(self.module(i), checker="tlc"))
+                    for i in range(lanes)
+                ]
+                results = check_models.execute_jobs(
+                    self.root, self.toolchain, jobs, 5, self.root / "runs", budget
+                )
+                self.assertEqual(len(results), 2 * lanes)
+                for record in results.values():
+                    run_dir = Path(str(record["run"]))
+                    identity = json.loads((run_dir / "identity.json").read_text(encoding="utf-8"))
+                    argv = identity["argv"]
+                    self.assertEqual(int(argv[argv.index("-workers") + 1]), expected)
+
     def test_tlc_malformed_output_fails_closed(self) -> None:
         cases = (
             'print("Some output without marker")\nsys.exit(0)',

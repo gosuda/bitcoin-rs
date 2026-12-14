@@ -387,6 +387,8 @@ def run_tlc_module(
     module: Module,
     timeout: int,
     out_dir: Path | None = None,
+    *,
+    workers: int = 1,
 ) -> dict[str, dict[str, int | str | None]]:
     pinned_cfg_text = module.config(root).read_text(encoding="utf-8")
     validate_tlc_cfg(pinned_cfg_text, module.name)
@@ -419,7 +421,7 @@ def run_tlc_module(
             str(jar),
             "tlc2.TLC",
             "-workers",
-            "1",
+            str(workers),
             "-fp",
             "1",
             "-metadir",
@@ -579,6 +581,7 @@ class RunEnv:
     toolchain: Toolchain
     timeout: int
     out_dir: Path
+    tlc_workers: int
 
 @dataclass(frozen=True)
 class LaneJob:
@@ -626,7 +629,10 @@ def build_jobs(inventory: tuple[Module, ...], explicit_k: int | None) -> list[Jo
 def run_single_job(env: RunEnv, job: Job) -> list[tuple[str, str, dict[str, int | str | None]]]:
     if isinstance(job, TlcJob):
         try:
-            records = run_tlc_module(env.root, env.toolchain, job.module, env.timeout, env.out_dir)
+            records = run_tlc_module(
+                env.root, env.toolchain, job.module, env.timeout, env.out_dir,
+                workers=env.tlc_workers,
+            )
             return [
                 (job.module.name, "safety", records["safety"]),
                 (job.module.name, "temporal", records["temporal"]),
@@ -663,9 +669,10 @@ def execute_jobs(
     out_dir: Path,
     requested_jobs: int | None,
 ) -> dict[tuple[str, str], dict[str, int | str | None]]:
-    cpus = os.cpu_count() or 1
-    max_workers = requested_jobs if requested_jobs is not None else max(1, min(cpus, len(jobs)))
-    env = RunEnv(root, toolchain, timeout, out_dir)
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    budget = min(cpus, requested_jobs or cpus)
+    max_workers = max(1, min(budget, len(jobs)))
+    env = RunEnv(root, toolchain, timeout, out_dir, budget // max_workers)
     results: dict[tuple[str, str], dict[str, int | str | None]] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(run_single_job, env, job): job for job in jobs}
