@@ -2,10 +2,10 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -20,13 +20,24 @@ env:
 
 jobs:
   lint:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: lint${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Branch boundary
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [[ "${HEAD_REF}" == research/* && ( "${BASE_REF}" == "dev" || "${BASE_REF}" == "main" ) ]]; then
+            echo "::error::Research branch ${HEAD_REF} must not target ${BASE_REF}. Open a focused production PR instead (docs/policies/bip-adoption.md#8-branch-release-and-promotion-isolation)."
+            exit 1
+          fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/advisory-dbs
@@ -42,7 +53,8 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   fuzz:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: fuzz${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 60
     steps:
@@ -65,7 +77,8 @@ jobs:
           cargo +"${NIGHTLY_TOOLCHAIN}" fuzz build --target x86_64-unknown-linux-gnu
 
   template-provider:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: template-provider${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -85,7 +98,8 @@ jobs:
           cargo clippy --locked --manifest-path "$m" --all-targets -- -D warnings
 
   template-provider-image:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: template-provider-image${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 45
     steps:
@@ -100,7 +114,7 @@ jobs:
           cid=$(docker run -d --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)
           trap 'rc=$?; [ "$rc" -eq 0 ] || docker logs "$cid" 2>&1 || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=0
-          deadline=$((SECONDS + 300)); while [ "$SECONDS" -lt "$deadline" ]; do
+          deadline=$((SECONDS + 300)); while [ "${SECONDS}" -lt "$deadline" ]; do
             if docker logs "$cid" 2>&1 | grep -q "TDP server listening"; then ready=1; break; fi
             [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || exit 1
             sleep 2
@@ -108,7 +122,7 @@ jobs:
           [ "$ready" = "1" ]
           [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ]
           probed=0
-          deadline=$((SECONDS + 300)); while [ "$SECONDS" -lt "$deadline" ]; do
+          deadline=$((SECONDS + 300)); while [ "${SECONDS}" -lt "$deadline" ]; do
             if timeout 5 bash -c '</dev/tcp/127.0.0.1/18442' 2>/dev/null; then probed=1; break; fi
             sleep 2
           done
@@ -118,7 +132,8 @@ jobs:
           trap - EXIT
 
   deploy:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: deploy${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 120
     steps:
@@ -136,7 +151,8 @@ jobs:
           ./scripts/deploy-check.sh kind bitcoin-rs:ci
 
   exposure-explorer:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: exposure-explorer${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 20
     steps:
@@ -147,10 +163,11 @@ jobs:
         run: |
           changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/exposure-explorer/|tools/exposure-census/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
-          docker run --rm -v "$PWD:/src" -w /src/tools/exposure-explorer node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 sh -c "npm ci && npm run typecheck && npm test && npm run build"
+          docker run --rm -v "${PWD}:/src" -w /src/tools/exposure-explorer node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 sh -c "npm ci && npm run typecheck && npm test && npm run build"
 
   lane:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    name: lane (${{ matrix.lane }})${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 90
     env:
@@ -173,11 +190,12 @@ jobs:
       - name: Run lane
         run: |
           L=${{ matrix.lane }}
-          case "$L" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
+          case "${L}" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
 
   ci-gate:
+    name: ci-gate${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
     needs: [lint, fuzz, template-provider, template-provider-image, deploy, exposure-explorer, lane]
-    if: always() && github.event.pull_request.head.repo.full_name != github.repository
+    if: always() && github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     steps:
