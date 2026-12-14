@@ -1367,7 +1367,7 @@ EOF
 evaluate_ldk_server_advanced() {
   echo "--- Evaluating target: ldk-server (advanced mode: enable_zero_fee_commitments) ---"
   local reason
-  reason="Advanced mode blocked by getnetworkinfo.version >= 290000 version-identity gate (bitcoin-rs returns 1400 from PKG_VERSION=0.14.0) and all-V3 submitpackage package relay gate"
+  reason="Advanced mode requires getnetworkinfo.version >= 290000 and all-V3 submitpackage relay; neither prerequisite was checked for this mode"
   local decision
   decision="Advanced enable_zero_fee_commitments requires Core 29.0+ version identity and all-V3 submitpackage. bitcoin-rs strictly refuses version spoofing."
   local prov="false"
@@ -1974,7 +1974,7 @@ evaluate_cln() {
 
   if [[ -z "${CLN_BIN}" ]]; then
     local reason_startup
-    reason_startup="Missing binary prerequisite: lightningd binary matching pinned release ${PIN_CLN} not provisioned, and a provisioned build also needs --cln-release-archive (the official release archive, digest-checked against the official SHA256SUMS) because lightningd --version prints only the release tag; bcli requires getnetworkinfo.version >= 220000 (bitcoin-rs returns 1400 from PKG_VERSION=0.14.0)"
+    reason_startup="Missing binary prerequisite: lightningd binary matching pinned release ${PIN_CLN} not provisioned, and a provisioned build also needs --cln-release-archive (the official release archive, digest-checked against the official SHA256SUMS) because lightningd --version prints only the release tag; bcli requires getnetworkinfo.version >= ${CLN_BCLI_MIN_VERSION}; the backend version was not probed for this scenario"
     local reason_sync
     reason_sync="Missing binary prerequisite: lightningd binary matching pinned release ${PIN_CLN} not provisioned, and a provisioned build also needs --cln-release-archive because lightningd --version prints only the release tag; bcli block retrieval requires getblockfrompeer RPC (unimplemented in bitcoin-rs)"
     local reason_detect
