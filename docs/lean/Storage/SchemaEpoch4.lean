@@ -5,12 +5,12 @@ Safety invariants of the datadir schema lifecycle for schema epoch 4
 
 Anchors: Tony Hoare, Edsger W. Dijkstra
 
-Target Design Notice:
+Historical Design Notice:
 This module models the Epoch 4 datadir schema lifecycle and the
 converter step `3 -> 4`, after the stateful Phase 3 implementation.
 This independent model describes retired Epoch 4. It does not prove refinement of the current node implementation.
 
-Epoch 4 target facts modeled here:
+Epoch 4 facts modeled here:
 1. Node admission refuses every marker epoch other than 4 and names
    `bitcoin-rs-storage-convert` in the refusal (message text is outside
    the state space).

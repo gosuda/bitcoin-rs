@@ -1,12 +1,10 @@
 /-
-Safety invariants of the datadir schema lifecycle (target Epoch 3 design
-governing planned node admission and planned offline converter `tools/storage-convert`).
+Safety invariants of the datadir schema lifecycle (retired Epoch 3 design for node admission and the offline converter `tools/storage-convert`).
 
 Anchors: Tony Hoare, Edsger W. Dijkstra
 
-Target Design Notice:
-This module models the target Epoch 3 datadir schema lifecycle and the planned
-offline converter (`tools/storage-convert`). These files specify epoch3
+Historical Design Notice:
+This module models the retired Epoch 3 datadir schema lifecycle and the offline converter (`tools/storage-convert`). These files specify epoch3
 schema admission/conversion safety independently; they do not establish
 implementation refinement or physical filesystem durability.
 
@@ -21,7 +19,7 @@ Two execution modes are modeled with disjoint phase domains:
      in state, but the engine remains closed (`initPublicationUnknown`).
    - node initialized-open records independent observed directory sync (`srcSyncObserved`),
      whereas opening an existing current marker requires no new sync.
-2. Offline converter (`tools/storage-convert`, target design):
+2. Offline converter (`tools/storage-convert`):
    - accepts retired or current epoch only, empty destination, and disjoint paths.
    - never opens or mutates source engine files; operates on copied scratch.
    - models sequential copy of 4 content cells (2 namespaces x 2 families).
