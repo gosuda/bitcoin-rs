@@ -64,6 +64,33 @@ pub(crate) fn getmempoolentry(ctx: &Arc<Context>, params: &Value) -> Result<Valu
     typed_to_sonic(&response)
 }
 
+pub(crate) fn getmempoolcluster(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    if super::params_array(params)?.len() != 1 {
+        return Err(RpcError::Misc("getmempoolcluster \"txid\"".to_owned()));
+    }
+    let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
+    let pool = ctx.mempool.gateway.read();
+    let chunks = pool
+        .cluster_chunks(&txid)
+        .ok_or_else(|| RpcError::InvalidAddressOrKey("Transaction not in mempool".to_owned()))?;
+    let mut cluster = v31::GetMempoolCluster {
+        cluster_weight: 0,
+        tx_count: 0,
+        chunks: Vec::with_capacity(chunks.len()),
+    };
+    for chunk in chunks {
+        cluster.cluster_weight += chunk.charged_weight;
+        cluster.tx_count += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        cluster.chunks.push(v31::Chunk {
+            chunk_fee: signed_sat_to_btc(chunk.modified_fee),
+            chunk_weight: chunk.charged_weight,
+            txs: chunk.txids.iter().map(ToString::to_string).collect(),
+        });
+    }
+    drop(pool);
+    typed_to_sonic(&cluster)
+}
+
 struct SpendingPrevoutQuery<'a> {
     prevouts: Vec<(OutPoint, &'a str)>,
     mempool_only: bool,
@@ -723,6 +750,113 @@ mod tests {
             error,
             RpcError::InvalidParams(msg) if msg.contains("Verbose results cannot contain mempool sequence values")
         ));
+    }
+
+    // API-02
+    #[test]
+    fn getmempoolcluster_projects_the_same_mining_chunks_from_every_member()
+    -> Result<(), crate::test_error::TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let low = tx(1, vec![OutPoint::new(Txid::default(), 0)]);
+        let high = tx(2, vec![OutPoint::new(Txid::default(), 1)]);
+        let unrelated = tx(3, vec![OutPoint::new(Txid::default(), 2)]);
+        let low_id = low.txid();
+        let high_id = high.txid();
+        let mut bridge = tx(4, vec![OutPoint::new(low_id, 0), OutPoint::new(high_id, 0)]);
+        bridge.inputs[0].witness = Witness::from_stack(vec![vec![1]]);
+        let bridge_id = bridge.txid();
+        let witness_id = bridge.wtxid();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            for (tx, vsize, fee, sigops) in [
+                (low, 100, 1_000, 20),
+                (high, 61, 8_000, 0),
+                (unrelated, 61, 9_000, 0),
+                (bridge, 104, 5_000, 0),
+            ] {
+                pool.insert_entry(MempoolEntry::new(Arc::new(tx), vsize, fee, 1, 7, sigops))?;
+            }
+        }
+
+        let query = |params| handler.dispatch("getmempoolcluster", &params);
+        let cluster = query(json!([low_id.to_string()]))?;
+        assert_eq!(
+            cluster,
+            query(json!({"txid": high_id.to_string().to_uppercase()}))?
+        );
+        assert_eq!(cluster, query(json!({"args": [bridge_id.to_string()]}))?);
+        assert_eq!(cluster["txcount"], json!(3));
+        assert_eq!(cluster["clusterweight"], json!(400 + 244 + 414));
+        assert_eq!(
+            cluster["chunks"],
+            json!([
+                {"chunkfee": 0.00008, "chunkweight": 244, "txs": [high_id.to_string()]},
+                {"chunkfee": 0.00006, "chunkweight": 814, "txs": [low_id.to_string(), bridge_id.to_string()]}
+            ])
+        );
+        assert_eq!(
+            query(json!([witness_id.to_string()]))
+                .expect_err("not a txid")
+                .code(),
+            -5
+        );
+
+        ctx.mempool
+            .gateway
+            .pool()
+            .write()
+            .prioritise(bridge_id, -5_500)
+            .expect("negative fee delta");
+        let split = query(json!([bridge_id.to_string()]))?;
+        assert_eq!(split["chunks"][0], cluster["chunks"][0]);
+        assert_eq!(split["chunks"][1]["txs"], json!([low_id.to_string()]));
+        assert_eq!(
+            split["chunks"][2],
+            json!({"chunkfee": -0.000005, "chunkweight": 414, "txs": [bridge_id.to_string()]})
+        );
+
+        ctx.mempool
+            .gateway
+            .pool()
+            .write()
+            .remove_for_reorg(&[bridge_id]);
+        let single = query(json!([low_id.to_string()]))?;
+        assert_eq!(single["txcount"], json!(1));
+        assert_eq!(single["clusterweight"], json!(400));
+        assert_eq!(
+            single["chunks"],
+            json!([{"chunkfee": 0.00001, "chunkweight": 400, "txs": [low_id.to_string()]}])
+        );
+        assert_eq!(
+            query(json!([bridge_id.to_string()]))
+                .expect_err("removed bridge")
+                .code(),
+            -5
+        );
+        Ok(())
+    }
+
+    // API-02
+    #[test]
+    fn getmempoolcluster_checks_names_then_arity_then_txid_before_lookup() {
+        let handler = crate::Handler::new(Arc::new(Context::new()));
+        for (params, code) in [
+            (json!({"args": [false, false], "unknown": 1}), -8),
+            (json!({"args": [false], "txid": false}), -8),
+            (json!([]), -1),
+            (json!([false, false]), -1),
+            (json!([null]), -3),
+            (json!({"txid": 42}), -3),
+            (json!(["ab"]), -8),
+            (json!(["z".repeat(64)]), -8),
+            (json!(["0".repeat(64)]), -5),
+        ] {
+            let error = handler
+                .dispatch("getmempoolcluster", &params)
+                .expect_err("invalid query");
+            assert_eq!(error.code(), code, "params: {params}");
+        }
     }
 
     #[test]
