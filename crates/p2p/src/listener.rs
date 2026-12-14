@@ -246,6 +246,13 @@ impl ConnectionShared {
         }
     }
 
+    fn advertised_start_height(&self) -> i32 {
+        self.chain_query
+            .as_deref()
+            .and_then(crate::ChainQuery::committed_tip)
+            .map_or(0, |tip| i32::try_from(tip.height).unwrap_or(i32::MAX))
+    }
+
     #[must_use]
     pub fn new(
         peer_table: Arc<crate::PeerTable>,
@@ -1139,7 +1146,7 @@ fn dial(
     if let Err(error) = run_outbound_handshake(
         &mut peer,
         nonce,
-        0,
+        shared.advertised_start_height(),
         &lease,
         handshake_deadline,
         addr,
@@ -1417,7 +1424,7 @@ fn run_handshake(
     if let Err(error) = run_inbound_handshake(
         &mut peer,
         nonce,
-        0,
+        shared.advertised_start_height(),
         shared.advertised_services(),
         &shared.user_agent,
         &lease,
@@ -3763,6 +3770,162 @@ mod outbound_tests {
             "a dial the seed list produced is not the operator's"
         );
         assert_eq!(automatic.lease.role(), PeerRole::FullRelay);
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "a socket fixture that cannot build has nothing to report"
+)]
+mod start_height_tests {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use bitcoin::bip152::BlockTransactionsRequest;
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use bitcoin::p2p::{Magic, ServiceFlags};
+    use bitcoin_rs_consensus::primitives::{BlockHash, Hash256, Header, USER_AGENT};
+
+    use super::{
+        ConnectionShared, admit_inbound, configure_peer_stream, spawn_pinned_outbound_connection,
+        test_shared,
+    };
+    use crate::dispatch::{CommittedTip, StaleTipHeaders};
+    use crate::{ChainQuery, InventoryServing, Message, Peer, PeerError, PeerRole, PeerTable};
+
+    const FAILSAFE: Duration = Duration::from_secs(20);
+
+    struct AppliedTip(Option<u32>);
+
+    impl ChainQuery for AppliedTip {
+        fn committed_tip(&self) -> Option<CommittedTip> {
+            self.0.map(|height| CommittedTip {
+                height,
+                hash: BlockHash::from(Hash256::from_le_bytes(&[0x2b; 32])),
+                prev_hash: BlockHash::from(Hash256::from_le_bytes(&[0x2a; 32])),
+            })
+        }
+
+        fn stale_tip_announcement(&self, _: Hash256, _: &[Hash256]) -> Option<StaleTipHeaders> {
+            None
+        }
+
+        fn headers_after(&self, _: &[BlockHash], _: BlockHash, _: usize) -> Vec<Header> {
+            Vec::new()
+        }
+
+        fn serve_inventory_blocks(
+            &self,
+            _: &[Inventory],
+            _: Option<u64>,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(Message) -> Result<(), PeerError>,
+        ) -> Result<InventoryServing, PeerError> {
+            Ok(InventoryServing::default())
+        }
+
+        fn block_transactions(
+            &self,
+            _: &BlockTransactionsRequest,
+            _: Option<u64>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Option<Message>, PeerError> {
+            Ok(None)
+        }
+    }
+
+    fn cases() -> [(Option<AppliedTip>, i32); 3] {
+        [
+            (Some(AppliedTip(Some(840_123))), 840_123),
+            (Some(AppliedTip(None)), 0),
+            (None, 0),
+        ]
+    }
+
+    fn shared(chain: Option<AppliedTip>) -> (ConnectionShared, Arc<PeerTable>) {
+        let table = Arc::new(PeerTable::new());
+        let mut shared = test_shared(
+            Arc::clone(&table),
+            crossbeam_channel::unbounded().0,
+            crossbeam_channel::unbounded().0,
+        );
+        if let Some(chain) = chain {
+            shared.chain_query = Some(Arc::new(chain));
+        }
+        (shared, table)
+    }
+
+    fn version_start_height(peer: &mut Peer<TcpStream>) -> i32 {
+        let deadline = Instant::now() + FAILSAFE;
+        while Instant::now() < deadline {
+            match peer.read_message() {
+                Ok(Some((Message::Version(version), _))) => return version.start_height,
+                Ok(_) => {}
+                Err(PeerError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("the VERSION never arrived: {error}"),
+            }
+        }
+        panic!("the VERSION never arrived before the deadline");
+    }
+
+    #[test]
+    fn outbound_version_advertises_the_committed_height_or_zero_without_one() {
+        for (chain, expected) in cases() {
+            let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let addr = server.local_addr().expect("address");
+            let (shared, table) = shared(chain);
+            let dial = spawn_pinned_outbound_connection(addr.into(), shared, PeerRole::FullRelay);
+            server.set_nonblocking(true).expect("nonblocking listener");
+            let deadline = Instant::now() + FAILSAFE;
+            let stream = loop {
+                match server.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("the dial never connected: {error}"),
+                }
+            };
+            configure_peer_stream(&stream).expect("configure");
+            let advertised = version_start_height(&mut Peer::new(stream, Magic::BITCOIN));
+            table.cancel_all();
+            let _ = dial.join().expect("dialer");
+            assert_eq!(advertised, expected);
+        }
+    }
+
+    #[test]
+    fn inbound_version_advertises_the_committed_height_or_zero_without_one() {
+        for (chain, expected) in cases() {
+            let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let client =
+                TcpStream::connect(server.local_addr().expect("address")).expect("connect");
+            let (stream, remote) = server.accept().expect("accept");
+            let (shared, table) = shared(chain);
+            admit_inbound(stream, remote.into(), &shared);
+            configure_peer_stream(&client).expect("configure");
+            let mut peer = Peer::new(client, Magic::BITCOIN);
+            peer.send(&Message::Version(crate::handshake::version_message(
+                0x5eed,
+                0,
+                PeerRole::FullRelay,
+                ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+                USER_AGENT,
+            )))
+            .expect("client VERSION");
+            let advertised = version_start_height(&mut peer);
+            table.cancel_all();
+            assert_eq!(advertised, expected);
+        }
     }
 }
 
