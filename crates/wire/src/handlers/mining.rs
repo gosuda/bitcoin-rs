@@ -7,7 +7,7 @@ use crate::mining::{
     MiningCapability, MiningControlError, MiningInfo, MiningRule, TemplateMutation,
     witness_commitment_script,
 };
-use bitcoin::hex::{DisplayHex as _, FromHex as _};
+use bitcoin::hex::DisplayHex as _;
 use bitcoin_rs_consensus::primitives::{BlockImage, Header, Network, Tx, Txid, deserialize};
 use bitcoin_rs_mempool::MempoolMiningSnapshot;
 use bytes::Bytes;
@@ -95,7 +95,8 @@ pub(crate) fn submitblock(ctx: &Arc<Context>, params: &Value) -> Result<Value, R
 }
 
 fn decode_submitted_block(hex: &str) -> Result<(BlockImage, usize), RpcError> {
-    let raw = Vec::<u8>::from_hex(hex).map_err(|_| block_decode_failed())?;
+    let raw = bitcoin_rs_consensus::primitives::hex::hex_decode(hex)
+        .map_err(|_| block_decode_failed())?;
     let (payload, consumed) =
         BlockImage::from_prefix(Bytes::from(raw)).map_err(|_| block_decode_failed())?;
     Ok((payload, consumed))
@@ -108,7 +109,7 @@ fn block_decode_failed() -> RpcError {
 const HEADER_BYTES: usize = Header::LEN;
 
 fn decode_block_header(hex: &str) -> Result<Header, RpcError> {
-    let bytes = Vec::<u8>::from_hex(hex)
+    let bytes = bitcoin_rs_consensus::primitives::hex::hex_decode(hex)
         .map_err(|_| RpcError::Deserialization("Block header decode failed".to_owned()))?;
     let Some(header_bytes) = bytes.get(..HEADER_BYTES) else {
         return Err(RpcError::Deserialization(
@@ -405,7 +406,8 @@ fn parse_generateblock_transactions(
             transactions.push(GenerateTx::ResolvedMempool(entry));
             continue;
         }
-        let bytes = Vec::<u8>::from_hex(text).map_err(|_| generateblock_tx_decode_failed(text))?;
+        let bytes = bitcoin_rs_consensus::primitives::hex::hex_decode(text)
+            .map_err(|_| generateblock_tx_decode_failed(text))?;
         let tx: Tx = deserialize(&bytes).map_err(|_| generateblock_tx_decode_failed(text))?;
         transactions.push(GenerateTx::Raw(tx));
     }
@@ -1602,7 +1604,7 @@ mod tests {
             .and_then(JsonValueTrait::as_str)
             .expect("template data hex");
         assert_eq!(rendered, data_hex.as_str());
-        let raw = Vec::<u8>::from_hex(rendered)
+        let raw = <Vec<u8> as bitcoin::hex::FromHex>::from_hex(rendered)
             .unwrap_or_else(|err| panic!("template data must be hex: {err}"));
         let decoded: Tx =
             deserialize(&raw).unwrap_or_else(|err| panic!("template data must decode: {err}"));

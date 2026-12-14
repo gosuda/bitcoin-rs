@@ -70,8 +70,26 @@ pub fn hex_decode_array<const N: usize>(text: &str) -> Result<[u8; N], HexError>
 }
 
 fn pair_value(pair: [u8; 2], offset: usize) -> Result<u8, HexError> {
-    let high = hex_nibble(pair[0]).ok_or(HexError::InvalidDigit { offset })?;
-    let low = hex_nibble(pair[1]).ok_or(HexError::InvalidDigit { offset: offset + 1 })?;
+    const DIGITS: [u8; 256] = {
+        let mut table = [u8::MAX; 256];
+        let mut byte = 0_u8;
+        let mut index = 0;
+        while byte <= b'f' {
+            if let Some(value) = hex_nibble(byte) {
+                table[index] = value;
+            }
+            byte += 1;
+            index += 1;
+        }
+        table
+    };
+    let high = DIGITS[usize::from(pair[0])];
+    let low = DIGITS[usize::from(pair[1])];
+    if high | low == u8::MAX {
+        return Err(HexError::InvalidDigit {
+            offset: offset + usize::from(high != u8::MAX),
+        });
+    }
     Ok((high << 4) | low)
 }
 
