@@ -10,6 +10,7 @@ use miniscript::descriptor::{DescriptorPublicKey, DescriptorSecretKey, KeyMap};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value, json};
 
 use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_mempool::FeeEstimator;
 use corepc_types::v31;
 
 use bitcoin::hex::DisplayHex as _;
@@ -17,18 +18,11 @@ use bitcoin::hex::DisplayHex as _;
 use crate::context::Context;
 use crate::convert::{self, sat_to_btc, typed_to_sonic, typed_to_sonic_omitting_nulls};
 use crate::error::RpcError;
-use crate::handlers::{
-    ensure_at_most_params, params_array, required_i64, required_str, required_u64,
-};
+use crate::handlers::{ensure_at_most_params, params_array, required_i64, required_str};
 
-const ESTIMATE_SMART_FEE_MAX_TARGET_I64: i64 = 1008;
-const ESTIMATE_SMART_FEE_TARGET_ERROR: &str = "Invalid conf_target, must be between 1 and 1008";
+const ESTIMATE_FEE_TARGET_ERROR: &str = "Invalid conf_target, must be between 1 and 1008";
 const ESTIMATE_SMART_FEE_MODE_ERROR: &str =
     "Invalid estimate_mode parameter, must be UNSET, ECONOMICAL or CONSERVATIVE";
-
-fn conf_target_blocks(conf_target: u64) -> u32 {
-    u32::try_from(conf_target).unwrap_or(u32::MAX)
-}
 
 pub(crate) fn decodescript(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let array = params_array(params)?;
@@ -197,102 +191,84 @@ pub(crate) fn getzmqnotifications(ctx: &Arc<Context>, params: &Value) -> Result<
     typed_to_sonic(&notifications)
 }
 
-pub(crate) fn estimatesmartfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+fn fee_estimate_params(params: &Value) -> Result<(u32, Option<&Value>), RpcError> {
     ensure_at_most_params(params, 2)?;
-    let conf_target = required_i64(params, 0, "conf_target is required")?;
-    if !(1_i64..=ESTIMATE_SMART_FEE_MAX_TARGET_I64).contains(&conf_target) {
-        return Err(RpcError::InvalidParameter(
-            ESTIMATE_SMART_FEE_TARGET_ERROR.to_owned(),
-        ));
-    }
-    parse_estimate_mode(params)?;
-    let conf_target = u64::try_from(conf_target)
-        .map_err(|_| RpcError::InvalidParameter(ESTIMATE_SMART_FEE_TARGET_ERROR.to_owned()))?;
-    let blocks = conf_target_blocks(conf_target);
-    let pool = ctx.mempool.gateway.read();
-    match pool.estimate_fee_rate(blocks) {
-        Some(rate) => typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
-            fee_rate: Some(sat_to_btc(rate.as_sat_per_kvb())),
-            errors: None,
-            blocks,
-        }),
-        None => typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
-            fee_rate: None,
-            errors: Some(alloc::vec![
-                "Insufficient data or no feerate found".to_owned()
-            ]),
-            blocks,
-        }),
-    }
+    let target = required_i64(params, 0, "conf_target is required")?;
+    let blocks = u32::try_from(target)
+        .ok()
+        .filter(|blocks| (1..=FeeEstimator::MAX_TARGET).contains(blocks))
+        .ok_or_else(|| RpcError::InvalidParameter(ESTIMATE_FEE_TARGET_ERROR.to_owned()))?;
+    Ok((blocks, params.get(1).filter(|value| !value.is_null())))
 }
 
-fn parse_estimate_mode(params: &Value) -> Result<(), RpcError> {
-    let Some(array) = params.as_array() else {
-        return Ok(());
+pub(crate) fn estimatesmartfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    let (blocks, mode) = fee_estimate_params(params)?;
+    let conservative = conservative_estimate_mode(mode)?;
+    let rate = ctx
+        .mempool
+        .gateway
+        .read()
+        .estimate_smart_fee(blocks, conservative);
+    typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
+        fee_rate: rate.map(|rate| sat_to_btc(rate.as_sat_per_kvb())),
+        errors: rate
+            .is_none()
+            .then(|| alloc::vec!["Insufficient data or no feerate found".to_owned()]),
+        blocks,
+    })
+}
+
+fn conservative_estimate_mode(value: Option<&Value>) -> Result<bool, RpcError> {
+    let Some(value) = value else {
+        return Ok(false);
     };
-    let Some(value) = array.get(1) else {
-        return Ok(());
-    };
-    if value.is_null() {
-        return Ok(());
-    }
     let Some(mode) = value.as_str() else {
         return Err(RpcError::InvalidType(
             "parameter must be a string".to_owned(),
         ));
     };
-    if is_core_fee_estimate_mode(mode) {
-        return Ok(());
+    if mode.eq_ignore_ascii_case("conservative") {
+        return Ok(true);
+    }
+    if mode.eq_ignore_ascii_case("unset") || mode.eq_ignore_ascii_case("economical") {
+        return Ok(false);
     }
     Err(RpcError::InvalidParameter(
         ESTIMATE_SMART_FEE_MODE_ERROR.to_owned(),
     ))
 }
 
-fn is_core_fee_estimate_mode(mode: &str) -> bool {
-    mode.eq_ignore_ascii_case("unset")
-        || mode.eq_ignore_ascii_case("economical")
-        || mode.eq_ignore_ascii_case("conservative")
-}
-
 pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    ensure_at_most_params(params, 2)?;
-    let conf_target = required_u64(params, 0, "conf_target is required")?;
-    ensure_raw_fee_threshold(params)?;
-    let pool = ctx.mempool.gateway.read();
-    let Some(rate) = pool.estimate_fee_rate(conf_target_blocks(conf_target)) else {
-        return Ok(json!({}));
+    let (blocks, threshold) = fee_estimate_params(params)?;
+    let threshold = match threshold {
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| RpcError::InvalidType("threshold must be a number".to_owned()))?,
+        None => 0.95,
     };
-    let feerate = crate::tx_render::btc_amount_json(rate.as_sat_per_kvb());
-    let mut short = sonic_rs::Object::new();
-    short.insert("feerate", feerate.clone());
-    let mut medium = sonic_rs::Object::new();
-    medium.insert("feerate", feerate.clone());
-    let mut long = sonic_rs::Object::new();
-    long.insert("feerate", feerate);
-    let mut object = sonic_rs::Object::new();
-    object.insert("short", Value::from(short));
-    object.insert("medium", Value::from(medium));
-    object.insert("long", Value::from(long));
-    Ok(Value::from(object))
-}
-
-fn ensure_raw_fee_threshold(params: &Value) -> Result<(), RpcError> {
-    let Some(value) = params_array(params)?
-        .get(1)
-        .filter(|value| !value.is_null())
-    else {
-        return Ok(());
-    };
-    let Some(threshold) = value.as_f64() else {
-        return Err(RpcError::InvalidType(
-            "threshold must be a number".to_owned(),
-        ));
-    };
-    if (0.0..=1.0).contains(&threshold) {
-        return Ok(());
+    if !(0.0..=1.0).contains(&threshold) {
+        return Err(RpcError::InvalidParameter("Invalid threshold".to_owned()));
     }
-    Err(RpcError::InvalidParameter("Invalid threshold".to_owned()))
+
+    let rates = ctx
+        .mempool
+        .gateway
+        .read()
+        .estimate_raw_fee(blocks, threshold);
+    let mut result = sonic_rs::Object::new();
+    for ((name, _, decay, scale), rate) in FeeEstimator::HORIZONS.into_iter().zip(rates) {
+        if let Some(rate) = rate {
+            result.insert(
+                name,
+                json!({
+                    "feerate": crate::tx_render::btc_amount_json(rate.as_sat_per_kvb()),
+                    "decay": decay,
+                    "scale": scale,
+                }),
+            );
+        }
+    }
+    Ok(result.into_value())
 }
 
 pub(crate) fn verifymessage(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
@@ -1595,16 +1571,35 @@ mod tests {
 
     // API-26
     #[test]
-    fn estimatesmartfee_rejects_conf_target_outside_core_range() {
+    fn fee_estimates_reject_conf_target_outside_core_range() {
         let ctx = Arc::new(Context::new());
-        for target in [-1_i64, 0, 1009] {
-            let error = match estimatesmartfee(&ctx, &json!([target])) {
-                Err(e) => e,
-                Ok(_) => panic!("conf_target {target} outside 1..=1008 must fail"),
-            };
-            assert!(matches!(error, RpcError::InvalidParameter(_)));
-            assert_eq!(error.code(), RpcError::CORE_INVALID_PARAMETER);
-            assert_eq!(error.to_string(), ESTIMATE_SMART_FEE_TARGET_ERROR);
+        for method in [estimatesmartfee, estimaterawfee] {
+            for target in [-1_i64, 0, 1009, i64::MAX] {
+                let error = match method(&ctx, &json!([target])) {
+                    Err(e) => e,
+                    Ok(_) => panic!("conf_target {target} outside 1..=1008 must fail"),
+                };
+                assert!(matches!(error, RpcError::InvalidParameter(_)));
+                assert_eq!(error.code(), RpcError::CORE_INVALID_PARAMETER);
+                assert_eq!(error.to_string(), ESTIMATE_FEE_TARGET_ERROR);
+            }
+        }
+    }
+
+    #[test]
+    fn estimaterawfee_rejects_non_numeric_and_out_of_range_thresholds() {
+        let ctx = Arc::new(Context::new());
+        for threshold in [json!("0.95"), json!(true)] {
+            assert!(matches!(
+                estimaterawfee(&ctx, &json!([2, threshold])),
+                Err(RpcError::InvalidType(_))
+            ));
+        }
+        for threshold in [-0.01, 1.01] {
+            assert!(matches!(
+                estimaterawfee(&ctx, &json!([2, threshold])),
+                Err(RpcError::InvalidParameter(_))
+            ));
         }
     }
 

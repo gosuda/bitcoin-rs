@@ -338,7 +338,7 @@ mod tests {
                 )
                 .is_err()
         );
-        let history = gateway.read().estimator_history();
+        assert_eq!(gateway.read().estimate_fee_rate(1), None);
         let now = unix_time_secs();
         let result = gateway.submit_local_package(
             vec![child.clone(), parent.clone()],
@@ -347,10 +347,8 @@ mod tests {
             now,
             &chain,
         )?;
-        assert!(
-            gateway.read().estimator_history() == history,
-            "successful CPFP admission must not register fee-estimation samples"
-        );
+        let history = gateway.read().estimator_history();
+        assert_eq!(gateway.read().estimate_fee_rate(1), None);
         assert_eq!(
             result
                 .changes
@@ -384,7 +382,7 @@ mod tests {
         assert!(
             gateway
                 .submit_local_package(
-                    vec![child, parent],
+                    vec![child.clone(), parent.clone()],
                     crate::LocalOrigin::Rpc,
                     None,
                     2,
@@ -394,6 +392,19 @@ mod tests {
         );
         assert_eq!(gateway.read().estimator_history(), history);
         assert_eq!(seen.0.lock().len(), 1);
+        let total_size = parent.vsize() + child.vsize();
+        let paid_rate = 2_000_000 / total_size;
+        gateway.pool.write().remove_for_block(
+            &crate::TransitionFacts::from_txs(&[&parent, &child]),
+            201,
+            now,
+        );
+        let estimate = gateway
+            .read()
+            .estimate_fee_rate(1)
+            .ok_or("mined package must contribute confirmation evidence")?
+            .as_sat_per_kvb();
+        assert!((paid_rate * 95 / 100..=paid_rate).contains(&estimate));
         Ok(())
     }
 
@@ -939,12 +950,13 @@ mod tests {
                 script_pubkey: Script::from_bytes(p2sh_true_script()),
             },
         )]);
+        let history = gateway.read().estimator_history();
         let preview = gateway.preview_transactions(&txs, None, &chain)?;
         assert_eq!(
             preview.results[0].reject_reason,
             Some(AcceptanceRejectReason::MinRelayFeeNotMet)
         );
-        let history = gateway.read().estimator_history();
+        assert_eq!(gateway.read().estimator_history(), history);
         let submitted = gateway.submit_rpc_package(&txs, None, unix_time_secs(), &chain)?;
         assert_eq!(submitted.package_error, None);
         let mut total_size = 0_u32;
@@ -989,7 +1001,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(gateway.read().sequence_number(), 2);
-        assert_eq!(gateway.read().estimator_history(), history);
+        let admitted = gateway.read().estimator_history();
+        assert!(admitted != history);
         drop(batches);
         let resident = gateway.submit_rpc_package(&txs, None, unix_time_secs(), &chain)?;
         assert!(resident.tx_results.iter().all(|row| matches!(
@@ -1000,6 +1013,7 @@ mod tests {
             }
         )));
         assert_eq!(seen.0.lock().len(), 1);
+        assert_eq!(gateway.read().estimator_history(), admitted);
         Ok(())
     }
 
@@ -1146,6 +1160,7 @@ mod tests {
                 assert!(gateway.read().is_empty());
                 assert_eq!(gateway.read().sequence_number(), 0);
                 assert!(seen.0.lock().is_empty());
+                assert_eq!(gateway.read().estimator_history(), history);
                 let uncapped =
                     gateway.submit_rpc_package(&[tx], Some(0), unix_time_secs(), &chain)?;
                 assert!(matches!(
@@ -1160,7 +1175,7 @@ mod tests {
                 assert_eq!(gateway.read().len(), 1);
                 assert_eq!(seen.0.lock().len(), 1);
             }
-            assert_eq!(gateway.read().estimator_history(), history);
+            assert!(gateway.read().estimator_history() != history);
         }
         Ok(())
     }
