@@ -1853,6 +1853,170 @@ mod tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used)]
+mod rpc_util_tests {
+    use super::*;
+    use crate::Handler;
+
+    const ADDRESS: &str = "mpLQjfK79b7CCV4VMJWEWAj5Mpx8Up5zxB";
+    const SIGNATURE: &str =
+        "INbVnW4e6PeRmsv2Qgu8NuopvrVjkcxob+sX8OcZG0SALhWybUjzMLPdAsXI46YZGb0KQTRii+wWIQzRpG/U+S0=";
+    const MESSAGE: &str = "This is just a test message";
+
+    fn regtest() -> Handler {
+        let mut ctx = Context::new();
+        ctx.chain.chain_network = Network::Regtest;
+        Handler::new(Arc::new(ctx))
+    }
+
+    // API-01, API-02
+    #[test]
+    fn help_lists_only_shipped_rpc_methods_and_describes_named_arguments() {
+        let handler = regtest();
+        let mut shipped: Vec<_> =
+            crate::manifest::entries_of_kind(crate::manifest::SurfaceKind::Rpc)
+                .filter(|entry| entry.shipped())
+                .map(|entry| entry.name)
+                .collect();
+        shipped.sort_unstable();
+        for params in [
+            json!(null),
+            json!([]),
+            json!([null]),
+            json!({"command": ""}),
+        ] {
+            let listing = handler.dispatch("help", &params).expect("list RPCs");
+            let methods = listing
+                .as_str()
+                .expect("text")
+                .lines()
+                .filter_map(|line| line.split_whitespace().next());
+            assert!(methods.eq(shipped.iter().copied()));
+        }
+        let detail = handler
+            .dispatch("help", &json!({"command": "verifymessage"}))
+            .expect("method help");
+        let detail = detail.as_str().expect("text");
+        for name in ["verifymessage", "address", "signature", "message"] {
+            assert!(detail.split_whitespace().any(|word| word == name));
+        }
+        for method in ["signmessagewithprivkey", "no_such_command", "hashtx"] {
+            let unknown = handler.dispatch("help", &json!([method])).expect("unknown");
+            let text = unknown.as_str().expect("unknown command is a text result");
+            assert!(text.ends_with(method) && !text.starts_with(method));
+        }
+    }
+
+    // API-02
+    #[test]
+    fn core_rpc_signmessagewithprivkey_vector_binds_address_and_message() {
+        let handler = regtest();
+        let verify = |params| handler.dispatch("verifymessage", &params).expect("boolean");
+        assert_eq!(
+            verify(json!({"message": MESSAGE, "signature": SIGNATURE, "address": ADDRESS})),
+            json!(true)
+        );
+        let padded_address = format!("\t{ADDRESS}\n");
+        assert_eq!(
+            verify(json!([padded_address, SIGNATURE, MESSAGE])),
+            json!(true)
+        );
+        let alias = SIGNATURE.replacen('I', "A", 1);
+        assert_eq!(verify(json!([ADDRESS, alias, MESSAGE])), json!(true));
+        for params in [
+            json!([ADDRESS, SIGNATURE, "This is just a test message."]),
+            json!(["mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", SIGNATURE, MESSAGE]),
+            json!([ADDRESS, "", MESSAGE]),
+            json!([ADDRESS, "AA==", MESSAGE]),
+            json!([ADDRESS, crate::base64::encode(&[0; 65]), MESSAGE]),
+        ] {
+            assert_eq!(verify(params), json!(false));
+        }
+    }
+
+    // API-02
+    #[test]
+    fn bitcoinjs_message_vectors_do_not_cross_verify_key_encodings() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        let vectors = [
+            (
+                "16UwLL9Risc3QfPqBUvKofHmBQ7wMtjvM",
+                "G8JawPtQOrybrSP1WHQnQPr67B9S3qrxBrl1mlzoTJOSHEpmnF7D3+t+LX0Xei9J20B5AIdPbeL3AaTBZ4N3bY0=",
+            ),
+            (
+                "1PMycacnJaSqwwJqjawXBErnLsZ7RkXUAs",
+                "H8JawPtQOrybrSP1WHQnQPr67B9S3qrxBrl1mlzoTJOSHEpmnF7D3+t+LX0Xei9J20B5AIdPbeL3AaTBZ4N3bY0=",
+            ),
+        ];
+        for (address, _) in vectors {
+            for (signer, signature) in vectors {
+                let params = json!([address, signature, "vires is numeris"]);
+                let result = handler.dispatch("verifymessage", &params).expect("boolean");
+                assert_eq!(result.as_bool(), Some(address == signer));
+            }
+        }
+    }
+
+    // API-02
+    #[test]
+    fn verifymessage_rejects_invalid_destinations_before_malformed_base64() {
+        let handler = regtest();
+        for (address, signature, code) in [
+            ("invalid", "!", -5),
+            ("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", SIGNATURE, -5),
+            ("2N2JD6wb56AfK4tfmM6PwdVmoYk2dCKf4Br", SIGNATURE, -3),
+            (
+                "bcrt1qjqmxmkpmxt80xz4y3746zgt0q3u3ferr34acd5",
+                SIGNATURE,
+                -3,
+            ),
+            (
+                " bcrt1qjqmxmkpmxt80xz4y3746zgt0q3u3ferr34acd5",
+                SIGNATURE,
+                -5,
+            ),
+            (ADDRESS, "invalid_sig", -3),
+            (ADDRESS, "Zh==", -3),
+        ] {
+            let error = handler
+                .dispatch("verifymessage", &json!([address, signature, MESSAGE]))
+                .expect_err("invalid input");
+            assert_eq!(error.code(), code, "{address} {signature}");
+        }
+    }
+
+    // API-02
+    #[test]
+    fn help_and_verifymessage_check_binding_and_arity_before_values() {
+        let handler = regtest();
+        for (method, params, code) in [
+            ("help", json!([false]), -3),
+            ("help", json!([false, null]), -1),
+            ("help", json!({"method": "stop"}), -8),
+            ("verifymessage", json!([]), -1),
+            ("verifymessage", json!([ADDRESS, SIGNATURE]), -1),
+            ("verifymessage", json!([null, null, null, null]), -1),
+            ("verifymessage", json!(["invalid", null, MESSAGE]), -3),
+            (
+                "verifymessage",
+                json!({"address": ADDRESS, "message": MESSAGE}),
+                -3,
+            ),
+            (
+                "verifymessage",
+                json!({"args": [ADDRESS], "address": ADDRESS}),
+                -8,
+            ),
+        ] {
+            let error = handler
+                .dispatch(method, &params)
+                .expect_err("bad arguments");
+            assert_eq!(error.code(), code, "{method} {params}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod validateaddress_tests {
     use super::*;
     use alloc::sync::Arc;
