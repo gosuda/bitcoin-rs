@@ -290,10 +290,20 @@ proofs_stage() {
     read -r -a kani_cmd <<< "$PROOFS_KANI_CMD"
   fi
   if (( num_crates > 0 )); then
+    local -a version_cmd=()
+    local version_token
+    for version_token in "${kani_cmd[@]}"; do
+      case "$version_token" in
+        --cbmc-args|--cbmc-args=*|-- ) break ;;
+      esac
+      version_cmd+=("$version_token")
+    done
     local actual
-    actual=$("${kani_cmd[@]}" --version) || return 1
-    if [[ "${actual%%$'\n'*}" != 'Kani Rust Verifier 0.68.0 (cargo plugin)' ]]; then
-      printf 'Expected Kani 0.68.0, got: %s\n' "${actual%%$'\n'*}" >&2
+    actual=$("${version_cmd[@]}" --version) || return 1
+    local first_line
+    first_line="${actual%%$'\n'*}"
+    if [[ "$first_line" != 'Kani Rust Verifier 0.68.0 '* || "$first_line" != *'(cargo plugin)' ]]; then
+      printf 'Expected Kani 0.68.0, got: %s\n' "$first_line" >&2
       return 1
     fi
   fi

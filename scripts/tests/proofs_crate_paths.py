@@ -168,9 +168,18 @@ release = root / "release"
 
 
 def run_kani() -> None:
-    if sys.argv[-1] == "--version":
+    effective = sys.argv[2:]
+    if "--cbmc-args" in effective:
+        effective = effective[: effective.index("--cbmc-args")]
+    if "--version" in sys.argv[2:] and "--version" not in effective:
+        (root / "started" / Path.cwd().name).touch()
+        raise SystemExit("build started during version probe")
+    if "--version" in effective:
         version = os.environ.get("PROBE_KANI_VERSION", "0.68.0")
-        print(f"Kani Rust Verifier {version} (cargo plugin)")
+        if "--verbose" in effective:
+            print(f"Kani Rust Verifier {version} (kani-{version}) (cargo plugin)")
+        else:
+            print(f"Kani Rust Verifier {version} (cargo plugin)")
         print("CBMC 6.11.0")
         return
     (root / "started" / Path.cwd().name).touch()
@@ -289,6 +298,30 @@ class ProofsJobLimitsTest(unittest.TestCase):
             self.assertIn("Expected Kani", output)
             self.assertFalse(any((root / "probe/started").iterdir()))
             self.assertFalse((root / "probe/model-arguments").exists())
+
+    def test_kani_version_ignores_trailing_solver_arguments(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root, "1", 1, 1)
+            environment["PROOFS_KANI_CMD"] += " --cbmc-args --object-bits 16"
+            status, output = run_proofs(root, environment)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(
+                {path.name for path in (root / "probe/started").iterdir()},
+                {"probe-00"},
+            )
+
+    def test_verbose_kani_banner_with_revision_passes_version_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root, "1", 1, 1)
+            environment["PROOFS_KANI_CMD"] += " --verbose"
+            status, output = run_proofs(root, environment)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(
+                {path.name for path in (root / "probe/started").iterdir()},
+                {"probe-00"},
+            )
 
     def test_decimal_limit_reaches_both_schedulers(self) -> None:
         cases = (
