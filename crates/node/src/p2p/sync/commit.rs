@@ -142,7 +142,7 @@ impl BlockSync {
             }
         };
         if failed == 0
-            && let Some(reason) = self.epoch_close_reason()
+            && let Some(reason) = self.epoch_close_reason(&open)
         {
             self.close_open_epoch(&mut open, reason);
         }
@@ -157,13 +157,17 @@ impl BlockSync {
         (applied, failed)
     }
 
-    fn epoch_close_reason(&self) -> Option<&'static str> {
+    fn epoch_close_reason(&self, open: &OpenEpoch) -> Option<&'static str> {
         if !self.in_initial_block_download() {
             Some("initial block download ended")
         } else if self.epoch_close_wanted.swap(false, Ordering::AcqRel) {
             Some("staged-image reclaim")
+        } else if open.blocks.is_empty() {
+            None
         } else if self.chain.epoch_contended() {
             Some("transition waiter")
+        } else if self.chain.connected_tip()?.hash == self.chain.chain_tip()?.hash {
+            Some("verified header frontier")
         } else {
             None
         }
@@ -174,7 +178,10 @@ impl BlockSync {
         let idle = open
             .last_connect
             .is_some_and(|last| now.saturating_duration_since(last) >= EPOCH_IDLE_CLOSE);
-        if let Some(reason) = idle.then_some("idle").or_else(|| self.epoch_close_reason()) {
+        if let Some(reason) = idle
+            .then_some("idle")
+            .or_else(|| self.epoch_close_reason(&open))
+        {
             self.close_open_epoch(&mut open, reason);
         }
     }

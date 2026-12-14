@@ -112,6 +112,7 @@ These contracts remain authoritative. This page adds no second source of truth f
   - Another thread waits for the transition domain (a transition or a stable read) or for the admission barrier.
   - Staged-image reclaim asks for memory (`BUD-06`).
   - The node is not in initial block download.
+  - The connected tip matches the selected header tip by hash, even during initial block download.
   - No block connected during the last second.
   The sync owner also ends the epoch before it switches branch and when the event loop stops. A waiter waits for the current apply pass, or for at most one sync tick (1 second) when no pass runs. It then waits for the epoch commit and the follower settlement of the epoch blocks. This hold is longer than one apply pass: on a loopback sync to height 150,000, one epoch commit took 0.9 to 1.7 seconds.
 - A reader that only tries the stable read without a wait (`chain_feed`) does not count as a waiter. It answers `Unavailable` while the live epoch is open.

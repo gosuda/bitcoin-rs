@@ -6,7 +6,7 @@ use std::{
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header};
 use hashbrown::{HashMap, hash_map::Entry};
 
-use crate::p2p::download_window::SyncBudget;
+use crate::p2p::download_window::{StagedDelivery, SyncBudget};
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::inbound::block_memory::BlockMemoryCredit;
 
@@ -153,6 +153,7 @@ impl BlockStager {
         self.insert_with_credit(hash, next_expected_hash, payload, source, now, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_with_credit(
         &mut self,
         hash: Hash256,
@@ -162,27 +163,51 @@ impl BlockStager {
         now: Instant,
         credit: Option<BlockMemoryCredit>,
     ) -> StagedBlock {
+        self.insert_delivery(
+            StagedDelivery {
+                hash,
+                next_expected_hash,
+                payload,
+                source,
+                now,
+                credit,
+            },
+            0,
+        )
+    }
+
+    pub(super) fn insert_delivery(
+        &mut self,
+        delivery: StagedDelivery,
+        reserved_bytes: usize,
+    ) -> StagedBlock {
+        let StagedDelivery {
+            hash,
+            next_expected_hash,
+            payload,
+            source,
+            now,
+            credit,
+        } = delivery;
+        let (wire_limit, retained_limit) = if Some(hash) == next_expected_hash {
+            (
+                self.budget.max_received_bytes,
+                self.budget.max_retained_bytes,
+            )
+        } else {
+            self.available_bytes()
+        };
         let entry = match self.received.entry(hash) {
             Entry::Occupied(_) => return StagedBlock::AlreadyStaged,
             Entry::Vacant(entry) => entry,
         };
         let bytes = payload.bytes().len();
-        let decoded_bytes = payload.retained_heap_bytes();
-        let retained = bytes.saturating_add(decoded_bytes);
-        if retained > self.budget.max_retained_bytes {
-            return StagedBlock::DroppedForRetry { hash };
-        }
-        if bytes > self.budget.max_received_bytes {
-            return StagedBlock::DroppedForRetry { hash };
-        }
-        if Some(hash) != next_expected_hash
-            && (self.received_bytes.saturating_add(bytes) > self.budget.max_received_bytes
-                || self
-                    .received_bytes
-                    .saturating_add(self.decoded_bytes)
-                    .saturating_add(retained)
-                    > self.budget.max_retained_bytes)
+        if self.budget.max_received_blocks == 0 || bytes > wire_limit.saturating_sub(reserved_bytes)
         {
+            return StagedBlock::DroppedForRetry { hash };
+        }
+        let decoded_bytes = payload.retained_heap_bytes();
+        if bytes.saturating_add(decoded_bytes) > retained_limit.saturating_sub(reserved_bytes) {
             return StagedBlock::DroppedForRetry { hash };
         }
 
@@ -473,6 +498,24 @@ impl BlockStager {
         self.budget
             .max_received_blocks
             .saturating_sub(self.received.len())
+    }
+
+    #[must_use]
+    pub(super) fn byte_headroom(&self) -> usize {
+        let (wire, retained) = self.available_bytes();
+        wire.min(retained)
+    }
+
+    fn available_bytes(&self) -> (usize, usize) {
+        let wire = self
+            .budget
+            .max_received_bytes
+            .saturating_sub(self.received_bytes);
+        let retained = self
+            .budget
+            .max_retained_bytes
+            .saturating_sub(self.retained_attributed_bytes());
+        (wire, retained)
     }
 
     fn track_received_deadline(&mut self, received_at: Instant) {
@@ -1056,16 +1099,12 @@ mod tests {
     #[test]
     fn estimate_sized_blocks_stop_at_the_retained_budget_without_eviction() {
         let budget = default_sync_budget(Network::Regtest);
-        assert_eq!(
-            budget.max_received_bytes,
-            budget
-                .max_received_blocks
-                .saturating_mul(crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE)
-        );
-        let block = block_with_total_size(crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE);
+        assert_eq!(budget.max_received_bytes, 512 * 1024 * 1024);
+        let payload = BlockImage::from_local(block_with_total_size(
+            crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE,
+        ));
         let mut stager = BlockStager::new(budget);
         let now = Instant::now();
-        let payload = BlockImage::from_local(block.clone());
         let retained_per_block = payload.bytes().len() + payload.retained_heap_bytes();
         let window_slots = budget
             .max_received_blocks
@@ -1077,7 +1116,7 @@ mod tests {
             let index_bytes = u32::try_from(index).unwrap_or(u32::MAX).to_le_bytes();
             raw[..index_bytes.len()].copy_from_slice(&index_bytes);
             let hash = Hash256::from_le_bytes(&raw);
-            match stager.insert(hash, None, BlockImage::from_local(block.clone()), None, now) {
+            match stager.insert(hash, None, payload.clone(), None, now) {
                 super::StagedBlock::Memory { dropped, .. } => {
                     assert!(
                         dropped.is_empty(),
