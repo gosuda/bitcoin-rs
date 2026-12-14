@@ -62,6 +62,8 @@ mod query;
 mod reconciliation;
 mod rollback;
 mod startup;
+#[cfg(feature = "silent-payments")]
+mod tweaks;
 pub use catch_up::REPLAY_BUILD_CAPACITY_BYTES;
 pub use startup::{open_derived_index_store_on_worker, open_derived_index_store_with_scratch};
 
@@ -456,6 +458,22 @@ impl DerivedIndexQuery for DerivedIndexQueryAdapter {
         engine.transaction_block(txid)
     }
 
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        expected: IndexWatermark,
+        tip: IndexWatermark,
+        taproot_active: bool,
+    ) -> Result<crate::silent_payments::BlockTweaks, crate::TweakIndexError> {
+        let engine = self
+            .load_engine()
+            .map_err(|_| crate::TweakIndexError::NotReady {
+                expected: tip,
+                actual: None,
+            })?;
+        engine.block_tweaks(expected, tip, taproot_active)
+    }
+
     fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
         let engine = self.load_engine()?;
         engine.index_info()
@@ -654,6 +672,8 @@ pub struct DerivedIndexOpenSpec {
     pub storage_backend: bitcoin_rs_storage::StorageBackend,
     pub epoch: u64,
     pub enabled: IndexCapabilities,
+    /// Network activation rules for the opt-in silent payment index.
+    pub silent_payments: Option<bitcoin_rs_consensus::primitives::Network>,
     pub rollback_rebuild_cutover: u32,
     pub canonical_data_root: PathBuf,
     #[expect(clippy::type_complexity)]
@@ -904,6 +924,8 @@ struct Worker {
     history: HistoryAccess,
     batch_limits: PreparedBatchLimits,
     enabled: IndexCapabilities,
+    #[cfg(feature = "silent-payments")]
+    silent_payments: Option<bitcoin_rs_consensus::primitives::Network>,
     chain_events: Arc<dyn crate::reconcile::ChainCursorSource>,
     reporter: Arc<dyn crate::runtime::IndexAheadSink>,
     shutdown: LatchReader,
@@ -1002,6 +1024,9 @@ pub enum DerivedIndexWorkerError {
     OpenTimeout { secs: u64 },
     #[error("txindex index error: {0}")]
     Index(#[from] IndexError),
+    #[cfg(feature = "silent-payments")]
+    #[error(transparent)]
+    Tweaks(#[from] crate::TweakIndexError),
     #[error("txindex worker: retained history unavailable: {0}")]
     HistoryUnavailable(#[from] HistoryUnavailable),
     #[error("txindex worker: tx lookup artifact unavailable: {0}")]
@@ -6125,6 +6150,7 @@ mod supervisor_tests {
             storage_backend: bitcoin_rs_storage::StorageBackend::RocksDb,
             epoch,
             enabled: IndexCapabilities::default(),
+            silent_payments: None,
             rollback_rebuild_cutover: 0,
             canonical_data_root: dir.to_path_buf(),
             bundle: crate::portable::IndexBundleDirective::None,
@@ -6685,6 +6711,8 @@ mod supervisor_tests {
             quiet_period: Duration::from_secs(30),
             batch_delay: Duration::ZERO,
             rollback_rebuild_cutover: 0,
+            #[cfg(feature = "silent-payments")]
+            silent_payments: None,
             facts_rx: None,
             facts_charge: None,
             facts_gap: None,
@@ -6742,6 +6770,8 @@ mod supervisor_tests {
             quiet_period: Duration::from_secs(30),
             batch_delay: Duration::ZERO,
             rollback_rebuild_cutover: 0,
+            #[cfg(feature = "silent-payments")]
+            silent_payments: None,
             facts_rx: None,
             facts_charge: None,
             facts_gap: None,
@@ -7334,6 +7364,49 @@ mod recovery_tests {
         evidence: Arc<RecordedIndexAhead>,
         retention: Arc<RetentionRegistry>,
         worker: Worker,
+    }
+
+    // IDX-03, QRY-03
+    #[test]
+    fn compact_filters_require_tip_coverage_before_serving_any_prefix() {
+        use crate::{CompactFilterQuery, RetryReason};
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let (first, second) = (f.tip(f.a[0]), f.tip(f.a[1]));
+        h.set_tip(&first);
+        h.settle(&mut None);
+        assert!(matches!(engine.block_filter(first.hash), Ok(Some(_))));
+
+        h.set_tip(&second);
+        let info = engine.filter_index_info().expect("filter progress");
+        assert!(!info.synced);
+        assert_eq!((info.coverage_height, info.applied_height), (1, 2));
+        let pending = TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+            IndexCapability::CompactFilters,
+        ));
+        assert_eq!(engine.block_filter(first.hash), Err(pending.clone()));
+        let mut emitted = Vec::new();
+        for (start, step) in [(1, 1), (1000, 1000)] {
+            let result = engine.for_each_filter(start, second.hash, step, &mut |hash, _| {
+                emitted.push(hash);
+                true
+            });
+            assert_eq!(result, Err(pending.clone()));
+            assert!(emitted.is_empty());
+        }
+
+        h.settle(&mut None);
+        let range = engine
+            .for_each_filter(1, second.hash, 1, &mut |hash, _| {
+                emitted.push(hash);
+                true
+            })
+            .expect("covered range");
+        assert!(range.is_some());
+        assert_eq!(emitted, [first.hash, second.hash]);
     }
 
     // IDX-07
@@ -8011,6 +8084,8 @@ mod recovery_tests {
                 quiet_period: Duration::ZERO,
                 batch_delay: Duration::ZERO,
                 rollback_rebuild_cutover,
+                #[cfg(feature = "silent-payments")]
+                silent_payments: None,
                 facts_rx: None,
                 facts_charge: None,
                 facts_gap: None,
@@ -9381,6 +9456,8 @@ mod recovery_tests {
                 quiet_period: Duration::ZERO,
                 batch_delay: Duration::ZERO,
                 rollback_rebuild_cutover: u32::MAX,
+                #[cfg(feature = "silent-payments")]
+                silent_payments: None,
                 facts_rx: None,
                 facts_charge: None,
                 facts_gap: None,
@@ -9528,6 +9605,134 @@ mod recovery_tests {
             "an oversized cursor is refused before any write"
         );
         Ok(())
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-06, IDX-07
+    #[test]
+    fn tweaks_resume_from_their_own_mark_and_rewind_replaced_hashes() {
+        use bitcoin_rs_consensus::primitives::Network;
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let tip = f.tip(f.a[1]);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        h.set_tip(&tip);
+        h.settle(&mut None);
+        h.assert_at(&tip);
+        assert_eq!(h.writer.block_tweaks_watermark().expect("disabled"), None);
+
+        let key = f.a_key(2);
+        let undo = f.bodies.undo.lock().remove(&key).expect("tip undo");
+        h.worker.silent_payments = Some(Network::Regtest);
+        assert!(matches!(
+            h.worker.reconcile_once(&mut None).expect("missing undo"),
+            ReconcileAction::Stalled
+        ));
+        assert_eq!(
+            h.writer.block_tweaks_watermark().expect("prefix"),
+            Some(at(&f.tip(f.a[0])))
+        );
+        h.assert_at(&tip);
+
+        let Harness {
+            _index_dir: dir,
+            worker,
+            writer,
+            store,
+            ..
+        } = h;
+        drop(worker);
+        drop(writer);
+        drop(store);
+        let store = Arc::new(RocksDbStore::open(dir.path()).expect("reopen"));
+        let mut h = Harness::on_store(&f, u32::MAX, IndexCapabilities::NONE, dir, store);
+        h.worker.silent_payments = Some(Network::Regtest);
+        h.set_tip(&tip);
+        f.bodies.undo.lock().insert(key, undo);
+        let prefix = f.take_bodies(1);
+        h.settle(&mut None);
+        assert_eq!(
+            h.writer.block_tweaks_watermark().expect("resumed"),
+            Some(at(&tip))
+        );
+        f.restore_bodies(prefix);
+        assert_eq!(h.watermarks().tx_lookup, Some(at(&tip)));
+        h.worker.enabled = IndexCapabilities::TX_LOOKUP;
+
+        let replacement = f.tip(f.b[1]);
+        h.set_tip(&replacement);
+        h.settle(&mut None);
+        h.assert_at(&replacement);
+        assert_eq!(
+            h.writer.block_tweaks_watermark().expect("replaced"),
+            Some(at(&replacement))
+        );
+        let reader = crate::Indexer::new(Arc::clone(&h.store));
+        assert!(
+            reader
+                .block_tweaks(at(&tip), at(&replacement), true)
+                .is_err()
+        );
+        assert_eq!(
+            reader
+                .block_tweaks(at(&f.tip(f.b[0])), at(&replacement), true)
+                .expect("new branch row")
+                .hash
+                .0,
+            f.b[0].1
+        );
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-06, PRJ-01
+    #[test]
+    fn tweaks_use_live_prevouts_but_require_the_matching_body() {
+        use bitcoin_rs_consensus::primitives::Network;
+
+        for enabled in [IndexCapabilities::NONE, IndexCapabilities::TX_LOOKUP] {
+            let f = ForkFixture::new(2);
+            let mut h = Harness::with_enabled(&f, u32::MAX, enabled);
+            h.worker.silent_payments = Some(Network::Regtest);
+            let (send, receive) = crossbeam_channel::bounded(1);
+            h.worker.facts_rx = Some(receive);
+            let tip = f.tip(f.a[1]);
+            h.set_tip(&tip);
+            send.send(Arc::new(bitcoin_rs_storage::CommittedFacts {
+                commit_id: 1,
+                blocks: committed_chain(&f, &f.a, 0, 2),
+            }))
+            .expect("live facts");
+            let key = f.a_key(1);
+            let body = f.bodies.bodies.lock().remove(&key).expect("first body");
+            let mut pending = None;
+            let stalled = (0..4).any(|_| {
+                matches!(
+                    h.worker.reconcile_once(&mut pending).expect("absent body"),
+                    ReconcileAction::Stalled
+                )
+            });
+            assert!(stalled);
+            assert_eq!(
+                h.writer.block_tweaks_watermark().expect("genesis only"),
+                Some(IndexWatermark {
+                    height: 0,
+                    hash: f.genesis.to_le_bytes(),
+                })
+            );
+            f.bodies.bodies.lock().insert(key, body);
+            h.settle(&mut pending);
+            assert_eq!(
+                h.writer.block_tweaks_watermark().expect("live tip"),
+                Some(at(&tip))
+            );
+            assert_eq!(
+                h.watermarks().tx_lookup,
+                enabled
+                    .contains(IndexCapability::TxLookup)
+                    .then(|| at(&tip))
+            );
+        }
     }
 
     // IDX-06, PRJ-01, PRJ-02
@@ -10110,6 +10315,79 @@ mod recovery_tests {
         fn available_bytes(&self, _: BudgetOwner) -> u64 {
             self.capacity - *self.outstanding.lock().expect("ledger lock")
         }
+    }
+
+    #[cfg(feature = "silent-payments")]
+    #[test]
+    fn tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs() {
+        use bitcoin_rs_consensus::primitives::Network;
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::NONE);
+        let first = at(&f.tip(f.a[0]));
+        let target = f.tip(f.a[1]);
+        let tip = at(&target);
+        h.set_tip(&target);
+        let engine = Arc::unwrap_or_clone(h.query_engine(&f, IndexCapabilities::NONE));
+        h.worker.silent_payments = Some(Network::Regtest);
+        h.settle(&mut None);
+        f.bodies.bodies.lock().clear();
+        f.bodies.undo.lock().clear();
+
+        let active = Network::Regtest.is_taproot_active(first.height);
+        assert!(matches!(
+            engine.block_tweaks(first, tip, active),
+            Err(crate::TweakIndexError::NotReady { .. })
+        ));
+        let capacity = u64::try_from(crate::types::TWEAK_DECODE_BYTES).expect("decode bound");
+        let charge = ChargeHandle::new(
+            Arc::new(Ledger {
+                outstanding: StdMutex::new(0),
+                capacity,
+            }),
+            BudgetOwner::QueryViews,
+        );
+        let engine = engine
+            .with_silent_payments(h.worker.silent_payments)
+            .with_query_charge(Some(charge.clone()));
+        let lifecycle = Arc::new(ArcSwap::from_pointee(DerivedIndexLifecycle::Serving(
+            Arc::new(engine),
+        )));
+        let query = DerivedIndexQueryAdapter::new(lifecycle);
+        charge.charge(capacity).expect("occupy query budget");
+        assert!(matches!(
+            query.block_tweaks(first, tip, active),
+            Err(crate::TweakIndexError::NotReady { .. })
+        ));
+        charge.release(capacity);
+        let row = query.block_tweaks(first, tip, active).expect("indexed row");
+        assert_eq!(row.hash.0, f.a[0].1);
+        assert!(row.transactions.is_empty());
+        assert_eq!(charge.available(), capacity);
+        assert!(matches!(
+            query.block_tweaks(first, tip, !active),
+            Err(crate::TweakIndexError::NotReady { .. })
+        ));
+        let txid = Txid(Hash256::from_le_bytes(
+            &coinbase_tx(1, 0).compute_txid().to_byte_array(),
+        ));
+        assert!(matches!(
+            query.transaction(&txid),
+            Err(TxQueryError::Unavailable(
+                TxUnavailableCause::CapabilityDisabled(IndexCapability::TxLookup)
+            ))
+        ));
+
+        let rival = f.tip(f.b[1]);
+        h.set_tip(&rival);
+        for requested_tip in [tip, at(&rival)] {
+            assert!(matches!(
+                query.block_tweaks(first, requested_tip, active),
+                Err(crate::TweakIndexError::NotReady { .. })
+            ));
+        }
+        assert_eq!(charge.available(), capacity);
     }
 
     #[test]

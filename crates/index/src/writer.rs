@@ -2,11 +2,17 @@ use parking_lot::RwLock;
 
 use std::path::Path;
 
+#[cfg(feature = "silent-payments")]
+use crate::types::TweakIndexError;
 use crate::{
     ConsumerCursorUpdate, IndexCapabilities, IndexError, IndexWatermark, IndexWatermarks,
     IndexWriteFence, IndexWriter, PreparedBatch, PreparedBlock, SpentCoins,
 };
+#[cfg(feature = "silent-payments")]
+use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_storage::ColumnFamily;
+#[cfg(feature = "silent-payments")]
+use bitcoin_rs_storage::CommittedBlock;
 
 pub struct TxLookupAttachment<'a> {
     pub headers: &'a [&'a [u8; crate::types::HEADER_ROW_SIZE]],
@@ -37,6 +43,20 @@ pub struct CompactFilterAttachment<'a> {
 
 pub trait TxIndexWriter: Send + Sync {
     fn fenced_watermarks(&self) -> Result<(IndexWriteFence, IndexWatermarks), IndexError>;
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks_watermark(&self) -> Result<Option<IndexWatermark>, TweakIndexError>;
+    #[cfg(feature = "silent-payments")]
+    fn commit_block_tweaks(
+        &self,
+        block: &CommittedBlock,
+        image: &BlockImage,
+        taproot_active: bool,
+    ) -> Result<IndexWatermark, TweakIndexError>;
+    #[cfg(feature = "silent-payments")]
+    fn rollback_block_tweaks(
+        &self,
+        current: IndexWatermark,
+    ) -> Result<Option<IndexWatermark>, TweakIndexError>;
     fn prepare_block_with_spent_scripts(
         &self,
         capabilities: IndexCapabilities,
@@ -125,6 +145,30 @@ where
 {
     fn fenced_watermarks(&self) -> Result<(IndexWriteFence, IndexWatermarks), IndexError> {
         self.write().fenced_watermarks()
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks_watermark(&self) -> Result<Option<IndexWatermark>, TweakIndexError> {
+        self.read().block_tweaks_watermark()
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn commit_block_tweaks(
+        &self,
+        block: &CommittedBlock,
+        image: &BlockImage,
+        taproot_active: bool,
+    ) -> Result<IndexWatermark, TweakIndexError> {
+        self.write()
+            .commit_block_tweaks(block, image, taproot_active)
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn rollback_block_tweaks(
+        &self,
+        current: IndexWatermark,
+    ) -> Result<Option<IndexWatermark>, TweakIndexError> {
+        self.write().rollback_block_tweaks(current)
     }
 
     fn prepare_block_with_spent_scripts(

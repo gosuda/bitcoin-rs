@@ -64,12 +64,14 @@ impl Worker {
                         quiet_armed = true;
                         continue;
                     }
-                    match self.persist_chain_cursor()? {
-                        CursorCommit::Settled => {}
-                        CursorCommit::ResetRejected | CursorCommit::NotAligned => {
-                            quiet_armed = true;
-                            continue;
-                        }
+                    if !self.enabled.is_empty()
+                        && matches!(
+                            self.persist_chain_cursor()?,
+                            CursorCommit::ResetRejected | CursorCommit::NotAligned
+                        )
+                    {
+                        quiet_armed = true;
+                        continue;
                     }
                     crossbeam_channel::select! {
                         recv(self.shutdown.closed()) -> _ => break,
@@ -112,6 +114,20 @@ impl Worker {
         let (target, fence, watermarks) = self.capture_target_watermarks()?;
         let undo_retry = self.retry_undo_gap(target.as_deref(), pending.as_ref())?;
         let action = self.reconcile_pass(target, fence, watermarks, pending)?;
+        #[cfg(feature = "silent-payments")]
+        let action = if let Some(network) = self.silent_payments
+            && pending.is_none()
+        {
+            match (action, self.reconcile_tweaks(network)?) {
+                (ReconcileAction::Progressed, _) | (_, ReconcileAction::Progressed) => {
+                    ReconcileAction::Progressed
+                }
+                (_, ReconcileAction::Stalled) => ReconcileAction::Stalled,
+                (action, _) => action,
+            }
+        } else {
+            action
+        };
         if !matches!(action, ReconcileAction::CaughtUp) {
             return Ok(action);
         }
@@ -149,6 +165,10 @@ impl Worker {
     ) -> Result<ReconcileAction, DerivedIndexWorkerError> {
         if self.has_facts_gap() {
             self.clear_buffered_facts();
+        }
+        #[cfg(feature = "silent-payments")]
+        if self.enabled.is_empty() && self.silent_payments.is_some() {
+            return Ok(ReconcileAction::CaughtUp);
         }
         let leftover = self.enabled.leftover(watermarks);
         if !leftover.is_empty() {

@@ -6429,6 +6429,7 @@ mod live_handoff {
             storage_backend: StorageBackend::RocksDb,
             epoch: 1,
             enabled: IndexCapabilities::TX_LOOKUP,
+            silent_payments: None,
             rollback_rebuild_cutover: u32::MAX,
             canonical_data_root: data_dir.to_path_buf(),
             open_store: Arc::new(move |dir| {
@@ -7847,6 +7848,7 @@ mod portable_bundle {
                 storage_backend: StorageBackend::RocksDb,
                 epoch,
                 enabled: IndexCapabilities::TX_LOOKUP,
+                silent_payments: None,
                 rollback_rebuild_cutover: u32::MAX,
                 canonical_data_root: data_dir.to_path_buf(),
                 open_store: Arc::new(move |dir| {

@@ -241,6 +241,22 @@ pub trait DerivedIndexQuery: Send + Sync {
         let _ = txid;
         Ok(None)
     }
+
+    /// Read the indexed block at `expected` only if its independent watermark
+    /// matches the applied `tip`. An unavailable index is not an empty block.
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        _expected: crate::IndexWatermark,
+        tip: crate::IndexWatermark,
+        _taproot_active: bool,
+    ) -> Result<crate::silent_payments::BlockTweaks, crate::TweakIndexError> {
+        Err(crate::TweakIndexError::NotReady {
+            expected: tip,
+            actual: None,
+        })
+    }
+
     fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError>;
 }
 

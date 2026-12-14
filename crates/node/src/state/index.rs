@@ -9,7 +9,7 @@ use super::TxIndexSpawn;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexWorkerError {
-    #[error("spawn txindex worker")]
+    #[error("spawn derived-index worker")]
     Spawn(#[from] std::io::Error),
     #[error("derived-index worker exited with a detached backend open still in flight")]
     DetachedBackendOpen,
@@ -152,7 +152,7 @@ impl DerivedIndexHost {
             }
             return Ok(());
         }
-        tracing::warn!("txindex worker still blocked; abandoning join");
+        tracing::warn!("derived-index worker still blocked; abandoning join");
         worker.generation.revoke();
         enabled.lifecycle.store(Arc::new(
             bitcoin_rs_index::runtime::DerivedIndexLifecycle::ShutdownAbandoned,
