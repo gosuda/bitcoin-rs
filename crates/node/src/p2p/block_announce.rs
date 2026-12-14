@@ -99,6 +99,12 @@ struct AnnounceState {
     announcement_epoch: u64,
 }
 
+struct HighBandwidthCandidate {
+    source: PeerSource,
+    sequence: u64,
+    inbound: bool,
+}
+
 #[derive(Clone)]
 struct PlannedAnnouncement {
     source: PeerSource,
@@ -214,15 +220,14 @@ impl BlockAnnouncer {
     fn fill_high_bandwidth_slots(
         &self,
         state: &mut AnnounceState,
-        eligible: &[(PeerSource, u64)],
+        eligible: &[HighBandwidthCandidate],
         sent: &mut Vec<(
             Option<bitcoin_rs_consensus::primitives::endpoint::PeerEndpoint>,
             Message,
         )>,
     ) {
-        let mut fill_order = eligible.to_vec();
-        fill_order.sort_by_key(|&(_, sequence)| std::cmp::Reverse(sequence));
-        for &(source, _) in &fill_order {
+        for peer in eligible {
+            let source = peer.source;
             if state.high_bandwidth_requested_peers.len() >= MAX_HIGH_BANDWIDTH_PEERS {
                 break;
             }
@@ -241,8 +246,9 @@ impl BlockAnnouncer {
         }
     }
 
-    fn eligible_high_bandwidth_peers(&self) -> Vec<(PeerSource, u64)> {
-        self.peers
+    fn eligible_high_bandwidth_peers(&self) -> Vec<HighBandwidthCandidate> {
+        let mut eligible: Vec<_> = self
+            .peers
             .sessions()
             .into_iter()
             .filter_map(|session| {
@@ -251,16 +257,23 @@ impl BlockAnnouncer {
                 let announcement = self.peers.announcement_state(source)?;
                 (!session.lease.is_cancelled()
                     && info.compact_block_relay
+                    && announcement.useful_block_sequence != 0
                     && announcement.compact_version == Some(COMPACT_BLOCK_VERSION))
-                .then_some((source, announcement.useful_block_sequence))
+                .then_some(HighBandwidthCandidate {
+                    source,
+                    sequence: announcement.useful_block_sequence,
+                    inbound: session.lease.is_inbound(),
+                })
             })
-            .collect()
+            .collect();
+        eligible.sort_unstable_by_key(|peer| std::cmp::Reverse(peer.sequence));
+        eligible
     }
 
     fn revoke_deselected_high_bandwidth_peers(
         &self,
         state: &mut AnnounceState,
-        eligible: &[(PeerSource, u64)],
+        eligible: &[HighBandwidthCandidate],
         selection_open: bool,
         sent: &mut Vec<(
             Option<bitcoin_rs_consensus::primitives::endpoint::PeerEndpoint>,
@@ -269,7 +282,7 @@ impl BlockAnnouncer {
     ) {
         let selected = state.high_bandwidth_requested_peers.clone();
         for source in selected {
-            if selection_open && eligible.iter().any(|(candidate, _)| *candidate == source) {
+            if selection_open && eligible.iter().any(|peer| peer.source == source) {
                 continue;
             }
             let message = Message::SendCmpct(SendCmpct {
@@ -294,36 +307,35 @@ impl BlockAnnouncer {
     fn rebalance_high_bandwidth_by_sequence(
         &self,
         state: &mut AnnounceState,
-        eligible: &[(PeerSource, u64)],
+        eligible: &[HighBandwidthCandidate],
         sent: &mut Vec<(
             Option<bitcoin_rs_consensus::primitives::endpoint::PeerEndpoint>,
             Message,
         )>,
     ) {
-        while let Some(&(candidate, candidate_sequence)) = eligible
-            .iter()
-            .filter(|(source, sequence)| {
-                *sequence > 0 && !state.high_bandwidth_requested_peers.contains(source)
-            })
-            .max_by_key(|(_, sequence)| *sequence)
-        {
-            let Some((demote_index, demoted_sequence)) = state
-                .high_bandwidth_requested_peers
-                .iter()
-                .enumerate()
-                .filter_map(|(index, source)| {
-                    eligible
-                        .iter()
-                        .find(|(candidate, _)| candidate == source)
-                        .map(|(_, sequence)| (index, *sequence))
-                })
-                .min_by_key(|(_, sequence)| *sequence)
-            else {
-                break;
-            };
-            if candidate_sequence <= demoted_sequence {
+        for peer in eligible.iter().take(MAX_HIGH_BANDWIDTH_PEERS) {
+            let candidate = peer.source;
+            let selected = &state.high_bandwidth_requested_peers;
+            if selected.len() < MAX_HIGH_BANDWIDTH_PEERS {
                 break;
             }
+            if selected.contains(&candidate) {
+                continue;
+            }
+            let protect_outbound = peer.inbound
+                && eligible
+                    .iter()
+                    .filter(|other| !other.inbound && selected.contains(&other.source))
+                    .count()
+                    == 1;
+            let Some(demote_index) = eligible.iter().rev().find_map(|other| {
+                if other.sequence >= peer.sequence || (protect_outbound && !other.inbound) {
+                    return None;
+                }
+                selected.iter().position(|source| *source == other.source)
+            }) else {
+                continue;
+            };
 
             let demoted = state.high_bandwidth_requested_peers.remove(demote_index);
             self.peers.note_high_bandwidth_selected(demoted, false);
@@ -1164,6 +1176,7 @@ mod tests {
         table.register(addr, lease.clone());
         table.publish_info(addr, &lease, test_peer_info(addr, true));
         note_compact_preference(&table, addr, false, 2);
+        assert!(table.note_useful_block(lease.source(Some(addr))));
         assert_eq!(announcer.reconcile_high_bandwidth_peers().len(), 1);
         assert_eq!(announcer.high_bandwidth_requested_peers(), vec![addr]);
         assert!(matches!(rx.try_recv(), Ok(Message::SendCmpct(_))));
@@ -1217,6 +1230,7 @@ mod tests {
             table.register(addr, lease.clone());
             table.publish_info(addr, &lease, test_peer_info(addr, true));
             note_compact_preference(&table, addr, false, 2);
+            assert!(table.note_useful_block(lease.source(Some(addr))));
             announcer.reconcile_high_bandwidth_peers();
             leases.push(lease);
             rxs.push(rx);
@@ -1473,13 +1487,13 @@ mod tests {
         }
 
         let sent = announcer.reconcile_high_bandwidth_peers();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 2);
         assert_eq!(
             announcer.high_bandwidth_requested_peers(),
-            vec![addrs[3], addrs[0], addrs[1]]
+            vec![addrs[3], addrs[0]]
         );
 
-        for (addr, expected) in addrs.iter().zip([true, true, false, true]) {
+        for (addr, expected) in addrs.iter().zip([true, false, false, true]) {
             let state = table
                 .announcement_state(source(&table, *addr))
                 .expect("published peer");
@@ -1490,36 +1504,74 @@ mod tests {
         }
     }
 
+    // P2P-01, P2P-02
     #[test]
-    fn test_high_bandwidth_fill_keeps_session_order_without_evidence() {
-        let chain = Arc::new(MockAnnounceChain::new(2));
+    fn high_bandwidth_tracks_tip_deliveries_and_protects_the_last_outbound() {
         let table = Arc::new(PeerTable::new());
         let announcer = BlockAnnouncer::new(
             Arc::clone(&table),
-            Arc::clone(&chain) as Arc<dyn ChainQuery>,
+            Arc::new(MockAnnounceChain::new(2)),
             BlockAnnounceConfig::default(),
         );
-
-        let addrs = [
-            test_addr(1211),
-            test_addr(1212),
-            test_addr(1213),
-            test_addr(1214),
-        ];
-        let _peers: Vec<_> = addrs
-            .iter()
-            .map(|addr| setup_peer(&table, &announcer, *addr, false))
-            .collect();
-        for addr in addrs {
-            note_compact_preference(&table, addr, true, 2);
+        let outbound = test_addr(1211);
+        let inbounds = [test_addr(1212), test_addr(1213), test_addr(1214)];
+        let (lease, outbound_rx) = setup_peer(&table, &announcer, outbound, false);
+        note_compact_preference(&table, outbound, false, 2);
+        let receivers = inbounds.map(|addr| {
+            let (tx, rx) = bitcoin_rs_p2p::test_support::message_channel();
+            let peer = PeerLease::new_inbound(tx);
+            table.register(addr, peer.clone());
+            let mut info = test_peer_info(addr, true);
+            info.inbound = true;
+            assert!(table.publish_info(addr, &peer, info));
+            note_compact_preference(&table, addr, false, 2);
+            rx
+        });
+        assert!(announcer.reconcile_high_bandwidth_peers().is_empty());
+        for (index, addr) in inbounds.into_iter().enumerate() {
+            assert!(table.note_useful_block(source(&table, addr)));
+            announcer.reconcile_high_bandwidth_peers();
+            assert_eq!(
+                announcer.high_bandwidth_requested_peers(),
+                inbounds[..=index]
+            );
+            assert!(matches!(
+                receivers[index].try_recv(),
+                Ok(Message::SendCmpct(SendCmpct {
+                    send_compact: true,
+                    version: 2
+                }))
+            ));
         }
-
-        let sent = announcer.reconcile_high_bandwidth_peers();
-        assert_eq!(sent.len(), 3);
-        assert_eq!(
-            announcer.high_bandwidth_requested_peers(),
-            vec![addrs[0], addrs[1], addrs[2]]
-        );
+        assert!(outbound_rx.try_recv().is_err());
+        assert!(table.note_useful_block(lease.source(Some(outbound))));
+        announcer.reconcile_high_bandwidth_peers();
+        assert!(matches!(
+            outbound_rx.try_recv(),
+            Ok(Message::SendCmpct(SendCmpct {
+                send_compact: true,
+                version: 2
+            }))
+        ));
+        for addr in inbounds {
+            assert!(table.note_useful_block(source(&table, addr)));
+            announcer.reconcile_high_bandwidth_peers();
+            let selected = announcer.high_bandwidth_requested_peers();
+            assert_eq!(selected.len(), 3);
+            assert!(selected.contains(&addr));
+            assert!(selected.contains(&outbound));
+        }
+        assert!(outbound_rx.try_recv().is_err());
+        table.remove_current(outbound, &lease);
+        announcer.on_peer_disconnected(lease.source(Some(outbound)));
+        let (_replacement, rx) = setup_peer(&table, &announcer, outbound, false);
+        note_compact_preference(&table, outbound, false, 2);
+        for addr in inbounds {
+            assert!(table.note_useful_block(source(&table, addr)));
+            announcer.reconcile_high_bandwidth_peers();
+        }
+        assert_eq!(announcer.high_bandwidth_requested_peers().len(), 3);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1580,6 +1632,7 @@ mod tests {
         let addr = test_addr(1004);
         let (lease, _rx) = setup_peer(&table, &announcer, addr, true);
         note_compact_preference(&table, addr, false, 2);
+        assert!(table.note_useful_block(lease.source(Some(addr))));
         announcer.reconcile_high_bandwidth_peers();
         assert_eq!(announcer.high_bandwidth_requested_peers(), vec![addr]);
 
@@ -1900,6 +1953,7 @@ mod tests {
         table.register(addr, lease.clone());
         table.publish_info(addr, &lease, test_peer_info(addr, true));
         note_compact_preference(&table, addr, false, 2);
+        assert!(table.note_useful_block(lease.source(Some(addr))));
 
         let msgs = announcer.reconcile_high_bandwidth_peers();
 
@@ -1940,6 +1994,8 @@ mod tests {
             test_peer_info(block_only_addr, true),
         );
         note_compact_preference(&table, block_only_addr, false, 2);
+        assert!(table.note_useful_block(source(&table, v1_addr)));
+        assert!(table.note_useful_block(source(&table, block_only_addr)));
 
         let msgs = announcer.reconcile_high_bandwidth_peers();
         assert_eq!(msgs.len(), 1);
@@ -2002,6 +2058,7 @@ mod tests {
         table.register(addr, lease.clone());
         let info = test_peer_info(addr, false);
         table.publish_info(addr, &lease, info);
+        assert!(table.note_useful_block(lease.source(Some(addr))));
 
         announcer.on_peer_ready();
         assert!(rx.try_recv().is_err());
@@ -2081,13 +2138,16 @@ mod tests {
 
         let (_lease1, rx1) = setup_peer(&table, &announcer, a1, true);
         note_compact_preference(&table, a1, false, 2);
+        assert!(table.note_useful_block(source(&table, a1)));
         announcer.reconcile_high_bandwidth_peers();
         assert!(rx1.try_recv().is_ok());
         let _peer2 = setup_peer(&table, &announcer, a2, true);
         note_compact_preference(&table, a2, false, 2);
+        assert!(table.note_useful_block(source(&table, a2)));
         announcer.reconcile_high_bandwidth_peers();
         let _peer3 = setup_peer(&table, &announcer, a3, true);
         note_compact_preference(&table, a3, false, 2);
+        assert!(table.note_useful_block(source(&table, a3)));
         announcer.reconcile_high_bandwidth_peers();
 
         let (tx4, rx4) = bitcoin_rs_p2p::test_support::message_channel();
@@ -2181,6 +2241,7 @@ mod tests {
         let addr = test_addr(1041);
         let (_lease, _rx) = setup_peer(&table, &announcer, addr, true);
         note_compact_preference(&table, addr, true, 2);
+        assert!(table.note_useful_block(source(&table, addr)));
         let promote_msgs = announcer.reconcile_high_bandwidth_peers();
         assert!(
             promote_msgs.is_empty(),
@@ -2291,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_connected_during_ibd_is_promoted_after_exit() {
+    fn peer_connected_during_ibd_needs_a_delivery_after_exit() {
         let applied_tip = Arc::new(ArcSwapOption::empty());
         let block_tree = Arc::new(RwLock::new(BlockTree::new()));
         let ibd = Arc::new(InitialBlockDownload::new(
@@ -2329,11 +2390,13 @@ mod tests {
                 .expect("insert recent child");
         }
         applied_tip.store(block_tree.read().tip());
+        assert!(announcer.reconcile_high_bandwidth_peers().is_empty());
+        assert!(table.note_useful_block(source(&table, addr)));
 
         let sent = announcer.reconcile_high_bandwidth_peers();
         assert_eq!(sent.len(), 1);
         assert_eq!(
-            rx.try_recv().expect("IBD exit promotes existing peer"),
+            rx.try_recv().expect("tip delivery promotes existing peer"),
             Message::SendCmpct(SendCmpct {
                 send_compact: true,
                 version: 2,

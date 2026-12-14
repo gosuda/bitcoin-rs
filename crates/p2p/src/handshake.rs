@@ -375,6 +375,60 @@ mod tests {
         Ok(sent)
     }
 
+    // P2P-01
+    #[test]
+    fn sendtxrcncl_is_ignored_only_in_a_valid_handshake_window() -> Result<(), PeerError> {
+        let offer = |version: u32, len: usize| {
+            let mut payload = vec![0xab; len];
+            payload[..4].copy_from_slice(&version.to_le_bytes());
+            Message::Unknown {
+                command: "sendtxrcncl".parse().expect("valid command"),
+                payload,
+            }
+        };
+        let version = remote_version(PROTOCOL_VERSION);
+        let (baseline, result) =
+            inbound_handshake_over(&[version.clone(), Message::WtxidRelay, Message::Verack])?;
+        result?;
+        for remote in [
+            [
+                version.clone(),
+                offer(1, 12),
+                Message::WtxidRelay,
+                Message::Verack,
+            ],
+            [
+                version.clone(),
+                Message::WtxidRelay,
+                offer(2, 12),
+                Message::Verack,
+            ],
+        ] {
+            let (peer, outcome) = inbound_handshake_over(&remote)?;
+            outcome?;
+            assert_eq!(peer.state, PeerState::Ready);
+            assert_eq!(peer.stream.written, baseline.stream.written);
+        }
+        for remote in [
+            [offer(1, 12), version.clone(), Message::Verack],
+            [version.clone(), offer(0, 12), Message::Verack],
+            [version.clone(), offer(1, 11), Message::Verack],
+            [version.clone(), offer(1, 13), Message::Verack],
+            [
+                version,
+                Message::Unknown {
+                    command: "other".parse().expect("valid command"),
+                    payload: vec![1; 12],
+                },
+                Message::Verack,
+            ],
+        ] {
+            let (_, result) = inbound_handshake_over(&remote)?;
+            assert!(matches!(result, Err(PeerError::Misbehavior(_))));
+        }
+        Ok(())
+    }
+
     fn send_packages(versions: u64) -> Message {
         Message::SendPackages(SendPackages { versions })
     }

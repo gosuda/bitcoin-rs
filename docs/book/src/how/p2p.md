@@ -67,7 +67,7 @@ The handshake has one absolute 60 second deadline covering transport negotiation
 Several rules are stricter than Bitcoin Core, and the code keeps them:
 
 - A duplicate `verack`, or `sendheaders`, `sendaddrv2`, `sendcmpct`, or `wtxidrelay` before `version`, disconnects and discourages the peer. Core ignores these.
-- Any non-handshake message before readiness disconnects. Core allows `sendtxrcncl`.
+- Between `version` and `verack`, the node ignores a valid `sendtxrcncl` offer without enabling Erlay. It rejects malformed offers and other unknown commands during the handshake.
 - A checksum failure disconnects and discourages. Core's v1 decoder resets.
 - An empty `getblocktxn` index list disconnects. Core accepts it.
 - `feature` is accepted only between `version` and `verack`, and only from peers at version 70017 or higher.

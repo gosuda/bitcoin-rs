@@ -1474,7 +1474,11 @@ mod tests {
     #[test]
     fn tick_fanout_deferred_for_fresh_probe_engages_at_deadline() -> TestResult {
         let (sync, peers, block_tree, applied_tip, expected) = sync_with_header_chain(16)?;
-        sync.install_budget(super::default_sync_budget(Network::Regtest));
+        const THRESHOLD: usize = 3;
+        sync.install_budget(super::SyncBudget {
+            min_peers_for_fanout: THRESHOLD,
+            ..super::default_sync_budget(Network::Regtest)
+        });
 
         let owner_addr = test_addr(9401, 0)?;
         let alternate_addr = test_addr(9401, 1)?;
@@ -1498,7 +1502,7 @@ mod tests {
             "below the threshold fanout must stay off"
         );
 
-        for idx in 2..super::MIN_PEERS_FOR_FANOUT {
+        for idx in 2..THRESHOLD {
             connect_peer(&peers, synthetic_peer(test_addr(9401, idx)?, 200));
         }
         sync.tick();
@@ -1520,7 +1524,7 @@ mod tests {
             planned_duration,
             "planned deadline must be exactly stall_timeout_initial after probe start"
         );
-        window.set_fanout_eligible_peers(super::MIN_PEERS_FOR_FANOUT, deadline);
+        window.set_fanout_eligible_peers(THRESHOLD, deadline);
         assert!(
             window.fanout_active(),
             "fanout must engage at the stall_timeout_initial deadline"
@@ -5695,7 +5699,7 @@ mod tests {
                 max_pending_bytes: usize::MAX,
                 max_peer_inflight: 16,
                 fanout_peer_inflight: 2,
-                min_peers_for_fanout: super::super::MIN_PEERS_FOR_FANOUT,
+                min_peers_for_fanout: 3,
                 getdata_batch_limit: 16,
                 ..super::super::default_sync_budget(Network::Regtest)
             });
@@ -6663,6 +6667,35 @@ mod tests {
     mod settlement_faults {
         use super::*;
 
+        // P2P-01, P2P-08
+        #[test]
+        fn held_delivery_is_not_promotion_evidence_until_commit() -> TestResult {
+            let (mut sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(2)?;
+            Arc::get_mut(&mut sync.chain)
+                .ok_or("fixture must own the sync endpoint")?
+                .commit_fixture_epoch = false;
+            sync.chain.bootstrap_genesis();
+            let addr = test_addr(9771, 0)?;
+            let _rx = connect_peer(&peers, synthetic_peer(addr, 2));
+            let source = current_source(&peers, addr);
+            let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
+            inbound.source = Some(source);
+            blocks_tx.send(inbound)?;
+            sync.drain_inbound_blocks();
+            let delivery = || {
+                peers
+                    .announcement_state(source)
+                    .map(|state| state.useful_block_sequence)
+            };
+            assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(1));
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+            assert_eq!(delivery(), Some(0));
+            sync.close_epoch_now("test commit");
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1));
+            assert!(delivery().is_some_and(|sequence| sequence > 0));
+            Ok(())
+        }
+
         #[test]
         fn an_idle_epoch_retries_after_a_nonfatal_close_refusal() -> TestResult {
             let (mut tree, blocks) = mined_chain(2, 0)?;
@@ -7532,42 +7565,40 @@ mod tests {
             Ok(())
         }
 
+        // P2P-05
         #[test]
-        fn tick_fans_out_getdata_across_eligible_peers() -> TestResult {
-            let (sync, peers, block_tree, applied_tip, expected) =
-                sync_with_header_chain(u32::try_from(super::super::PENDING_BUDGET)?)?;
-            let mut receivers = Vec::new();
-            for idx in 0..super::super::MIN_PEERS_FOR_FANOUT {
-                receivers.push(connect_peer(
-                    &peers,
-                    synthetic_peer(test_addr(9505, idx)?, 300 - i32::try_from(idx)?),
-                ));
-            }
-            sync.tick();
-            assert_applied_genesis(&applied_tip, &block_tree)?;
-            let cap = super::super::PENDING_BUDGET
-                .div_ceil(super::super::MIN_PEERS_FOR_FANOUT)
-                .clamp(
-                    super::super::MAX_BLOCKS_IN_TRANSIT_PER_PEER,
-                    super::super::PEER_INFLIGHT_BUDGET,
-                );
-            for (idx, receiver) in receivers.iter().enumerate() {
-                let Message::GetData(inventory) = receiver.try_recv()? else {
-                    return Err(std::io::Error::other("expected fanout getdata").into());
-                };
-                assert_eq!(
-                    witness_block_inventory(inventory)?,
-                    expected[idx * cap..(idx + 1) * cap]
-                );
-                if idx == 0 {
-                    assert!(matches!(receiver.try_recv()?, Message::GetHeaders(_)));
+        fn tick_stripes_a_bounded_window_across_small_pools() -> TestResult {
+            let depth = super::super::PENDING_BUDGET;
+            for count in 2_usize..=7 {
+                let (sync, peers, block_tree, applied_tip, expected) =
+                    sync_with_header_chain(u32::try_from(depth)?)?;
+                let mut receivers = Vec::new();
+                for idx in 0..count {
+                    receivers.push(connect_peer(
+                        &peers,
+                        synthetic_peer(test_addr(9505, idx)?, 300 - i32::try_from(idx)?),
+                    ));
                 }
-                assert!(receiver.try_recv().is_err());
+                sync.tick();
+                assert_applied_genesis(&applied_tip, &block_tree)?;
+                for (idx, (receiver, stripe)) in receivers
+                    .iter()
+                    .zip(expected.chunks(depth.div_ceil(count)))
+                    .enumerate()
+                {
+                    assert_eq!(witness_block_inventory(next_getdata(receiver)?)?, stripe);
+                    if idx == 0 {
+                        assert!(matches!(receiver.try_recv()?, Message::GetHeaders(_)));
+                    }
+                    assert!(receiver.try_recv().is_err());
+                }
+                let scheduler = sync.scheduler.lock();
+                assert_eq!(scheduler.window.pending_len(), depth);
+                assert!(
+                    scheduler.window.pending_bytes()
+                        <= super::super::default_sync_budget(Network::Regtest).max_pending_bytes
+                );
             }
-            assert_eq!(
-                sync.scheduler.lock().window.pending_len(),
-                super::super::PENDING_BUDGET
-            );
             Ok(())
         }
 
@@ -8666,6 +8697,10 @@ mod tests {
         #[test]
         fn common_prefix_winner_takes_over_deep_window() -> TestResult {
             let (sync, peers, _applied_tip, blocks, blocks_tx) = sync_with_mined_chain(16)?;
+            sync.install_budget(super::super::SyncBudget {
+                min_peers_for_fanout: 3,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let owner = test_addr(9321, 0)?;
             let alternate = test_addr(9321, 1)?;
             let owner_rx = connect_peer(&peers, synthetic_peer(owner, 200));
@@ -8723,6 +8758,10 @@ mod tests {
         #[test]
         fn same_address_reconnect_does_not_inherit_stalled_inflight() -> TestResult {
             let (sync, peers, _applied_tip, blocks, blocks_tx) = sync_with_mined_chain(16)?;
+            sync.install_budget(super::super::SyncBudget {
+                min_peers_for_fanout: 3,
+                ..super::super::default_sync_budget(Network::Regtest)
+            });
             let owner = test_addr(9322, 0)?;
             let winner = test_addr(9322, 1)?;
             let owner_rx = connect_peer(&peers, synthetic_peer(owner, 200));
@@ -9388,7 +9427,7 @@ mod tests {
         #[test]
         fn peer_disconnect_mid_window_requeues_blocks_to_remaining_peers() -> TestResult {
             const PEER_COUNT: usize = 9;
-            const SELECTED_PEERS: usize = super::super::MIN_PEERS_FOR_FANOUT;
+            const SELECTED_PEERS: usize = PEER_COUNT - 1;
             let (sync, peers, block_tree, applied_tip, expected) =
                 sync_with_header_chain(u32::try_from(super::super::PENDING_BUDGET)?)?;
             sync.install_budget(super::super::default_sync_budget(Network::Regtest));
