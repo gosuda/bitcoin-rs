@@ -534,6 +534,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "mining_sv2",
+ "mio",
  "ml-dsa",
  "noise_sv2",
  "parking_lot 0.13.0",
@@ -551,6 +552,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
