@@ -11,6 +11,8 @@ use bitcoin_rs_mempool::{FeeRate, LocalOrigin, MempoolStats, MutationResult};
 pub(crate) use bitcoin_rs_wire::context::SyncProgress;
 use bitcoin_rs_wire::context::{ChainAdmissionView, DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB};
 use std::sync::Arc;
+use std::task::{Poll, Waker};
+use std::thread;
 use thiserror::Error;
 
 use crate::lifecycle::{NodeServices, TeardownMode, start_node};
@@ -40,13 +42,139 @@ pub struct Node {
     pub(crate) context: Arc<bitcoin_rs_wire::context::Context>,
 }
 
-// Synchronous embedding work is deferred until the returned future is polled.
+type Job = Box<dyn FnOnce() + Send>;
+
+pub(crate) struct EmbeddingWorker {
+    jobs: crossbeam_channel::Sender<Job>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl EmbeddingWorker {
+    const MAX_PENDING: usize = 16;
+
+    fn start() -> std::io::Result<Self> {
+        let (jobs, receiver) = crossbeam_channel::bounded::<Job>(Self::MAX_PENDING);
+        let thread = thread::Builder::new()
+            .name("bitcoin-rs-embed".into())
+            .spawn(move || {
+                for job in receiver {
+                    job();
+                }
+            })?;
+        Ok(Self { jobs, thread })
+    }
+
+    fn submit(&self, job: Job) -> Result<(), NodeError> {
+        self.jobs.try_send(job).map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(_) => {
+                NodeError::Unavailable("embedded request queue is full".into())
+            }
+            crossbeam_channel::TrySendError::Disconnected(_) => {
+                NodeError::Unavailable("embedded request worker stopped".into())
+            }
+        })
+    }
+
+    pub(crate) fn stop(self) -> thread::JoinHandle<()> {
+        drop(self.jobs);
+        self.thread
+    }
+}
+
+enum Placement<'a> {
+    Startup,
+    Shutdown,
+    Request(&'a EmbeddingWorker),
+}
+
+struct Completion<T> {
+    result: Option<thread::Result<Result<T, NodeError>>>,
+    waker: Option<Waker>,
+}
+
+impl Placement<'_> {
+    async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
+    ) -> Result<T, NodeError> {
+        let reply = Arc::new(parking_lot::Mutex::new(Completion {
+            result: None,
+            waker: None,
+        }));
+        let receiver = Arc::downgrade(&reply);
+        let cancellable = !matches!(self, Self::Shutdown);
+        let job = move || {
+            if cancellable && receiver.strong_count() == 0 {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            if let Some(reply) = receiver.upgrade() {
+                let waker = {
+                    let mut state = reply.lock();
+                    state.result = Some(result);
+                    state.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        };
+        match self {
+            Self::Request(worker) => worker.submit(Box::new(job))?,
+            Self::Startup | Self::Shutdown => {
+                thread::Builder::new()
+                    .name("bitcoin-rs-embed-lifecycle".into())
+                    .spawn(job)
+                    .map_err(|error| {
+                        if matches!(self, Self::Startup) {
+                            NodeError::Startup(error.to_string())
+                        } else {
+                            NodeError::Shutdown(error.to_string())
+                        }
+                    })?;
+            }
+        }
+        let result = std::future::poll_fn(|cx| {
+            let mut state = reply.lock();
+            if let Some(result) = state.result.take() {
+                return Poll::Ready(result);
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
 impl Node {
     pub async fn start(
         config: crate::NodeConfig,
         runtime: crate::RuntimeInputs,
     ) -> Result<Self, NodeError> {
-        start_node(config, runtime, false).map_err(|error| NodeError::Startup(error.to_string()))
+        Placement::Startup
+            .run(move || {
+                let mut node = start_node(config, runtime, false)
+                    .map_err(|error| NodeError::Startup(error.to_string()))?;
+                let services = node
+                    .services
+                    .as_mut()
+                    .ok_or_else(|| NodeError::Startup("node services unavailable".into()))?;
+                services.embedding = Some(
+                    EmbeddingWorker::start()
+                        .map_err(|error| NodeError::Startup(error.to_string()))?,
+                );
+                Ok(node)
+            })
+            .await
+    }
+
+    fn worker(&self) -> Result<Placement<'_>, NodeError> {
+        self.services
+            .as_ref()
+            .and_then(|services| services.embedding.as_ref())
+            .map(Placement::Request)
+            .ok_or_else(|| NodeError::Unavailable("embedded request worker is not running".into()))
     }
 
     #[must_use]
@@ -78,32 +206,37 @@ impl Node {
     }
 
     pub async fn block_by_hash(&self, hash: BlockHash) -> Result<Option<Block>, NodeError> {
-        let hash = Hash256::from(hash);
-        let Some(record) = self.context.chain.block_by_hash(hash) else {
-            return Ok(None);
-        };
-        let bytes = match self.context.chain.block_body_bytes(&record) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                return Err(NodeError::Unavailable(format!(
-                    "block body pruned for {hash}"
-                )));
-            }
-            Err(error) => {
-                return Err(NodeError::Unavailable(format!(
-                    "block body unreadable for {hash}: {error}"
-                )));
-            }
-        };
-        let block = deserialize::<Block>(&bytes).map_err(|error| {
-            NodeError::Unavailable(format!("block body decode failed: {error}"))
-        })?;
-        if block.block_hash() != record.hash {
-            return Err(NodeError::Unavailable(format!(
-                "block body identity mismatch for {hash}"
-            )));
-        }
-        Ok(Some(block))
+        let context = Arc::clone(&self.context);
+        self.worker()?
+            .run(move || {
+                let hash = Hash256::from(hash);
+                let Some(record) = context.chain.block_by_hash(hash) else {
+                    return Ok(None);
+                };
+                let bytes = match context.chain.block_body_bytes(&record) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        return Err(NodeError::Unavailable(format!(
+                            "block body pruned for {hash}"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(NodeError::Unavailable(format!(
+                            "block body unreadable for {hash}: {error}"
+                        )));
+                    }
+                };
+                let block = deserialize::<Block>(&bytes).map_err(|error| {
+                    NodeError::Unavailable(format!("block body decode failed: {error}"))
+                })?;
+                if block.block_hash() != record.hash {
+                    return Err(NodeError::Unavailable(format!(
+                        "block body identity mismatch for {hash}"
+                    )));
+                }
+                Ok(Some(block))
+            })
+            .await
     }
 
     pub fn transaction_at_prefix(
@@ -143,24 +276,26 @@ impl Node {
     }
 
     pub async fn tx_by_id(&self, txid: Txid) -> Result<Tx, NodeError> {
-        let pooled = self
-            .state
-            .mempool_reader()
-            .read()
-            .transaction_by_txid(&txid);
-        if let Some(tx) = pooled {
-            return Ok((*tx).clone());
-        }
-        let Some(query) = self.state.esplora_derived_index_query() else {
-            return Err(NodeError::Unavailable(
-                "confirmed transaction lookup requires txindex or scriptindex".to_owned(),
-            ));
-        };
-        match query.transaction(&txid) {
-            Ok(Some(tx)) => Ok(tx),
-            Ok(None) => Err(NodeError::NotFound(format!("transaction {txid}"))),
-            Err(error) => Err(NodeError::Unavailable(error.to_string())),
-        }
+        let pool = self.state.mempool_reader();
+        let index = self.state.esplora_derived_index_query();
+        self.worker()?
+            .run(move || {
+                let pooled = pool.read().transaction_by_txid(&txid);
+                if let Some(tx) = pooled {
+                    return Ok((*tx).clone());
+                }
+                let Some(query) = index else {
+                    return Err(NodeError::Unavailable(
+                        "confirmed transaction lookup requires txindex or scriptindex".to_owned(),
+                    ));
+                };
+                match query.transaction(&txid) {
+                    Ok(Some(tx)) => Ok(tx),
+                    Ok(None) => Err(NodeError::NotFound(format!("transaction {txid}"))),
+                    Err(error) => Err(NodeError::Unavailable(error.to_string())),
+                }
+            })
+            .await
     }
 
     #[must_use]
@@ -178,48 +313,58 @@ impl Node {
 
     pub async fn broadcast(&self, tx: Tx) -> Result<MutationResult, NodeError> {
         let chainstate = self.state.chainstate();
-        let chain = ChainAdmissionView::new(
-            chainstate.utxo_reader(),
-            chainstate.applied_tip_reader(),
-            chainstate.block_tree_reader(),
-            chainstate.network(),
-            chainstate.rule_profile(),
-        );
-        self.state
-            .mempool_gateway()
-            .submit_local_transaction(
-                Arc::new(tx),
-                LocalOrigin::Rpc,
-                Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
-                unix_time_secs(),
-                &chain,
-            )
-            .map_err(|error| NodeError::Broadcast(error.to_string()))
+        let gateway = self.state.mempool_gateway();
+        self.worker()?
+            .run(move || {
+                let chain = ChainAdmissionView::new(
+                    chainstate.utxo_reader(),
+                    chainstate.applied_tip_reader(),
+                    chainstate.block_tree_reader(),
+                    chainstate.network(),
+                    chainstate.rule_profile(),
+                );
+                gateway
+                    .submit_local_transaction(
+                        Arc::new(tx),
+                        LocalOrigin::Rpc,
+                        Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
+                        unix_time_secs(),
+                        &chain,
+                    )
+                    .map_err(|error| NodeError::Broadcast(error.to_string()))
+            })
+            .await
     }
 
     pub async fn broadcast_package(&self, txs: Vec<Tx>) -> Result<MutationResult, NodeError> {
         let chainstate = self.state.chainstate();
-        let chain = ChainAdmissionView::new(
-            chainstate.utxo_reader(),
-            chainstate.applied_tip_reader(),
-            chainstate.block_tree_reader(),
-            chainstate.network(),
-            chainstate.rule_profile(),
-        );
-        self.state
-            .mempool_gateway()
-            .submit_local_package(
-                txs,
-                LocalOrigin::Rpc,
-                Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
-                unix_time_secs(),
-                &chain,
-            )
-            .map_err(|error| NodeError::Broadcast(error.to_string()))
+        let gateway = self.state.mempool_gateway();
+        self.worker()?
+            .run(move || {
+                let chain = ChainAdmissionView::new(
+                    chainstate.utxo_reader(),
+                    chainstate.applied_tip_reader(),
+                    chainstate.block_tree_reader(),
+                    chainstate.network(),
+                    chainstate.rule_profile(),
+                );
+                gateway
+                    .submit_local_package(
+                        txs,
+                        LocalOrigin::Rpc,
+                        Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
+                        unix_time_secs(),
+                        &chain,
+                    )
+                    .map_err(|error| NodeError::Broadcast(error.to_string()))
+            })
+            .await
     }
 
     pub async fn shutdown(self) -> Result<(), NodeError> {
-        self.shutdown_blocking()
+        Placement::Shutdown
+            .run(move || self.shutdown_blocking())
+            .await
     }
 
     pub(crate) fn shutdown_blocking(mut self) -> Result<(), NodeError> {
@@ -272,12 +417,21 @@ mod tests {
         use std::task::{Context, Poll, Waker};
 
         let mut future = std::pin::pin!(future);
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
+
+        struct Caller(thread::Thread);
+
+        impl std::task::Wake for Caller {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(Caller(thread::current())));
+        let mut cx = Context::from_waker(&waker);
         loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(output) => return output,
-                Poll::Pending => std::thread::yield_now(),
+                Poll::Pending => thread::park(),
             }
         }
     }
@@ -326,6 +480,107 @@ mod tests {
         config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         config.observability.metrics_bind = None;
         config
+    }
+
+    // EMB-02, EMB-07
+    #[test]
+    fn cancelled_queued_requests_never_run_and_overload_does_not_park() {
+        use std::time::Duration;
+
+        let worker = EmbeddingWorker::start().expect("spawn worker");
+        let (release, gate) = crossbeam_channel::bounded::<()>(1);
+        let (started, entered) = crossbeam_channel::bounded(1);
+        worker
+            .submit(Box::new(move || {
+                started.send(()).expect("start");
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }))
+            .expect("hold worker");
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        let (published, results) = crossbeam_channel::bounded(EmbeddingWorker::MAX_PENDING);
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        for _ in 0..EmbeddingWorker::MAX_PENDING {
+            let published = published.clone();
+            let mut queued = std::pin::pin!(Placement::Request(&worker).run(move || {
+                published.try_send(()).expect("queued mutation");
+                Ok(())
+            }));
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+        }
+        {
+            let mut overflow = std::pin::pin!(Placement::Request(&worker).run(|| Ok(())));
+            assert!(matches!(
+                overflow.as_mut().poll(&mut cx),
+                Poll::Ready(Err(NodeError::Unavailable(_)))
+            ));
+        }
+        release.send(()).expect("release worker");
+        worker.stop().join().expect("drain worker");
+        assert!(results.is_empty(), "cancelled work must not publish");
+    }
+
+    // EMB-02, EMB-06
+    #[test]
+    fn pending_lookup_yields_and_wakes_the_callers_executor() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = embedded_config(&dir.path().join("node"));
+        let node = block_on(Node::start(config, crate::RuntimeInputs::default()))
+            .expect("embedded node starts");
+
+        let pool = node.state.mempool();
+        let writer = pool.write();
+        let txid = Txid(Hash256::from_le_bytes(&[0x82; 32]));
+
+        struct Notify(std::sync::mpsc::SyncSender<()>);
+
+        impl std::task::Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
+            }
+        }
+
+        std::thread::scope(|scope| {
+            let (first_poll_tx, first_poll_rx) = std::sync::mpsc::sync_channel(1);
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
+            let node = &node;
+
+            let handle = scope.spawn(move || {
+                let waker = std::task::Waker::from(Arc::new(Notify(wake_tx)));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut future = std::pin::pin!(node.tx_by_id(txid));
+                let poll = future.as_mut().poll(&mut cx);
+                let _ = first_poll_tx.send(poll.is_pending());
+                match poll {
+                    std::task::Poll::Pending => {
+                        wake_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .expect("pending lookup must wake its caller");
+                        block_on(future)
+                    }
+                    std::task::Poll::Ready(result) => result,
+                }
+            });
+
+            let first_poll = first_poll_rx.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+            assert_eq!(
+                first_poll,
+                Ok(true),
+                "lookup must yield Pending while the mempool write lock is held"
+            );
+
+            let result = handle.join().expect("lookup thread must not panic");
+            assert!(
+                matches!(result, Err(NodeError::Unavailable(_))),
+                "a missing transaction without a confirmed index must be Unavailable"
+            );
+        });
+
+        block_on(node.shutdown()).expect("clean shutdown");
     }
 
     // EMB-05
