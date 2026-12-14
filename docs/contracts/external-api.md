@@ -725,23 +725,23 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Positional `[path, type]` and named `{ "path": path, "type": "latest" }` are accepted.
 - The registry marks it `Deviation`: only `"latest"` is served.
 - Rollback snapshots and `options` with `rollback` or `in_memory` are refused.
-- The encode holds chain-transition plus stable-view exclusion for its whole duration so block commits wait.
+- Block commits wait only for snapshot capture. They can proceed during encoding.
 - Cancellation and output rules below apply.
 - `type` is required and MUST be `"latest"` (Core 31.1).
 - Missing, null, empty, or any other string returns `-8`.
 - An unknown named parameter (e.g. `rollback`) also returns `-8`.
 - Relative `path` resolves below the datadir and its final component MUST be UTF-8.
 - Nothing is ever replaced: any existing destination (including named pipes) is refused with `-8`.
-- The export is one coherent view.
-- It takes chain-transition exclusion then the stable UTXO view.
-- It reads tip plus chain transaction count holding both, and holds both until the last coin is encoded.
-- On acquiring exclusion, it logs the hold (measured to release of both guards) for every outcome.
+- Under chain-transition exclusion, the export pins one committed coin snapshot. It captures the applied tip, chain transaction count, and unspent output count under the same exclusion.
+- It releases exclusion and logs the hold time before the first encoder write. The encoder streams rows in Core order from that snapshot only.
+- A later commit does not change the exported bytes or metadata. If the encoded coin count differs from the captured count, the export fails.
+- The encoder releases the snapshot on success, cancellation, or failure. The export does not retain it during the final buffer flush, file sync, or publication.
 - The writer accumulates `txoutset_hash` in the same pass (no second hashing or read-back).
 - At most one export runs at a time; a second is refused with `-32603`.
 - No producer-side base-vs-anchor check exists; the importing node supplies trust.
 - The request latch or node shutdown stops the export.
 - The latch is polled before temp-file creation, before first encoder write and every 5,000 coins, and before publication.
-- Exclusion-wait and single-shard sort are unpolled.
+- Expiry of the RPC connection triggers the request latch. Cancellation is cooperative. It cannot interrupt a wait for exclusion or a blocked file write.
 - An interrupted export answers `-1` and publishes nothing.
 - The call takes one bounded blocking-quota slot (`API-34`), and a full quota answers `-1`.
 - Output is a sibling temporary file (`<name>.<pid>.incomplete`) created with `create_new`.
@@ -756,6 +756,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Error codes: `-8` for refused destination (including races between check and rename), unusable output dir, uncreatable temp file, `type`, and named-parameter refusals.
 - Interrupted export or full blocking quota returns `-1`.
 - Error `-32603` covers no-rename platform, closed admission, missing applied tip, unestablished chain tx count, concurrent export, and encode/write/length/sync failure.
+- Proof: `snapshot::tests::export_keeps_the_captured_coins_and_tip_during_a_commit` checks the Core bytes and metadata after a concurrent block commit.
 - Export evidence needs the pinned Core 31.1 `bitcoind`.
 - Test `e2e/tests/snapshot_export.rs::bitcoin_rs_export_is_accepted_by_a_fresh_core_node` submits the 200 fixture blocks and compares against `testdata/storage/fixtures/core-v2/core200.dat`.
 - The test loads the export into a fresh Core node.
