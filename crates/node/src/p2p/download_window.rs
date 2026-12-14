@@ -428,7 +428,7 @@ impl DownloadWindow {
         let engaging = would_engage && !probe_young;
         if engaging {
             self.fanout_engaged = true;
-        } else if count.saturating_add(1) < self.budget.min_peers_for_fanout {
+        } else if count < 2 || count.saturating_add(1) < self.budget.min_peers_for_fanout {
             self.fanout_engaged = false;
         }
         if self.fanout_engaged != was_engaged {
@@ -600,7 +600,9 @@ impl DownloadWindow {
         let mut hedge = None;
         if let Some(next_apply_height) = ctx.next_apply_height {
             hedge = self.advance_cold_front(next_apply_height, now);
-            if let Some(owner) = self.advance_stall(next_apply_height, stager, tree, now) {
+            if let Some(owner) =
+                self.advance_stall(next_apply_height, ctx.frontier_hash, stager, tree, now)
+            {
                 return BlockedDecision::Blame {
                     owner,
                     reason: BlameReason::Staller,
@@ -720,11 +722,13 @@ impl DownloadWindow {
     fn advance_stall(
         &mut self,
         next_apply_height: u32,
+        frontier_hash: Option<Hash256>,
         stager: &BlockStager,
         tree: &BlockTree,
         now: Instant,
     ) -> Option<PeerSource> {
-        let Some((owner, front_hash)) = self.window_blocked_on(stager, tree, next_apply_height)
+        let Some((owner, front_hash)) =
+            self.window_blocked_on(stager, tree, next_apply_height, frontier_hash)
         else {
             if self.stall.take().is_some() {
                 count_stall_episode_cleared("predicate");
@@ -834,22 +838,34 @@ impl DownloadWindow {
         stager: &BlockStager,
         tree: &BlockTree,
         next_apply_height: u32,
+        frontier_hash: Option<Hash256>,
     ) -> Option<(PeerSource, Hash256)> {
-        let (front_hash, front) = self
-            .pending
-            .iter()
-            .min_by_key(|(_, pending)| pending.height)?;
+        let (front_hash, front) = match frontier_hash {
+            Some(hash) => self.pending.get_key_value(&hash)?,
+            None => self
+                .pending
+                .iter()
+                .min_by_key(|(_, pending)| pending.height)?,
+        };
         if front.height != next_apply_height {
             return None;
         }
-        if stager.received_len() < self.budget.max_received_blocks / 2
+        if self.front_interval_ewma_ms.is_none()
+            && stager.received_len() < self.budget.max_received_blocks / 2
             && stager.retained_attributed_bytes() < self.budget.max_retained_bytes / 2
         {
             return None;
         }
+        let front_id = tree.lookup(*front_hash)?;
         let has_staged_successor = stager.staged_hashes().any(|hash| {
-            tree.height_of_hash(hash)
-                .is_some_and(|height| height > front.height)
+            hash != *front_hash
+                && tree.lookup(hash).is_some_and(|id| {
+                    let mut remaining = self.budget.max_received_blocks;
+                    matches!(
+                        tree.node_at_height_from_bounded(id, front.height, &mut remaining),
+                        Ok(Some(ancestor)) if ancestor == front_id
+                    )
+                })
         });
         if !has_staged_successor {
             return None;
@@ -2643,7 +2659,7 @@ mod tests {
 
     use super::{
         BlameReason, BlockStager, BlockedContext, BlockedDecision, DownloadWindow,
-        FAST_BLOCKS_IN_TRANSIT_PER_PEER, FAST_MIN_PEERS_FOR_FANOUT, FAST_OUTBOUND_PEER_TARGET,
+        FAST_BLOCKS_IN_TRANSIT_PER_PEER, FAST_OUTBOUND_PEER_TARGET, MIN_PEERS_FOR_FANOUT,
         PENDING_BUDGET, SyncBudget, fast_sync_budget,
     };
     use bitcoin_rs_p2p::connection::PeerSource;
@@ -2767,7 +2783,7 @@ mod tests {
             return None;
         }
         window
-            .advance_stall(next_apply_height, stager, tree, now)
+            .advance_stall(next_apply_height, None, stager, tree, now)
             .and_then(|owner| owner.endpoint)
     }
 
@@ -3425,7 +3441,7 @@ mod tests {
         assert!(!window.fanout_active());
         assert_eq!(window.request_peer_scan_limit(&stager, now), 1);
 
-        window.set_fanout_eligible_peers(FAST_MIN_PEERS_FOR_FANOUT, now);
+        window.set_fanout_eligible_peers(MIN_PEERS_FOR_FANOUT, now);
         assert!(window.fanout_active());
         assert_eq!(window.effective_peer_inflight(), PENDING_BUDGET / 2);
 
@@ -3438,6 +3454,10 @@ mod tests {
             window.request_peer_scan_limit(&stager, now),
             FAST_OUTBOUND_PEER_TARGET
         );
+
+        window.set_fanout_eligible_peers(1, now);
+        assert!(!window.fanout_active());
+        assert_eq!(window.effective_peer_inflight(), PENDING_BUDGET);
     }
 
     #[test]
@@ -3740,7 +3760,7 @@ mod tests {
     }
 
     #[test]
-    fn stall_clock_idle_below_staged_backlog_fraction() {
+    fn cold_stall_clock_idle_below_staged_backlog_fraction() {
         let now = Instant::now();
         let mut window = DownloadWindow::new(stall_budget());
         let mut stager = test_stager(&window);
@@ -3771,7 +3791,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_backlog_fraction_arms_with_request_capacity_open() {
+    fn warm_stall_arms_with_request_capacity_open() {
         let mut window = DownloadWindow::new(stall_budget());
         let mut stager = test_stager(&window);
         let tree = test_tree();
@@ -3820,7 +3840,7 @@ mod tests {
     }
 
     #[test]
-    fn arming_threshold_is_same_fraction_of_window_at_any_depth() {
+    fn cold_arming_threshold_tracks_the_staging_limit() {
         for depth in [128_usize, 256] {
             let mut window = DownloadWindow::new(SyncBudget {
                 max_pending_blocks: depth,
@@ -3831,12 +3851,7 @@ mod tests {
             });
             let mut stager = test_stager(&window);
             let tree = test_tree();
-            let now = seed_front_cadence(
-                &mut window,
-                healthy_addr(),
-                Instant::now(),
-                Duration::from_millis(100),
-            );
+            let now = Instant::now();
             insert_pending(&mut window, test_source(staller_addr()), hash(0x03), 3, now);
             let half = depth / 2;
             for offset in 0..half - 1 {
@@ -3882,58 +3897,87 @@ mod tests {
         }
     }
 
+    // P2P-05
     #[test]
-    fn below_fraction_staged_backlog_never_arms_even_with_capacity_closed() {
-        let mut window = DownloadWindow::new(SyncBudget {
-            max_pending_blocks: 10,
-            max_received_blocks: 10,
-            max_peer_inflight: 10,
-            getdata_batch_limit: 10,
-            max_received_bytes: 4 * SMALL_BODY,
-            ..stall_budget()
-        });
+    fn warm_stall_needs_one_descendant_and_a_full_silent_interval() {
+        let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
         let mut stager = test_stager(&window);
-        let tree = test_tree();
+        let mut tree = test_tree();
         let now = seed_front_cadence(
             &mut window,
             healthy_addr(),
             Instant::now(),
-            Duration::from_millis(100),
+            Duration::from_secs(2),
         );
-        insert_pending(&mut window, test_source(staller_addr()), hash(0x03), 3, now);
-        for (byte, height) in [(0x04_u8, 4_u32), (0x05, 5), (0x06, 6), (0x07, 7)] {
-            insert_pending(
-                &mut window,
-                test_source(healthy_addr()),
-                hash(byte),
-                height,
-                now,
-            );
-            receive_staged(&mut window, &mut stager, hash(byte), SMALL_BODY, now);
-        }
-        assert!(
-            !window.has_request_capacity(&stager),
-            "the staged-byte clamp must close request capacity (the old arming trigger)"
-        );
-
+        let owner = test_source(staller_addr());
+        insert_pending(&mut window, owner, hash(3), 3, now);
+        let fork = bitcoin_rs_consensus::primitives::Header {
+            nonce: 42,
+            ..TEST_CHAIN[3]
+        };
+        let fork_id = tree
+            .insert_node(
+                tree.lookup(hash(2)),
+                fork,
+                bitcoin_rs_chain::chain::NodeStatus::HeaderValid,
+            )
+            .expect("fork header");
+        let successor = bitcoin_rs_consensus::primitives::Header {
+            prev_blockhash: fork.compute_hash(),
+            ..TEST_CHAIN[4]
+        };
+        tree.insert_node(
+            Some(fork_id),
+            successor,
+            bitcoin_rs_chain::chain::NodeStatus::HeaderValid,
+        )
+        .expect("fork successor");
+        let unrelated = Hash256::from(successor.compute_hash());
+        stage_body(&mut stager, unrelated, SMALL_BODY, None, now);
         assert_eq!(
             stall_owner(&mut window, &stager, &tree, 3, false, now),
             None
         );
         assert!(window.stalling_peer().is_none());
+        apply_staged(&mut stager, &unrelated);
+        stage_body(&mut stager, hash(4), SMALL_BODY, None, now);
+        let ctx = BlockedContext {
+            next_apply_height: Some(3),
+            frontier_hash: Some(hash(3)),
+            apply_side_busy: false,
+        };
+        let retargeted = BlockedContext {
+            frontier_hash: Some(Hash256::from(fork.compute_hash())),
+            ..ctx
+        };
         assert_eq!(
-            stall_owner(
-                &mut window,
-                &stager,
-                &tree,
-                3,
-                false,
-                now + Duration::from_mins(1)
-            ),
-            None,
-            "capacity-closed below the staged fraction must never arm"
+            window.observe_blocked(retargeted, &stager, &tree, now),
+            BlockedDecision::None
         );
         assert!(window.stalling_peer().is_none());
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, now),
+            BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, now + Duration::from_secs(2)),
+            BlockedDecision::HedgeColdFront {
+                owner,
+                front_hash: hash(3)
+            }
+        );
+        let deadline = now + Duration::from_secs(4);
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, deadline - Duration::from_nanos(1)),
+            BlockedDecision::None
+        );
+        assert_eq!(
+            window.observe_blocked(ctx, &stager, &tree, deadline),
+            BlockedDecision::Blame {
+                owner,
+                reason: BlameReason::Staller
+            }
+        );
     }
 
     #[test]
@@ -4256,7 +4300,7 @@ mod tests {
             );
             assert_eq!(recorder.started(), 3);
             window.remove_pending(&hash(0x03), now);
-            insert_pending(&mut window, test_source(healthy_addr()), hash(0x07), 3, now);
+            insert_pending(&mut window, test_source(healthy_addr()), hash(0x03), 3, now);
             assert_eq!(
                 stall_owner(&mut window, &stager, &tree, 3, false, now),
                 None
@@ -4267,7 +4311,7 @@ mod tests {
             receive_staged(
                 &mut window,
                 &mut stager,
-                hash(0x07),
+                hash(0x03),
                 SMALL_BODY,
                 now + Duration::from_millis(100),
             );

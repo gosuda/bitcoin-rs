@@ -61,9 +61,9 @@ The state machine in `crates/p2p/src/fsm.rs` rejects messages that Core ignores,
 - A duplicate `verack` is `duplicate verack message` (`fsm.rs:163`).
 - `wtxidrelay`, `sendaddrv2`, `sendheaders`, `sendcmpct`, or `sendpackages` before `version` is `negotiation message received before version` (`fsm.rs:170`).
 - A negotiation message after the peer's verack is `negotiation message received outside the version-to-verack window` (`fsm.rs:143`).
-- Any non-handshake message before readiness is `message received before handshake completed` (`fsm.rs:79`).
+- Between `version` and `verack`, the node ignores a valid `sendtxrcncl` offer. It rejects malformed offers. Other unknown commands require readiness (`fsm.rs`).
 
-Every one of these is `PeerError::Misbehavior`, the class that can discourage an address. Two releases exist. Protected connections, manual or `noban`, ignore the violation and stay under the same deadline; the log line then reads `protected peer protocol violation ignored` (`crates/p2p/src/handshake.rs`). And the BIP434 `feature` command is accepted only inside the version-to-verack window and only from a peer that advertised version 70017 or higher; below that it is `feature received from a peer below the feature protocol version` (`fsm.rs:117`).
+Each of these violations is `PeerError::Misbehavior`, the class that can discourage an address. Two releases exist. Protected connections, manual or `noban`, ignore the violation and stay under the same deadline; the log line then reads `protected peer protocol violation ignored` (`crates/p2p/src/handshake.rs`). And the BIP434 `feature` command is accepted only inside the version-to-verack window and only from a peer that advertised version 70017 or higher; below that it is `feature received from a peer below the feature protocol version` (`fsm.rs:117`).
 
 ## The peer table and inbound eviction
 

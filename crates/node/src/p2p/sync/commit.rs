@@ -104,14 +104,11 @@ impl BlockSync {
         };
         let (applied, failed, failed_hash, failed_disposition, evicted) = match connected {
             Ok(durable) => {
-                for block in &open.blocks[held..] {
-                    applied_hashes.push(block.hash);
-                    if let Some(source) = block.source() {
-                        self.peer_table.note_useful_block(source);
-                    }
-                }
+                applied_hashes.extend(open.blocks[held..].iter().map(|block| block.hash));
                 let total = open.blocks.len();
-                open.blocks.drain(..durable.min(total));
+                let durable = durable.min(total);
+                self.credit_committed_blocks(&open.blocks[..durable]);
+                open.blocks.drain(..durable);
                 open.last_connect = Some(Instant::now());
                 (total - held, 0, None, None, Vec::new())
             }
@@ -197,7 +194,8 @@ impl BlockSync {
         );
         let payloads: Vec<&BlockImage> = open.blocks.iter().map(DrainedBlock::payload).collect();
         match self.chain.close_epoch(&payloads) {
-            Ok(_) => {
+            Ok(committed) => {
+                self.credit_committed_blocks(&open.blocks[..committed]);
                 open.blocks.clear();
                 true
             }
@@ -235,6 +233,13 @@ impl BlockSync {
                 (drained, expected_len)
             })
     }
+
+    fn credit_committed_blocks(&self, committed: &[DrainedBlock]) {
+        for source in committed.iter().filter_map(DrainedBlock::source) {
+            self.peer_table.note_useful_block(source);
+        }
+    }
+
     fn handle_commit_window_error(
         &self,
         error: &WindowStop,
@@ -255,12 +260,14 @@ impl BlockSync {
                 "block sync: failed to apply buffered block"
             );
         }
-        for drained in chunk.iter().take(stopped).skip(held) {
-            applied_hashes.push(drained.hash);
-            if let Some(source) = drained.source() {
-                self.peer_table.note_useful_block(source);
-            }
-        }
+        self.credit_committed_blocks(&chunk[..stopped]);
+        applied_hashes.extend(
+            chunk
+                .iter()
+                .take(stopped)
+                .skip(held)
+                .map(|block| block.hash),
+        );
         let restore_from = restore_split(stopped, chunk.len());
         CommitWindowErrorOutcome {
             stopped,

@@ -33,12 +33,11 @@ pub(crate) const INBOUND_BLOCK_STAGE_CHUNK: usize =
     at_least_one(RECEIVED_BLOCK_BYTE_BUDGET / PENDING_BLOCK_BYTE_ESTIMATE);
 pub(crate) const PEER_INFLIGHT_BUDGET: usize = PENDING_BUDGET;
 pub(crate) const MAX_BLOCKS_IN_TRANSIT_PER_PEER: usize = 16;
-pub(crate) const MIN_PEERS_FOR_FANOUT: usize = 8;
+pub(crate) const MIN_PEERS_FOR_FANOUT: usize = 2;
 
 pub(crate) const MINIMUM_CONNECT_TIME: Duration = Duration::from_secs(30);
 
 pub(super) const FAST_BLOCKS_IN_TRANSIT_PER_PEER: usize = 8;
-pub(super) const FAST_MIN_PEERS_FOR_FANOUT: usize = 2;
 pub const FAST_OUTBOUND_PEER_TARGET: usize = PENDING_BUDGET / FAST_BLOCKS_IN_TRANSIT_PER_PEER;
 pub(crate) const BLOCK_STALLING_TIMEOUT: Duration = Duration::from_secs(2);
 const BLOCK_STALLING_TIMEOUT_MAX: Duration = Duration::from_secs(64);
@@ -51,7 +50,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     FAST_OUTBOUND_PEER_TARGET * FAST_BLOCKS_IN_TRANSIT_PER_PEER <= PENDING_BUDGET
-        && FAST_MIN_PEERS_FOR_FANOUT <= FAST_OUTBOUND_PEER_TARGET,
+        && MIN_PEERS_FOR_FANOUT <= FAST_OUTBOUND_PEER_TARGET,
     "fast-sync fan-out at its outbound target must not exceed the download window"
 );
 
@@ -211,7 +210,6 @@ pub fn fast_sync_budget(network: Network) -> SyncBudget {
         max_retained_bytes: usize::try_from(crate::budget::FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES)
             .unwrap_or(usize::MAX),
         fanout_peer_inflight: FAST_BLOCKS_IN_TRANSIT_PER_PEER,
-        min_peers_for_fanout: FAST_MIN_PEERS_FOR_FANOUT,
         ..default_sync_budget(network)
     }
 }
