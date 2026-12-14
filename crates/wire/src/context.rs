@@ -463,6 +463,7 @@ pub struct Context {
     pub(crate) allow_bip125_argument: bool,
     pub(crate) compressed_transactions: bool,
     pub(crate) shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
+    readiness: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     pub chain: ChainHandles,
     pub mempool: MempoolHandles,
     pub indexes: IndexHandles,
@@ -713,6 +714,7 @@ impl Context {
             allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
+            readiness: None,
             chain,
             mempool,
             indexes,
@@ -771,6 +773,17 @@ impl Context {
     pub fn with_chain_control(mut self, chain_control: Arc<dyn ChainControl>) -> Self {
         self.chain.chain_control = Some(chain_control);
         self
+    }
+
+    /// Supplies the live node readiness check for authenticated HTTP probes.
+    #[must_use]
+    pub fn with_readiness(mut self, readiness: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.readiness = Some(Box::new(readiness));
+        self
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.readiness.as_ref().is_some_and(|ready| ready())
     }
 
     /// Attaches the node's graceful-shutdown trigger so the `stop` RPC can
@@ -1505,9 +1518,8 @@ mod tests {
         use std::sync::mpsc;
 
         let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
-        let barrier = domain.stable_read();
         let authority = domain.authority();
-        let ctx = Arc::new(Context::new().with_chain_transition(barrier.clone()));
+        let ctx = Arc::new(Context::new().with_chain_transition(domain.stable_read()));
         ctx.chain.applied_tip.store(Some(Arc::new(TipSnapshot {
             tip_id: bitcoin_rs_chain::chain::NodeId::new(0),
             height: 5,
@@ -1516,7 +1528,7 @@ mod tests {
             chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::established(1),
         })));
 
-        let transition = barrier.lock();
+        let transition = authority.lock();
         let worker = Arc::clone(&ctx);
         let (tx, rx) = mpsc::channel();
         let join = std::thread::spawn(move || {
@@ -1683,7 +1695,7 @@ mod tests {
             bitcoin_rs_p2p::P2pServiceConfig::default(),
             LatchReader::fixture_never(),
         ));
-        let chain_transition = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
         let fixture_reader =
             bitcoin_rs_storage::utxo::UtxoReader::fixture_with_set(Arc::clone(&utxo))
                 .expect("seed fixture coin store");
@@ -1701,7 +1713,7 @@ mod tests {
                 coin_stats: Arc::clone(&coin_stats),
                 block_tree: BlockTreeReader::new(Arc::clone(&block_tree)),
                 chain_network: Network::Mainnet,
-                chain_transition: chain_transition.clone(),
+                chain_transition: domain.stable_read(),
                 ..ChainHandles::default()
             },
             mempool: MempoolHandles {
@@ -1722,12 +1734,14 @@ mod tests {
             },
             ..ContextHandles::default()
         });
-        let held = ctx.chain.chain_transition.lock();
+        let authority = domain.authority();
+        let held = authority.lock();
         assert!(
-            chain_transition.try_lock().is_none(),
-            "the caller's role must exclude the same transitions the context does"
+            ctx.chain.chain_transition.try_lock().is_none(),
+            "the caller's transition must exclude stable reads through the context"
         );
         drop(held);
+        assert!(ctx.chain.chain_transition.try_lock().is_some());
         let snapshot = |count| {
             Arc::new(TipSnapshot {
                 tip_id: bitcoin_rs_chain::chain::NodeId::new(0),

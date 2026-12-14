@@ -337,8 +337,13 @@ mod tests {
         drop((first, second));
 
         let (ctx, _) = fixture()?;
-        let ctx = Arc::new(ctx);
-        let held = ctx.chain.chain_transition.lock();
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let ctx = Arc::new(ctx.with_chain_transition(domain.stable_read()));
+        let reader = ctx.chain.chain_transition.lock();
+        getblocktweaks(&ctx, &json!([0]))?;
+        drop(reader);
+        let held = authority.lock();
         let error = getblocktweaks(&ctx, &json!([0]))
             .err()
             .ok_or("must refuse")?;

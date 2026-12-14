@@ -89,18 +89,16 @@ impl Handler {
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        self.dispatch_with_cancel(
-            method,
-            params,
-            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
-        )
+        self.dispatch_with_cancel(method, params, || {
+            Ok(bitcoin_rs_consensus::latch::LatchReader::fixture_never())
+        })
     }
 
     pub(crate) fn dispatch_with_cancel(
         &self,
         method: &str,
         params: &Value,
-        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        cancel: impl FnOnce() -> Result<bitcoin_rs_consensus::latch::LatchReader, RpcError>,
     ) -> Result<Value, RpcError> {
         let row = crate::registry::REGISTRY
             .iter()
@@ -132,13 +130,13 @@ impl Handler {
             })
             .transpose()?;
         let _active = self.ctx.active_calls.begin(method);
-        let cancellation = self.stop.reader();
         match handler {
             crate::registry::Dispatch::Immediate(handler) => handler(&self.ctx, params),
             crate::registry::Dispatch::Cancellable(handler) => {
+                let cancellation = self.stop.reader();
                 handler(&self.ctx, params, &cancellation)
             }
-            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, cancel),
+            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, &cancel()?),
         }
     }
 }

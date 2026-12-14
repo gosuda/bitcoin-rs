@@ -398,8 +398,11 @@ wallet interoperability remain unverified.
 
 - `sendrawtransaction`, `submitpackage`, `testmempoolaccept`, Esplora `POST /tx`, and P2P ingress reach the single `MempoolGateway` (`POL-02`).
 - Each committing producer carries an explicit `AdmissionOrigin` and its own request fee limits.
-- Scoped `submitpackage` admits singletons and 1p1c through the atomic package owner with Core individual-first partial results (`POL-05`).
-- Wider shapes and replacement are refused.
+- `submitpackage` accepts one transaction or one child after up to 24 independent parents (`POL-05`).
+- The child must spend at least one output from each parent. The parents must not spend one another's outputs.
+- An empty array or more than 25 transactions returns `-8`. Invalid topology returns `-25` before admission.
+- The gateway first admits individually eligible transactions. If the child fails, the gateway keeps the parents it admitted individually. It retries fee-dependent members as one atomic package.
+- `replaced-transactions` lists the transaction IDs that the gateway replaced, including an eligible TRUC sibling. If no replacement occurred, the array is empty.
 - Named and positional `package`, `maxfeerate`, and `maxburnamount` feed the same owner; burn guards run before mutation.
 - Esplora `POST /tx` exists on both `/api` and `/esplora` with `AdmissionOrigin::Esplora` and a fixed 10,000,000 sat/kvB request ceiling.
 - Its hex body provides no fee override.
