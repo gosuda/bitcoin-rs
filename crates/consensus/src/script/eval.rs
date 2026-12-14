@@ -216,7 +216,7 @@ pub fn p2mr_pq_signature_opcodes(script: &[u8], flags: VerifyFlags) -> usize {
 
 pub(crate) fn eval_script<'a>(
     stack: &mut Stack<'a>,
-    script: &[u8],
+    script: &'a [u8],
     flags: VerifyFlags,
     checker: &TxSignatureChecker<'_>,
     sigversion: SigVersion,
@@ -316,12 +316,12 @@ pub(crate) fn eval_script<'a>(
     Ok(())
 }
 
-fn handle_push_bytes(
-    data: &[u8],
+fn handle_push_bytes<'a>(
+    data: &'a [u8],
     opcode_byte: u8,
     conditions_true: bool,
     flags: VerifyFlags,
-    stack: &mut Stack<'_>,
+    stack: &mut Stack<'a>,
     max_element_size: usize,
 ) -> Result<(), ScriptError> {
     if data.len() > max_element_size {
@@ -335,7 +335,7 @@ fn handle_push_bytes(
                 code: ScriptErrCode::MinimalData,
             });
         }
-        push_bytes(stack, data);
+        stack.push(ScriptItem::Borrowed(data));
     }
     Ok(())
 }
