@@ -116,8 +116,6 @@ use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use bitcoin::hashes::Hash as _;
@@ -129,6 +127,9 @@ use thiserror::Error;
 
 use crate::handshake::run_inbound_handshake;
 use crate::peer::Peer;
+
+const SESSION_STACK_BYTES: usize = 2 * 1024 * 1024;
+const WRITER_STACK_BYTES: usize = 512 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_mins(1);
 const HANDSHAKE_READ_POLL: Duration = Duration::from_secs(1);
@@ -156,6 +157,8 @@ const TIMEOUT_INTERVAL: Duration = Duration::from_mins(20);
 const NODE_NETWORK_LIMITED_ALLOW_CONN_BLOCKS: u64 = 144;
 
 const POW_TARGET_SPACING_SECS: u64 = 600;
+
+type SessionStream = crate::CountingStream<crate::counters::SharedSocket>;
 
 type ChainQueryHandle = Option<Arc<dyn crate::dispatch::ChainQuery + 'static>>;
 
@@ -213,6 +216,9 @@ pub struct ConnectionShared {
     /// The subversion this node advertises in its version handshake.
     pub user_agent: String,
     pub v2_transport: bool,
+    pub v2_only: bool,
+    pub blocksonly: bool,
+    pub onion_listener: bool,
     pub relay_offers: RelayOffers,
     pub(crate) overlay: Arc<crate::overlay::OverlayTransport>,
     pub shared_outbound: Arc<crate::connection::SharedOutboundBudget>,
@@ -221,7 +227,9 @@ pub struct ConnectionShared {
     #[cfg(test)]
     pub(crate) test_keepalive_intervals: std::sync::OnceLock<(Duration, Duration)>,
     #[cfg(test)]
-    pub(crate) fail_cancel_clone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_cancel_setup: bool,
+    #[cfg(test)]
+    fail_first_accept: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,6 +239,13 @@ enum HeaderKind {
 }
 
 impl ConnectionShared {
+    fn advertised_height(&self) -> i32 {
+        self.chain_query
+            .as_deref()
+            .and_then(crate::ChainQuery::committed_tip)
+            .map_or(0, |tip| i32::try_from(tip.height).unwrap_or(i32::MAX))
+    }
+
     fn advertised_services(&self) -> ServiceFlags {
         let services = ServiceFlags::from(
             self.local_services.to_u64() & !ServiceFlags::COMPACT_FILTERS.to_u64(),
@@ -284,6 +299,9 @@ impl ConnectionShared {
             local_services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
             user_agent: bitcoin_rs_consensus::primitives::USER_AGENT.to_owned(),
             v2_transport: false,
+            v2_only: false,
+            blocksonly: false,
+            onion_listener: false,
             relay_offers: RelayOffers::default(),
             overlay: Arc::new(crate::overlay::OverlayTransport::new(Arc::default())),
             shared_outbound: Arc::new(crate::connection::SharedOutboundBudget::new()),
@@ -292,35 +310,30 @@ impl ConnectionShared {
             #[cfg(test)]
             test_keepalive_intervals: std::sync::OnceLock::new(),
             #[cfg(test)]
-            fail_cancel_clone: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_cancel_setup: false,
+            #[cfg(test)]
+            fail_first_accept: false,
         }
     }
 
-    #[cfg(test)]
-    fn cancel_clone(
+    fn bind_session_stream(
         &self,
-    ) -> impl Fn(&std::net::TcpStream) -> std::io::Result<std::net::TcpStream> + '_ {
-        move |stream| {
-            if self
-                .fail_cancel_clone
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
-            {
-                Err(std::io::Error::other("test-injected cancel clone failure"))
-            } else {
-                stream.try_clone()
-            }
+        stream: SessionStream,
+        lease: &crate::PeerLease,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> io::Result<SessionStream> {
+        #[cfg(test)]
+        if self.fail_cancel_setup {
+            return Err(io::Error::other("test-injected cancellation setup failure"));
         }
-    }
-
-    #[cfg(not(test))]
-    fn cancel_clone(
-        &self,
-    ) -> impl Fn(&std::net::TcpStream) -> std::io::Result<std::net::TcpStream> {
-        std::net::TcpStream::try_clone
+        stream
+            .stop_reading_when(lease.clone())
+            .recording_send_activity(lease.send_activity())
+            .with_cancel(cancel)
     }
 
     fn offer_relay_capabilities<S>(&self, peer: &mut Peer<S>, role: crate::PeerRole) {
-        if self.relay_offers.package_relay && role.relays_transactions() {
+        if !self.blocksonly && self.relay_offers.package_relay && role.relays_transactions() {
             peer.offer_package_relay(
                 crate::packages::PKG_RELAY_PKGTXNS | crate::packages::PKG_RELAY_ANC,
             );
@@ -716,10 +729,12 @@ fn accept_connections(
     shutdown: &bitcoin_rs_consensus::latch::LatchReader,
     shared: &ConnectionShared,
 ) {
+    #[cfg(test)]
+    let mut fail_first_accept = shared.fail_first_accept;
     let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
     while !shutdown.is_triggered() && !shared.is_session_cancelled() {
         #[cfg(test)]
-        if ACCEPT_ERROR_INJECT.swap(false, Ordering::Relaxed) {
+        if std::mem::take(&mut fail_first_accept) {
             tracing::warn!(addr = %addr, "test-injected accept error; backing off");
             let _ = shutdown.closed().recv_timeout(ACCEPT_BACKOFF_INITIAL);
             continue;
@@ -742,9 +757,12 @@ fn accept_connections(
         }
         match accepted {
             Ok((stream, peer_addr)) => {
-                let peer_addr = PeerEndpoint::from(peer_addr);
                 accept_backoff = ACCEPT_BACKOFF_INITIAL;
-                admit_inbound(stream, peer_addr, shared);
+                if shared.onion_listener {
+                    admit_anonymous_tor(stream, shared);
+                } else {
+                    admit_inbound(stream, PeerEndpoint::from(peer_addr), shared);
+                }
             }
             Err(error) => {
                 tracing::warn!(
@@ -782,10 +800,15 @@ fn admit_inbound_remote(
     shared: &ConnectionShared,
     alive: Option<Arc<AtomicBool>>,
 ) {
-    if endpoint.map_or_else(
-        || !shared.overlay.config.allows(crate::PeerNetwork::Onion),
-        |endpoint| shared.check_automatic_destination(endpoint).is_err(),
-    ) {
+    let config = &shared.overlay.config;
+    let rejected = match endpoint {
+        Some(endpoint) => shared.check_automatic_destination(endpoint).is_err(),
+        None if shared.onion_listener => {
+            !config.onlynet.is_empty() && !config.onlynet.contains(&crate::PeerNetwork::Onion)
+        }
+        None => !config.allows(crate::PeerNetwork::Onion),
+    };
+    if rejected {
         drop(stream);
         tracing::debug!(?endpoint, "p2p inbound rejected by address policy");
         return;
@@ -825,7 +848,7 @@ fn admit_inbound_remote(
         tracing::debug!(peer_addr = %peer_addr, "p2p inbound rejected: inactive or at capacity");
         return;
     };
-    spawn_handshake_thread(stream, peer_addr, shared.clone(), lease, outbound_rx);
+    spawn_handshake_thread(stream, peer_addr, shared, lease, outbound_rx);
 }
 
 #[must_use]
@@ -900,6 +923,7 @@ fn spawn_dial(
 ) -> std::thread::JoinHandle<Result<(), crate::wire::PeerError>> {
     let thread_name = format!("bitcoin-rs-p2p-outbound-{addr}");
     let result = std::thread::Builder::new()
+        .stack_size(SESSION_STACK_BYTES)
         .name(thread_name)
         .spawn(move || run_outbound_connection(addr, &shared, role, origin, failure_accounting));
 
@@ -946,12 +970,13 @@ fn run_outbound_connection(
             ));
         }
     }
-    let try_v2 = shared.v2_transport
-        && (origin == ConnectionOrigin::Manual
-            || shared
-                .address_book
-                .as_ref()
-                .is_some_and(|book| book.advertises(addr, ServiceFlags::P2P_V2)));
+    let try_v2 = shared.v2_only
+        || shared.v2_transport
+            && (origin == ConnectionOrigin::Manual
+                || shared
+                    .address_book
+                    .as_ref()
+                    .is_some_and(|book| book.advertises(addr, ServiceFlags::P2P_V2)));
     let transport_choice = if try_v2 {
         TransportChoice::PreferV2
     } else {
@@ -1056,10 +1081,8 @@ fn dial(
             "transport or network unavailable",
         ));
     };
-    let stream = match stream
-        .stop_reading_when(lease.clone())
-        .recording_send_activity(lease.send_activity())
-        .with_cancel(&connection_cancel.reader(), &shared.cancel_clone())
+    let stream = match shared
+        .bind_session_stream(stream, &lease, &connection_cancel.reader())
         .map_err(crate::wire::PeerError::Io)
     {
         Ok(stream) => stream,
@@ -1108,7 +1131,8 @@ fn dial(
                     tracing::debug!(peer_addr = %addr, "p2p outbound lease revoked during handshake");
                     return Ok(Dialed::Done);
                 }
-                if !handshake.received_any()
+                if !shared.v2_only
+                    && !handshake.received_any()
                     && shared.activity.is_active()
                     && !shared.is_session_cancelled()
                 {
@@ -1139,7 +1163,7 @@ fn dial(
     if let Err(error) = run_outbound_handshake(
         &mut peer,
         nonce,
-        0,
+        shared.advertised_height(),
         &lease,
         handshake_deadline,
         addr,
@@ -1205,6 +1229,9 @@ pub fn run_outbound_handshake<S: std::io::Read + std::io::Write>(
 ) -> Result<(), crate::wire::PeerError> {
     let endpoint = addr;
     let best_block_depth = approximate_best_block_depth(shared.chain_query.as_deref());
+    if shared.blocksonly {
+        peer.disable_transaction_relay();
+    }
     let outbound_messages = crate::handshake::start(
         peer,
         nonce,
@@ -1277,18 +1304,19 @@ pub fn has_all_desirable_service_flags(
 fn spawn_handshake_thread(
     stream: TcpStream,
     peer_addr: impl Into<crate::PeerRemote>,
-    shared: ConnectionShared,
+    shared: &ConnectionShared,
     lease: crate::PeerLease,
     outbound_rx: crossbeam_channel::Receiver<crate::QueuedFrame>,
 ) {
     let peer_addr = peer_addr.into();
     let thread_name = format!("bitcoin-rs-p2p-handshake-{peer_addr}");
     let reservation = lease.clone();
-    let spawn_shared = shared.clone();
+    let session = shared.clone();
     let spawn_result = std::thread::Builder::new()
+        .stack_size(SESSION_STACK_BYTES)
         .name(thread_name)
         .spawn(move || {
-            if let Err(error) = run_handshake(stream, peer_addr, &shared, lease, outbound_rx) {
+            if let Err(error) = run_handshake(stream, peer_addr, &session, lease, outbound_rx) {
                 tracing::warn!(
                     peer_addr = %peer_addr,
                     %error,
@@ -1298,7 +1326,7 @@ fn spawn_handshake_thread(
         });
 
     if let Err(error) = spawn_result {
-        spawn_shared.remove_session(peer_addr.endpoint(), &reservation);
+        shared.remove_session(peer_addr.endpoint(), &reservation);
         reservation.cancel();
         tracing::warn!(
             peer_addr = %peer_addr,
@@ -1309,12 +1337,12 @@ fn spawn_handshake_thread(
 }
 
 fn negotiate_inbound(
-    stream: &mut crate::CountingStream<TcpStream>,
+    stream: &mut SessionStream,
     shared: &ConnectionShared,
     lease: &crate::PeerLease,
     deadline: Instant,
 ) -> Result<crate::transport::Negotiated, crate::wire::PeerError> {
-    if !shared.v2_transport {
+    if !shared.v2_transport && !shared.v2_only {
         let mut negotiated = crate::transport::Negotiated::v1(shared.magic);
         negotiated.recv.bind_memory(&shared.block_memory)?;
         return Ok(negotiated);
@@ -1324,7 +1352,12 @@ fn negotiate_inbound(
         &mut bitcoin::secp256k1::rand::thread_rng(),
     );
     handshake.bind_memory(&shared.block_memory)?;
-    crate::transport::establish(stream, &mut handshake, shared.magic, lease, deadline)
+    let negotiated =
+        crate::transport::establish(stream, &mut handshake, shared.magic, lease, deadline)?;
+    if shared.v2_only && negotiated.protocol == crate::TransportProtocol::V1 {
+        return Err(crate::wire::PeerError::Protocol("v2 transport required"));
+    }
+    Ok(negotiated)
 }
 
 fn run_handshake(
@@ -1356,12 +1389,7 @@ fn run_handshake(
     let counters = std::sync::Arc::new(crate::PeerCounters::default());
     let connection_cancel = shared.session_cancel.child();
     let stream = match crate::CountingStream::from_connected(stream, counters)
-        .and_then(|stream| {
-            stream
-                .stop_reading_when(lease.clone())
-                .recording_send_activity(lease.send_activity())
-                .with_cancel(&connection_cancel.reader(), &std::net::TcpStream::try_clone)
-        })
+        .and_then(|stream| shared.bind_session_stream(stream, &lease, &connection_cancel.reader()))
         .map_err(crate::wire::PeerError::Io)
     {
         Ok(stream) => stream,
@@ -1414,10 +1442,13 @@ fn run_handshake(
     ));
     peer.check_inbound_nonce_against(shared.peer_table.outbound_handshake_nonces());
     shared.offer_relay_capabilities(&mut peer, lease.role());
+    if shared.blocksonly {
+        peer.disable_transaction_relay();
+    }
     if let Err(error) = run_inbound_handshake(
         &mut peer,
         nonce,
-        0,
+        shared.advertised_height(),
         shared.advertised_services(),
         &shared.user_agent,
         &lease,
@@ -1465,7 +1496,7 @@ fn run_handshake(
 
 fn publish_connected_peer(
     shared: &ConnectionShared,
-    peer: &Peer<crate::CountingStream<TcpStream>>,
+    peer: &Peer<SessionStream>,
     endpoint: Option<crate::PeerEndpoint>,
     lease: &crate::PeerLease,
     info: &crate::PeerInfo,
@@ -1483,7 +1514,7 @@ fn publish_connected_peer(
 }
 
 fn run_connected_session(
-    peer: &mut Peer<crate::CountingStream<TcpStream>>,
+    peer: &mut Peer<SessionStream>,
     peer_addr: impl Into<crate::PeerRemote>,
     shared: &ConnectionShared,
     lease: crate::PeerLease,
@@ -1492,27 +1523,18 @@ fn run_connected_session(
 ) -> Result<(), crate::wire::PeerError> {
     let peer_addr = peer_addr.into();
     let endpoint = peer_addr.endpoint();
+    info.relay_transactions &= !shared.blocksonly;
     info.wtxid_relay = peer.wtxid_relay.peer_supported();
     info.send_headers = peer.capabilities.send_headers;
     info.transport = peer.transport();
     let setup_result: Result<std::thread::JoinHandle<()>, crate::wire::PeerError> = (|| {
-        #[cfg(test)]
-        if WRITER_SETUP_FAIL.swap(false, Ordering::Relaxed) {
-            return Err(crate::wire::PeerError::Io(io::Error::other(
-                "test-injected writer setup failure",
-            )));
-        }
-        let writer_stream = peer
-            .stream
-            .try_clone()
-            .map_err(crate::wire::PeerError::Io)?;
         let transport = peer
             .take_send_transport()
             .ok_or(crate::wire::PeerError::Protocol(
                 "send transport already taken",
             ))?;
         spawn_connection_writer(
-            writer_stream,
+            peer.stream.writer(),
             transport,
             outbound_rx,
             lease.close_signal(),
@@ -1601,10 +1623,21 @@ fn is_transaction_inventory(item: &bitcoin::p2p::message_blockdata::Inventory) -
 
 fn enforce_relay_role(
     role: crate::peer_info::PeerRole,
+    blocksonly: bool,
     message: crate::Message,
 ) -> Result<Option<crate::Message>, crate::wire::PeerError> {
-    if role.relays_transactions() {
+    if role.relays_transactions() && !blocksonly {
         return Ok(Some(message));
+    }
+    if let crate::Message::GetData(mut items) = message {
+        items.retain(|item| !is_transaction_inventory(item));
+        return Ok((!items.is_empty()).then_some(crate::Message::GetData(items)));
+    }
+    if role.relays_transactions() {
+        return Ok(match message {
+            crate::Message::Tx(_) | crate::Message::FeeFilter(_) => None,
+            _ => Some(message),
+        });
     }
     if matches!(message, crate::Message::Tx(_)) {
         return Err(crate::wire::PeerError::Protocol(
@@ -1629,14 +1662,6 @@ fn enforce_relay_role(
         return Err(crate::wire::PeerError::Protocol(
             "transaction inv sent in violation of protocol",
         ));
-    }
-    if let crate::Message::GetData(mut items) = message {
-        items.retain(|item| !is_transaction_inventory(item));
-        if items.is_empty() {
-            tracing::trace!("p2p dropping transaction getdata from block-relay-only peer");
-            return Ok(None);
-        }
-        return Ok(Some(crate::Message::GetData(items)));
     }
     if matches!(message, crate::Message::Addr(_) | crate::Message::AddrV2(_)) {
         tracing::trace!("p2p dropping address message from block-relay-only peer");
@@ -2318,8 +2343,10 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     let peer_addr = peer_addr.into();
     let endpoint = peer_addr.endpoint();
 
-    let tx_relay_open =
-        || ibd.is_none_or(|(latch, network)| !latch.is_ibd(unix_time_secs(), *network));
+    let tx_relay_open = || {
+        !shared.blocksonly
+            && ibd.is_none_or(|(latch, network)| !latch.is_ibd(unix_time_secs(), *network))
+    };
 
     let mut keepalive = Keepalive::starting_message_loop(Instant::now(), lease.last_send());
     #[cfg(test)]
@@ -2528,7 +2555,9 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                         (memory_credit, message, raw)
                     };
                     keepalive.record_recv(Instant::now());
-                    let Some(message) = enforce_relay_role(lease.role(), message)? else {
+                    let Some(message) =
+                        enforce_relay_role(lease.role(), shared.blocksonly, message)?
+                    else {
                         continue;
                     };
                     let bound = reply_bound(
@@ -2587,10 +2616,11 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
             command = ?std::mem::discriminant(&message),
             "p2p message received",
         );
-        if let crate::Message::Inv(items) = &message {
-            if let Some(tp) = &shared.tx_policy {
-                tp.note_transaction_inventory(lease.source(peer_addr.endpoint()), items.as_slice());
-            }
+        if !shared.blocksonly
+            && let crate::Message::Inv(items) = &message
+            && let Some(tp) = &shared.tx_policy
+        {
+            tp.note_transaction_inventory(lease.source(endpoint), items);
         }
         let sink = ProductionSink::new(lease, reply);
         let reads_transaction_inventory = match &message {
@@ -3289,7 +3319,7 @@ fn process_compact_message(
 }
 
 fn spawn_connection_writer(
-    mut stream: crate::CountingStream<TcpStream>,
+    mut stream: SessionStream,
     mut transport: crate::transport::SendTransport,
     outbound_rx: crossbeam_channel::Receiver<crate::QueuedFrame>,
     close_rx: crossbeam_channel::Receiver<()>,
@@ -3300,6 +3330,7 @@ fn spawn_connection_writer(
     let peer_addr = peer_addr.into();
     let counters = std::sync::Arc::clone(stream.counters());
     std::thread::Builder::new()
+        .stack_size(WRITER_STACK_BYTES)
         .name(format!("bitcoin-rs-p2p-writer-{peer_addr}"))
         .spawn(move || {
             let _exit = WriterExit {
@@ -3470,7 +3501,7 @@ pub fn test_shared(
 mod transaction_poll_tests {
     use super::*;
     use bitcoin_rs_consensus::primitives::USER_AGENT;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct InventoryReads(AtomicUsize);
     impl crate::TxInventory for InventoryReads {
@@ -3516,16 +3547,16 @@ mod transaction_poll_tests {
     }
     #[derive(Default)]
     pub(super) struct MockTxPolicy {
-        polls: AtomicUsize,
+        pub(super) polls: AtomicUsize,
+        pub(super) announcements: AtomicUsize,
         serving_sequence: Option<u64>,
         pub(super) serving_reads: AtomicUsize,
     }
     impl MockTxPolicy {
         pub(super) fn with_serving_sequence(sequence: u64) -> Self {
             Self {
-                polls: AtomicUsize::new(0),
                 serving_sequence: Some(sequence),
-                serving_reads: AtomicUsize::new(0),
+                ..Self::default()
             }
         }
     }
@@ -3541,6 +3572,7 @@ mod transaction_poll_tests {
             _: crate::PeerSource,
             _: &[bitcoin::p2p::message_blockdata::Inventory],
         ) {
+            self.announcements.fetch_add(1, Ordering::Relaxed);
         }
         fn request_parent_transactions(
             &self,
@@ -3784,7 +3816,7 @@ mod relay_role_tests {
 
     #[test]
     fn relay_role_gate_splits_transaction_and_block_traffic() {
-        let error = enforce_relay_role(PeerRole::BlockRelayOnly, tx_inv())
+        let error = enforce_relay_role(PeerRole::BlockRelayOnly, false, tx_inv())
             .expect_err("a transaction announcement is a protocol violation");
         assert!(matches!(
             error,
@@ -3794,16 +3826,17 @@ mod relay_role_tests {
         let block_inv = Message::Inv(vec![Inventory::Block(bitcoin::BlockHash::from_byte_array(
             [8; 32],
         ))]);
-        let kept = enforce_relay_role(PeerRole::BlockRelayOnly, block_inv)
+        let kept = enforce_relay_role(PeerRole::BlockRelayOnly, false, block_inv)
             .expect("a block announcement is not a fault");
         assert!(kept.is_some(), "block traffic reaches the scheduler");
 
-        let kept = enforce_relay_role(PeerRole::FullRelay, tx_inv())
+        let kept = enforce_relay_role(PeerRole::FullRelay, false, tx_inv())
             .expect("a full-relay connection is unrestricted");
         assert!(kept.is_some(), "transaction traffic is dispatched");
 
-        let dropped = enforce_relay_role(PeerRole::BlockRelayOnly, Message::Addr(Vec::new()))
-            .expect("address gossip is not a fault");
+        let dropped =
+            enforce_relay_role(PeerRole::BlockRelayOnly, false, Message::Addr(Vec::new()))
+                .expect("address gossip is not a fault");
         assert!(
             dropped.is_none(),
             "address gossip is dropped unheard on a block-relay connection"
@@ -3825,9 +3858,6 @@ mod sync_wake_tests {
         assert_eq!(wake_rx.try_iter().count(), 1);
     }
 }
-
-#[cfg(test)]
-static ACCEPT_ERROR_INJECT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
@@ -3866,18 +3896,14 @@ mod session_socket_tests {
 }
 
 #[cfg(test)]
-static WRITER_SETUP_FAIL: AtomicBool = AtomicBool::new(false);
-
-#[cfg(test)]
 #[expect(clippy::expect_used)]
 mod resilient_accept_tests {
     use bitcoin_rs_consensus::primitives::PeerEndpoint;
     use std::net::{Ipv4Addr, TcpStream};
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use super::{ACCEPT_ERROR_INJECT, bind_listener, serve, test_shared};
+    use super::{bind_listener, serve, test_shared};
 
     #[test]
     fn serve_survives_transient_accept_error() {
@@ -3892,9 +3918,8 @@ mod resilient_accept_tests {
         let shutdown = bitcoin_rs_consensus::latch::LatchWriter::new();
         let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
         let (blocks_tx, _blocks_rx) = crossbeam_channel::unbounded();
-        let shared = test_shared(Arc::new(crate::PeerTable::new()), headers_tx, blocks_tx);
-
-        ACCEPT_ERROR_INJECT.store(true, Ordering::Relaxed);
+        let mut shared = test_shared(Arc::new(crate::PeerTable::new()), headers_tx, blocks_tx);
+        shared.fail_first_accept = true;
 
         let thread_shutdown = shutdown.reader();
         let handle = std::thread::spawn(move || serve(listener, thread_shutdown, shared));
@@ -3974,11 +3999,10 @@ mod writer_setup_cleanup_tests {
     use bitcoin_rs_consensus::primitives::PeerEndpoint;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     use bitcoin::p2p::Magic;
 
-    use super::{WRITER_SETUP_FAIL, run_connected_session, test_shared};
+    use super::{run_connected_session, test_shared};
     use crate::peer::Peer;
 
     fn peer_info(addr: PeerEndpoint, conn_time: u64) -> crate::PeerInfo {
@@ -4039,11 +4063,10 @@ mod writer_setup_cleanup_tests {
             "lease must be registered before writer setup"
         );
 
-        WRITER_SETUP_FAIL.store(true, Ordering::Relaxed);
-
         let counters = std::sync::Arc::new(crate::PeerCounters::default());
-        let stream = crate::CountingStream::new(client, counters);
+        let stream = crate::CountingStream::from_connected(client, counters).expect("stream");
         let mut peer = Peer::new(stream, Magic::BITCOIN);
+        assert!(peer.take_send_transport().is_some());
         let info = peer_info(peer_addr.into(), 0);
         let result = run_connected_session(&mut peer, peer_addr, &shared, lease, outbound_rx, info);
 
@@ -4599,10 +4622,9 @@ mod writer_shutdown_tests {
     #[test]
     fn cancel_wakes_writer_blocked_on_empty_queue_with_live_senders() {
         let (_client, server, peer_addr) = loopback_pair();
-        let writer_stream = crate::CountingStream::new(
-            server.try_clone().expect("try_clone"),
-            std::sync::Arc::new(crate::PeerCounters::default()),
-        );
+        let writer_stream =
+            crate::CountingStream::from_connected(server, Arc::new(crate::PeerCounters::default()))
+                .expect("stream");
         let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new(outbound_tx);
         let lease_probe = lease.clone();
@@ -4748,12 +4770,14 @@ mod writer_shutdown_tests {
     #[test]
     fn writer_exit_shuts_down_the_reader_socket_clone() {
         let (mut client, server, peer_addr) = loopback_pair();
-        let reader_stream = server.try_clone().expect("reader clone");
+        let reader_stream =
+            crate::CountingStream::from_connected(server, Arc::new(crate::PeerCounters::default()))
+                .expect("stream");
         client.set_nonblocking(true).expect("nonblocking client");
         let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new(outbound_tx);
         let writer = spawn_connection_writer(
-            crate::CountingStream::new(server, std::sync::Arc::new(crate::PeerCounters::default())),
+            reader_stream.writer(),
             crate::transport::SendTransport::V1(Magic::BITCOIN),
             outbound_rx,
             lease.close_signal(),
@@ -4826,10 +4850,11 @@ mod writer_shutdown_tests {
             let (done_tx, done_rx) = crossbeam_channel::bounded(1);
             let worker = std::thread::spawn(move || {
                 let mut peer = Peer::new(
-                    crate::CountingStream::new(
+                    crate::CountingStream::from_connected(
                         server,
-                        std::sync::Arc::new(crate::PeerCounters::default()),
-                    ),
+                        Arc::new(crate::PeerCounters::default()),
+                    )
+                    .expect("stream"),
                     Magic::BITCOIN,
                 );
                 if peer_requested_wtxid {
@@ -4911,10 +4936,11 @@ mod writer_shutdown_tests {
             };
 
             let mut peer = Peer::new(
-                crate::CountingStream::new(
+                crate::CountingStream::from_connected(
                     server,
-                    std::sync::Arc::new(crate::PeerCounters::default()),
-                ),
+                    Arc::new(crate::PeerCounters::default()),
+                )
+                .expect("stream"),
                 Magic::BITCOIN,
             );
             let _ = run_connected_session(&mut peer, peer_addr, &shared, lease, outbound_rx, info);
@@ -5626,7 +5652,7 @@ mod address_tests {
 mod feeler_tests {
     use super::*;
     use bitcoin_rs_consensus::primitives::USER_AGENT;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Scripted(std::io::Cursor<Vec<u8>>);
     impl std::io::Read for Scripted {
@@ -6149,7 +6175,7 @@ mod discouragement_tests {
             let counters = Arc::new(crate::PeerCounters::default());
             let local = stream.local_addr()?;
             let mut peer = Peer::new(
-                crate::CountingStream::new(stream, Arc::clone(&counters)),
+                crate::CountingStream::from_connected(stream, Arc::clone(&counters))?,
                 Magic::BITCOIN,
             );
             peer.state = crate::PeerState::Ready;
@@ -6285,7 +6311,6 @@ mod dial_cleanup_tests {
 
     use std::net::TcpListener;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     use super::{ConnectionOrigin, FailureAccounting, TransportChoice, dial, test_shared};
     use crate::PeerRole;
@@ -6294,12 +6319,12 @@ mod dial_cleanup_tests {
     fn a_failed_cancel_guard_removes_the_registered_outbound_lease() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().expect("address");
-        let shared = Arc::new(test_shared(
+        let mut shared = test_shared(
             Arc::new(crate::PeerTable::new()),
             crossbeam_channel::unbounded().0,
             crossbeam_channel::unbounded().0,
-        ));
-        shared.fail_cancel_clone.store(true, Ordering::Relaxed);
+        );
+        shared.fail_cancel_setup = true;
 
         let outcome = dial(
             address.into(),
@@ -6313,8 +6338,7 @@ mod dial_cleanup_tests {
         assert!(
             matches!(
                 &outcome,
-                Err(crate::PeerError::Io(error))
-                    if error.to_string() == "test-injected cancel clone failure"
+                Err(crate::PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other
             ),
             "the injected cancel-guard failure must fail the dial: {outcome:?}"
         );
@@ -6817,6 +6841,56 @@ mod v2_transport_tests {
         Ok(())
     }
 
+    // P2P-01, P2P-02
+    #[test]
+    fn only_tagged_listeners_publish_anonymous_onion_peers_and_relay_follows_local_policy()
+    -> TestResult {
+        for (onion, blocksonly, client_blocksonly) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let (mut listener, table) = v1_shared();
+            listener.onion_listener = onion;
+            listener.blocksonly = blocksonly;
+            listener.relay_offers.package_relay = true;
+            let (addr, shutdown, handle) = listen(listener)?;
+            let result = (|| -> TestResult {
+                let stream = connect(addr)?;
+                let endpoint = PeerEndpoint::from(stream.local_addr()?);
+                let mut peer = Peer::new(stream, MAGIC);
+                let (mut client, _) = v1_shared();
+                client.blocksonly = client_blocksonly;
+                run_outbound_handshake(&mut peer, 7, 0, &lease(), deadline(), addr, &client)?;
+                let version = peer.remote_version.as_ref().ok_or("missing version")?;
+                assert_eq!(version.relay, !blocksonly);
+                peer.send(&Message::Ping(92))?;
+                read_until(&mut peer, &Message::Pong(92))?;
+                let infos = table.infos();
+                let [info] = infos.as_slice() else {
+                    return Err("expected one ready inbound peer".into());
+                };
+                assert_eq!(info.relay_transactions, !blocksonly && !client_blocksonly);
+                if onion {
+                    assert_eq!(info.endpoint, None);
+                    assert_eq!(info.addr.network(), crate::PeerNetwork::Onion);
+                    assert!(matches!(info.addr, crate::PeerRemote::AnonymousTor(_)));
+                } else {
+                    assert_eq!(info.endpoint, Some(endpoint));
+                    assert_eq!(info.addr, crate::PeerRemote::Endpoint(endpoint));
+                }
+                Ok(())
+            })();
+            table.cancel_all();
+            shutdown.trigger();
+            handle.join().map_err(|_| "listener panicked")?;
+            result?;
+        }
+        Ok(())
+    }
+
     // P2P-11
     #[test]
     fn a_v2_listener_negotiates_bip324_with_a_v2_initiator() -> TestResult {
@@ -6843,6 +6917,63 @@ mod v2_transport_tests {
 
         shutdown.trigger();
         handle.join().map_err(|_| "listener panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn v2_only_listener_rejects_v1_before_answering_version() -> TestResult {
+        use std::io::{ErrorKind, Read as _};
+
+        let (mut shared, table) = v2_shared();
+        shared.v2_only = true;
+        let (addr, shutdown, handle) = listen(shared)?;
+        let mut stream = connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let version = crate::handshake::version_message(
+            42,
+            10,
+            PeerRole::FullRelay,
+            ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+            USER_AGENT,
+        );
+        wire::write_message(&mut stream, MAGIC, &Message::Version(version))?;
+        let reply = stream.read(&mut [0]);
+        shutdown.trigger();
+        handle.join().map_err(|_| "listener panicked")?;
+        assert!(
+            matches!(&reply, Ok(0))
+                || matches!(&reply, Err(e) if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                )),
+            "v1 must close without a reply: {reply:?}"
+        );
+        assert!(table.infos().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn v2_only_dial_does_not_retry_an_unanswered_handshake_over_v1() -> TestResult {
+        let (mut listener, table) = v1_shared();
+        let published = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&published);
+        listener.peer_ready = Some(Arc::new(move |_| {
+            seen.store(true, Ordering::SeqCst);
+            table.cancel_all();
+        }));
+        let (addr, shutdown, handle) = listen(listener)?;
+        let (mut dialer, dialer_table) = v2_shared();
+        dialer.v2_only = true;
+        let dial = spawn_pinned_outbound_connection(addr, dialer, PeerRole::FullRelay);
+        let result = dial.join().map_err(|_| "dialer panicked")?;
+        shutdown.trigger();
+        handle.join().map_err(|_| "listener panicked")?;
+        assert!(result.is_err(), "the v2 handshake must fail");
+        assert!(
+            !published.load(Ordering::SeqCst),
+            "must not establish a second, v1 session"
+        );
+        assert!(dialer_table.is_empty());
         Ok(())
     }
 
@@ -6892,11 +7023,45 @@ mod v2_transport_tests {
     // P2P-11
     #[test]
     fn both_ends_publish_the_negotiated_v2_session() -> TestResult {
-        let (listener_shared, listener_table) = v2_shared();
+        check_published_session(
+            v2_shared().0,
+            v2_shared().0,
+            spawn_pinned_outbound_connection,
+        )
+    }
+
+    #[test]
+    fn v2_only_negotiates_even_without_an_address_book_hint() -> TestResult {
+        let (mut listener, _) = v2_shared();
+        listener.v2_only = true;
+        let (mut dialer, _) = v2_shared();
+        dialer.v2_only = true;
+        check_published_session(listener, dialer, super::spawn_outbound_connection)
+    }
+
+    fn check_published_session(
+        mut listener_shared: ConnectionShared,
+        mut dialer: ConnectionShared,
+        spawn: fn(
+            PeerEndpoint,
+            ConnectionShared,
+            PeerRole,
+        ) -> std::thread::JoinHandle<Result<(), PeerError>>,
+    ) -> TestResult {
+        use super::getdata_pause_tests::{ScriptedChain, block, scripted};
+
+        let chain = |height| {
+            Arc::new(ScriptedChain {
+                blocks: (0..=height).map(|nonce| scripted(&block(nonce))).collect(),
+            })
+        };
+        let listener_table = Arc::clone(&listener_shared.peer_table);
+        listener_shared.chain_query = Some(chain(20));
         let (addr, shutdown, handle) = listen(listener_shared)?;
 
-        let (dialer, dialer_table) = v2_shared();
-        let dial = spawn_pinned_outbound_connection(addr, dialer, PeerRole::FullRelay);
+        let dialer_table = Arc::clone(&dialer.peer_table);
+        dialer.chain_query = Some(chain(10));
+        let dial = spawn(addr, dialer, PeerRole::FullRelay);
         let deadline = deadline();
         let published = loop {
             if let (Some(outbound), Some(inbound)) = (
@@ -6917,6 +7082,8 @@ mod v2_transport_tests {
         handle.join().map_err(|_| "listener panicked")?;
 
         let (outbound, inbound) = published.ok_or("the v2 connection never published both ends")?;
+        assert_eq!(outbound.start_height, 20);
+        assert_eq!(inbound.start_height, 10);
         let TransportProtocol::V2 { session_id } = outbound.transport else {
             return Err(format!("the dialer published {:?}", outbound.transport).into());
         };
@@ -7247,6 +7414,19 @@ mod getdata_pause_tests {
     }
 
     impl ChainQuery for ScriptedChain {
+        fn committed_tip(&self) -> Option<crate::dispatch::CommittedTip> {
+            let ((hash, _), ancestors) = self.blocks.split_last()?;
+            Some(crate::dispatch::CommittedTip {
+                height: u32::try_from(ancestors.len()).ok()?,
+                hash: Hash256::from_le_bytes(hash).into(),
+                prev_hash: ancestors
+                    .last()
+                    .map_or_else(BlockHash::default, |(prev, _)| {
+                        Hash256::from_le_bytes(prev).into()
+                    }),
+            })
+        }
+
         fn stale_tip_announcement(
             &self,
             _tip: bitcoin_rs_consensus::primitives::Hash256,
@@ -7520,10 +7700,10 @@ mod getdata_pause_tests {
                 }
                 WriterKind::Production { .. } => {
                     let thread = spawn_connection_writer(
-                        crate::CountingStream::new(
+                        crate::CountingStream::from_connected(
                             writer_socket,
                             Arc::new(crate::PeerCounters::default()),
-                        )
+                        )?
                         .recording_send_activity(lease.send_activity()),
                         SendTransport::V1(MAGIC),
                         outbound_rx,
@@ -7735,6 +7915,110 @@ mod getdata_pause_tests {
             1
         );
         assert!(!served.lease.is_cancelled());
+        Ok(())
+    }
+
+    struct ReceivedTransactions(Sender<Tx>);
+
+    impl super::TxIngressObserver for ReceivedTransactions {
+        fn on_inbound_tx(
+            &self,
+            _: crate::PeerSource,
+            tx: Tx,
+            _: Option<crate::inbound::BlockMemoryCredit>,
+        ) {
+            assert!(self.0.try_send(tx).is_ok());
+        }
+
+        fn on_inbound_package(
+            &self,
+            _: crate::PeerSource,
+            _: bytes::Bytes,
+        ) -> Result<(), PeerError> {
+            panic!("unexpected package")
+        }
+    }
+
+    // P2P-01
+    #[test]
+    fn blocksonly_keeps_mixed_block_traffic_without_requesting_serving_or_accepting_txs()
+    -> TestResult {
+        use std::sync::atomic::Ordering;
+
+        for blocksonly in [false, true] {
+            let stored = tiny_tx(1);
+            let incoming = tiny_tx(2);
+            let announced = Inventory::Transaction(bitcoin::Txid::from_byte_array([9; 32]));
+            let missing = Inventory::WTx(bitcoin::Wtxid::from_byte_array([8; 32]));
+            let body = block(42);
+            let block_item = inventory_of(&body);
+            let (wake, announced_block) = crossbeam_channel::bounded(1);
+            let (ingress, received_tx) = crossbeam_channel::bounded(1);
+            let policy =
+                Arc::new(super::transaction_poll_tests::MockTxPolicy::with_serving_sequence(0));
+            let mut shared = shared_with(ScriptedChain {
+                blocks: vec![scripted(&body)],
+            });
+            shared.blocksonly = blocksonly;
+            shared.wake_tx = Some(wake);
+            shared.block_sync = Some(Arc::new(
+                super::aggregate_budget_tests::CompactAdmissionObserver::default(),
+            ));
+            shared.tx_policy = Some(policy.clone());
+            shared.tx_ingress = Some(Arc::new(ReceivedTransactions(ingress)));
+            shared.tx_inventory = Some(Arc::new(ScriptedTxs {
+                txs: vec![stored.clone()],
+            }));
+            let mut served = Served::start(
+                shared,
+                OutboundBudget::with_block_reserve(8, 1 << 20, 1024),
+                &WriterKind::Production {
+                    write_timeout: FAILSAFE,
+                },
+            )?;
+            for message in [
+                Message::Inv(vec![announced, block_item]),
+                Message::Tx(incoming.clone()),
+                Message::GetData(vec![
+                    tx_inventory_of(&stored),
+                    block_item,
+                    missing,
+                    announced,
+                ]),
+                Message::Ping(12),
+            ] {
+                served.client.send(&message)?;
+            }
+
+            let replies = read_messages(&mut served.client, if blocksonly { 3 } else { 5 })?;
+            drop(served);
+            assert!(matches!(replies.first(), Some(Message::Ping(_))));
+            let block_reply = Message::Block(
+                bitcoin_rs_consensus::primitives::BlockImage::from_local(body),
+            );
+            assert_eq!(announced_block.try_recv(), Ok(()));
+            if blocksonly {
+                assert_eq!(&replies[1..], &[block_reply, Message::Pong(12)]);
+                assert!(received_tx.is_empty());
+                assert_eq!(policy.announcements.load(Ordering::Relaxed), 0);
+                assert_eq!(policy.polls.load(Ordering::Relaxed), 0);
+                assert_eq!(policy.serving_reads.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(
+                    &replies[1..],
+                    &[
+                        Message::Tx(stored),
+                        block_reply,
+                        Message::NotFound(vec![missing, announced]),
+                        Message::Pong(12),
+                    ]
+                );
+                assert_eq!(received_tx.try_recv(), Ok(incoming));
+                assert_eq!(policy.announcements.load(Ordering::Relaxed), 1);
+                assert_eq!(policy.polls.load(Ordering::Relaxed), 1);
+                assert_eq!(policy.serving_reads.load(Ordering::Relaxed), 1);
+            }
+        }
         Ok(())
     }
 
@@ -8218,7 +8502,10 @@ mod getdata_pause_tests {
         let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded();
         let lease = PeerLease::new(outbound_tx);
         let writer = spawn_connection_writer(
-            crate::CountingStream::new(server, Arc::new(crate::PeerCounters::default())),
+            crate::CountingStream::from_connected(
+                server,
+                Arc::new(crate::PeerCounters::default()),
+            )?,
             SendTransport::V1(MAGIC),
             outbound_rx,
             lease.close_signal(),
@@ -9647,7 +9934,8 @@ mod aggregate_budget_tests {
         result: parking_lot::Mutex<Option<Result<(), crossbeam_channel::SendError<()>>>>,
     }
 
-    struct CompactAdmissionObserver {
+    #[derive(Default)]
+    pub(super) struct CompactAdmissionObserver {
         forwarding: Option<Arc<CompactForwarding>>,
     }
 

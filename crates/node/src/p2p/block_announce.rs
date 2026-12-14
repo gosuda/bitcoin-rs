@@ -8,12 +8,13 @@ use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_compact_blocks::SendCmpct;
 use bitcoin_rs_consensus::primitives::{BlockHash, BlockImage, Hash256};
 use crossbeam_channel::{Receiver, Sender};
+use hashbrown::HashSet;
 use parking_lot::Mutex;
 
 use crate::p2p::chain_query::{RecentBlockSlot, cmpct_message_from_image};
 #[cfg(test)]
 use bitcoin_rs_p2p::connection::PeerLease;
-use bitcoin_rs_p2p::connection::PeerSource;
+use bitcoin_rs_p2p::connection::{ConnectionId, PeerSource};
 use bitcoin_rs_p2p::dispatch::{ChainQuery, CommittedTip};
 use bitcoin_rs_p2p::peer::COMPACT_BLOCK_VERSION;
 #[cfg(test)]
@@ -96,7 +97,8 @@ struct AnnounceState {
     last_processed_tip: Option<Hash256>,
     highest_fast_announce: u32,
     announcement_retry: bool,
-    announcement_epoch: u64,
+    announcement_pending: bool,
+    queued_tip_connections: HashSet<ConnectionId>,
 }
 
 struct HighBandwidthCandidate {
@@ -201,6 +203,7 @@ impl BlockAnnouncer {
     }
 
     pub fn on_peer_ready(&self) {
+        self.state.lock().announcement_pending = true;
         self.reconcile_high_bandwidth_peers();
     }
 
@@ -213,7 +216,7 @@ impl BlockAnnouncer {
             .high_bandwidth_requested_peers
             .retain(|candidate| *candidate != source);
         state.announcement_retry = true;
-        state.announcement_epoch += 1;
+        state.queued_tip_connections.remove(&source.connection_id());
         self.peers.note_high_bandwidth_selected(source, false);
     }
 
@@ -661,48 +664,56 @@ impl BlockAnnouncer {
             return Vec::new();
         };
         let tip_hash = Hash256::from(tip.hash);
-        let send_epoch = {
+        let same_tip = {
             let mut state = self.state.lock();
-            if state.last_processed_tip == Some(tip_hash) {
+            let same_tip = state.last_processed_tip == Some(tip_hash);
+            if same_tip && !state.announcement_pending {
                 return Vec::new();
             }
-            state.last_processed_tip = Some(tip_hash);
-            state.announcement_epoch
+            if !same_tip {
+                state.last_processed_tip = Some(tip_hash);
+                state.queued_tip_connections.clear();
+            }
+            state.announcement_pending = false;
+            state.announcement_retry = false;
+            same_tip
         };
-        let live_sessions = self.ready_sessions();
-        let no_ready_peers = live_sessions.is_empty();
+        let mut live_sessions = self.ready_sessions();
+        let mut needs_retry = live_sessions.is_empty();
+        if same_tip {
+            let state = self.state.lock();
+            live_sessions.retain(|session| {
+                !state
+                    .queued_tip_connections
+                    .contains(&session.lease.connection_id())
+            });
+        }
         let planned = self.planned_announcements(tip, &live_sessions);
-        let attempted = !planned.is_empty();
-        let planned_sources: Vec<_> = planned.iter().map(|plan| plan.source).collect();
         let mut sent = Vec::with_capacity(planned.len());
-        let mut refused_by_node_budget = false;
         for announcement in planned {
-            match self
+            if self
                 .peers
                 .send(announcement.source, announcement.message.clone())
+                .is_err()
             {
-                Ok(()) => {}
-                Err(refusal) => {
-                    refused_by_node_budget |= refusal.is_saturated();
-                    continue;
-                }
+                needs_retry = true;
+                continue;
             }
             if announcement.confirms_tip {
                 self.peers
                     .note_announced_block(announcement.source, tip_hash);
             }
+            let connection = announcement.source.connection_id();
+            self.state.lock().queued_tip_connections.insert(connection);
+            if !self.peers.is_current(announcement.source) {
+                self.state.lock().queued_tip_connections.remove(&connection);
+                needs_retry = true;
+            }
             sent.push((announcement.source.endpoint, announcement.message));
         }
-        let lost_delivery = planned_sources
-            .iter()
-            .any(|source| !self.peers.is_current(*source));
-        let mut state = self.state.lock();
-        let peer_lost_in_window = state.announcement_epoch != send_epoch;
-        state.announcement_retry = refused_by_node_budget
-            || (attempted && sent.is_empty())
-            || no_ready_peers
-            || lost_delivery
-            || peer_lost_in_window;
+        if needs_retry {
+            self.state.lock().announcement_retry = true;
+        }
         sent
     }
 
@@ -717,10 +728,10 @@ impl BlockAnnouncer {
         }
         {
             let mut state = self.state.lock();
-            if !std::mem::take(&mut state.announcement_retry) {
+            if !state.announcement_retry && !state.announcement_pending {
                 return Vec::new();
             }
-            state.last_processed_tip = None;
+            state.announcement_pending = true;
         }
         self.process_tip()
     }
@@ -1829,6 +1840,73 @@ mod tests {
     }
 
     #[test]
+    fn rejoining_sessions_get_the_unchanged_tip_once_without_replaying_inventory() {
+        let chain = Arc::new(MockAnnounceChain::new(22));
+        chain.set_committed_height(20);
+        let table = Arc::new(PeerTable::new());
+        let announcer = BlockAnnouncer::new(
+            Arc::clone(&table),
+            Arc::clone(&chain) as Arc<dyn ChainQuery>,
+            BlockAnnounceConfig::default(),
+        );
+        let survivor = test_addr(1015);
+        let rejoining = test_addr(1016);
+        let (_lease, survivor_rx) = setup_peer(&table, &announcer, survivor, false);
+        let (old, old_rx) = setup_peer(&table, &announcer, rejoining, true);
+        let inv = Message::Inv(vec![Inventory::Block(bitcoin::BlockHash::from_byte_array(
+            chain.hash_at(20).to_le_bytes(),
+        ))]);
+        announcer.process_tip();
+        assert_eq!(survivor_rx.try_recv(), Ok(inv.clone()));
+        assert_eq!(old_rx.try_recv(), Ok(inv.clone()));
+
+        table.remove_current(rejoining, &old);
+        announcer.on_peer_disconnected(old.source(Some(rejoining)));
+        announcer.process_tip_retry();
+        assert!(
+            survivor_rx.is_empty(),
+            "disconnect must not replay inventory"
+        );
+
+        let (_replacement, replacement_rx) = setup_peer(&table, &announcer, rejoining, true);
+        note_compact_preference(&table, rejoining, false, 2);
+        announcer.process_tip_retry();
+        assert_eq!(replacement_rx.try_recv(), Ok(inv));
+        assert_eq!(
+            announcer.peer_known_block(rejoining),
+            None,
+            "inv is not an anchor"
+        );
+
+        let anchored = test_addr(1017);
+        let (_anchored, anchored_rx) = setup_peer(&table, &announcer, anchored, true);
+        assert!(table.note_announced_tip(source(&table, anchored), chain.hash_at(19), Some(19)));
+        announcer.process_tip_retry();
+        assert_eq!(
+            anchored_rx.try_recv(),
+            Ok(Message::Headers(vec![chain.headers[20]]))
+        );
+
+        announcer.on_peer_ready();
+        announcer.process_tip_retry();
+        announcer.process_tip();
+        assert!(survivor_rx.is_empty());
+        assert!(
+            replacement_rx.is_empty(),
+            "no repeat inv or unearned sendcmpct"
+        );
+        assert!(anchored_rx.is_empty());
+
+        chain.set_committed_height(21);
+        announcer.process_tip();
+        assert!(matches!(replacement_rx.try_recv(), Ok(Message::Inv(_))));
+        assert_eq!(
+            anchored_rx.try_recv(),
+            Ok(Message::Headers(vec![chain.headers[21]]))
+        );
+    }
+
+    #[test]
     fn a_delivered_tip_clears_the_stale_retry_intent() {
         let chain = Arc::new(MockAnnounceChain::new(3));
         chain.set_committed_height(1);
@@ -2372,6 +2450,8 @@ mod tests {
         note_compact_preference(&table, addr, false, 2);
 
         assert!(announcer.in_ibd());
+        assert!(announcer.process_tip_retry().is_empty());
+        assert!(rx.is_empty());
         assert_eq!(announcer.high_bandwidth_requested_peers(), Vec::new());
 
         let genesis = Network::Regtest.genesis_block();
@@ -2390,6 +2470,8 @@ mod tests {
                 .expect("insert recent child");
         }
         applied_tip.store(block_tree.read().tip());
+        announcer.process_tip_retry();
+        assert!(matches!(rx.try_recv(), Ok(Message::Inv(_))));
         assert!(announcer.reconcile_high_bandwidth_peers().is_empty());
         assert!(table.note_useful_block(source(&table, addr)));
 

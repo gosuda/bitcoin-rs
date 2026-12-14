@@ -120,6 +120,7 @@ pub struct BlockSync {
     ibd: Arc<bitcoin_rs_chain::chain::InitialBlockDownload>,
     inbound_headers_rx: Receiver<InboundHeaders>,
     inbound_blocks_rx: Receiver<InboundBlock>,
+    getdata_dispatch: Mutex<()>,
     scheduler: Mutex<SchedulerState>,
     refused_rerequest_at: Mutex<Option<Instant>>,
     block_announcements: Mutex<hashbrown::HashMap<PeerSource, Hash256>>,
@@ -293,6 +294,7 @@ impl BlockSync {
             ibd,
             inbound_headers_rx,
             inbound_blocks_rx,
+            getdata_dispatch: Mutex::new(()),
             scheduler: Mutex::new(SchedulerState {
                 window: DownloadWindow::new(budget),
                 stager: BlockStager::new(budget),
@@ -753,6 +755,7 @@ mod tests {
     use super::{BlockSync, Inventory};
     use crate::p2p::block_stager::StagedBlock;
     use crate::sync::SyncEndpoint;
+    use bitcoin_rs_p2p::dispatch::{BlockFetchError, BlockFetcher};
     use bitcoin_rs_p2p::{InboundHeaders, Message, PeerInfo, PeerLease, PeerSource, PeerTable};
 
     #[test]
@@ -6696,9 +6699,10 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-03
         #[test]
         fn an_idle_epoch_retries_after_a_nonfatal_close_refusal() -> TestResult {
-            let (mut tree, blocks) = mined_chain(2, 0)?;
+            let (mut tree, blocks) = mined_chain(2, 1)?;
             let chain_tip = tree.tip_handle();
             let applied_tip = Arc::new(ArcSwapOption::empty());
             let mut chain = fixture_endpoint(
@@ -6729,6 +6733,12 @@ mod tests {
                 stage_body(&sync, block);
             }
             assert_eq!(sync.apply_buffered_blocks(None), (blocks.len(), 0));
+            assert!(
+                chain
+                    .refuse_next_close
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "an incomplete frontier must not trigger an immediate close"
+            );
             sync.close_idle_epoch(Instant::now() + super::super::EPOCH_IDLE_CLOSE);
             let refused_at = Instant::now();
             assert!(
@@ -6804,10 +6814,11 @@ mod tests {
             Ok(())
         }
 
-        // RCV-02
+        // RCV-02, SYNC-02, SYNC-03
         #[test]
         fn one_apply_pass_hands_every_ready_block_to_one_epoch() -> TestResult {
-            let (mut tree, blocks) = mined_chain(1030, 0)?;
+            let (mut tree, mut blocks) = mined_chain(1031, 0)?;
+            let frontier = blocks.pop().ok_or("missing frontier block")?;
             let chain_tip = tree.tip_handle();
             let block_tree = Arc::new(RwLock::new(tree));
             let applied_tip = Arc::new(ArcSwapOption::empty());
@@ -6821,7 +6832,10 @@ mod tests {
                 Arc::new(PeerTable::new()),
                 headers_rx,
                 blocks_rx,
-                crate::p2p::sync::syncing_ibd_latch(),
+                Arc::new(InitialBlockDownload::new(
+                    bitcoin_rs_chain::chain::TipReader::new(Arc::clone(&applied_tip)),
+                    bitcoin_rs_chain::chain::BlockTreeReader::new(block_tree),
+                )),
             );
             sync.install_budget(super::super::SyncBudget {
                 max_pending_blocks: 2048,
@@ -6843,8 +6857,20 @@ mod tests {
             assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(1030));
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
             assert_eq!(sync.open_epoch.lock().blocks.len(), blocks.len());
-            sync.close_epoch_now("test");
-            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1030));
+            assert!(sync.in_initial_block_download());
+
+            stage_body(&sync, &frontier);
+            assert_eq!(sync.apply_buffered_blocks(None), (1, 0));
+            assert_eq!(
+                applied_tip.load_full().map(|tip| (tip.height, tip.hash)),
+                Some((1031, Hash256::from(frontier.block_hash()))),
+                "the last verified body must commit the held prefix without an idle tick"
+            );
+            assert!(sync.open_epoch.lock().blocks.is_empty());
+            assert!(
+                sync.in_initial_block_download(),
+                "reaching a stale header tip must not clear the durable IBD latch"
+            );
             Ok(())
         }
 
@@ -8224,6 +8250,20 @@ mod tests {
                 winning_hashes.len(),
                 "retargeting must release losing-branch pending capacity"
             );
+            Ok(())
+        }
+
+        #[test]
+        fn on_demand_fetch_refuses_a_known_header_outside_the_sync_branch() -> TestResult {
+            let fixture = two_branches()?;
+            let peer_id = fixture.source.connection_id().get();
+            assert_eq!(
+                fixture
+                    .sync
+                    .fetch_block_from_peer(fixture.winning_hashes[0].into(), peer_id),
+                Err(BlockFetchError::UnsupportedTarget)
+            );
+            assert_no_getdata(&fixture.rx)?;
             Ok(())
         }
 
@@ -18281,6 +18321,235 @@ mod tests {
             }
         }
         items
+    }
+
+    #[test]
+    fn on_demand_fetch_uses_the_selected_session_and_the_shared_request_budget() -> TestResult {
+        let fixture = NotFoundFixture::two_peers(one_request_peer_budget())?;
+        let sync = &fixture.sync;
+        sync.chain.bootstrap_genesis();
+        let owner = current_source(&fixture.peers, fixture.owner);
+        let other = current_source(&fixture.peers, fixture.alternate);
+        let owner_id = owner.connection_id().get();
+        let other_id = other.connection_id().get();
+        let hash = fixture.hash(1);
+        assert_eq!(sync.fetch_block_from_peer(hash, owner_id), Ok(()));
+        assert_eq!(fixture.owner_getdata(), [fixture.inventory(1, false)]);
+        assert!(fixture.alternate_getdata().is_empty());
+        assert!(sync.owns_body_fetch(owner, hash));
+        assert!(!sync.owns_body_fetch(other, hash));
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, owner_id),
+            Err(BlockFetchError::AlreadyRequested)
+        );
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(0), other_id),
+            Err(BlockFetchError::Busy)
+        );
+        assert!(fixture.owner_getdata().is_empty());
+        assert!(fixture.alternate_getdata().is_empty());
+        let missing = [fixture.inventory(1, false)];
+        assert!(!sync.block_not_found(other, &missing));
+        assert!(sync.owns_body_fetch(owner, hash));
+        assert!(sync.block_not_found(owner, &missing));
+        assert_eq!(sync.fetch_block_from_peer(hash, other_id), Ok(()));
+        assert_eq!(fixture.alternate_getdata(), missing);
+        assert!(sync.block_dropped_locally(other, &missing[0]));
+        assert!(!sync.owns_body_fetch(other, hash));
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_fetch_reserves_the_last_staging_slot_for_the_frontier() -> TestResult {
+        let fixture = NotFoundFixture::owner_only(super::SyncBudget {
+            max_received_blocks: 2,
+            ..one_request_peer_budget()
+        })?;
+        let sync = &fixture.sync;
+        sync.chain.bootstrap_genesis();
+        let owner = current_source(&fixture.peers, fixture.owner);
+        let peer_id = owner.connection_id().get();
+        assert_eq!(sync.fetch_block_from_peer(fixture.hash(1), peer_id), Ok(()));
+        fixture.deliver(owner, 1)?;
+        sync.drain_inbound_blocks();
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(1), peer_id),
+            Err(BlockFetchError::AlreadyDownloaded)
+        );
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(2), peer_id),
+            Err(BlockFetchError::Busy)
+        );
+        assert_eq!(sync.fetch_block_from_peer(fixture.hash(0), peer_id), Ok(()));
+        assert_eq!(
+            fixture.owner_getdata(),
+            [fixture.inventory(1, false), fixture.inventory(0, false)]
+        );
+        fixture.deliver(owner, 0)?;
+        sync.drain_inbound_blocks();
+        assert_eq!(fixture.applied_height(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_reassignment_keeps_the_prior_owner_until_enqueue_succeeds() -> TestResult {
+        let fixture = NotFoundFixture::two_peers(one_request_peer_budget())?;
+        let sync = &fixture.sync;
+        sync.tick();
+        let owner = current_source(&fixture.peers, fixture.owner);
+        let other = current_source(&fixture.peers, fixture.alternate);
+        let hash = fixture.hash(0);
+        assert!(sync.owns_body_fetch(owner, hash));
+        let closed = test_addr(9_812, 0)?;
+        drop(connect_peer(&fixture.peers, synthetic_peer(closed, 1)));
+        let closed_id = current_source(&fixture.peers, closed).connection_id().get();
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, closed_id),
+            Err(BlockFetchError::SendFailed)
+        );
+        assert!(sync.owns_body_fetch(owner, hash));
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, other.connection_id().get()),
+            Ok(())
+        );
+        assert_eq!(fixture.alternate_getdata(), [fixture.inventory(0, false)]);
+        assert!(!sync.owns_body_fetch(owner, hash));
+        assert!(!sync.block_not_found(owner, &[fixture.inventory(0, true)]));
+        assert!(sync.owns_body_fetch(other, hash));
+        fixture.deliver(other, 0)?;
+        fixture.deliver(owner, 0)?;
+        sync.drain_inbound_blocks();
+        assert_eq!(fixture.applied_height(), Some(1));
+        assert!(
+            fixture
+                .peers
+                .announcement_state(other)
+                .is_some_and(|state| state.useful_block_sequence > 0)
+        );
+        assert!(!sync.owns_body_fetch(other, hash));
+        assert_eq!(
+            fixture
+                .peers
+                .announcement_state(owner)
+                .map(|state| state.useful_block_sequence),
+            Some(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_fetch_releases_a_silent_owner_through_normal_timeout_recovery() -> TestResult {
+        let budget = one_request_peer_budget().with_pending_timeout_override(Duration::ZERO);
+        let fixture = NotFoundFixture::two_peers(budget)?;
+        let sync = &fixture.sync;
+        sync.chain.bootstrap_genesis();
+        let owner = current_source(&fixture.peers, fixture.owner);
+        let other = current_source(&fixture.peers, fixture.alternate);
+        let hash = fixture.hash(0);
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, owner.connection_id().get()),
+            Ok(())
+        );
+        let frontier = sync.observe_chain_frontier();
+        let now = Instant::now();
+        sync.reconcile_window_recovery(&frontier, now);
+        sync.reconcile_window_recovery(&frontier, now);
+        sync.reconcile_peer_sessions();
+        assert!(!fixture.peers.is_current(owner));
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(1), other.connection_id().get()),
+            Ok(())
+        );
+        assert_eq!(fixture.alternate_getdata(), [fixture.inventory(1, false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_fetch_rejects_bad_binding_then_applies_the_correct_body() -> TestResult {
+        let fixture = NotFoundFixture::owner_only(one_request_peer_budget())?;
+        let sync = &fixture.sync;
+        sync.chain.bootstrap_genesis();
+        let owner = current_source(&fixture.peers, fixture.owner);
+        let peer_id = owner.connection_id().get();
+        let hash = fixture.hash(0);
+        assert_eq!(sync.fetch_block_from_peer(hash, peer_id), Ok(()));
+
+        let mut mutated = fixture.blocks[0].clone();
+        mutated.txs[0].outputs[0].value = bitcoin_rs_consensus::primitives::Amount::from_sat(2);
+        let mut invalid = bitcoin_rs_p2p::InboundBlock::from_local(mutated);
+        invalid.source = Some(owner);
+        fixture.blocks_tx.send(invalid)?;
+        sync.drain_inbound_blocks();
+        assert_eq!(fixture.applied_height(), Some(0));
+        assert!(!sync.owns_body_fetch(owner, hash));
+
+        assert_eq!(sync.fetch_block_from_peer(hash, peer_id), Ok(()));
+        fixture.deliver(owner, 0)?;
+        sync.drain_inbound_blocks();
+        assert_eq!(
+            fixture.applied_tip.load_full().map(|tip| tip.hash),
+            Some(hash)
+        );
+        assert!(!sync.owns_body_fetch(owner, hash));
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, peer_id),
+            Err(BlockFetchError::UnsupportedTarget)
+        );
+        assert_eq!(
+            fixture.owner_getdata(),
+            [fixture.inventory(0, false), fixture.inventory(0, false)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_fetch_never_acknowledges_a_missing_header_or_unusable_session() -> TestResult {
+        let (sync, peers, _, _, blocks) = sync_with_header_chain(1)?;
+        sync.chain.bootstrap_genesis();
+        let addr = test_addr(9_811, 0)?;
+        let hash = Hash256::from(blocks[0]);
+        let (tx, rx) = bitcoin_rs_p2p::test_support::message_channel();
+        let lease = PeerLease::new(tx);
+        peers.register(addr, lease.clone());
+        let id = lease.node_id();
+        assert_eq!(
+            sync.fetch_block_from_peer(Hash256::from_le_bytes(&[0xff; 32]), id),
+            Err(BlockFetchError::HeaderMissing)
+        );
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, id),
+            Err(BlockFetchError::PeerNotFound)
+        );
+        let mut legacy = synthetic_peer(addr, 1);
+        legacy.services = bitcoin::p2p::ServiceFlags::NETWORK.to_u64();
+        assert!(peers.publish_info(addr, &lease, legacy));
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, id),
+            Err(BlockFetchError::PeerCannotServe)
+        );
+        assert!(rx.is_empty());
+        let closed = connect_peer(&peers, synthetic_peer(addr, 1));
+        let closed_id = current_source(&peers, addr).connection_id().get();
+        drop(closed);
+        assert_eq!(
+            sync.fetch_block_from_peer(hash, closed_id),
+            Err(BlockFetchError::SendFailed)
+        );
+        let replacement = connect_peer(&peers, synthetic_peer(addr, 1));
+        for retired in [id, closed_id] {
+            assert_eq!(
+                sync.fetch_block_from_peer(hash, retired),
+                Err(BlockFetchError::PeerNotFound)
+            );
+        }
+        assert!(replacement.is_empty());
+        let replacement_id = current_source(&peers, addr).connection_id().get();
+        assert_eq!(sync.fetch_block_from_peer(hash, replacement_id), Ok(()));
+        assert_eq!(
+            witness_block_inventory(next_getdata(&replacement)?)?,
+            blocks
+        );
+        Ok(())
     }
 
     #[test]

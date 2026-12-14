@@ -1065,6 +1065,28 @@ impl PeerTable {
         Some(entry.lease.source(addr.endpoint()))
     }
 
+    /// Keep the selected session pinned through nonblocking enqueue and publication.
+    /// The callback must not re-enter the peer table.
+    pub fn with_ready_node_id<R>(
+        &self,
+        node_id: u64,
+        operation: impl FnOnce(PeerSource, &PeerLease, &PeerInfo) -> R,
+    ) -> Option<R> {
+        let entries = self.entries.read();
+        let (remote, entry) = entries
+            .iter()
+            .find(|(_, entry)| entry.lease.node_id() == node_id)?;
+        let info = entry.info.as_ref()?;
+        if entry.lease.is_cancelled() {
+            return None;
+        }
+        Some(operation(
+            entry.lease.source(remote.endpoint()),
+            &entry.lease,
+            info,
+        ))
+    }
+
     pub fn with_current(&self, source: PeerSource, operation: impl FnOnce()) -> bool {
         let entries = self.entries.read();
         if !entries
@@ -1219,6 +1241,25 @@ mod tests {
         );
         table.cancel_transport_epoch(&old_epoch);
         assert!(!successor.is_cancelled());
+    }
+
+    #[test]
+    fn ready_node_id_pins_anonymous_leases_without_aliasing_or_truncation() {
+        let table = PeerTable::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let first = PeerLease::new_inbound(tx.clone());
+        let second = PeerLease::new_inbound(tx);
+        let resolve = |id| table.with_ready_node_id(id, |source, _, _| source);
+        for lease in [&first, &second] {
+            table.register_unidentified(lease.clone());
+            assert_eq!(resolve(lease.node_id()), None);
+            assert!(table.publish_info_unidentified(lease, info(addr(1), 1)));
+            assert_eq!(resolve(lease.node_id()), Some(lease.source(None)));
+            assert_eq!(resolve(lease.node_id() + (1_u64 << 32)), None);
+        }
+        first.cancel();
+        assert_eq!(resolve(first.node_id()), None);
+        assert_eq!(resolve(second.node_id()), Some(second.source(None)));
     }
 
     #[test]

@@ -13,10 +13,12 @@ Handshake order: outbound sends `version`, `wtxidrelay` (BIP339), `sendaddrv2` (
 - `services` is `NETWORK|WITNESS`, or `NETWORK_LIMITED|WITNESS` when pruned.
 - `services` includes `P2P_V2` while v2transport is on.
 - `services` includes `COMPACT_FILTERS` only when the filter index is ready.
-- `relay` is true on full-relay, false on block-relay-only.
+- `relay` is true only for a full-relay connection when local `--blocksonly` is off.
 - `user_agent` is `/bitcoin-rs:<version>/`, or `/bitcoin-rs:<version>(<c1>; <c2>)/` when `-uacomment` values are configured (Core's `FormatSubVersion` composition; comments validated against Core's BIP-0014 safe subset at startup and the composed string capped at Core's 256-byte `MAX_SUBVERSION_LENGTH`).
 - `timestamp` is 0 (deviation, unscored by Core 31).
-- `start_height` is current applied tip height.
+- `start_height` is the verified applied height, capped at `i32::MAX`. Without a verified committed tip, it is `0` (P2P-01).
+
+The transaction relay and serving rules below apply to full-relay connections with local transaction relay enabled. P2P-01 specifies the `--blocksonly` exceptions.
 
 | Command | Status | Bound and rule |
 | :--- | :--- | :--- |
@@ -85,6 +87,10 @@ Queue accounting:
 
 - **Owner**: `crates/p2p/src/compat.rs`: 43-command inventory (36 Core commands plus `feature`, four BIP331 package messages, `staletip`, and `set324alias`) and `PINNED_CORE_VERSION` (Core 31.1).
 - **Scope**: `crates/p2p` wire/handshake/FSM/policy, `crates/node/src/p2p/chain_query.rs`, and node network flags.
+- `ConnectionShared::advertised_height` samples `ChainQuery::committed_tip` for each inbound and outbound handshake, including a reconnect. `ActiveChainQuery` checks the applied tip's node hash and its height on the active header chain. A header-only advance cannot raise the advertised height. An absent query or an off-chain applied tip yields zero.
+- `--blocksonly` defaults to off. When on, both handshake directions decline transaction relay and omit `sendpackages`, even if the peer offers it. The peer's `relay` bit cannot override local policy. The node does not request, admit, announce or serve loose transactions over P2P.
+- On full-relay connections in this mode, the listener ignores valid `tx`, `feefilter` and transaction `inv` entries. It removes transaction and `MSG_ANCPKGINFO` vectors from `getdata` before lookup, without `notfound` for removed entries. Mixed messages retain their block entries. Address exchange and block traffic continue. Invalid package traffic keeps its protocol checks. Dedicated block-relay-only connections keep the disconnect rule above.
+- Local checks: `chain_query.rs` covers headers ahead of the applied tip and a tip off the active branch. `listener.rs::both_ends_publish_the_negotiated_v2_session` compares the two advertised heights. The inbound and outbound handshake tests in `handshake.rs` check the relay bit and package offer together.
 - Package ingress charges the lower bound of the heap that a decoded package owns.
 - It sets no hard allocator ceiling.
 - Compact block responses draw a fresh BIP152 serving nonce for each block.
@@ -156,6 +162,9 @@ Queue accounting:
 
 - `crates/p2p` owns sessions and `PeerLease`; `crates/node/src/p2p` owns orchestration over them.
 - `PeerRemote` distinguishes a destination from an anonymous inbound Tor circuit (keeps `ConnectionId`).
+- A static `=onion` bind occupies the only P2P listener in the selected bind list. It requires a numeric loopback socket with a nonzero port. The node and service both call `P2pServiceConfig::validate_onion_listener` before binding. It rejects Tor control, an `onlynet` list that excludes onion, and a proxy or SAM endpoint with the same canonical IP and port. See [P2P compatibility policy](../policies/p2p-compatibility.md#overlay-transports).
+- Each stream on that socket gets an anonymous Tor connection identity. The loopback hop supplies neither an address-book source nor local or `noban` privileges. The tag does not enable outbound onion dialing.
+- Local checks: the `onion_listener_*` cases in `bin/bitcoin-rs/src/config.rs` and `crates/node/src/config.rs` check list precedence, tag syntax, endpoint conflicts and route restrictions.
 - Address book and dial take only `PeerEndpoint`.
 - Netgroup classification MUST NOT rewrite a dial endpoint.
 - Transaction attribution keeps the connection id without a destination.
@@ -314,6 +323,11 @@ Queue accounting:
 - Therefore a reconnect inherits no dead deadline.
 
 ### `P2P-07`: Block announcements lead with headers; ingress is bounded twice
+
+- **Outbound announcements**: `BlockAnnouncer` (`crates/node/src/p2p/block_announce.rs`) reconsiders the current committed tip when a connection becomes ready, even if the tip did not change. No proactive announcement runs during IBD.
+- For an unchanged tip, a successful enqueue suppresses repeat announcements only for that connection ID. A disconnect removes that ID. A replacement starts without the previous connection's enqueue record, anchor or high-bandwidth selection. A refused enqueue leaves the latest committed tip eligible for retry.
+- Sending a single-block `inv` does not establish a header anchor. Without a usable anchor, even a `sendheaders` peer gets `inv`. With an anchor, a header announcement must reach the tip in at most eight headers. `--blocksonly` prevents high-bandwidth selection and unsolicited compact announcements.
+- Local checks: `rejoining_sessions_get_the_unchanged_tip_once_without_replaying_inventory` and `failed_sends_retry_latest_committed_tip_after_reconnect` in `block_announce.rs` distinguish a replacement from a surviving connection and a retry from replay.
 
 - **Owner**: block branch of `dispatch_inbound_full` (`dispatch.rs`), `BlockSync::announce_block` (`sync.rs`), and `BlockSync::drain_block_announcements` (`sync/headers.rs`).
 - `MSG_BLOCK`/`MSG_WITNESS_BLOCK` invs indicate availability, never body requests.
@@ -523,15 +537,18 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - A BIP324 packet contains an encrypted three-byte length field, a sealed one-byte header, sealed payload bytes, and a sixteen-byte authentication tag.
 - Default: node `v2transport` is on (Core default), advertising `NODE_P2P_V2`.
 - `P2pServiceConfig::v2_transport` defaults off for direct library users.
-- Off means all-v1 with no `NODE_P2P_V2`.
+- With node v2 transport off, all connections use v1 and the node omits `NODE_P2P_V2`. Startup rejects `--v2only` with `--v2transport=false`.
 - A v2-key opener failing the v1 magic check disconnects without discouragement (Core wrong-start close, `PeerError::inbound`).
 - Inbound (v2 on): read the first 16 bytes.
-- v1 `version` under own magic goes to the v1 decoder.
+- A v1 `version` under local magic goes to the v1 decoder unless `--v2only` is set. In that mode, the listener closes before replying.
 - v1 `version` under foreign magic is refused.
 - Anything else is a v2 key answered with key plus garbage.
 - Nothing is sent before v1 is ruled out.
-- Outbound (v2 on): manual dials and automatic dials to `NODE_P2P_V2` addresses start v2.
-- A no-byte close retries once over v1, counted as neither failure nor misbehavior.
+- Outbound by default: with v2 enabled, manual dials and automatic dials to `NODE_P2P_V2` addresses start v2. `--v2only` forces v2 on every dial, even without a service hint.
+- `addnode` accepts an optional `v2transport` value. Omission or `null` uses node policy. `false` forces v1. `true` prefers v2, not v2-only. `P2pService::validate_dial_transport` rejects a disabled transport before queue or pin changes (RPC `-8`). `remove` validates but never dials.
+- `OutboundDial::v2_transport` applies to one request. An `add` pin retains its choice across retries until removal. `onetry` creates no pin. Neither changes the node's service flags or another dial's policy.
+- A failed v2 handshake can retry once over v1 only if the peer sent no bytes, the dial is still active and node policy permits v1. The retry counts as neither a failure nor misbehavior.
+- Local checks in `service.rs`: `queued_manual_dials_retry_an_unanswered_v2_handshake_only_when_permitted`, `add_node_transport_conflicts_never_create_a_pin_or_queue_a_dial` and `add_node_transport_is_scoped_to_each_request_and_survives_a_full_queue`.
 - The transport and version handshakes share one 60 s deadline.
 - A peer is never ready before its transport handshake completes.
 - At session start the connection thread keeps the receive half.

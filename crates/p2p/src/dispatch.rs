@@ -65,6 +65,35 @@ pub enum StaleTipHeaders {
     TooMany,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BlockFetchError {
+    #[error("Block header missing")]
+    HeaderMissing,
+    #[error("Block header invalid")]
+    InvalidHeader,
+    #[error("Block already downloaded")]
+    AlreadyDownloaded,
+    #[error("Cannot fetch a block outside the pending header chain")]
+    UnsupportedTarget,
+    #[error("Peer does not exist")]
+    PeerNotFound,
+    #[error("Pre-SegWit peer")]
+    PeerCannotServe,
+    #[error("Already requested from this peer")]
+    AlreadyRequested,
+    #[error("Block download busy; retry later")]
+    Busy,
+    #[error("Peer not fully connected")]
+    SendFailed,
+    #[error("Block sync unavailable")]
+    SyncUnavailable,
+}
+
+pub trait BlockFetcher: Send + Sync {
+    /// Success means the peer's outbound queue accepted the request, not that a body arrived.
+    fn fetch_block_from_peer(&self, hash: Hash256, peer_id: u64) -> Result<(), BlockFetchError>;
+}
+
 pub trait ChainQuery: Send + Sync {
     fn recent_transaction(&self, _id: TransactionId) -> Option<Tx> {
         None
@@ -319,7 +348,7 @@ fn receive_inv<S>(
             "inv of a package-relay-only inventory type",
         ));
     }
-    let relay_open = tx_relay_open();
+    let relay_open = peer.local_transaction_relay && tx_relay_open();
     let mut requested = Vec::new();
     for item in items {
         if let Some(hash) = inventory_block_hash(item) {
@@ -364,7 +393,7 @@ fn receive_package_message<S>(
                 PKG_RELAY_ANC,
                 "ancpkginfo without negotiated ancestor package relay",
             )?;
-            if tx_relay_open() {
+            if peer.local_transaction_relay && tx_relay_open() {
                 peer.pending_package_request = package_request(tx_inventory, info);
             }
         }
@@ -1969,6 +1998,51 @@ mod tests {
                 assert_eq!(announced, vec![announced_hash(block_hash)]);
             }
         }
+    }
+
+    // P2P-07
+    #[test]
+    fn blocksonly_ignores_tx_inventory_but_keeps_block_announcements() -> Result<(), PeerError> {
+        let block = bitcoin::BlockHash::from_byte_array([3; 32]);
+        let witness_block = bitcoin::BlockHash::from_byte_array([4; 32]);
+        let tx = Inventory::Transaction(bitcoin::Txid::from_byte_array([1; 32]));
+        let wtx = Inventory::WTx(bitcoin::Wtxid::from_byte_array([2; 32]));
+        let witness_tx = Inventory::WitnessTransaction(bitcoin::Txid::from_byte_array([5; 32]));
+        let inv = Message::Inv(vec![
+            tx,
+            Inventory::Block(block),
+            wtx,
+            Inventory::WitnessBlock(witness_block),
+            witness_tx,
+        ]);
+        for blocksonly in [true, false] {
+            let mut peer = Peer::new(Cursor::new(Vec::<u8>::new()), Magic::BITCOIN);
+            if blocksonly {
+                peer.disable_transaction_relay();
+            }
+            let mut remote = crate::handshake::version_message(
+                1,
+                0,
+                crate::peer_info::PeerRole::FullRelay,
+                bitcoin::p2p::ServiceFlags::NETWORK,
+                bitcoin_rs_consensus::primitives::USER_AGENT,
+            );
+            remote.relay = blocksonly;
+            dispatch_inbound(&mut peer, &Message::Version(remote))?;
+            dispatch_inbound(&mut peer, &Message::Verack)?;
+            let (requests, announcements) =
+                dispatch_collect_announcements_gated(&mut peer, &inv, None, None, RelayGate::Open);
+            if blocksonly {
+                assert!(requests.is_empty());
+            } else {
+                assert_eq!(requests, [Message::GetData(vec![tx, wtx, witness_tx])]);
+            }
+            assert_eq!(
+                announcements,
+                [announced_hash(block), announced_hash(witness_block)]
+            );
+        }
+        Ok(())
     }
 
     #[test]

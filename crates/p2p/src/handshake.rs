@@ -85,6 +85,18 @@ pub(crate) fn send_post_verack_messages<S: Read + Write>(
     Ok(())
 }
 
+fn begin_handshake<S>(peer: &mut Peer<S>, nonce: u64, role: PeerRole) -> PeerRole {
+    peer.local_nonce = Some(nonce);
+    if !role.relays_transactions() {
+        peer.disable_transaction_relay();
+    }
+    if peer.local_transaction_relay {
+        role
+    } else {
+        PeerRole::BlockRelayOnly
+    }
+}
+
 pub fn start<S>(
     peer: &mut Peer<S>,
     nonce: u64,
@@ -93,16 +105,13 @@ pub fn start<S>(
     local_services: ServiceFlags,
     user_agent: &str,
 ) -> Vec<Message> {
-    peer.local_nonce = Some(nonce);
+    let advertised_role = begin_handshake(peer, nonce, role);
     peer.state = PeerState::VersionExchange;
-    if !role.relays_transactions() {
-        peer.package_relay.withdraw_offer();
-    }
     let mut messages = Vec::with_capacity(4);
     messages.push(Message::Version(version_message(
         nonce,
         start_height,
-        role,
+        advertised_role,
         local_services,
         user_agent,
     )));
@@ -119,14 +128,14 @@ pub fn run_inbound_handshake<S: Read + Write>(
     lease: &PeerLease,
     deadline: Instant,
 ) -> Result<(), PeerError> {
-    peer.local_nonce = Some(our_nonce);
+    let advertised_role = begin_handshake(peer, our_nonce, lease.role());
     let (_, responses) = next_handshake_step(peer, lease, deadline)?;
 
     peer.state = PeerState::VersionExchange;
     peer.send(&Message::Version(version_message(
         our_nonce,
         our_start_height,
-        PeerRole::FullRelay,
+        advertised_role,
         local_services,
         user_agent,
     )))?;
@@ -223,6 +232,7 @@ fn read_handshake_message<S: Read>(
 mod tests {
     use std::io::{self, Cursor};
 
+    use bitcoin::p2p::message::CommandString;
     use bitcoin::p2p::message_network::VersionMessage;
     use bitcoin::p2p::{Magic, ServiceFlags};
 
@@ -378,11 +388,16 @@ mod tests {
     // P2P-01
     #[test]
     fn sendtxrcncl_is_ignored_only_in_a_valid_handshake_window() -> Result<(), PeerError> {
+        let command = |name: &'static str| {
+            CommandString::try_from_static(name)
+                .map_err(|_| PeerError::InvalidCommand(name.to_owned()))
+        };
+        let sendtxrcncl = command("sendtxrcncl")?;
         let offer = |version: u32, len: usize| {
             let mut payload = vec![0xab; len];
             payload[..4].copy_from_slice(&version.to_le_bytes());
             Message::Unknown {
-                command: "sendtxrcncl".parse().expect("valid command"),
+                command: sendtxrcncl.clone(),
                 payload,
             }
         };
@@ -417,7 +432,7 @@ mod tests {
             [
                 version,
                 Message::Unknown {
-                    command: "other".parse().expect("valid command"),
+                    command: command("other")?,
                     payload: vec![1; 12],
                 },
                 Message::Verack,
@@ -504,19 +519,106 @@ mod tests {
         Ok(())
     }
 
+    fn assert_relay_advertisement(
+        peer: &Peer<ScriptedStream>,
+        relay: bool,
+        height: i32,
+    ) -> Result<(), PeerError> {
+        let sent = sent_messages(&peer.stream.written)?;
+        assert!(matches!(
+            sent.first(),
+            Some(Message::Version(version))
+                if version.relay == relay && version.start_height == height
+        ));
+        assert_eq!(
+            sent.iter()
+                .any(|message| matches!(message, Message::SendPackages(_))),
+            relay
+        );
+        assert_eq!(
+            peer.package_relay_versions(),
+            if relay { PKG_RELAY_ANC } else { 0 }
+        );
+        assert!(
+            peer.remote_version
+                .as_ref()
+                .is_some_and(|remote| remote.relay)
+        );
+        assert_eq!(
+            peer.compact_blocks.local_version(),
+            Some(COMPACT_BLOCK_VERSION)
+        );
+        Ok(())
+    }
+
+    // P2P-01
     #[test]
-    fn outbound_start_offers_package_relay_only_on_relaying_roles() {
-        for (role, offered) in [
-            (PeerRole::FullRelay, Some(PKG_RELAY_ANC)),
-            (PeerRole::BlockRelayOnly, None),
+    fn outbound_handshake_requires_both_role_and_local_policy_for_relay() -> Result<(), PeerError> {
+        let mut shared = crate::listener::test_shared(
+            std::sync::Arc::new(crate::PeerTable::new()),
+            crossbeam_channel::unbounded().0,
+            crossbeam_channel::unbounded().0,
+        );
+        for (blocksonly, role, relay) in [
+            (false, PeerRole::FullRelay, true),
+            (true, PeerRole::FullRelay, false),
+            (false, PeerRole::BlockRelayOnly, false),
+            (true, PeerRole::BlockRelayOnly, false),
         ] {
-            let mut peer = Peer::new(Cursor::new(Vec::<u8>::new()), Magic::BITCOIN);
+            shared.blocksonly = blocksonly;
+            let (sender, _receiver) = crossbeam_channel::unbounded();
+            let lease = match role {
+                PeerRole::FullRelay => crate::PeerLease::new(sender),
+                PeerRole::BlockRelayOnly => crate::PeerLease::new_block_relay(sender),
+            };
+            let mut inbound = Vec::new();
+            for message in [
+                remote_version(PROTOCOL_VERSION),
+                Message::WtxidRelay,
+                send_packages(PKG_RELAY_ANC),
+                Message::Verack,
+            ] {
+                write_message(&mut inbound, shared.magic, &message)?;
+            }
+            let mut peer = Peer::new(ScriptedStream::new(inbound), shared.magic);
             peer.offer_package_relay(PKG_RELAY_ANC);
-
-            start(&mut peer, 7, 0, role, services(), USER_AGENT);
-
-            assert_eq!(peer.package_relay.unsent_offer(), offered, "{role:?}");
+            crate::listener::run_outbound_handshake(
+                &mut peer,
+                7,
+                42,
+                &lease,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                ([127, 0, 0, 1], 8333).into(),
+                &shared,
+            )?;
+            assert_relay_advertisement(&peer, relay, 42)?;
         }
+        Ok(())
+    }
+
+    // P2P-01
+    #[test]
+    fn inbound_handshake_respects_local_relay_policy_before_replying_to_version()
+    -> Result<(), PeerError> {
+        for relay in [true, false] {
+            let (peer, outcome) = inbound_handshake_with(
+                |peer| {
+                    if !relay {
+                        peer.disable_transaction_relay();
+                    }
+                    peer.offer_package_relay(PKG_RELAY_ANC);
+                },
+                &[
+                    remote_version(PROTOCOL_VERSION),
+                    Message::WtxidRelay,
+                    send_packages(PKG_RELAY_ANC),
+                    Message::Verack,
+                ],
+            )?;
+            outcome?;
+            assert_relay_advertisement(&peer, relay, 0)?;
+        }
+        Ok(())
     }
 
     #[test]
