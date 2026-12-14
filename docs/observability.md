@@ -85,8 +85,13 @@ That pass runs after it has emptied the receiver.
 `inbound_block_queue_depth` is a post-drain residual, normally near zero, not
 a peak. It is not refreshed on passes that emit nothing.
 
-Staging policy decision (retained): production keeps the fixed 256-block /
-512 MiB wire budget. Observed once, not evidence. The run used 48 synthetic
+The scheduler allows 256 requests in flight and 1,024 pending and staged
+bodies combined. Its 512 MiB wire budget counts staged bytes and estimates
+for pending requests. The image ingress allowance can lower this ceiling.
+The stager also limits serialized bytes plus decoded heap.
+
+An earlier experiment used a fixed 256-block, 512 MiB wire budget as its
+control. It did not measure the 1,024-block window. The run used 48 synthetic
 regtest trials (4 cells x 4 policies x 3 rounds, 320 blocks applied each).
 Candidate `f24b7ded0` was committed after the matrix so source bytes match
 the gated binary (raw samples in

@@ -98,8 +98,8 @@ impl RpcSurface {
     fn allows(self, route: &HttpRoute<'_>) -> bool {
         match self {
             Self::Shared => true,
-            Self::Management => matches!(route, HttpRoute::JsonRpc | HttpRoute::NotFound),
-            Self::Public => !matches!(route, HttpRoute::JsonRpc),
+            Self::Management => route.is_management() || matches!(route, HttpRoute::NotFound),
+            Self::Public => !route.is_management(),
         }
     }
 }
@@ -268,7 +268,7 @@ impl RpcServer {
         mut accept: impl FnMut(&mio::net::TcpListener) -> io::Result<(mio::net::TcpStream, SocketAddr)>,
         connections: Arc<ConnectionTracker>,
     ) -> io::Result<()> {
-        let _stop = RpcStop(Arc::clone(&self.handler));
+        let stop = RpcStop(Arc::clone(&self.handler));
         let handler_clone = Arc::clone(&self.handler);
         let _handler_guard = shutdown.on_cancel(move || {
             handler_clone.stop();
@@ -319,8 +319,10 @@ impl RpcServer {
                     }
                 }
                 Err(error) => match error.kind() {
-                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => {
-                        debug!(%error, "rpc accept interrupted or connection aborted");
+                    io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset => {
+                        debug!(%error, "rpc accept interrupted or peer disconnected");
                     }
                     io::ErrorKind::InvalidInput | io::ErrorKind::NotConnected => {
                         outcome = Err(error);
@@ -335,6 +337,7 @@ impl RpcServer {
                 },
             }
         }
+        drop(stop);
         connections.wake_readers();
         drain_connections(&connections);
         outcome
@@ -346,7 +349,6 @@ impl RpcServer {
         stream: TcpStream,
         peer: IpAddr,
     ) -> io::Result<()> {
-        context.connections.reap_finished();
         let surface = context.surface;
         let mut stream = match prepare_http_socket(stream) {
             Ok(stream) => stream,
@@ -370,48 +372,79 @@ impl RpcServer {
             surface,
         };
         metrics::gauge!("rpc.connections.active", "surface" => surface.label()).increment(1.0);
+        let id = context.connections.next_id();
+        context.connections.admit(id, stream.try_clone()?);
+        let mut connection = AcceptedConnection {
+            stream,
+            permit,
+            slot: ConnectionSlot {
+                tracker: Arc::clone(&context.connections),
+                id,
+            },
+        };
+        loop {
+            if context.shutdown.is_triggered() {
+                return Ok(());
+            }
+            let idle = context.connections.idle.lock().pop();
+            let Some(worker) = idle else {
+                return self.start_worker(context, connection);
+            };
+            match worker.try_send(connection) {
+                Ok(()) => return Ok(()),
+                Err(error) => connection = error.into_inner(),
+            }
+        }
+    }
+
+    fn start_worker(
+        &self,
+        context: &AcceptContext,
+        connection: AcceptedConnection,
+    ) -> io::Result<()> {
+        context.connections.reap_finished();
         let auth = Arc::clone(&self.auth);
         let handler = Arc::clone(&self.handler);
         let rest_enabled = self.rest_enabled;
         let idle_timeout = self.idle_timeout;
+        let surface = context.surface;
         let policy = self.public_policy.clone();
-        let id = context.connections.next_id();
-        context.connections.admit(id, stream.try_clone()?);
-        if context.shutdown.is_triggered() {
-            context.connections.wake_readers();
-        }
-        let tracker = Arc::clone(&context.connections);
-        let connection_shutdown = context.shutdown.clone();
-        let spawned = thread::Builder::new()
+        let shutdown = context.shutdown.clone();
+        let (ready, next) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new()
             .name("rpc-connection".to_owned())
             .stack_size(RPC_CONNECTION_STACK_BYTES)
             .spawn(move || {
-                let _slot = ConnectionSlot { tracker, id };
-                let _permit = permit;
-                if let Err(error) = serve_connection_with_policy(
-                    stream,
-                    &auth,
-                    &handler,
-                    rest_enabled,
-                    idle_timeout,
-                    surface,
-                    policy,
-                    connection_shutdown,
-                    MAX_CONNECTION_LIFETIME,
-                ) {
-                    debug!(%error, "rpc connection closed with error");
+                let stop = handler.stop_reader();
+                let mut current = connection;
+                loop {
+                    if let Err(error) = serve_connection_with_policy(
+                        current.stream,
+                        &auth,
+                        &handler,
+                        rest_enabled,
+                        idle_timeout,
+                        surface,
+                        &policy,
+                        shutdown.clone(),
+                        MAX_CONNECTION_LIFETIME,
+                    ) {
+                        debug!(%error, "rpc connection closed with error");
+                    }
+                    current.slot.tracker.idle.lock().push(ready.clone());
+                    drop(current.permit);
+                    drop(current.slot);
+                    current = crossbeam_channel::select_biased! {
+                        recv(stop.closed()) -> _ => break,
+                        recv(next) -> job => match job {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        },
+                    };
                 }
-            });
-        match spawned {
-            Ok(handle) => {
-                context.connections.record_thread(handle);
-                Ok(())
-            }
-            Err(error) => {
-                context.connections.release(id);
-                Err(error)
-            }
-        }
+            })?;
+        context.connections.record_thread(handle);
+        Ok(())
     }
 }
 
@@ -504,8 +537,15 @@ struct LiveConnections {
     ids: HashSet<u64>,
 }
 
+struct AcceptedConnection {
+    stream: TcpStream,
+    permit: ConnectionPermit,
+    slot: ConnectionSlot,
+}
+
 #[derive(Default)]
 struct ConnectionTracker {
+    idle: Mutex<Vec<crossbeam_channel::Sender<AcceptedConnection>>>,
     streams: Mutex<HashMap<u64, TcpStream>>,
     threads: Mutex<Vec<thread::JoinHandle<()>>>,
     live: Mutex<LiveConnections>,
@@ -590,11 +630,8 @@ impl ConnectionTracker {
         self.threads.lock().len()
     }
 
-    fn retained_threads_settled(&self) -> bool {
-        self.threads
-            .lock()
-            .iter()
-            .all(|handle| handle.is_finished())
+    fn idle_threads(&self) -> usize {
+        self.idle.lock().len()
     }
 }
 
@@ -662,6 +699,7 @@ struct RequestDeadlineStream {
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     deadline: Instant,
     applied_timeout: Option<Duration>,
+    watch: Option<ConnectionWatch>,
 }
 
 impl RequestDeadlineStream {
@@ -676,11 +714,34 @@ impl RequestDeadlineStream {
             shutdown,
             deadline: Instant::now() + idle_timeout,
             applied_timeout: None,
+            watch: None,
         }
     }
 
     fn reset_deadline(&mut self, budget: Duration) {
         self.deadline = Instant::now() + budget;
+    }
+
+    fn disconnect_reader(
+        &mut self,
+        handler: &Handler,
+        deadline: Instant,
+    ) -> Result<bitcoin_rs_consensus::latch::LatchReader, RpcError> {
+        if let Some(watch) = &self.watch {
+            return Ok(watch.disconnect.reader());
+        }
+        let disconnect = Arc::new(handler.stop_reader().child());
+        self.applied_timeout = None;
+        let watch = ConnectionWatch::spawn(
+            &self.stream,
+            Arc::clone(&disconnect),
+            self.shutdown.clone(),
+            deadline,
+        )
+        .ok_or_else(|| RpcError::Misc("disconnect watch unavailable".into()))?;
+        self.applied_timeout = Some(CANCEL_POLL);
+        self.watch = Some(watch);
+        Ok(disconnect.reader())
     }
 
     fn socket_mut(&mut self) -> &mut TcpStream {
@@ -693,17 +754,25 @@ impl Read for RequestDeadlineStream {
         if buffer.is_empty() {
             return Ok(0);
         }
+        let polling = cfg!(windows) || self.watch.is_some();
+        let read_deadline = if polling {
+            self.deadline.min(Instant::now() + self.idle_timeout)
+        } else {
+            self.deadline
+        };
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let remaining = read_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "HTTP request deadline exceeded",
                 ));
             }
-            let timeout = self.idle_timeout.min(remaining);
-            #[cfg(windows)]
-            let timeout = timeout.min(CANCEL_POLL);
+            let timeout = if polling {
+                remaining.min(CANCEL_POLL)
+            } else {
+                self.idle_timeout.min(remaining)
+            };
             if self.applied_timeout != Some(timeout) {
                 match self.stream.set_read_timeout(Some(timeout)) {
                     Ok(()) => self.applied_timeout = Some(timeout),
@@ -723,7 +792,7 @@ impl Read for RequestDeadlineStream {
                     if self.shutdown.is_triggered() {
                         return Ok(0);
                     }
-                    if cfg!(windows) {
+                    if polling {
                         continue;
                     }
                     return Err(error);
@@ -828,24 +897,13 @@ fn serve_connection_with_policy(
     rest_enabled: bool,
     idle_timeout: Duration,
     surface: RpcSurface,
-    policy: PublicPolicy,
+    policy: &PublicPolicy,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     connection_lifetime: Duration,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(idle_timeout))?;
-    let shutdown_watch = shutdown.clone();
     let mut reader = BufReader::new(RequestDeadlineStream::new(stream, idle_timeout, shutdown));
-    let disconnect = Arc::new(handler.stop_reader().child());
-    let born = Instant::now();
-    let deadline = born + connection_lifetime;
-    let _watch = ConnectionWatch::spawn(
-        reader.get_mut().socket_mut(),
-        Arc::clone(&disconnect),
-        shutdown_watch,
-        deadline,
-    )
-    .ok_or_else(|| io::Error::other("disconnect watch unavailable"))?;
-    let cancel = disconnect.reader();
+    let deadline = Instant::now() + connection_lifetime;
     let mut served = 0_usize;
     loop {
         if served >= MAX_CONNECTION_REQUESTS || Instant::now() >= deadline {
@@ -898,7 +956,7 @@ fn serve_connection_with_policy(
             write_not_found(reader.get_mut().socket_mut(), false, cors)?;
             return Ok(());
         }
-        if authenticate_json_rpc_head(auth, &mut reader, &head)? {
+        if route.is_management() && reject_unauthenticated(auth, &mut reader, &head)? {
             return Ok(());
         }
         if matches!(route, HttpRoute::Rest { .. } | HttpRoute::RestPost { .. }) && !rest_enabled {
@@ -910,7 +968,7 @@ fn serve_connection_with_policy(
             refuse_over_body_limit(
                 reader.get_mut().socket_mut(),
                 &route,
-                &policy,
+                policy,
                 head.origin.as_deref(),
             )?;
             drain_refused_body(&mut reader, head.content_length);
@@ -984,12 +1042,11 @@ fn serve_connection_with_policy(
         }
         let keep_alive = request.keep_alive;
         if dispatch_http_request(
-            reader.get_mut().socket_mut(),
+            reader.get_mut(),
             &request,
             handler,
             rest_enabled,
-            &policy,
-            &cancel,
+            policy,
             deadline,
         )? {
             return Ok(());
@@ -1026,24 +1083,14 @@ fn handle_read_error(
     }
 }
 
-fn authenticate_json_rpc_head(
+fn reject_unauthenticated(
     auth: &Auth,
     reader: &mut BufReader<RequestDeadlineStream>,
     head: &RequestHead,
 ) -> io::Result<bool> {
-    if classify(&head.method, &head.path) != HttpRoute::JsonRpc
-        || auth.validate_header(head.authorization.as_deref())
-    {
+    if auth.validate_header(head.authorization.as_deref()) {
         return Ok(false);
     }
-    reject_unauthenticated_json_rpc(reader, head)?;
-    Ok(true)
-}
-
-fn reject_unauthenticated_json_rpc(
-    reader: &mut BufReader<RequestDeadlineStream>,
-    head: &RequestHead,
-) -> io::Result<()> {
     if head.authorization.is_some() {
         thread::sleep(WRONG_CREDENTIALS_DELAY);
     }
@@ -1052,7 +1099,8 @@ fn reject_unauthenticated_json_rpc(
     reader
         .get_mut()
         .socket_mut()
-        .shutdown(std::net::Shutdown::Write)
+        .shutdown(std::net::Shutdown::Write)?;
+    Ok(true)
 }
 
 fn write_unauthorized(stream: &mut TcpStream) -> io::Result<()> {
@@ -1089,20 +1137,44 @@ fn drain_refused_body(reader: &mut BufReader<RequestDeadlineStream>, declared: u
     }
 }
 
+fn get_cache_control(path: &str) -> &'static str {
+    const IMMUTABLE: &str = "public, immutable, max-age=86400";
+    if (path.starts_with("/rest/block/") || path.starts_with("/rest/blockpart/"))
+        && (path.ends_with(".bin") || path.ends_with(".hex"))
+    {
+        return IMMUTABLE;
+    }
+    match path
+        .trim_matches('/')
+        .strip_prefix("block/")
+        .and_then(|tail| tail.split_once('/'))
+    {
+        Some((_, "header" | "raw" | "txids")) => IMMUTABLE,
+        Some((_, part)) if part.starts_with("txid/") => IMMUTABLE,
+        _ => "no-store",
+    }
+}
+
 fn dispatch_http_request(
-    stream: &mut TcpStream,
+    reader: &mut RequestDeadlineStream,
     request: &HttpRequest,
     handler: &Handler,
     rest_enabled: bool,
     policy: &PublicPolicy,
-    cancel: &bitcoin_rs_consensus::latch::LatchReader,
     deadline: Instant,
 ) -> io::Result<bool> {
+    let stream = reader.socket_mut();
     let keep_alive = request.keep_alive;
     match classify(&request.method, &request.path) {
         HttpRoute::Rest { path, query } => {
             let response = crate::rest::route(handler.context(), path, query, rest_enabled);
-            write_response(stream, &response, keep_alive, CorsPolicy::Disabled)?;
+            write_view(
+                stream,
+                &response,
+                keep_alive,
+                CorsPolicy::Disabled,
+                get_cache_control(path),
+            )?;
         }
         HttpRoute::RestPost { path } => {
             let response =
@@ -1125,11 +1197,12 @@ fn dispatch_http_request(
                 path,
                 crate::esplora::Request::Get(query),
                 |response| {
-                    write_response(
+                    write_view(
                         stream,
                         &response,
                         keep_alive,
                         surface.cors_policy(allow_origin),
+                        get_cache_control(path),
                     )
                 },
             )?;
@@ -1173,8 +1246,22 @@ fn dispatch_http_request(
         HttpRoute::NotFound => {
             write_not_found(stream, keep_alive, CorsPolicy::Disabled)?;
         }
+        HttpRoute::Health => {
+            let (status, reason) = if handler.context().is_ready() {
+                (200, "OK")
+            } else {
+                (503, "Service Unavailable")
+            };
+            write_status(stream, status, reason, b"", keep_alive)?;
+        }
         HttpRoute::JsonRpc => {
-            let response = handle_json_with_cancel(handler, &request.body, cancel);
+            let response = match decode_json(&request.body) {
+                Ok(decoded) => dispatch_decoded_json(handler, &decoded, &mut || {
+                    reader.disconnect_reader(handler, deadline)
+                }),
+                Err(error) => legacy_error_response(&error, &Value::new_null()),
+            };
+            let stream = reader.socket_mut();
             let keep_alive = keep_alive && !response.close && Instant::now() < deadline;
             if let Some(body) = response.body.as_ref() {
                 write_json(stream, response.status, response.reason, body, keep_alive)?;
@@ -1420,9 +1507,9 @@ pub(crate) fn read_request_head(
         method: method.to_owned(),
         path: path.to_owned(),
         authorization: headers.authorization,
-        keep_alive: headers.keep_alive.unwrap_or_else(|| {
-            version == "HTTP/1.1" && classify(method, path) == HttpRoute::JsonRpc
-        }),
+        keep_alive: headers
+            .keep_alive
+            .unwrap_or_else(|| version == "HTTP/1.1" && classify(method, path).is_management()),
         content_length,
         host: headers.host,
         origin: headers.origin,
@@ -1654,35 +1741,29 @@ fn check_json_depth(body: &[u8]) -> Result<(), RpcError> {
 
 #[cfg(any(test, feature = "test-seam"))]
 pub fn handle_json(handler: &Handler, body: &[u8]) -> JsonResponse {
-    handle_json_with_cancel(
-        handler,
-        body,
-        &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
-    )
+    match decode_json(body) {
+        Ok(request) => handle_decoded_json(
+            handler,
+            &request,
+            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ),
+        Err(error) => legacy_error_response(&error, &Value::new_null()),
+    }
 }
 
-pub(crate) fn handle_json_with_cancel(
+fn decode_json(body: &[u8]) -> Result<Value, RpcError> {
+    let text = core::str::from_utf8(body)?;
+    check_json_depth(body)?;
+    sonic_rs::from_str(text).map_err(RpcError::from)
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+fn handle_decoded_json(
     handler: &Handler,
-    body: &[u8],
+    request: &Value,
     cancel: &bitcoin_rs_consensus::latch::LatchReader,
 ) -> JsonResponse {
-    let body_str = match core::str::from_utf8(body) {
-        Ok(body) => body,
-        Err(error) => {
-            return legacy_error_response(&RpcError::from(error), &Value::new_null());
-        }
-    };
-    if let Err(error) = check_json_depth(body) {
-        return legacy_error_response(&error, &Value::new_null());
-    }
-    let request = match sonic_rs::from_str::<Value>(body_str) {
-        Ok(request) => request,
-        Err(error) => {
-            return legacy_error_response(&RpcError::from(error), &Value::new_null());
-        }
-    };
-
-    handle_decoded_json(handler, &request, cancel)
+    dispatch_decoded_json(handler, request, &mut || Ok(cancel.clone()))
 }
 
 const MAX_BATCH_ELEMENTS: usize = 1_000;
@@ -1691,10 +1772,10 @@ fn v2_notification(request: &Value) -> bool {
     request.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && request.get("id").is_none()
 }
 
-fn handle_decoded_json(
+fn dispatch_decoded_json(
     handler: &Handler,
     request: &Value,
-    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    cancel: &mut dyn FnMut() -> Result<bitcoin_rs_consensus::latch::LatchReader, RpcError>,
 ) -> JsonResponse {
     if let Some(requests) = request.as_array() {
         if requests.len() > MAX_BATCH_ELEMENTS {
@@ -1776,7 +1857,7 @@ fn handle_decoded_json(
 fn handle_single_json(
     handler: &Handler,
     request: &Value,
-    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    cancel: &mut dyn FnMut() -> Result<bitcoin_rs_consensus::latch::LatchReader, RpcError>,
 ) -> CallResponse {
     let id = request.get("id").cloned().unwrap_or_else(Value::new_null);
     if !request.is_object() {
@@ -1900,6 +1981,7 @@ fn write_status(
         content_length: body.len(),
         keep_alive,
         cors_policy: CorsPolicy::Disabled,
+        cache_control: "no-store",
     };
     let header = render_response_head(&head);
     write_all_vectored(stream, header.as_bytes(), body)?;
@@ -1933,10 +2015,15 @@ enum HttpRoute<'a> {
         surface: HttpSurface,
     },
     NotFound,
+    Health,
     JsonRpc,
 }
 
 impl HttpRoute<'_> {
+    const fn is_management(&self) -> bool {
+        matches!(self, Self::JsonRpc | Self::Health)
+    }
+
     const fn label(&self) -> &'static str {
         match self {
             Self::Rest { .. } | Self::RestPost { .. } => "rest",
@@ -1958,6 +2045,7 @@ impl HttpRoute<'_> {
                 ..
             } => "esplora_backend",
             Self::NotFound => "not_found",
+            Self::Health => "health",
             Self::JsonRpc => "json_rpc",
         }
     }
@@ -1996,6 +2084,13 @@ impl HttpSurface {
 
 fn classify<'a>(method: &str, raw_path: &'a str) -> HttpRoute<'a> {
     let (path, query) = split_path_query(raw_path);
+    if matches!(path, "/healthz" | "/readyz") {
+        return if method == "GET" {
+            HttpRoute::Health
+        } else {
+            HttpRoute::NotFound
+        };
+    }
     if path.starts_with("/rest/") {
         return if method == "GET" {
             HttpRoute::Rest { path, query }
@@ -2096,6 +2191,7 @@ fn route_body_limit(route: &HttpRoute<'_>) -> usize {
         HttpRoute::Rest { .. }
         | HttpRoute::EsploraGet { .. }
         | HttpRoute::Preflight { .. }
+        | HttpRoute::Health
         | HttpRoute::NotFound => 0,
     }
 }
@@ -2137,6 +2233,16 @@ fn write_response(
     keep_alive: bool,
     cors_policy: CorsPolicy,
 ) -> io::Result<()> {
+    write_view(stream, response, keep_alive, cors_policy, "no-store")
+}
+
+fn write_view(
+    stream: &mut TcpStream,
+    response: &crate::rest::Response,
+    keep_alive: bool,
+    cors_policy: CorsPolicy,
+    cache_control: &'static str,
+) -> io::Result<()> {
     let head = ResponseHead {
         status: response.status,
         reason: response.reason,
@@ -2144,6 +2250,11 @@ fn write_response(
         content_length: response.body.len(),
         keep_alive,
         cors_policy,
+        cache_control: if response.status == 200 {
+            cache_control
+        } else {
+            "no-store"
+        },
     };
     let header = render_response_head(&head);
     write_all_vectored(stream, header.as_bytes(), &response.body)?;
@@ -2180,8 +2291,8 @@ fn render_response_head(head: &ResponseHead<'_>) -> String {
         "close"
     };
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n",
-        head.status, head.reason, head.content_type
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: {}\r\n",
+        head.status, head.reason, head.content_type, head.cache_control
     );
     if let CorsPolicy::Public {
         methods,
@@ -2222,6 +2333,7 @@ struct ResponseHead<'a> {
     content_length: usize,
     keep_alive: bool,
     cors_policy: CorsPolicy,
+    cache_control: &'static str,
 }
 
 #[cfg(test)]
@@ -2599,6 +2711,160 @@ mod tests {
             }
         }
 
+        // API-08, API-09
+        #[test]
+        fn cache_policy_distinguishes_hash_bound_bytes_from_live_views() -> io::Result<()> {
+            let block = bitcoin_rs_consensus::primitives::Network::Mainnet.genesis_block();
+            let hash = block.block_hash();
+            let bodies = crate::context::BlockBodies {
+                bodies: vec![(
+                    0,
+                    hash,
+                    bitcoin_rs_consensus::primitives::consensus_bytes(&block),
+                )],
+            };
+            let context = Arc::new(Context::new().with_block_body_source(Arc::new(bodies)));
+            context
+                .chain
+                .block_tree
+                .write()
+                .insert_node(
+                    None,
+                    block.header,
+                    bitcoin_rs_chain::chain::NodeStatus::Active,
+                )
+                .expect("genesis header");
+            let server = RunningServer::start(&context, RpcSurface::Shared, 8)?;
+            for (path, status, policy) in [
+                (
+                    format!("/api/block/{hash}/header?ignored=1"),
+                    200,
+                    "public, immutable, max-age=86400",
+                ),
+                (
+                    format!("/esplora/block/{hash}/header"),
+                    200,
+                    "public, immutable, max-age=86400",
+                ),
+                (
+                    format!("/rest/block/{hash}.hex?ignored=1"),
+                    200,
+                    "public, immutable, max-age=86400",
+                ),
+                (format!("/rest/block/{hash}.json"), 200, "no-store"),
+                (format!("/api/block/{hash}/status"), 200, "no-store"),
+                ("/api/blocks/tip/height".to_owned(), 200, "no-store"),
+                ("/rest/chaininfo.json".to_owned(), 200, "no-store"),
+                ("/api/block/invalid/header".to_owned(), 400, "no-store"),
+            ] {
+                let response = server.request(
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )?;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{path}: {response}"
+                );
+                assert_eq!(
+                    response
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("Cache-Control: "))
+                        .collect::<Vec<_>>(),
+                    [policy],
+                    "{path}: {response}"
+                );
+            }
+            assert!(
+                server
+                    .request(&management_request())?
+                    .contains("\r\nCache-Control: no-store\r\n")
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn health_probes_follow_live_readiness_and_frame_each_reply() -> io::Result<()> {
+            let ready = Arc::new(AtomicBool::new(false));
+            let source = Arc::clone(&ready);
+            let context =
+                Arc::new(Context::new().with_readiness(move || source.load(Ordering::Acquire)));
+            for surface in [RpcSurface::Management, RpcSurface::Shared] {
+                let rpc = RunningServer::start(&context, surface, 8)?;
+                let mut stream = rpc.connect()?;
+                for (path, available, status, close) in [
+                    ("/healthz", false, 503, false),
+                    ("/readyz", true, 200, false),
+                    ("/readyz", false, 503, false),
+                    ("/healthz", true, 200, true),
+                ] {
+                    ready.store(available, Ordering::Release);
+                    let extra = if close { "Connection: close\r\n" } else { "" };
+                    write!(
+                        stream,
+                        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\n{extra}\r\n"
+                    )?;
+                    let response = read_response(&mut stream)?;
+                    assert!(
+                        response.starts_with(&format!("HTTP/1.1 {status} ")),
+                        "{response}"
+                    );
+                    assert!(response.contains("\r\nCache-Control: no-store\r\n"));
+                    assert!(response.contains("\r\nContent-Length: 0\r\n"));
+                    assert!(!response.contains("Access-Control-"));
+                    let connection = if close { "close" } else { "keep-alive" };
+                    assert!(response.contains(&format!("\r\nConnection: {connection}\r\n")));
+                }
+                assert_eq!(stream.read(&mut [0; 1])?, 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn health_probes_require_auth_on_every_request_and_hide_on_public() -> io::Result<()> {
+            let context = Arc::new(Context::new().with_readiness(|| true));
+            let public = RunningServer::start(&context, RpcSurface::Public, 8)?;
+            let management = RunningServer::start(&context, RpcSurface::Management, 8)?;
+            let shared = RunningServer::start(&context, RpcSurface::Shared, 8)?;
+            for path in ["/healthz", "/readyz"] {
+                let authorized = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {GOOD_TOKEN}\r\n\r\n"
+                );
+                let anonymous = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                let invalid = authorized.replace(GOOD_TOKEN, BAD_TOKEN);
+                for request in [&authorized, &anonymous] {
+                    let response = public.request(request.as_bytes())?;
+                    assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+                    assert!(!response.contains("WWW-Authenticate"));
+                    assert!(!response.contains("Access-Control-"));
+                }
+                for rpc in [&management, &shared] {
+                    let mut stream = rpc.connect()?;
+                    stream.write_all(authorized.as_bytes())?;
+                    assert!(read_response(&mut stream)?.starts_with("HTTP/1.1 200 "));
+                    stream.write_all(anonymous.as_bytes())?;
+                    assert_eq!(read_response(&mut stream)?, CORE_UNAUTHORIZED);
+                    assert_eq!(stream.read(&mut [0; 1])?, 0);
+                }
+                assert_eq!(shared.request(invalid.as_bytes())?, CORE_UNAUTHORIZED);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn health_probes_fail_closed_without_a_readiness_source() -> io::Result<()> {
+            let context = Arc::new(Context::new());
+            let rpc = RunningServer::start(&context, RpcSurface::Management, 8)?;
+            for path in ["/healthz", "/readyz"] {
+                let request = format!(
+                    "GET {path} HTTP/1.1\r\nAuthorization: Basic {GOOD_TOKEN}\r\nConnection: close\r\n\r\n"
+                );
+                let response = rpc.request(request.as_bytes())?;
+                assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+                assert!(response.ends_with("\r\n\r\n"));
+            }
+            Ok(())
+        }
+
         #[test]
         fn authenticated_rpc_reuses_http11_until_close() -> io::Result<()> {
             let context = Arc::new(Context::new());
@@ -2679,7 +2945,7 @@ mod tests {
                     false,
                     Duration::from_secs(5),
                     RpcSurface::Shared,
-                    PublicPolicy::default(),
+                    &PublicPolicy::default(),
                     bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
                     Duration::ZERO,
                 )
@@ -2818,7 +3084,7 @@ mod tests {
                     false,
                     Duration::from_secs(5),
                     RpcSurface::Shared,
-                    PublicPolicy::default(),
+                    &PublicPolicy::default(),
                     bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
                     Duration::from_secs(2),
                 )
@@ -2860,7 +3126,7 @@ mod tests {
                     false,
                     Duration::from_secs(5),
                     RpcSurface::Shared,
-                    PublicPolicy::default(),
+                    &PublicPolicy::default(),
                     bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
                     Duration::from_secs(1),
                 )
@@ -3297,7 +3563,7 @@ mod tests {
             rest_enabled,
             idle_timeout,
             surface,
-            PublicPolicy::default(),
+            &PublicPolicy::default(),
             shutdown,
             MAX_CONNECTION_LIFETIME,
         )
@@ -3708,6 +3974,36 @@ mod tests {
         assert_eq!(attempts, 0);
         assert!(handler.is_stopping());
         Ok(())
+    }
+
+    // API-08, API-34
+    #[test]
+    fn only_admitted_long_poll_handlers_request_a_disconnect_watch() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        let mut starts = 0;
+        let batch = json!([
+            {"jsonrpc":"2.0","id":1,"method":"getblockcount"},
+            {"jsonrpc":"2.0","id":2,"method":"getblocktemplate"},
+            {"jsonrpc":"2.0","id":3,"method":"getblockcount"}
+        ]);
+        let response = dispatch_decoded_json(&handler, &batch, &mut || {
+            starts += 1;
+            Err(RpcError::Misc("connection closed".into()))
+        });
+        assert_eq!(starts, 1);
+        let body = response.body.expect("batch replies");
+        assert_eq!(body[0]["result"], json!(0));
+        assert_eq!(body[1]["error"]["code"], json!(-1));
+        assert_eq!(body[2]["result"], json!(0));
+        handler.configure_blocking_admission(1);
+        let refused = json!({"jsonrpc":"2.0","id":4,"method":"getblocktemplate","params":[{"longpollid":"x"}]});
+        let response = dispatch_decoded_json(&handler, &refused, &mut || {
+            panic!("quota refusal must not start a watcher")
+        });
+        assert_eq!(
+            response.body.expect("quota refusal")["error"]["code"],
+            json!(-1)
+        );
     }
 
     #[test]
@@ -5016,8 +5312,7 @@ mod tests {
             "declared byte must be prebuffered before the 401"
         );
         let started = Instant::now();
-        let handled =
-            authenticate_json_rpc_head(&Auth::basic("alice", "secret"), &mut reader, &head)?;
+        let handled = reject_unauthenticated(&Auth::basic("alice", "secret"), &mut reader, &head)?;
         let elapsed = started.elapsed();
         assert!(handled, "unauthorized head must be handled");
         assert!(
@@ -5056,7 +5351,7 @@ mod tests {
                 }
             };
             let handled =
-                authenticate_json_rpc_head(&Auth::basic("alice", "secret"), &mut reader, &head)?;
+                reject_unauthenticated(&Auth::basic("alice", "secret"), &mut reader, &head)?;
             assert!(handled, "unauthorized head must be handled");
             let mut next = vec![0_u8; take];
             reader.read_exact(&mut next)?;
@@ -5175,12 +5470,14 @@ mod tests {
     #[test]
     fn closed_connections_leave_no_retained_tracker_entries() -> Result<(), TrackerExchangeError> {
         const CONNECTIONS: usize = 1_000;
-        const MAX_CONNECTIONS: usize = 4;
         let server = accept_test_server()?;
         let addr = server.local_addr()?;
         let shutdown = LatchWriter::new();
         let reader = shutdown.reader();
         let connections = Arc::new(ConnectionTracker::default());
+        let (stale_slot, retired_worker) = crossbeam_channel::bounded(1);
+        drop(retired_worker);
+        connections.idle.lock().push(stale_slot);
         let observed = Arc::clone(&connections);
         let handle = thread::spawn(move || {
             server.serve_accept_loop_observed(
@@ -5212,24 +5509,17 @@ mod tests {
             Ok(())
         })();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        if exchanges.is_ok() {
-            while !connections.retained_threads_settled() {
-                assert!(
-                    Instant::now() < deadline,
-                    "connection threads did not finish within the settle deadline"
-                );
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        let drained = connections.wait_for_drain(Instant::now() + Duration::from_secs(10));
         let retained = connections.retained_threads();
+        let idle = connections.idle_threads();
         shutdown.trigger();
         handle.join().expect("accept thread")?;
         exchanges?;
-        assert!(
-            retained <= MAX_CONNECTIONS,
-            "the tracker retained {retained} entries after {CONNECTIONS} short connections closed"
-        );
+        assert!(drained);
+        assert!(connections.streams.lock().is_empty());
+        assert_eq!(retained, 1, "{CONNECTIONS} serial exchanges reuse a worker");
+        assert_eq!(idle, 1);
+        assert_eq!(connections.retained_threads(), 0);
         Ok(())
     }
 
@@ -5296,7 +5586,6 @@ mod tests {
             let mut errors = vec![
                 io::Error::from(io::ErrorKind::Interrupted),
                 io::Error::from(io::ErrorKind::ConnectionAborted),
-                io::Error::from(io::ErrorKind::ConnectionReset),
                 io::Error::from(io::ErrorKind::PermissionDenied),
                 io::Error::from(io::ErrorKind::Unsupported),
                 io::Error::other("pending protocol error"),
@@ -5315,13 +5604,24 @@ mod tests {
             }
             #[cfg(windows)]
             errors.push(io::Error::from_raw_os_error(10024));
+            errors.push(io::Error::from(io::ErrorKind::ConnectionReset));
             let mut errors = errors.into_iter();
+            let mut reset_at = None;
             let start = Instant::now();
             server.serve_accept_loop(&shutdown_reader, RpcSurface::Shared, |listener| {
                 if let Some(error) = errors.next() {
+                    if error.kind() == io::ErrorKind::ConnectionReset {
+                        reset_at = Some(Instant::now());
+                    }
                     return Err(error);
                 }
                 assert!(start.elapsed() >= ACCEPT_ERROR_BACKOFF * 3);
+                if let Some(reset) = reset_at.take() {
+                    assert!(
+                        reset.elapsed() < Duration::from_millis(80),
+                        "a reset peer stalled the next accept"
+                    );
+                }
                 listener.accept()
             })
         });

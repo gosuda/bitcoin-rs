@@ -2102,11 +2102,13 @@ mod tests {
 
     #[test]
     fn getutxos_plain_read_waits_for_the_chain_transition() {
-        let ctx = Arc::new(Context::new());
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let ctx = Arc::new(Context::new().with_chain_transition(domain.stable_read()));
         ctx.chain
             .applied_tip
             .store(Some(tip_snapshot(10, 0xaa, 100)));
-        let transition = ctx.chain.chain_transition.lock();
+        let transition = authority.lock();
         let worker = Arc::clone(&ctx);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();

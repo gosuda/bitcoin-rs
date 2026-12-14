@@ -1369,6 +1369,7 @@ mod core_parity {
     }
 
     fn replay_during_chain_transition(
+        node: &NodeHarness,
         server: &ServerHarness,
         body: &str,
     ) -> Result<RawResponse, support::TestError> {
@@ -1395,20 +1396,24 @@ mod core_parity {
             connection.read_response()
         }
 
-        let barrier = server.chain_transition();
-        let guard = barrier.lock();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(1);
         let address = server.address();
         let authorization = ServerHarness::basic_token();
         let owned_body = body.to_owned();
-        let worker = std::thread::spawn(move || {
-            let _ignored = sender.send(request(address, authorization, owned_body));
-        });
-        let outcome = receiver.recv_timeout(DEADLOCK_WATCHDOG);
-        drop(guard);
-        if worker.join().is_err() {
-            return Err(support::fail("the request worker panicked").into());
-        }
+        let (worker, outcome) = node
+            .state
+            .chainstate()
+            .prune_at_applied_tip(|_| {
+                let worker = std::thread::spawn(move || {
+                    sender.send(request(address, authorization, owned_body))
+                });
+                (worker, receiver.recv_timeout(DEADLOCK_WATCHDOG))
+            })
+            .map_err(support::fail)?;
+        worker
+            .join()
+            .map_err(|_| support::fail("the request worker panicked"))?
+            .map_err(support::fail)?;
         match outcome {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(support::fail(error).into()),
@@ -1468,6 +1473,7 @@ mod core_parity {
         let live = node.live_chain()?;
 
         let response = replay_during_chain_transition(
+            &node,
             &server,
             r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
         )?;
@@ -1492,6 +1498,7 @@ mod core_parity {
         let seeded_count = seeded_chain_tx_count(&node)?;
 
         let response = replay_during_chain_transition(
+            &node,
             &server,
             r#"{"jsonrpc":"2.0","id":2,"method":"getchaintxstats","params":[0]}"#,
         )?;
@@ -5576,8 +5583,9 @@ mod scantxoutset_lifecycle {
     }
 
     fn check_scan_cancellation(mode: CancellationMode) -> TestResult {
-        let transition = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
-        let context = Arc::new(Context::new().with_chain_transition(transition.clone()));
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let context = Arc::new(Context::new().with_chain_transition(domain.stable_read()));
         let handler = Arc::new(Handler::new(Arc::clone(&context)));
         let server = RpcServer::bind(
             "127.0.0.1:0",
@@ -5597,7 +5605,7 @@ mod scantxoutset_lifecycle {
                 call(&mut control, "getblockcount", json!([]))?["result"],
                 json!(0)
             );
-            let held = transition.lock();
+            let held = authority.lock();
             let scan = std::thread::spawn(move || {
                 call(
                     &mut Connection::new(address),
@@ -19140,14 +19148,12 @@ mod support {
             address: SocketAddr,
             shutdown: bitcoin_rs_consensus::latch::LatchWriter,
             join: Option<JoinHandle<()>>,
-            transition: bitcoin_rs_chain::chain::StableRead,
         }
 
         impl ServerHarness {
             pub(crate) fn start(node: &NodeHarness) -> GateResult<Self> {
                 let state = &node.state;
                 let chainstate = state.chainstate();
-                let transition = state.stable_read();
                 let ctx = Context::from_handles(ContextHandles {
                     chain: ChainHandles {
                         chain_tip: chainstate.header_tip_reader(),
@@ -19160,7 +19166,7 @@ mod support {
                         block_tree: chainstate.block_tree_reader(),
                         chain_network: state.config().network,
                         closed_for_recovery: chainstate.closed_for_recovery_reader(),
-                        chain_transition: transition.clone(),
+                        chain_transition: state.stable_read(),
                         ..ChainHandles::default()
                     },
                     mempool: MempoolHandles {
@@ -19207,18 +19213,12 @@ mod support {
                     address,
                     shutdown,
                     join: Some(join),
-                    transition,
                 })
             }
 
             #[must_use]
             pub(crate) fn address(&self) -> SocketAddr {
                 self.address
-            }
-
-            #[must_use]
-            pub(crate) fn chain_transition(&self) -> bitcoin_rs_chain::chain::StableRead {
-                self.transition.clone()
             }
 
             #[must_use]

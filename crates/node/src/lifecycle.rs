@@ -301,7 +301,9 @@ fn bind_rpc_with_pool(
     let config = state.config();
     let rpc_auth = Arc::new(config.rpc.auth.to_rpc_auth(&config.data_dir)?);
     let handles = rpc_context_handles(state, mining_control, block_body_source, pool);
+    let readiness = state.readiness();
     let context = Context::from_handles(handles)
+        .with_readiness(move || readiness.is_ready())
         .with_esplora_derived_index(state.esplora_derived_index_query())
         .with_esplora_query_limit(
             std::num::NonZeroUsize::new(config.rpc.esplora_max_queries)
@@ -461,6 +463,7 @@ pub(crate) enum TeardownMode {
 
 #[derive(Default)]
 pub(crate) struct NodeServices {
+    pub(crate) embedding: Option<crate::embed::EmbeddingWorker>,
     #[cfg(feature = "pool")]
     pool: Option<crate::pool::PoolService>,
     event_loop: Option<std::thread::JoinHandle<()>>,
@@ -573,7 +576,7 @@ impl NodeServices {
                 &mut first_error,
             );
         }
-        if let Some(state) = state {
+        if producers_quiescent && let Some(state) = state {
             let history = state.mempool_reader().read().estimator_history();
             bitcoin_rs_mempool::fee_history::save(state.data_dir(), &history);
             if state.config().persist_mempool
@@ -600,6 +603,28 @@ impl NodeServices {
         deadline: std::time::Instant,
     ) -> bool {
         let mut quiescent = true;
+        if let Some(worker) = self.embedding.take() {
+            match join_with_deadline(worker.stop(), deadline, "embedded requests") {
+                JoinOutcome::Joined(Ok(())) => {}
+                JoinOutcome::Joined(Err(_)) => {
+                    set_first_error(
+                        first_error,
+                        RunError::Node(crate::embed::NodeError::Shutdown(
+                            "embedded request worker panicked".into(),
+                        )),
+                    );
+                }
+                JoinOutcome::TimedOut => {
+                    quiescent = false;
+                    set_first_error(
+                        first_error,
+                        RunError::ShutdownJoinTimeout {
+                            worker: "embedded requests",
+                        },
+                    );
+                }
+            }
+        }
         if let Some(handle) = self.event_loop.take() {
             match join_with_deadline(handle, deadline, "event loop") {
                 JoinOutcome::Joined(Ok(())) => {}
@@ -4316,6 +4341,44 @@ mod tests {
         assert!(listener_closed, "pool listener must close during teardown");
         assert_eq!(checkpoint_bytes, previous);
         Ok(())
+    }
+
+    #[test]
+    fn health_probes_track_the_live_chain_after_rpc_bind() -> Result<(), TestError> {
+        use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time;
+        use bitcoin_rs_consensus::primitives::{Network, unix_time_secs};
+
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path());
+        config.indexes.txindex = false;
+        let state = NodeState::open(config, None)?;
+        let server = bind_test_rpc(&state)?;
+        let addr = server.local_addr()?;
+        let chain = state.chainstate();
+        let mut witness = ServedWitness::new(move || chain.request_shutdown(), None);
+        witness.serve(server, state.shutdown_reader())?;
+        let probe = |path: &str| -> io::Result<String> {
+            let mut socket = TcpStream::connect(addr)?;
+            socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+            socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+            write!(
+                socket,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut response = String::new();
+            socket.read_to_string(&mut response)?;
+            Ok(response)
+        };
+        assert!(probe("/readyz")?.starts_with("HTTP/1.1 503 "));
+        let genesis = Network::Regtest.genesis_block();
+        let now = u32::try_from(unix_time_secs())?;
+        let child = mined_regtest_child_at_time(genesis.block_hash(), now, 1)?;
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        state.apply_block(&BlockImage::from_local(child))?;
+        assert!(probe("/readyz")?.starts_with("HTTP/1.1 200 "));
+        assert!(probe("/healthz")?.starts_with("HTTP/1.1 200 "));
+        state.request_shutdown();
+        witness.finish_server()
     }
 
     #[test]
