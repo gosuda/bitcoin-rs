@@ -349,7 +349,9 @@ This workflow is intentionally lightweight: there is no separate BIP registry,
 governance committee, scorecard, mandatory proposal template, or prototype validation gate.
 See [`docs/policies/bip-adoption.md`](docs/policies/bip-adoption.md) for detailed
 lifecycle criteria and [docs/bip-support.md](docs/bip-support.md) for the
-current coverage map.## Commit and PR conventions
+current coverage map.
+
+## Commit and PR conventions
 
 - Commit style: capitalized imperative subject line under 72 characters (for example, `Own Bitcoin protocol primitives natively`).
 - Commit body: explain what changed and why. Include relevant issue numbers in footers (`Closes #N` or `Fixes #N`).
@@ -377,6 +379,7 @@ these questions for a change that reshapes internals:
 
 A breaking change is permitted, not a goal. The more aggressively internals
 are redesigned, the stronger the external validation evidence must be.
+
 
 ## Documentation references
 
