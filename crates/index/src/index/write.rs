@@ -10,8 +10,8 @@ use super::{
     rows::PendingRows, rows::delete_rows, rows::delete_rows_with_headers, rows::put_rows,
     state::CONSUMER_CURSOR_KEY, state::ConsumerCursorUpdate, state::FORMAT_VERSION_KEY,
     state::FORMAT_VERSION_VALUE, state::IndexWriteFence, state::ORDINARY_STATE_REVISION_KEY,
-    state::capture_write_fence, state::commit_ordinary, state::ensure_fence_live,
-    state::resume_capability_reset,
+    state::ResetRequest, state::capture_write_fence, state::commit_ordinary,
+    state::ensure_fence_live, state::resume_capability_reset,
 };
 use crate::segment::tail::{PreparedTail, TailWriterState};
 use bitcoin_rs_consensus::primitives::{BlockImage, OutPoint, encode};
@@ -24,6 +24,131 @@ pub struct IndexWriter<S: KvStore> {
     pub(super) tail_has_filter_head: bool,
     pub(super) tail_fence: Option<IndexWriteFence>,
     pub(super) seal_scratch: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "silent-payments")]
+mod tweaks {
+    use super::super::capability::TweakPublication;
+    use super::super::rows::{delete_all_tweak_rows, read_tweak_row, tweak_key};
+    use super::super::state::TweakFence;
+    use super::{
+        BlockImage, ColumnFamily, FORMAT_VERSION_KEY, FORMAT_VERSION_VALUE, IndexError,
+        IndexWatermark, IndexWriter, Indexer, KvStore,
+    };
+    use crate::silent_payments::{BlockTweaks, committed_block_tweaks};
+    use crate::types::{TweakIndexError, tweak_row};
+    use bitcoin_rs_storage::CommittedBlock;
+
+    impl<S: KvStore> Indexer<S> {
+        pub fn block_tweaks(
+            &self,
+            expected: IndexWatermark,
+            tip: IndexWatermark,
+            taproot_active: bool,
+        ) -> Result<BlockTweaks, TweakIndexError> {
+            let snapshot = self.store.snapshot().map_err(IndexError::from)?;
+            TweakPublication::read(snapshot.as_ref())?.require(tip)?;
+            if expected.height > tip.height || (expected.height == tip.height && expected != tip) {
+                return Err(TweakIndexError::NotReady {
+                    expected,
+                    actual: Some(tip),
+                });
+            }
+            read_tweak_row(snapshot.as_ref(), expected, |row| {
+                if row.active != taproot_active {
+                    return None;
+                }
+                row.decode()
+            })
+        }
+    }
+
+    impl<S: KvStore> IndexWriter<S> {
+        pub fn block_tweaks_watermark(&self) -> Result<Option<IndexWatermark>, TweakIndexError> {
+            let snapshot = self.indexer.store.snapshot().map_err(IndexError::from)?;
+            Ok(TweakPublication::read(snapshot.as_ref())?.watermark)
+        }
+
+        pub fn commit_block_tweaks(
+            &self,
+            block: &CommittedBlock,
+            image: &BlockImage,
+            taproot_active: bool,
+        ) -> Result<IndexWatermark, TweakIndexError> {
+            let store = self.indexer.store.as_ref();
+            let fence = TweakFence::capture(store.snapshot().map_err(IndexError::from)?.as_ref())?;
+            let current = fence.publication.watermark;
+            let contiguous = match current {
+                Some(mark) => {
+                    mark.height.checked_add(1) == Some(block.height)
+                        && mark.hash == block.parent_hash
+                }
+                None => block.height == 0 && block.parent_hash == [0; 32],
+            };
+            if !contiguous {
+                return Err(IndexError::NonContiguousPrepared { watermark: current }.into());
+            }
+            let material = committed_block_tweaks(block, image, taproot_active)?;
+            let bytes =
+                tweak_row::encode(block.height, block.parent_hash, taproot_active, &material)?;
+            let mark = IndexWatermark {
+                height: block.height,
+                hash: block.hash,
+            };
+            let mut batch = store.new_batch();
+            batch.put_value(
+                ColumnFamily::IdxMeta,
+                &tweak_key(block.height),
+                bytes.into(),
+            );
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                FORMAT_VERSION_KEY,
+                &FORMAT_VERSION_VALUE,
+            );
+            fence.commit(store, Some(mark), batch)?;
+            Ok(mark)
+        }
+
+        pub fn rollback_block_tweaks(
+            &self,
+            current: IndexWatermark,
+        ) -> Result<Option<IndexWatermark>, TweakIndexError> {
+            let store = self.indexer.store.as_ref();
+            let snapshot = store.snapshot().map_err(IndexError::from)?;
+            let fence = TweakFence::capture(snapshot.as_ref())?;
+            fence.publication.require(current)?;
+            let parent = read_tweak_row(snapshot.as_ref(), current, |row| Some(row.parent))?;
+            let prev = current.height.checked_sub(1).map(|height| IndexWatermark {
+                height,
+                hash: parent,
+            });
+            if let Some(mark) = prev {
+                read_tweak_row(snapshot.as_ref(), mark, |_| Some(()))?;
+            } else if parent != [0; 32] {
+                return Err(TweakIndexError::Corrupt { height: 0 });
+            }
+            drop(snapshot);
+            let mut batch = store.new_batch();
+            batch.delete(ColumnFamily::IdxMeta, &tweak_key(current.height));
+            fence.commit(store, prev, batch)?;
+            Ok(prev)
+        }
+
+        pub fn reset_block_tweaks(&self) -> Result<(), TweakIndexError> {
+            let store = self.indexer.store.as_ref();
+            let fence = TweakFence::capture(store.snapshot().map_err(IndexError::from)?.as_ref())?;
+            let mut batch = store.new_batch();
+            delete_all_tweak_rows(&mut batch);
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                FORMAT_VERSION_KEY,
+                &FORMAT_VERSION_VALUE,
+            );
+            fence.commit(store, None, batch)?;
+            Ok(())
+        }
+    }
 }
 
 impl<S: KvStore> IndexWriter<S> {
@@ -53,7 +178,7 @@ impl<S: KvStore> IndexWriter<S> {
         }
         crate::segment::recover_segments(indexer.store.as_ref())?;
         crate::segment::import::clear_unpublished_segment_rows(indexer.store.as_ref())?;
-        resume_capability_reset(indexer.store.as_ref(), generation, 0)?;
+        resume_capability_reset(indexer.store.as_ref(), generation, ResetRequest::Resume)?;
         crate::segment::tail::validate_latest_log(indexer.store.snapshot()?.as_ref())?;
         Ok(Self {
             indexer,
@@ -89,7 +214,7 @@ impl<S: KvStore> IndexWriter<S> {
     }
 
     pub fn reset_index(store: &S, generation: u64) -> Result<(), IndexError> {
-        resume_capability_reset(store, generation, IndexCapabilities::ALL.to_mask())
+        resume_capability_reset(store, generation, ResetRequest::Full)
     }
 
     pub fn stage_script_live_rows(
@@ -449,7 +574,7 @@ impl<S: KvStore> IndexWriter<S> {
         resume_capability_reset(
             self.indexer.store.as_ref(),
             self.generation,
-            capabilities.to_mask(),
+            ResetRequest::Capabilities(capabilities),
         )?;
         crate::segment::import::clear_unpublished_segment_rows(self.indexer.store.as_ref())
     }
@@ -1349,6 +1474,247 @@ mod prepare_from_facts_tests {
                 hash: [0x07; 32]
             }
         );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "silent-payments"))]
+mod tweak_tests {
+    use super::*;
+    use crate::types::TweakIndexError;
+    use bitcoin_rs_consensus::primitives::{Block, Network, consensus_bytes};
+    use bitcoin_rs_storage::{CommittedBlock, MemoryKvStore, PersistFault};
+    use std::sync::Arc;
+
+    fn facts(height: u32, block: &Block) -> Result<(CommittedBlock, BlockImage), IndexError> {
+        let image = parse_body(&consensus_bytes(block))?;
+        let committed = super::super::block::committed_tweak_block(
+            height,
+            *block.block_hash().as_bytes(),
+            &image,
+            &NoSpentScripts,
+        )?;
+        Ok((committed, image))
+    }
+
+    // IDX-03, IDX-04, IDX-06, IDX-10
+    #[test]
+    fn tweak_reorg_and_failed_commits_leave_sibling_publications_intact()
+    -> Result<(), TweakIndexError> {
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let genesis = Network::Regtest.genesis_block();
+        let (first, first_image) = facts(0, &genesis)?;
+        let sibling = writer.commit_block(0, first_image.bytes())?;
+        let (fence, ordinary) = writer.fenced_watermarks()?;
+        assert_eq!(writer.block_tweaks_watermark()?, None);
+        let mut child = genesis.clone();
+        child.header.prev_blockhash = genesis.block_hash();
+        let (second, second_image) = facts(1, &child)?;
+        assert!(
+            writer
+                .commit_block_tweaks(&second, &second_image, true)
+                .is_err()
+        );
+        let base = writer.commit_block_tweaks(&first, &first_image, false)?;
+        assert_eq!(base, sibling);
+        assert!(
+            writer
+                .indexer()
+                .block_tweaks(base, base, false)?
+                .transactions
+                .is_empty()
+        );
+        assert!(writer.indexer().block_tweaks(base, base, true).is_err());
+        let (orphan, orphan_image) = facts(1, &genesis)?;
+        assert!(
+            writer
+                .commit_block_tweaks(&orphan, &orphan_image, true)
+                .is_err()
+        );
+        store.arm_persist_fault(PersistFault::FailApply);
+        assert!(matches!(
+            writer.commit_block_tweaks(&second, &second_image, true),
+            Err(TweakIndexError::Index(IndexError::Storage(_)))
+        ));
+        assert_eq!(writer.block_tweaks_watermark()?, Some(base));
+        let tip = writer.commit_block_tweaks(&second, &second_image, true)?;
+        writer.commit_consumer_cursor(fence, b"other")?;
+        assert!(matches!(
+            writer.indexer().block_tweaks(base, base, false),
+            Err(TweakIndexError::NotReady { .. })
+        ));
+        assert_eq!(
+            writer.indexer().block_tweaks(base, tip, false)?.hash,
+            genesis.block_hash()
+        );
+        assert!(writer.rollback_block_tweaks(base).is_err());
+        store.arm_persist_fault(PersistFault::FailApply);
+        assert!(writer.rollback_block_tweaks(tip).is_err());
+        assert_eq!(writer.block_tweaks_watermark()?, Some(tip));
+        assert_eq!(
+            writer.indexer().block_tweaks(tip, tip, true)?.hash,
+            child.block_hash()
+        );
+        assert_eq!(writer.rollback_block_tweaks(tip)?, Some(base));
+        assert_eq!(
+            store.get_bounded(
+                ColumnFamily::IdxMeta,
+                &super::super::rows::tweak_key(tip.height),
+                crate::types::TWEAK_ROW_BYTES,
+            )?,
+            None
+        );
+        assert_eq!(
+            writer.indexer().block_tweaks(base, base, false)?.hash,
+            genesis.block_hash()
+        );
+        child.header.nonce ^= 1;
+        let (fork, fork_image) = facts(1, &child)?;
+        let replacement = writer.commit_block_tweaks(&fork, &fork_image, true)?;
+        assert!(matches!(
+            writer.indexer().block_tweaks(tip, replacement, true),
+            Err(TweakIndexError::NotReady { .. })
+        ));
+        assert_eq!(writer.rollback_block_tweaks(replacement)?, Some(base));
+        assert_eq!(writer.rollback_block_tweaks(base)?, None);
+        writer.commit_block_tweaks(&first, &first_image, false)?;
+        writer.reset_block_tweaks()?;
+        assert_eq!(writer.block_tweaks_watermark()?, None);
+        assert_eq!(writer.watermarks()?, ordinary);
+        assert_eq!(
+            writer.consumer_cursor()?.as_deref(),
+            Some(b"other".as_slice())
+        );
+        Ok(())
+    }
+
+    // IDX-04, IDX-05
+    #[test]
+    fn resetting_ordinary_capabilities_does_not_drop_tweaks_but_full_reset_does()
+    -> Result<(), TweakIndexError> {
+        let store = Arc::new(MemoryKvStore::new());
+        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let genesis = Network::Regtest.genesis_block();
+        let (block, image) = facts(0, &genesis)?;
+        let tip = writer.commit_block_tweaks(&block, &image, false)?;
+        writer.reset_capabilities(IndexCapabilities::ALL)?;
+        assert_eq!(
+            writer.indexer().block_tweaks(tip, tip, false)?.hash,
+            genesis.block_hash()
+        );
+        IndexWriter::reset_index(store.as_ref(), 2)?;
+        let reopened = IndexWriter::open(store, 2)?;
+        assert_eq!(reopened.block_tweaks_watermark()?, None);
+        assert!(matches!(
+            reopened.indexer().block_tweaks(tip, tip, false),
+            Err(TweakIndexError::NotReady { actual: None, .. })
+        ));
+        Ok(())
+    }
+
+    // IDX-03, IDX-05, IDX-10
+    #[test]
+    fn tweak_rows_preserve_duplicates_and_refuse_damaged_coverage() -> Result<(), TweakIndexError> {
+        use bitcoin_hashes::hash160;
+        use bitcoin_rs_consensus::primitives::{
+            Amount, LockTime, Script, Sequence, Tx, TxIn, TxOut, Witness,
+        };
+        use sha2::{Digest as _, Sha256};
+
+        let key = [
+            2, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ];
+        let mut block = Network::Regtest.genesis_block();
+        let mut funding = vec![0x76, 0xa9, 20];
+        funding.extend_from_slice(hash160::Hash::hash(&key).as_byte_array());
+        funding.extend_from_slice(&[0x88, 0xac]);
+        block.txs[0].outputs[0].script_pubkey = Script::from_bytes(funding);
+        let output = TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: Script::from_bytes([&[0x51, 32][..], &[7; 32]].concat()),
+        };
+        block.txs.push(Tx {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::new(block.txs[0].txid(), 0),
+                script_sig: Script::from_bytes([&[33][..], &key].concat()),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![output.clone(), output],
+        });
+        block.header.merkle_root =
+            bitcoin_rs_chain::chain::regtest_fixture::merkle_root(&block.txs)
+                .ok_or(TweakIndexError::Corrupt { height: 0 })?;
+        let (committed, image) = facts(0, &block)?;
+        let store = Arc::new(MemoryKvStore::new());
+        let writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let mark = writer.commit_block_tweaks(&committed, &image, true)?;
+        drop(writer);
+        let writer = IndexWriter::open(Arc::clone(&store), 2)?;
+        let row = writer.indexer().block_tweaks(mark, mark, true)?;
+        let [tx] = row.transactions.as_slice() else {
+            return Err(TweakIndexError::Corrupt { height: 0 });
+        };
+        assert_eq!(tx.txid, block.txs[1].txid());
+        assert_eq!(tx.input_public_key_sum, key);
+        let mut inputs = bitcoin_rs_consensus::primitives::consensus_bytes(
+            &block.txs[1].inputs[0].previous_output,
+        );
+        inputs.extend_from_slice(&key);
+        let tag = Sha256::digest(b"BIP0352/Inputs");
+        let expected_hash: [u8; 32] = Sha256::new()
+            .chain_update(tag)
+            .chain_update(tag)
+            .chain_update(inputs)
+            .finalize()
+            .into();
+        assert_eq!(tx.input_hash, expected_hash);
+        let scalar = secp256k1::Scalar::from_be_bytes(expected_hash)
+            .map_err(|_| TweakIndexError::Corrupt { height: 0 })?;
+        let expected_point = secp256k1::PublicKey::from_slice(&key)
+            .and_then(|point| point.mul_tweak(&scalar))
+            .map_err(|_| TweakIndexError::Corrupt { height: 0 })?;
+        assert_eq!(tx.tweak, expected_point.serialize());
+        assert_eq!(tx.outputs.len(), 2);
+        for (vout, output) in [0, 1].into_iter().zip(&tx.outputs) {
+            assert_eq!(output.vout, vout);
+            assert_eq!(output.output_key, [7; 32]);
+        }
+        let row_key = super::super::rows::tweak_key(0);
+        let mut remove = store.new_batch();
+        remove.delete(ColumnFamily::IdxMeta, &row_key);
+        store.write_durable(remove).map_err(IndexError::from)?;
+        assert!(matches!(
+            writer.indexer().block_tweaks(mark, mark, true),
+            Err(TweakIndexError::Corrupt { height: 0 })
+        ));
+        store
+            .put_value(
+                ColumnFamily::IdxMeta,
+                &row_key,
+                vec![0; crate::types::TWEAK_ROW_BYTES + 1].into(),
+            )
+            .map_err(IndexError::from)?;
+        assert!(matches!(
+            writer.indexer().block_tweaks(mark, mark, true),
+            Err(TweakIndexError::Read(
+                bitcoin_rs_storage::BoundedReadError::Limit { .. }
+            ))
+        ));
+        store
+            .put(ColumnFamily::IdxMeta, &row_key, &[1, 0])
+            .map_err(IndexError::from)?;
+        assert!(matches!(
+            writer.indexer().block_tweaks(mark, mark, true),
+            Err(TweakIndexError::Corrupt { height: 0 })
+        ));
+        assert!(writer.rollback_block_tweaks(mark).is_err());
+        assert_eq!(writer.block_tweaks_watermark()?, Some(mark));
         Ok(())
     }
 }

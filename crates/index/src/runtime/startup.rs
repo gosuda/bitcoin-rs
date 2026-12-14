@@ -237,27 +237,27 @@ pub(super) fn open_and_run(
 }
 
 fn publish_serving_query_engine(open: &OpenDerivedIndex, setup: &WorkerSetup<'_>) {
-    let query_engine = Arc::new(
-        DerivedIndexQueryEngine::new(
-            Arc::clone(setup.runtime),
-            Arc::clone(&open.reader),
-            setup.block_tree.clone(),
-            setup.applied_tip.clone(),
-            setup.body_source.clone(),
-            QueryEngineLive {
-                enabled: setup.spec.enabled,
-                generation: std::sync::Arc::new(setup.generation.clone()),
-                #[cfg(any(test, feature = "test-seam"))]
-                chain_transition: None,
-            },
-        )
-        .with_scripthash_limit(setup.spec.scripthash_limit)
-        .with_query_charge(setup.spec.query_charge.clone()),
-    );
+    let query_engine = DerivedIndexQueryEngine::new(
+        Arc::clone(setup.runtime),
+        Arc::clone(&open.reader),
+        setup.block_tree.clone(),
+        setup.applied_tip.clone(),
+        setup.body_source.clone(),
+        QueryEngineLive {
+            enabled: setup.spec.enabled,
+            generation: std::sync::Arc::new(setup.generation.clone()),
+            #[cfg(any(test, feature = "test-seam"))]
+            chain_transition: None,
+        },
+    )
+    .with_scripthash_limit(setup.spec.scripthash_limit)
+    .with_query_charge(setup.spec.query_charge.clone());
+    #[cfg(feature = "silent-payments")]
+    let query_engine = query_engine.with_silent_payments(setup.spec.silent_payments);
     publish_lifecycle(
         setup.lifecycle,
         setup.generation,
-        DerivedIndexLifecycle::Serving(query_engine),
+        DerivedIndexLifecycle::Serving(Arc::new(query_engine)),
     );
 }
 
@@ -349,6 +349,8 @@ fn build_worker(
         history,
         batch_limits: open.batch_limits,
         enabled: setup.spec.enabled,
+        #[cfg(feature = "silent-payments")]
+        silent_payments: setup.spec.silent_payments,
         rollback_rebuild_cutover: setup.spec.rollback_rebuild_cutover,
         shutdown: setup.cancel.clone(),
         wake_rx: wake_rx.clone(),
@@ -1786,6 +1788,7 @@ mod tests {
             storage_backend: bitcoin_rs_storage::StorageBackend::RocksDb,
             epoch: 1,
             enabled: crate::IndexCapabilities::default(),
+            silent_payments: None,
             rollback_rebuild_cutover: 0,
             canonical_data_root: dir.to_path_buf(),
             open_store: Arc::new(|_| Err(DerivedIndexWorkerError::Stopped)),

@@ -3,6 +3,8 @@ use super::{
     write::IndexWriter,
 };
 use crate::types::{HashPrefixRow, ScriptHash};
+#[cfg(feature = "silent-payments")]
+use crate::{TweakIndexError, silent_payments::BlockTweaks};
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_storage::{KvStore, PrefixScanLimit};
 
@@ -111,6 +113,20 @@ pub trait TxIndexSnapshot: Send + Sync {
 
 pub trait IndexReader: Send + Sync {
     fn snapshot(&self) -> Result<Box<dyn TxIndexSnapshot + '_>, IndexError>;
+
+    /// Read the selected row and its exact applied-tip watermark in one snapshot.
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        _expected: IndexWatermark,
+        tip: IndexWatermark,
+        _taproot_active: bool,
+    ) -> Result<BlockTweaks, TweakIndexError> {
+        Err(TweakIndexError::NotReady {
+            expected: tip,
+            actual: None,
+        })
+    }
 }
 
 impl<S: KvStore> IndexReader for Indexer<S> {
@@ -119,6 +135,16 @@ impl<S: KvStore> IndexReader for Indexer<S> {
             self.store.snapshot()?,
         )?))
     }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        expected: IndexWatermark,
+        tip: IndexWatermark,
+        taproot_active: bool,
+    ) -> Result<BlockTweaks, TweakIndexError> {
+        Indexer::block_tweaks(self, expected, tip, taproot_active)
+    }
 }
 
 impl<S: KvStore> IndexReader for IndexWriter<S> {
@@ -126,6 +152,16 @@ impl<S: KvStore> IndexReader for IndexWriter<S> {
         Ok(Box::new(crate::segment::SegmentSnapshot::open(
             self.indexer.store.snapshot()?,
         )?))
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        expected: IndexWatermark,
+        tip: IndexWatermark,
+        taproot_active: bool,
+    ) -> Result<BlockTweaks, TweakIndexError> {
+        self.indexer.block_tweaks(expected, tip, taproot_active)
     }
 }
 

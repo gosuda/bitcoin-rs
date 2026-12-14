@@ -1,6 +1,6 @@
 # Indexing contract
 
-**Contract version: 1.10** (2026-12-15)
+**Contract version: 1.11** (2026-12-15)
 
 The normative contract for node-owned indexing runtimes, capability gating, and asynchronous reconciliation across restarts, reorganizations, and selective rebuilds.
 
@@ -52,6 +52,8 @@ Owners:
 - CLI `--blockfilterindex` (env `BITCOIN_RS_BLOCKFILTERINDEX`, configuration `blockfilterindex=1`) enables `CompactFilters` in that same worker and store.
 - The `CompactFilters` capability defaults to false.
 - It enables neither transaction lookup nor script indexes.
+- With the `silent-payments` build feature, `--silent-payments` enables the BIP352 tweak index in the same worker and store. It defaults to false.
+- The tweak index does not require or enable `TxLookup`, `ScriptHistory`, `ScriptLive`, or `CompactFilters`. These four ordinary capabilities form `IndexCapabilities::ALL`.
 - With all indexes off, the node opens no derived worker and no index namespace.
 - Filter generation runs only for this capability, asynchronously after validation.
 
@@ -135,12 +137,15 @@ Owners:
   - `crates/index/src/runtime/query/scripts.rs`:
     - `duplicated_txid_cursor_pages_cover_the_full_history`
     - `duplicated_txid_cursor_pages_terminate_for_every_limit`
-- Ready invariant: `ready` holds if and only if `cursor == applied_tip` on the active chain.
+- For current-tip queries, each required watermark MUST match the applied tip on the active chain. A shared consumer cursor cannot establish tweak coverage.
+- `Indexer::block_tweaks` MUST read the independent tweak watermark and the requested height from one snapshot. The block hash and Taproot activation state MUST match the request.
+- A missing or damaged tweak row at or below a matching watermark is an error, not an empty block. A successful read needs no block body or undo record.
+- Proof: `crates/index/src/runtime.rs` (`tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs`).
 - `DerivedIndexQueryEngine::with_snapshot` and `index_info` MUST gate every read with three conditions:
   - 1: The worker runtime MUST be healthy (neither `failed` nor `shutdown`).
   - 2: The applied tip loaded before snapshot creation MUST match the durable capability watermark (`IndexWatermark { height, hash }`) for every consumed capability.
   - 3: The runtime revision (`DerivedIndexRuntime::revision`) and the applied tip identity MUST remain identical before and after snapshot acquisition.
-- A lagging, rebuilding, rolling-back, or concurrently advanced index MUST refuse with `TxQueryError::Retry` or `TxQueryError::Unavailable`.
+- A lagging, rebuilding, rolling-back, or concurrently advanced ordinary index MUST refuse with `TxQueryError::Retry` or `TxQueryError::Unavailable`. A tweak watermark mismatch returns `TweakIndexError::NotReady`.
 - The engine MUST never return stale, unconfirmed, or torn rows.
 - A body-store read failure is `TxQueryError::Storage`, not a missing body.
 - `unspent_outputs` consumes the `ScriptLive` watermark only.
@@ -169,7 +174,7 @@ Owners:
 ### `IDX-04`: Selective reset preserves sibling readiness
 
 - A corrupt capability watermark or a missing body on its rollback path can require a selective reset. The worker clears only the affected capability and backfills it from active history.
-- A foreign row format requires dedicated namespace recreation under `IDX-05`; a selective reset does not convert formats.
+- A foreign namespace format requires recreation under `IDX-05`. A selective reset does not convert formats.
 - Surviving sibling capabilities remain ready.
 - Resetting and rebuilding `ScriptHistory` leaves `TxLookup` and `ScriptLive` online and serving while their watermarks match the applied tip.
 - The same rule applies vice versa.
@@ -177,8 +182,13 @@ Owners:
 - Switching `full` to `utxo` resets only leftover persisted families.
 - Dropping internal `TxLookup` when explicit `--txindex` is off resets only leftover persisted families.
 - Configured families never rebuild as a side effect.
+- `reset_capabilities` preserves the tweak rows and publication even when its mask selects `IndexCapabilities::ALL`.
+- `reset_block_tweaks` removes only the tweak rows. It publishes an empty watermark with a new revision.
+- An explicit `IndexWriter::reset_index` removes the tweak rows and publication in the same atomic batch that claims all ordinary capabilities. This applies even without the `silent-payments` build feature.
 
 - Proof:
+  - `crates/index/src/index/write.rs`:
+    - `resetting_ordinary_capabilities_does_not_drop_tweaks_but_full_reset_does`
   - `crates/index/tests.rs`:
     - `script_index_reset_preserves_tx_lookup_and_shared_identity`
     - `tx_lookup_reset_preserves_script_history_directories`
@@ -190,10 +200,18 @@ Owners:
 - The store MUST never perform an in-place migration.
 - `IndexWriter::open` (`crates/index/src/index/write.rs`) accepts format 11 (`INDEX_FORMAT_VERSION_VALUE`) as the current durability marker only.
 - This format provides newest-first history-occurrence rows with inverted heights, 43-byte live rows, 6-byte positions, transaction directory rows keyed by generation, transaction id prefix, and ordinal, and spend events keyed by generation, funding outpoint prefix, spending height, and spending ordinal.
-- The row format is owned by this clause; any format change requires a new durability marker.
-- Every older marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
+- A change to an existing format 11 row requires a new durability marker. The optional tweak rows have their own version. Their absence does not invalidate a format 11 store.
+- `IdxMeta` keys `bip352/ || height_BE4` hold version 1 tweak rows. Each row binds the height, block hash, parent hash, Taproot activation state and ordered transactions to a SHA-256 checksum.
+- Each transaction stores its full id, compressed input key sum, input hash, 33-byte tweak and ordered `(vout, output key)` pairs. Equal keys at different output positions remain distinct.
+- The reader MUST bound the encoded value by `TWEAK_ROW_BYTES` before it copies the row. It MUST bound the transaction and output counts before allocation.
+- `UtxoMeta` key `00 42` holds the version, revision and optional tweak watermark. An absent publication means no coverage.
+- Proof: `crates/index/src/types.rs` (`bounded_tweak_decoder_refuses_count_bombs_and_noncanonical_rows`) and `crates/index/src/index/write.rs` (`tweak_rows_preserve_duplicates_and_refuse_damaged_coverage`).
+- An older namespace marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
 - In that case, worker startup MUST close the rejected store and recreate only its dedicated namespace before it opens the replacement store.
-- An unversioned populated store and a valid interrupted full-capability reset claim use the same path.
+- An unversioned populated store and a valid interrupted full reset use the same path.
+- A full reset claim selects all ordinary capabilities and has no surviving tweak publication. The mask alone does not authorize namespace removal.
+- If a tweak publication survives, startup MUST resume the ordinary reset in the store. This rule includes a publication with an empty watermark.
+- Proof: `crates/index/src/index/state.rs` (`interrupted_ordinary_reset_cannot_authorize_tweak_namespace_removal`).
 - Startup MUST publish and sync a `.txindex.reset` intent in the data root before it removes the namespace.
 - A crash before fixed-name intent publication can leave an unpublished temporary file in the data root.
 - Only the fixed `.txindex.reset` path with the expected intent contents authorizes namespace removal. An unpublished temporary file does not authorize removal.
@@ -212,9 +230,9 @@ Owners:
 - Proof: `crates/index/src/runtime/startup.rs` (`pending_namespace_reset_completes_before_backend_open`, `unknown_namespace_reset_intent_preserves_files_and_refuses_open`, `namespace_reset_refuses_paths_outside_the_named_child`, `namespace_reset_refuses_a_link_to_another_directory`, `surrealkv_namespace_reset_refuses_a_link_to_another_directory`, `mdbx_namespace_reset_refuses_a_link_to_another_directory`, `backend_failure_does_not_authorize_namespace_reset`, `malformed_reset_claim_does_not_authorize_namespace_reset`, `cancelled_fresh_open_releases_store_and_retains_reset_intent`, `abandoned_open_cannot_start_a_late_namespace_reset`, `revoked_generation_cannot_authorize_namespace_reset`, `compatible_linked_namespace_opens_without_recreation`, `missing_reset_intent_after_fresh_open_is_refused`).
 - A compatible namespace MAY open through a link. Only recreation requires a direct directory.
 - With no pending intent, the configured backend can open a linked target to check its index format.
-- A foreign format, an unversioned populated index, or a full-capability reset claim MUST preserve the target rows and MUST NOT publish a reset intent through the link.
+- A foreign format, an unversioned populated index, or a full reset claim MUST preserve the target rows and MUST NOT publish a reset intent through the link.
 - Backend open can run normal engine recovery and can change engine files.
-- The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full-capability claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
+- The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full reset claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
 - Offline `rebuild-index` MUST check the transaction Merkle commitment of each canonical block before it decodes positional undo for that block. If a commitment check fails during preflight, the tool MUST keep the existing index.
@@ -252,8 +270,11 @@ Owners:
 ### `IDX-10`: Atomic commit durability and recovery
 
 - `IndexWriter` is the sole owner of index mutations.
-- `commit_block` prepares all rows and commits them with the capability watermark in one store batch.
-- Its successful return is the commit point.
+- `commit_block` prepares the selected ordinary rows and commits them with their capability watermarks in one store batch.
+- `commit_block_tweaks` commits one block row and advances its own watermark in one durable batch. Even a block without eligible transactions has a row.
+- Each tweak write MUST compare the reset state and the previous tweak publication. It increments the tweak revision without changing ordinary watermarks, revision or consumer cursor.
+- Proof: `crates/index/src/index/state.rs` (`stale_tweak_publication_cannot_cross_empty_reset_or_namespace_reset`) and `crates/index/src/index/write.rs` (`tweak_reorg_and_failed_commits_leave_sibling_publications_intact`).
+- A successful return from either commit is its commit point.
 - Success implies rows and watermarks are durable per the atomic-write guarantee of the store.
 - Callers MUST treat a failed commit as ambiguous.
 - Callers MUST NOT retry blindly or mutate index column families themselves.
@@ -290,10 +311,15 @@ Owners:
 
 - Reorganizations reconcile asynchronously across the chain-event seam (`docs/contracts/chain-events.md`).
 - `ChainFollowers` invokes `DerivedIndexRuntime::wake()` after each committed connect or disconnect.
+- The worker reconciles tweaks separately from ordinary capability groups. It starts at genesis or the first height after the tweak watermark.
+- After genesis, each block MUST extend the published hash. The worker pairs the matching block body with committed spent outputs. For historical replay it reconstructs those outputs from the block and undo.
+- Missing required history stops tweak progress before the gap. It does not reset ordinary indexes.
+- `rollback_block_tweaks` checks the current watermark and the stored parent identity. It deletes the disconnected row and rewinds the watermark atomically, without a body or undo read.
+- Proof: `crates/index/src/runtime.rs` (`tweaks_resume_from_their_own_mark_and_rewind_replaced_hashes`, `tweaks_use_live_prevouts_but_require_the_matching_body`).
 - Disconnect walk: height-keyed rows (transaction position rows) are removed using per-block watermark identity records.
 - This walk deletes exactly the rows contributed by each disconnected block from the tip down to the common ancestor.
 - Rollback depth is watermark height minus common ancestor height.
-- When rollback depth exceeds `txindex::DEFAULT_ROLLBACK_REBUILD_CUTOVER` (100,000 blocks), the worker routes to `reset_capabilities`.
+- When ordinary rollback depth exceeds `txindex::DEFAULT_ROLLBACK_REBUILD_CUTOVER` (100,000 blocks), the worker routes to `reset_capabilities`.
 - It backfills forward instead of running a long block-by-block rollback.
 - Proof: `crates/index/src/runtime.rs`:
   - `index_ahead_of_restored_tip_is_reported_once_and_rewound`
@@ -304,7 +330,7 @@ Owners:
 - Live deletes anchor on authoritative undo scripts of the block.
 - Same-block create and spend pairs cancel before the anchor is consulted.
 - Live inserts use the same admission predicate as the UTXO set, including OP_RETURN, oversize-script, and genesis exclusions.
-- Enabled capabilities whose next height is equal form one forward group.
+- Enabled ordinary capabilities whose next height is equal form one forward group.
 - Groups MUST never mix capabilities with different next heights.
 - The lowest group runs first.
 - A height that waits for historical facts (`SNP-08`) has an absent body.
@@ -329,7 +355,7 @@ Owners:
 - Each capability query gates on its own watermark (`IDX-03`).
 - Full history stays not-ready until its watermark and coverage floor satisfy readiness.
 - Undo anchors and admission order:
-  - The worker reads bounded body and undo bytes before it starts Rayon projection work. `ScriptHistory`, `ScriptLive`, and `CompactFilters` decode the undo anchor for their prepared block. Other capabilities do not read undo.
+  - The worker reads bounded body and undo bytes before it starts Rayon projection work. `ScriptHistory`, `ScriptLive`, and `CompactFilters` decode the undo anchor for their prepared block. Within an ordinary group, only `TxLookup` does not need undo.
   - The node uses the existing Rayon pool and the CPU permit table in `BUD-04`. With no permit, live preparation starts no new work.
   - The anchor is dropped after its block's rows are prepared.
   - The `IndexBuilder` owner admits one empty-batch maximum replay independently of ordinary preparation-window targets.
@@ -384,7 +410,7 @@ Owners:
 - A storage error from an undo read during forward replay or rollback stops the worker and does not reset indexes.
 - When `ScriptLive` has no watermark after restoration or reset, the worker uses complete retained-history replay if available, and otherwise reports `Unavailable`.
 - Only the offline snapshot import seeds `ScriptLive` from a verified UTXO artifact (`IDX-13`). The worker does not request artifacts.
-- Each seed batch and watermark stamp use fenced writes (reset, revision, every capability watermark).
+- The writer checks the reset state, ordinary revision and all ordinary capability watermarks for each seed batch and watermark stamp.
 - The worker writes the watermark only with the last batch.
 - Without that watermark, partial rows are never queryable.
 - No live-UTXO fallback or on-demand checkpoint is permitted.
@@ -700,6 +726,9 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - Unlike Core, disconnected filters are not retained for stale-block RPC lookups.
 - A disabled index returns RPC -1, a malformed hash returns -8, and an unknown block or filter type returns -5, while catch-up/reconciliation returns RPC -1 with a retry reason.
 - The query engine captures immutable block identities and one index snapshot without acquiring chain-transition authority.
+- Single-filter and range queries require the filter watermark to match the captured applied tip (`IDX-03`).
+- If the watermark lags, the query returns `Retry` before it emits any filter.
+- Proof: `crates/index/src/runtime.rs` (`compact_filters_require_tip_coverage_before_serving_any_prefix`).
 - P2P resolves filter stop hashes against the applied chain.
 - A competing headers-only branch does not change which filters are servable.
 - Proof: `crates/node/src/p2p/chain_query.rs` (`compact_filters_follow_applied_chain_when_competing_headers_lead`).

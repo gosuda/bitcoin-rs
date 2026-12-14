@@ -12,6 +12,8 @@ mod write;
 
 pub(crate) use block::NoSpentScripts;
 pub(crate) use block::PROJECTION_LAYOUT_BYTES_PER_ELEMENT;
+#[cfg(feature = "silent-payments")]
+pub(crate) use block::committed_tweak_block;
 #[cfg(test)]
 pub(crate) use block::{BodyFacts, committed_block_from_image, parse_body};
 pub use block::{MAX_LIVE_SCRIPT_SIZE, SpentCoin, SpentCoins, live_admission};

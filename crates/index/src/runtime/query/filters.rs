@@ -12,6 +12,7 @@ impl CompactFilterQuery for DerivedIndexQueryEngine {
             &view,
             snapshot.as_ref(),
             |snapshot, view, _| {
+                Self::require_tip_coverage_on_view(view, IndexCapabilities::COMPACT_FILTERS)?;
                 let Some(height) = self.block_tree.read().active_height_of(view.tip_id, hash)
                 else {
                     return Ok(None);
@@ -38,6 +39,7 @@ impl CompactFilterQuery for DerivedIndexQueryEngine {
             &view,
             snapshot.as_ref(),
             |snapshot, view, _| {
+                Self::require_tip_coverage_on_view(view, IndexCapabilities::COMPACT_FILTERS)?;
                 let (previous, hashes) = {
                     let tree = self.block_tree.read();
                     let Some(end) = tree.active_height_of(view.tip_id, stop) else {
@@ -92,11 +94,7 @@ impl CompactFilterQuery for DerivedIndexQueryEngine {
     fn filter_index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
         self.require_enabled(IndexCapabilities::COMPACT_FILTERS)?;
         let progress = self.index_progress_for(IndexCapabilities::COMPACT_FILTERS)?;
-        let applied_height = self
-            .applied_tip
-            .load_full()
-            .as_ref()
-            .map_or(0, |tip| tip.height);
+        let applied_height = progress.target_height;
         let coverage_height = progress.processed_height;
         let verified_height = progress.processed_height.min(applied_height);
         Ok(DerivedIndexInfo {
