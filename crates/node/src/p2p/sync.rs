@@ -118,6 +118,7 @@ pub struct BlockSync {
     pub(crate) chain: Arc<SyncEndpoint>,
     peer_table: Arc<PeerTable>,
     ibd: Arc<bitcoin_rs_chain::chain::InitialBlockDownload>,
+    pub(super) header_ingress: bitcoin_rs_p2p::listener::HeaderIngress,
     inbound_headers_rx: Receiver<InboundHeaders>,
     inbound_blocks_rx: Receiver<InboundBlock>,
     getdata_dispatch: Mutex<()>,
@@ -292,6 +293,7 @@ impl BlockSync {
             chain,
             peer_table,
             ibd,
+            header_ingress: bitcoin_rs_p2p::listener::HeaderIngress::default(),
             inbound_headers_rx,
             inbound_blocks_rx,
             getdata_dispatch: Mutex::new(()),
@@ -441,10 +443,11 @@ impl BlockSync {
 
     pub fn tick(&self) {
         self.retire_timed_out_header_syncs(Instant::now());
-        self.drain_inbound_headers();
+        let embedded = self.drain_inbound_headers();
         self.chain.bootstrap_genesis();
         self.reconcile_peer_sessions();
         self.drain_inbound_blocks();
+        self.header_ingress.finish(&embedded);
 
         let now = Instant::now();
         self.close_idle_epoch(now);
@@ -4070,6 +4073,16 @@ mod tests {
                 sync.chain.admit_headers(&[side.header]),
                 HeaderAdmission::Accepted { .. }
             ));
+            assert!(sync.enqueue_owned_body_fetch(source, side_hash, || true));
+            let mut saturated = bitcoin_rs_p2p::InboundBlock::from_local(side.clone());
+            saturated.source = Some(source);
+            sync.buffer_received_block_chunk(&mut vec![saturated], Some(next));
+            {
+                let mut scheduler = sync.scheduler.lock();
+                assert!(!scheduler.stager.contains(&side_hash));
+                assert!(scheduler.stager.discard(&needed_later));
+            }
+            assert!(!sync.owns_body_fetch(source, side_hash));
             assert!(sync.enqueue_owned_body_fetch(source, side_hash, || true));
             let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(side);
             inbound.source = Some(source);

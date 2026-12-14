@@ -78,6 +78,121 @@ mod block_forward_tests {
         })
     }
 
+    // P2P-06, P2P-07, SYNC-05, SYNC-06
+    #[test]
+    fn pong_follows_tip_application_and_the_next_direct_fetch_on_its_connection() -> TestResult {
+        use bitcoin::hashes::Hash as _;
+        use bitcoin::p2p::message_blockdata::Inventory;
+        use bitcoin::p2p::message_compact_blocks::SendCmpct;
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_p2p::test_support::MessageReceiver;
+        use bitcoin_rs_p2p::{Message, Peer, PeerError, PeerRemote, PeerState};
+
+        for blocksonly in [false, true] {
+            let (mut tree, _) = mined_chain(0, 0)?;
+            let (_, mut blocks) = mined_chain(2, 0)?;
+            let second = blocks.pop().ok_or("second block")?;
+            let first = blocks.pop().ok_or("first block")?;
+            let hash = Hash256::from(first.block_hash());
+            let next = bitcoin::BlockHash::from_byte_array(*second.block_hash().as_bytes());
+            let peers = Arc::new(bitcoin_rs_p2p::PeerTable::new());
+            let applied = Arc::new(ArcSwapOption::empty());
+            let (headers_tx, headers_rx) = crossbeam_channel::bounded(2);
+            let (blocks_tx, blocks_rx) = crossbeam_channel::bounded(1);
+            let sync = Arc::new(BlockSync::new(
+                Arc::new(fixture_endpoint(
+                    tree.tip_handle(),
+                    Arc::clone(&applied),
+                    Arc::new(RwLock::new(tree)),
+                )),
+                Arc::clone(&peers),
+                headers_rx,
+                blocks_rx,
+                crate::p2p::sync::test_support::synced_ibd_latch(),
+            ));
+            sync.chain.bootstrap_genesis();
+            let addr = test_addr(9785, 0)?;
+            let outbound = connect_peer(&peers, synthetic_peer(addr, 0));
+            let lease = peers.lease(addr).ok_or("live connection")?;
+            let source = lease.source(addr.endpoint());
+            let mut shared = test_shared(Arc::clone(&peers), headers_tx, blocks_tx);
+            shared.blocksonly = blocksonly;
+            shared.block_sync = Some(sync.clone());
+
+            let ping = |remote: PeerRemote,
+                        replies: &MessageReceiver,
+                        nonce|
+             -> Result<Vec<Message>, TestError> {
+                let mut wire = Vec::new();
+                for message in [
+                    Message::SendCmpct(SendCmpct {
+                        send_compact: false,
+                        version: 2,
+                    }),
+                    Message::Ping(nonce),
+                ] {
+                    bitcoin_rs_p2p::wire::write_message(&mut wire, shared.magic, &message)?;
+                }
+                let mut connection = shared.clone();
+                let (wake, requests) = crossbeam_channel::bounded(1);
+                connection.wake_tx = Some(wake);
+                let reader = peers.lease(remote).ok_or("live connection")?;
+                let worker = std::thread::spawn(move || {
+                    let mut peer = Peer::new(std::io::Cursor::new(wire), connection.magic);
+                    peer.state = PeerState::Ready;
+                    bitcoin_rs_p2p::listener::run_message_loop(
+                        &mut peer,
+                        remote,
+                        &reader,
+                        &connection,
+                        None,
+                    )
+                });
+                for () in requests {
+                    assert!(!replies.try_iter().any(|msg| msg == Message::Pong(nonce)));
+                    sync.tick();
+                }
+                match worker.join().map_err(|_| TestError::ThreadPanicked)? {
+                    Err(PeerError::Io(error))
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(()) => return Err("connection closed before the end of the input".into()),
+                }
+                let mut before = Vec::new();
+                for message in replies.try_iter() {
+                    if message == Message::Pong(nonce) {
+                        return Ok(before);
+                    }
+                    before.push(message);
+                }
+                Err("no pong".into())
+            };
+
+            shared.send_block(&lease, addr, BlockImage::from_local(first), None);
+            let other = test_addr(9785, 1)?;
+            let other_rx = connect_peer(&peers, synthetic_peer(other, 0));
+            ping(other, &other_rx, 10)?;
+            assert_eq!(applied.load_full().map(|tip| tip.height), Some(0));
+            ping(addr, &outbound, 11)?;
+            assert_eq!(applied.load_full().map(|tip| tip.hash), Some(hash));
+            assert!(
+                peers
+                    .announcement_state(source)
+                    .is_some_and(|state| state.useful_block_sequence > 0)
+            );
+
+            shared.send_headers_response(&lease, source, vec![second.header]);
+            let inventory = if blocksonly {
+                Inventory::WitnessBlock(next)
+            } else {
+                Inventory::CompactBlock(next)
+            };
+            let before_pong = ping(addr, &outbound, 12)?;
+            assert!(before_pong.contains(&Message::GetData(vec![inventory])));
+        }
+        Ok(())
+    }
+
     #[test]
     fn on_demand_body_reaches_chainstate_through_a_saturated_unsolicited_lane() -> TestResult {
         use bitcoin_rs_consensus::primitives::BlockImage;
@@ -2838,6 +2953,60 @@ mod loopback_serving_tests {
         Ok(())
     }
 
+    // P2P-07
+    #[test]
+    fn a_rejoining_peer_can_receive_the_next_header_after_a_locator_exchange() -> TestResult {
+        use bitcoin::p2p::message_blockdata::GetHeadersMessage;
+
+        let genesis = child_block(BlockHash::default(), 0, vec![coinbase(0, 1)])?;
+        let tip = child_block(genesis.block_hash(), 1, vec![coinbase(1, 1)])?;
+        let child = child_block(tip.block_hash(), 2, vec![coinbase(2, 1)])?;
+        let blocks = [genesis, tip, child];
+        for (locator, response) in [
+            (vec![wire_block_hash(blocks[1].block_hash())], vec![]),
+            (
+                vec![wire_block_hash(blocks[0].block_hash())],
+                vec![blocks[1].header],
+            ),
+            (vec![], vec![]),
+        ] {
+            let node = Node::start(chain_over(&blocks[..2], recent_slot())?)?;
+            let mut client = Client::connect(&node)?;
+            let anchored = !locator.is_empty();
+            client.send(&Message::SendHeaders)?;
+            client.send(&Message::GetHeaders(GetHeadersMessage::new(
+                locator,
+                bitcoin::BlockHash::all_zeros(),
+            )))?;
+            let nonce = client.ping()?;
+            assert_eq!(
+                messages_of(client.read_through_pong(nonce)?),
+                vec![Message::Headers(response)]
+            );
+            let announcer = crate::p2p::BlockAnnouncer::new(
+                Arc::clone(&node.table),
+                Arc::new(chain_over(&blocks, recent_slot())?),
+                crate::p2p::BlockAnnounceConfig::default(),
+            );
+            announcer.process_tip();
+            let nonce = client.ping()?;
+            let messages = messages_of(client.read_through_pong(nonce)?);
+            if anchored {
+                assert_eq!(messages, vec![Message::Headers(vec![blocks[2].header])]);
+            } else {
+                assert_eq!(
+                    messages,
+                    vec![Message::Inv(vec![Inventory::Block(wire_block_hash(
+                        blocks[2].block_hash()
+                    ))])]
+                );
+            }
+            drop(client);
+            node.finish()?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_held_block_answers_a_negotiated_compact_getdata_over_a_real_socket() -> TestResult {
         let genesis = child_block(BlockHash::default(), 0, vec![coinbase(0, 1)])?;
@@ -3721,6 +3890,10 @@ impl TxPolicyObserver for NodeTxPolicy {
 }
 
 impl BlockSyncObserver for sync::BlockSync {
+    fn header_ingress(&self) -> Option<&bitcoin_rs_p2p::listener::HeaderIngress> {
+        Some(&self.header_ingress)
+    }
+
     fn announce_block(&self, source: PeerSource, hash: Hash256) {
         self.announce_block(source, hash);
     }
