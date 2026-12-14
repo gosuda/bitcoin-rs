@@ -30,7 +30,6 @@ use bitcoin_rs_consensus::{ScriptExecutionCache, ValidationEngine};
 use bitcoin_rs_index::block_log::BlockLog;
 use bitcoin_rs_mempool::BodyInterest;
 use bitcoin_rs_mempool::Mempool;
-use bitcoin_rs_mempool::MempoolLimits;
 use bitcoin_rs_storage::block_body::BlockBodySource;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -266,8 +265,10 @@ impl NodeState {
         };
         let chainstate_cache_bytes = cache_shares[0].bytes;
         let txindex_cache_bytes = cache_shares[1].bytes;
-        let cache_allocation =
-            bitcoin_rs_storage::split_chainstate_cache_budget(chainstate_cache_bytes);
+        let cache_allocation = bitcoin_rs_storage::ChainstateCacheBudget::for_backend(
+            config.storage.backend,
+            chainstate_cache_bytes,
+        );
         let mut caps = crate::budget::BudgetCaps::from_chainstate_cache_budget(cache_allocation);
         caps.engine_cache = caps.engine_cache.saturating_add(txindex_cache_bytes);
         if index_enabled {
@@ -455,7 +456,7 @@ impl NodeState {
             .track_coin_stats(coin_stats_listener.clone());
         let utxo = Arc::new(utxo_set);
         let coin_stats = Arc::new(coin_stats_listener);
-        let mempool = Arc::new(RwLock::new(Mempool::new(MempoolLimits::default())));
+        let mempool = Arc::new(RwLock::new(Mempool::new(config.mempool_limits)));
         let script_cache = (config.validation.engine == ValidationEngine::Native)
             .then(|| Arc::new(ScriptExecutionCache::new()));
         bitcoin_rs_mempool::fee_history::load(&config.data_dir, &mempool);
@@ -932,11 +933,99 @@ impl NodeState {
     }
 }
 
-#[cfg(all(test, feature = "surrealkv"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use bitcoin_rs_storage::budget::{BudgetError, BudgetOwner};
 
+    // POL-01
+    #[test]
+    fn startup_enforces_resolved_mempool_policy() -> crate::test_support::TestResult {
+        let layer: crate::UserConfig = toml::from_str(
+            r#"
+                network = "regtest"
+                minrelaytxfee = "0.00000125"
+                incrementalrelayfee = "0.00000250"
+                maxmempool = 37
+                dustrelayfee = "0.00001500"
+                datacarrier = false
+                datacarriersize = 80
+                permitbaremultisig = false
+                limitclustercount = 7
+                limitclustersize = 42
+            "#,
+        )?;
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::resolve(&[&layer])?;
+        config.data_dir = directory.path().join("node");
+        config.p2p.listen.clear();
+
+        let state = NodeState::open(config, None)?;
+        let mempool = state.mempool();
+        let pool = mempool.read();
+        assert_eq!(pool.min_relay_fee_sat_per_kvb(), 125);
+        assert_eq!(pool.limits.max_total_bytes, 37_000_000);
+        let policy = pool.policy_snapshot();
+        assert_eq!(policy.incremental_relay_fee_sat_per_kvb, 250);
+        assert_eq!(policy.standardness.dust_relay_fee, 1_500);
+        assert_eq!(policy.standardness.max_datacarrier_bytes, None);
+        assert!(!policy.permit_bare_multisig);
+        assert_eq!(policy.cluster_count, 7);
+        assert_eq!(policy.cluster_size_vbytes, 42_000);
+        Ok(())
+    }
+
+    // BUD-06
+    #[test]
+    fn rocksdb_startup_charges_the_combined_engine_allowance_once()
+    -> crate::test_support::TestResult {
+        let directory = tempfile::tempdir()?;
+        let mut config = NodeConfig::default_for_network(crate::Network::Regtest);
+        config.data_dir = directory.path().join("node");
+        config.p2p.listen.clear();
+        config.storage.dbcache_mb = 16;
+        config.indexes.txindex = true;
+
+        let state = NodeState::open(config, None)?;
+        let budget = state.budget();
+        assert_eq!(state.coins().cache().budget_bytes(), 6_710_887);
+        assert_eq!(budget.caps().engine_cache, 10_066_329);
+        assert_eq!(budget.charged_bytes(BudgetOwner::EngineCache), 10_066_329);
+        assert_eq!(
+            budget.reserve(BudgetOwner::EngineCache, 1),
+            Err(BudgetError::BudgetExhausted)
+        );
+        Ok(())
+    }
+
+    // BUD-06
+    #[cfg(feature = "mdbx")]
+    #[test]
+    fn mdbx_startup_gives_coins_the_entire_chainstate_share() -> crate::test_support::TestResult {
+        for (txindex, coins, index) in [(false, 16_777_216, 0), (true, 13_421_773, 3_355_443)] {
+            let directory = tempfile::tempdir()?;
+            let mut config = NodeConfig::default_for_network(crate::Network::Regtest);
+            config.data_dir = directory.path().join("node");
+            config.p2p.listen.clear();
+            config.storage.backend = bitcoin_rs_storage::StorageBackend::Mdbx;
+            config.storage.dbcache_mb = 16;
+            config.indexes.txindex = txindex;
+
+            let state = NodeState::open(config, None)?;
+            let budget = state.budget();
+            assert_eq!(state.coins().cache().budget_bytes(), coins);
+            assert_eq!(budget.caps().coin_cache, coins);
+            assert_eq!(budget.caps().engine_cache, index);
+            assert_eq!(budget.charged_bytes(BudgetOwner::EngineCache), 0);
+            assert_eq!(
+                budget.reserve(BudgetOwner::EngineCache, 1),
+                Err(BudgetError::EngineCacheUnsupported)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "surrealkv")]
     #[test]
     fn surrealkv_startup_cache_receipt_outlives_node_while_the_engine_is_owned()
     -> crate::test_support::TestResult {

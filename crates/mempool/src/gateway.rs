@@ -166,12 +166,25 @@ pub(crate) enum AdmissionMode {
 )]
 enum ReplacementStage {
     Rejected,
-    Package,
+    Package {
+        conflicts: Vec<crate::EntryId>,
+        sibling_eviction: bool,
+    },
     Captured(crate::rbf::ReplacementInputs),
     Verified(crate::rbf::PreparedPoolChange),
 }
 
 impl PreparedAdmission {
+    pub(crate) fn package_conflicts(&self) -> (&[crate::EntryId], bool) {
+        match &self.replacement {
+            ReplacementStage::Package {
+                conflicts,
+                sibling_eviction,
+            } => (conflicts, *sibling_eviction),
+            _ => (&[], false),
+        }
+    }
+
     pub(crate) fn check_package_max_feerate(&mut self, maximum: Option<u64>) {
         if self.rejection.is_none()
             && self.fact.vsize != 0
@@ -263,8 +276,8 @@ impl PreparedAdmission {
                     self.reject(replacement_rejection(error), default_scope);
                 }
             }
-        } else if matches!(replacement, ReplacementStage::Package) {
-            self.replacement = ReplacementStage::Package;
+        } else if matches!(replacement, ReplacementStage::Package { .. }) {
+            self.replacement = replacement;
         } else {
             self.reject(AdmitError::MempoolChanged, default_scope);
         }
@@ -284,7 +297,7 @@ impl PreparedAdmission {
             return;
         };
         let default_scope = rejection_scope(&request.tx, None);
-        let signature_cache = bitcoin_rs_consensus::script::SignatureCache::new();
+        let signature_cache = bitcoin_rs_consensus::script::SignatureCache::shared();
         let standard_pass = {
             let chain = PrevoutMap::new(&self.prevouts);
             verify_transaction(
@@ -294,7 +307,7 @@ impl PreparedAdmission {
                 request.locktime_cutoff,
                 VerifyFlags::STANDARD.union(request.next_block_script_flags),
                 self.engine,
-                Some(&signature_cache),
+                Some(signature_cache),
             )
         };
         if let Err(error) = standard_pass {
@@ -345,7 +358,7 @@ impl PreparedAdmission {
             request.locktime_cutoff,
             flags,
             self.engine,
-            Some(&signature_cache),
+            Some(signature_cache),
         ) {
             tracing::warn!(
                 txid = %request.tx.txid(),
@@ -1099,7 +1112,15 @@ impl MempoolGateway {
                 | AdmissionMode::PackageSubmit
                 | AdmissionMode::PackageRpcSubmit(_)
         ) {
-            if !pool.contains_txid(&request.tx.txid())
+            let sibling_policy = if mode == AdmissionMode::PackageTest
+                || request.origin == AdmissionOrigin::Snapshot
+            {
+                crate::truc::SiblingEviction::Forbidden
+            } else {
+                crate::truc::SiblingEviction::Allowed
+            };
+            if sibling_policy == crate::truc::SiblingEviction::Forbidden
+                && !pool.contains_txid(&request.tx.txid())
                 && !pool.conflicts_for(&request.tx).is_empty()
             {
                 prepared.reject(
@@ -1110,12 +1131,13 @@ impl MempoolGateway {
                 );
             }
             if prepared.rejection.is_none() {
-                match pool.truc_conflicts(
-                    &request.tx,
-                    prepared.fact.vsize,
-                    crate::truc::SiblingEviction::Forbidden,
-                ) {
-                    Ok(_) => prepared.replacement = ReplacementStage::Package,
+                match pool.truc_conflicts(&request.tx, prepared.fact.vsize, sibling_policy) {
+                    Ok((conflicts, sibling_eviction)) => {
+                        prepared.replacement = ReplacementStage::Package {
+                            conflicts,
+                            sibling_eviction,
+                        };
+                    }
                     Err(error) => {
                         prepared.reject(
                             replacement_rejection(error),
@@ -1611,7 +1633,7 @@ impl MempoolGateway {
         self.extra_txn.lock().insert(txid, wtxid, tx);
     }
 
-    fn retain_replaced(&self, replaced: &[(Txid, Wtxid, Arc<Tx>)]) {
+    pub(crate) fn retain_replaced(&self, replaced: &[(Txid, Wtxid, Arc<Tx>)]) {
         if replaced.is_empty() {
             return;
         }

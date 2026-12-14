@@ -1,4 +1,6 @@
-use crate::options::{IndexBundleDirError, OptionParseError, UserConfig, check_index_bundle_path};
+use crate::options::{
+    IndexBundleDirError, OptionParseError, RelayFee, UserConfig, check_index_bundle_path,
+};
 use bitcoin_rs_chain::ValidationMode;
 use bitcoin_rs_consensus::ValidationEngine;
 use bitcoin_rs_consensus::primitives::Network;
@@ -6,6 +8,7 @@ use bitcoin_rs_consensus::verify_block::{
     BIP360_P2MR_PROFILE_NAME, ExperimentProfileError, RuleProfile,
 };
 use bitcoin_rs_index::IndexCapabilities;
+use bitcoin_rs_mempool::{MempoolLimits, StandardnessPolicy};
 use bitcoin_rs_p2p::PeerNetwork;
 use bitcoin_rs_p2p::endpoint::{ClassifiedEndpoint, classify_endpoint};
 use bitcoin_rs_storage::StorageBackend;
@@ -116,6 +119,12 @@ pub enum ConfigError {
         network: &'static str,
         network_error: Box<bitcoin::address::ParseError>,
     },
+    #[error("--maxmempool must be positive and fit the platform byte limit")]
+    MempoolBytes,
+    #[error("--limitclustercount must be between 1 and 64")]
+    MempoolClusterCount,
+    #[error("--limitclustersize must be positive and fit the cluster weight limit")]
+    MempoolClusterSize,
     #[error("mempool-snapshot-max-mb must be positive and fit the platform byte limit")]
     MempoolSnapshotBytes,
     #[error(
@@ -661,6 +670,7 @@ pub struct NodeConfig {
     pub network: Network,
     pub data_dir: PathBuf,
     pub persist_mempool: bool,
+    pub mempool_limits: MempoolLimits,
     pub mempool_snapshot_max_bytes: u64,
     pub mempool_snapshot_restore_timeout_secs: u64,
     pub storage: StorageConfig,
@@ -677,10 +687,18 @@ pub struct NodeConfig {
 impl NodeConfig {
     #[must_use]
     pub fn default_for_network(network: Network) -> Self {
-        Self::materialize(&UserConfig::default(), NetworkSelection::from(network))
+        Self::materialize(
+            &UserConfig::default(),
+            NetworkSelection::from(network),
+            MempoolLimits::default(),
+        )
     }
 
-    fn materialize(settings: &UserConfig, selection: NetworkSelection) -> Self {
+    fn materialize(
+        settings: &UserConfig,
+        selection: NetworkSelection,
+        mempool_limits: MempoolLimits,
+    ) -> Self {
         let profile = NetworkProfile::for_selection(selection);
         let mempool_snapshot_max_bytes = settings
             .mempool_snapshot_max_mb
@@ -707,6 +725,7 @@ impl NodeConfig {
         Self {
             network: selection.consensus_network(),
             persist_mempool: settings.persist_mempool.unwrap_or(true),
+            mempool_limits,
             mempool_snapshot_max_bytes,
             mempool_snapshot_restore_timeout_secs,
             data_dir,
@@ -766,6 +785,26 @@ impl NodeConfig {
             {
                 return Err(ConfigError::PoolPayoutScriptMismatch);
             }
+        }
+        let limits = self.mempool_limits;
+        if limits.max_total_bytes == 0 || usize::try_from(limits.max_total_bytes).is_err() {
+            return Err(ConfigError::MempoolBytes);
+        }
+        if !(1..=64).contains(&limits.cluster_count) {
+            return Err(ConfigError::MempoolClusterCount);
+        }
+        if limits.cluster_size_vbytes == 0 || limits.cluster_size_vbytes.checked_mul(4).is_none() {
+            return Err(ConfigError::MempoolClusterSize);
+        }
+        if [
+            limits.min_relay_fee_sat_per_kvb,
+            limits.incremental_relay_fee_sat_per_kvb,
+            limits.standardness.dust_relay_fee,
+        ]
+        .into_iter()
+        .any(|fee| fee > bitcoin::Amount::MAX_MONEY.to_sat())
+        {
+            return Err(OptionParseError::RelayFee.into());
         }
         if !(self.mempool_snapshot_max_bytes >= 1024 * 1024
             && self.mempool_snapshot_max_bytes < u64::try_from(usize::MAX).unwrap_or(u64::MAX))
@@ -1081,6 +1120,57 @@ fn materialize_rpc(
     }
 }
 
+fn resolve_mempool_limits(settings: &UserConfig) -> Result<MempoolLimits, ConfigError> {
+    let defaults = MempoolLimits::default();
+    let incremental_relay_fee_sat_per_kvb = settings.incrementalrelayfee.map_or(
+        defaults.incremental_relay_fee_sat_per_kvb,
+        RelayFee::sat_per_kvb,
+    );
+    let min_relay_fee_sat_per_kvb = settings.minrelaytxfee.map_or(
+        defaults
+            .min_relay_fee_sat_per_kvb
+            .max(incremental_relay_fee_sat_per_kvb),
+        RelayFee::sat_per_kvb,
+    );
+    let max_total_bytes = match settings.maxmempool {
+        Some(mb) => mb.checked_mul(1_000_000).ok_or(ConfigError::MempoolBytes)?,
+        None => defaults.max_total_bytes,
+    };
+    let cluster_count = match settings.limitclustercount {
+        Some(count) => u32::try_from(count).map_err(|_| ConfigError::MempoolClusterCount)?,
+        None => defaults.cluster_count,
+    };
+    let cluster_size_vbytes = match settings.limitclustersize {
+        Some(kvb) => kvb
+            .checked_mul(1_000)
+            .ok_or(ConfigError::MempoolClusterSize)?,
+        None => defaults.cluster_size_vbytes,
+    };
+    let standard = defaults.standardness;
+    let max_datacarrier_bytes = if settings.datacarrier == Some(false) {
+        None
+    } else {
+        settings.datacarriersize.or(standard.max_datacarrier_bytes)
+    };
+    Ok(MempoolLimits {
+        min_relay_fee_sat_per_kvb,
+        incremental_relay_fee_sat_per_kvb,
+        max_total_bytes,
+        cluster_count,
+        cluster_size_vbytes,
+        standardness: StandardnessPolicy {
+            dust_relay_fee: settings
+                .dustrelayfee
+                .map_or(standard.dust_relay_fee, RelayFee::sat_per_kvb),
+            max_datacarrier_bytes,
+            permit_bare_multisig: settings
+                .permitbaremultisig
+                .unwrap_or(standard.permit_bare_multisig),
+        },
+        ..defaults
+    })
+}
+
 pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     let mut settings = UserConfig::default();
     for layer in layers {
@@ -1097,7 +1187,8 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
         .into());
     }
     let selection = settings.network.unwrap_or(NetworkSelection::Mainnet);
-    let mut config = NodeConfig::materialize(&settings, selection);
+    let mempool_limits = resolve_mempool_limits(&settings)?;
+    let mut config = NodeConfig::materialize(&settings, selection, mempool_limits);
     config.pool = resolve_pool(&settings)?;
     if let Some(weight) = settings.mining.reserved_weight {
         config.mining.coinbase_reserve = bitcoin_rs_wire::mining::CoinbaseReserve::external(weight);
@@ -1783,6 +1874,72 @@ mod tests {
             ..Default::default()
         };
         assert!(resolved(&[&layer, &enable]).persist_mempool);
+    }
+
+    // POL-01
+    #[test]
+    fn mempool_policy_resolves_explicit_choices_after_overlay() -> Result<(), TestError> {
+        let lower: UserConfig = toml::from_str(
+            r#"
+                incrementalrelayfee = "0.00000250"
+                datacarrier = false
+                datacarriersize = 120
+            "#,
+        )?;
+        let limits = super::resolve(&[&lower])?.mempool_limits;
+        assert_eq!(limits.min_relay_fee_sat_per_kvb, 250);
+        assert_eq!(limits.standardness.max_datacarrier_bytes, None);
+
+        let mut env = UserConfig::default();
+        env.apply_env("BITCOIN_RS_MINRELAYTXFEE", "0".as_ref())?;
+        env.apply_env("BITCOIN_RS_DATACARRIERSIZE", "81".as_ref())?;
+        let limits = super::resolve(&[&lower, &env])?.mempool_limits;
+        assert_eq!(limits.min_relay_fee_sat_per_kvb, 0);
+        assert_eq!(limits.incremental_relay_fee_sat_per_kvb, 250);
+        assert_eq!(limits.standardness.max_datacarrier_bytes, None);
+
+        let upper = UserConfig {
+            datacarrier: Some(true),
+            ..Default::default()
+        };
+        let limits = super::resolve(&[&lower, &env, &upper])?.mempool_limits;
+        assert_eq!(limits.standardness.max_datacarrier_bytes, Some(81));
+        Ok(())
+    }
+
+    // POL-01
+    #[test]
+    fn mempool_policy_rejects_unrepresentable_or_empty_limits() {
+        for mb in [0, u64::MAX / 1_000_000 + 1] {
+            let layer = UserConfig {
+                maxmempool: Some(mb),
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::resolve(&[&layer]),
+                Err(ConfigError::MempoolBytes)
+            ));
+        }
+        for kvb in [0, u64::MAX / 4_000 + 1, u64::MAX / 1_000 + 1] {
+            let layer = UserConfig {
+                limitclustersize: Some(kvb),
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::resolve(&[&layer]),
+                Err(ConfigError::MempoolClusterSize)
+            ));
+        }
+        for count in [0, 65, u64::from(u32::MAX) + 2] {
+            let layer = UserConfig {
+                limitclustercount: Some(count),
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::resolve(&[&layer]),
+                Err(ConfigError::MempoolClusterCount)
+            ));
+        }
     }
 
     #[test]

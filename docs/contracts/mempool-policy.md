@@ -10,11 +10,16 @@ The deviation notes in that registry carry the rationale.
 ### `POL-01`: Core 31.1 policy pin and versioned `AdmissionPolicy`
 
 - Core source and binary identities are pinned by the reference-set manifest.
-- Tests use the selected rates explicitly: minimum and incremental relay 1,000 sat/kvB, dust 3,000 sat/kvB, and nulldata budget 83 bytes.
-- Core 31.1 defaults to 100 sat/kvB for both relay rates.
-- These selected settings are not a claim about upstream defaults.
-- Implemented owners are `MempoolLimits` and `MempoolPolicySnapshot`.
-- Cluster count is 64, cluster weight is at most 404,000, and at most 100 distinct direct-conflict clusters participate in a replacement.
+- `MempoolLimits` sets the relay fees, memory limit, cluster limits, and `StandardnessPolicy` at startup.
+- The minimum and incremental relay fees each default to 100 sat/kvB, as in Core 31.1.
+- The minimum fee sets the relay floor. The incremental fee sets the replacement charge and the fee increase after eviction.
+- The default memory limit is 300,000,000 bytes.
+- By default, a cluster can contain at most 64 transactions and 101,000 virtual bytes (404,000 weight units).
+- A replacement can involve at most 100 distinct direct-conflict clusters.
+- The dust relay fee defaults to 3,000 sat/kvB.
+- By default, the aggregate nulldata budget is 83 bytes per transaction. It includes each script's CompactSize length.
+- If `max_datacarrier_bytes` is `None`, admission rejects all nulldata outputs. `MempoolPolicySnapshot` reports a zero budget.
+- The node permits bare multisig outputs by default.
 - `MAX_PACKAGE_COUNT` is 25.
 - Raw trusted insertion MAY supply a policy vsize.
 - Production admission derives sigop-adjusted weight and size.
@@ -35,11 +40,11 @@ The deviation notes in that registry carry the rationale.
 - Resident fees and positively confirmed fees are excluded.
 - Native package admission uses the same preparation, scripts, graph/TRUC, and ephemeral-spend owners.
 - It does not perform replacement or capacity eviction.
-- `submit_rpc_package` uses this same stamped atomic operation for a singleton or 1-parent-1-child package.
+- `submit_rpc_package` accepts a singleton or one child after its independent direct parents.
 - Like pinned Core `AcceptPackage`, it first admits individually eligible members.
 - It then retries fee and missing-input failures together.
 - An independently accepted parent survives child refusal.
-- A fee-dependent pair commits together.
+- The gateway commits the remaining fee-dependent members together.
 - Chain reads, script execution, and fee-diagram solving run outside write locks.
 - Callbacks run after pool and lifecycle locks are released.
 
@@ -130,8 +135,9 @@ The deviation notes in that registry carry the rationale.
 - Combined package previews enforce count, weight, txid uniqueness, dependency order, internal consistency, and projected cluster bounds.
 - The first precheck failure leaves other rows unfinished.
 - Script failures preserve only earlier script-success rows.
-- `submitpackage` supports singletons and 1p1c only.
-- Wider packages and replacement are explicitly refused.
+- `submitpackage` accepts up to 25 transactions. For multiple transactions, the last transaction must spend an output from each preceding transaction.
+- The parents must not spend one another's outputs.
+- More than 25 transactions cause `PackageCount`. An invalid child-with-parents topology causes `PackageTopology`.
 - Esplora `/txs/package` stays 404.
 - RPC submission excludes resident fees, reports different-witness residents, and caps each new member's modified feerate before scripts.
 - Native submission retains its existing base-fee guard and confirmed-member deduplication.
@@ -145,7 +151,7 @@ The deviation notes in that registry carry the rationale.
 - At most one ephemeral dust output is standard.
 - Both actual and modified fees MUST be zero.
 - Any child of that unconfirmed transaction MUST spend its dust.
-- The selected positive relay floor cannot admit such a parent alone.
+- At the default relay floor, a zero-fee parent cannot enter the pool alone.
 
 ### `POL-06`: Preview purity and finality
 
@@ -174,7 +180,8 @@ The deviation notes in that registry carry the rationale.
 - Fourth, it refuses a transaction whose executable legacy sigops exceed BIP54's 2,500.
 - The reason is `bad-txns-nonstandard-inputs`.
 - A bare multisig outpoint stays standard up to Core's 20-key shape.
-- That shape is wider than the 3-key limit on new outputs.
+- New bare multisig outputs can have at most three keys.
+- If `permit_bare_multisig` is false, admission rejects new bare multisig outputs. It still permits spends of existing bare multisig outputs.
 - Witness standardness requires a direct or P2SH-wrapped witness program for every non-empty witness.
 - It refuses a witness on a P2A output.
 - It refuses a taproot annex.

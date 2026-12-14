@@ -52,7 +52,7 @@ impl Mempool {
                 rolling_fee_bump: None,
             });
         }
-        let incremental = self.policy_snapshot().incremental_relay_fee_sat_per_kvb;
+        let incremental = self.limits.incremental_relay_fee_sat_per_kvb;
         let mut projected = size;
         let mut selected = Vec::new();
         let mut bump = None;
@@ -234,6 +234,7 @@ mod tests {
     fn eviction_bumps_rolling_min_fee() {
         let mut pool = Mempool::new(MempoolLimits {
             min_relay_fee_sat_per_kvb: 1_000,
+            incremental_relay_fee_sat_per_kvb: 1_000,
             max_total_bytes: 2 * unit(1),
             ..MempoolLimits::default()
         });

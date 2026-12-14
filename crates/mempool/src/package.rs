@@ -115,7 +115,7 @@ pub(crate) fn missing_ephemeral_spends(
 }
 
 pub(crate) struct PackageChecks {
-    graph: Result<crate::pool::fee_policy::PolicyGraph, crate::RbfError>,
+    preview_graph: Option<Result<crate::pool::fee_policy::PolicyGraph, crate::RbfError>>,
     limits: crate::MempoolLimits,
     truc: Result<(), crate::TrucError>,
     dust_child: Option<usize>,
@@ -146,15 +146,39 @@ pub(crate) fn capture_package_checks(
     txs: &[Tx],
     entries: &[crate::MempoolEntry],
 ) -> PackageChecks {
+    let mut checks = capture_submission_checks(
+        pool,
+        txs,
+        entries,
+        crate::gateway::AdmissionMode::PackageTest,
+    );
+    checks.preview_graph = Some(pool.projected_graphs(entries, &[]).map(|(_, after)| after));
+    checks
+}
+
+pub(crate) fn capture_submission_checks(
+    pool: &Mempool,
+    txs: &[Tx],
+    entries: &[crate::MempoolEntry],
+    mode: crate::gateway::AdmissionMode,
+) -> PackageChecks {
+    let dust_rate = pool.policy_snapshot().standardness.dust_relay_fee;
+    let dust_child = missing_ephemeral_spends(pool, txs, dust_rate).or_else(|| {
+        if matches!(mode, crate::gateway::AdmissionMode::PackageRpcSubmit(_))
+            && txs
+                .last()
+                .is_some_and(|tx| crate::standardness::tx_has_dust_outputs(tx, dust_rate))
+        {
+            txs.len().checked_sub(1)
+        } else {
+            None
+        }
+    });
     PackageChecks {
-        graph: pool.projected_graphs(entries, &[]).map(|(_, after)| after),
+        preview_graph: None,
         limits: pool.limits,
         truc: pool.check_package_truc(txs, &entries.iter().map(|e| e.vsize).collect::<Vec<_>>()),
-        dust_child: missing_ephemeral_spends(
-            pool,
-            txs,
-            pool.policy_snapshot().standardness.dust_relay_fee,
-        ),
+        dust_child,
     }
 }
 
@@ -222,10 +246,9 @@ pub(crate) fn finish_package(
         facts.package_error = aggregate_error;
         return facts;
     }
-    match checks
-        .graph
-        .and_then(|graph| graph.check_limits(checks.limits))
-    {
+    match checks.preview_graph.map_or(Ok(()), |graph| {
+        graph.and_then(|graph| graph.check_limits(checks.limits))
+    }) {
         Ok(()) => {}
         Err(crate::RbfError::Mempool(crate::MempoolError::Policy(
             crate::PolicyError::ClusterCountLimit | crate::PolicyError::ClusterSizeLimit,
@@ -234,17 +257,7 @@ pub(crate) fn finish_package(
             return facts;
         }
         Err(error) => {
-            facts.package_error = Some(
-                if matches!(
-                    mode,
-                    crate::gateway::AdmissionMode::PackageSubmit
-                        | crate::gateway::AdmissionMode::PackageRpcSubmit(_)
-                ) {
-                    AcceptanceRejectReason::Mempool(error.into_pool_error())
-                } else {
-                    AcceptanceRejectReason::Replacement(error)
-                },
-            );
+            facts.package_error = Some(AcceptanceRejectReason::Replacement(error));
             return facts;
         }
     }
@@ -1076,16 +1089,7 @@ mod tests {
                 0,
                 &chain
             ),
-            Err(AcceptanceRejectReason::PackageUnsupported.into())
-        );
-        assert_eq!(
-            gateway.submit_rpc_package(
-                &[parent.clone(), parent.clone(), parent.clone()],
-                None,
-                0,
-                &chain
-            ),
-            Err(AcceptanceRejectReason::PackageUnsupported.into())
+            Err(AcceptanceRejectReason::PackageTopology.into())
         );
         gateway.prioritise(parent.txid(), 10_000)?;
         let capped =
@@ -1345,13 +1349,22 @@ mod tests {
             &chain,
         )?;
         let history = gateway.read().estimator_history();
-        let replacement = spend(&[coin(834)], &[97_000], false);
-        let child = spend(&[OutPoint::new(replacement.txid(), 0)], &[95_000], true);
+        let replacement = spend(&[coin(834)], &[100_000, 0], false);
+        let child = spend(
+            &[
+                OutPoint::new(replacement.txid(), 0),
+                OutPoint::new(replacement.txid(), 1),
+            ],
+            &[99_000],
+            true,
+        );
         let result =
             gateway.submit_rpc_package(&[replacement, child], None, unix_time_secs(), &chain)?;
         assert_eq!(
             result.tx_results[0],
-            crate::PackageTxResult::Rejected(AcceptanceRejectReason::MempoolConflict.into())
+            crate::PackageTxResult::Rejected(
+                AcceptanceRejectReason::Replacement(RbfError::Rule3InsufficientAbsoluteFee).into()
+            )
         );
         assert!(gateway.read().contains_txid(&resident.txid()));
         assert_eq!(gateway.read().len(), 1);

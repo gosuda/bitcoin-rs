@@ -73,6 +73,10 @@ pub enum OptionParseError {
         value: String,
         expected: &'static str,
     },
+    #[error(
+        "expected a nonnegative BTC/kvB fee within MAX_MONEY with at most eight decimal places"
+    )]
+    RelayFee,
     #[error("p2p magic must be exactly eight hexadecimal characters")]
     P2pMagic,
     #[error("connect peer `{value}` must include a port")]
@@ -94,6 +98,33 @@ pub enum OptionParseError {
     BlankOnlynetList,
     #[error("{expected}")]
     PeerNetwork { expected: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayFee(u64);
+
+impl RelayFee {
+    #[must_use]
+    pub const fn sat_per_kvb(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::str::FromStr for RelayFee {
+    type Err = OptionParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text.split_once('.').is_some_and(|(_, part)| part.len() > 8) {
+            return Err(OptionParseError::RelayFee);
+        }
+        let amount = bitcoin::Amount::from_str_in(text, bitcoin::Denomination::Bitcoin)
+            .map_err(|_| OptionParseError::RelayFee)?;
+        if amount > bitcoin::Amount::MAX_MONEY {
+            return Err(OptionParseError::RelayFee);
+        }
+        Ok(Self(amount.to_sat()))
+    }
 }
 
 pub fn parse_validation_mode(value: &str) -> std::result::Result<ValidationMode, OptionParseError> {
@@ -503,6 +534,60 @@ macro_rules! option_rows {
                     cli[#[arg(long = "persist-mempool")]]
                     env["BITCOIN_RS_PERSIST_MEMPOOL", parse_bool]
                     toml native("persist_mempool")
+                }
+                minrelaytxfee: Option<$crate::options::RelayFee> {
+                    cli[#[arg(long = "minrelaytxfee", value_name = "BTC/kvB")]]
+                    env["BITCOIN_RS_MINRELAYTXFEE", str::parse]
+                    toml text("minrelaytxfee", str::parse)
+                    conf["minrelaytxfee"]
+                }
+                incrementalrelayfee: Option<$crate::options::RelayFee> {
+                    cli[#[arg(long = "incrementalrelayfee", value_name = "BTC/kvB")]]
+                    env["BITCOIN_RS_INCREMENTALRELAYFEE", str::parse]
+                    toml text("incrementalrelayfee", str::parse)
+                    conf["incrementalrelayfee"]
+                }
+                maxmempool: Option<u64> {
+                    cli[#[arg(long = "maxmempool", value_name = "MB")]]
+                    env["BITCOIN_RS_MAXMEMPOOL", str::parse]
+                    toml native("maxmempool")
+                    conf["maxmempool"]
+                }
+                dustrelayfee: Option<$crate::options::RelayFee> {
+                    cli[#[arg(long = "dustrelayfee", value_name = "BTC/kvB")]]
+                    env["BITCOIN_RS_DUSTRELAYFEE", str::parse]
+                    toml text("dustrelayfee", str::parse)
+                    conf["dustrelayfee"]
+                }
+                datacarrier: Option<bool> {
+                    cli[#[arg(long = "datacarrier", num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]]
+                    env["BITCOIN_RS_DATACARRIER", parse_bool]
+                    toml native("datacarrier")
+                    conf["datacarrier"]
+                }
+                datacarriersize: Option<usize> {
+                    cli[#[arg(long = "datacarriersize", value_name = "BYTES")]]
+                    env["BITCOIN_RS_DATACARRIERSIZE", str::parse]
+                    toml native("datacarriersize")
+                    conf["datacarriersize"]
+                }
+                permitbaremultisig: Option<bool> {
+                    cli[#[arg(long = "permitbaremultisig", num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]]
+                    env["BITCOIN_RS_PERMITBAREMULTISIG", parse_bool]
+                    toml native("permitbaremultisig")
+                    conf["permitbaremultisig"]
+                }
+                limitclustercount: Option<u64> {
+                    cli[#[arg(long = "limitclustercount", value_name = "COUNT")]]
+                    env["BITCOIN_RS_LIMITCLUSTERCOUNT", str::parse]
+                    toml native("limitclustercount")
+                    conf["limitclustercount"]
+                }
+                limitclustersize: Option<u64> {
+                    cli[#[arg(long = "limitclustersize", value_name = "kvB")]]
+                    env["BITCOIN_RS_LIMITCLUSTERSIZE", str::parse]
+                    toml native("limitclustersize")
+                    conf["limitclustersize"]
                 }
                 mempool_snapshot_max_mb: Option<u64> {
                     cli[#[arg(long = "mempool-snapshot-max-mb")]]
@@ -925,6 +1010,31 @@ option_rows!(emit_user_config);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // POL-01
+    #[test]
+    fn relay_fee_requires_exact_nonnegative_btc_per_kvb() -> Result<(), OptionParseError> {
+        for (text, sats) in [
+            ("0", 0),
+            ("0.00000001", 1),
+            ("1.23000001", 123_000_001),
+            ("21000000", 2_100_000_000_000_000),
+        ] {
+            assert_eq!(text.parse::<RelayFee>()?.sat_per_kvb(), sats);
+        }
+        for text in [
+            "",
+            "-1",
+            "1e-8",
+            "0.000000001",
+            "0.000000010",
+            "21000000.00000001",
+            "184467440737.09551616",
+        ] {
+            assert!(text.parse::<RelayFee>().is_err(), "{text:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn parse_network_maps_an_unknown_name_to_the_network_variant() {

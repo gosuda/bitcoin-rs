@@ -3174,6 +3174,119 @@ mod tests {
         consensus_bytes(tx).to_lower_hex_string()
     }
 
+    fn package_child(parents: &[Tx], vout: u32, value: u64) -> Tx {
+        let mut child = retry_tx(OutPoint::new(parents[0].txid(), vout), value);
+        child.version = parents[0].version;
+        for parent in &parents[1..] {
+            let mut input = child.inputs[0].clone();
+            input.previous_output.txid = parent.txid();
+            child.inputs.push(input);
+        }
+        child
+    }
+
+    #[test]
+    fn submitpackage_checks_count_and_topology_before_admitting_up_to_24_parents()
+    -> Result<(), crate::test_error::TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+        let mut txs: Vec<_> = (1..=24)
+            .map(|tag| retry_tx(retry_fund_utxo(&ctx, tag, 10_000), 9_000))
+            .collect();
+        let mut raws: Vec<_> = txs.iter().map(retry_raw_hex).collect();
+        let topology = handler
+            .dispatch("submitpackage", &json!([&raws]))
+            .expect_err("independent parents without a common child");
+        assert_eq!(topology.code(), RpcError::CORE_VERIFY_ERROR);
+        let count = handler
+            .dispatch("submitpackage", &json!([vec!["not hex"; 26]]))
+            .expect_err("count must fail before decoding");
+        assert_eq!(count.code(), RpcError::CORE_INVALID_PARAMETER);
+        assert!(ctx.mempool.gateway.read().is_empty());
+
+        let child = package_child(&txs, 0, 24 * 9_000 - 4_000);
+        raws.push(retry_raw_hex(&child));
+        txs.push(child);
+        let reply = handler.dispatch("submitpackage", &json!({"package": raws}))?;
+        assert_eq!(reply["package_msg"], json!("success"));
+        assert_eq!(reply["replaced-transactions"], json!([]));
+        let pool = ctx.mempool.gateway.read();
+        for tx in &txs {
+            let row = &reply["tx-results"][tx.wtxid().to_string().as_str()];
+            assert_eq!(row["txid"], json!(tx.txid().to_string()));
+            assert!(pool.contains_txid(&tx.txid()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn submitpackage_replaces_only_a_sole_truc_sibling_with_one_parent()
+    -> Result<(), crate::test_error::TestError> {
+        for (parent_count, descendants) in [(1_u8, 1), (1, 2), (2, 1)] {
+            let ctx = Arc::new(Context::new());
+            let handler = Handler::new(Arc::clone(&ctx));
+            let mut parents = Vec::new();
+            for tag in 1..=parent_count {
+                let mut parent = retry_tx(retry_fund_utxo(&ctx, tag, 100_000), 49_000);
+                parent.version = 3;
+                parent.outputs.push(parent.outputs[0].clone());
+                handler.dispatch("sendrawtransaction", &json!([retry_raw_hex(&parent)]))?;
+                parents.push(parent);
+            }
+            let child_value = u64::from(parent_count) * 49_000 - 1_000;
+            let mut children = vec![package_child(&parents, 0, child_value)];
+            if descendants == 2 {
+                children.push(package_child(&children, 0, 47_000));
+            }
+            for child in &children {
+                ctx.mempool.gateway.insert_entry(
+                    AdmissionOrigin::Rpc,
+                    MempoolEntry::new(
+                        Arc::new(child.clone()),
+                        u32::try_from(child.vsize())?,
+                        1_000,
+                        super::unix_time_secs(),
+                        1,
+                        0,
+                    ),
+                )?;
+            }
+            let candidate = package_child(&parents[..1], 1, 44_000);
+            let other = retry_tx(retry_fund_utxo(&ctx, 3, 10_000), 9_000);
+            let before = ctx.mempool.gateway.read().sequence_number();
+            let preview = handler.dispatch(
+                "testmempoolaccept",
+                &json!([[retry_raw_hex(&candidate), retry_raw_hex(&other)]]),
+            )?;
+            assert_eq!(preview[0]["reject-reason"], json!("TRUC-violation"));
+            assert_eq!(ctx.mempool.gateway.read().sequence_number(), before);
+
+            let result = handler.dispatch(
+                "submitpackage",
+                &json!([[retry_raw_hex(&parents[0]), retry_raw_hex(&candidate)]]),
+            )?;
+            let pool = ctx.mempool.gateway.read();
+            assert!(parents.iter().all(|tx| pool.contains_txid(&tx.txid())));
+            if parent_count == 1 && descendants == 1 {
+                assert_eq!(result["package_msg"], json!("success"));
+                assert_eq!(
+                    result["replaced-transactions"],
+                    json!([children[0].txid().to_string()])
+                );
+                assert!(!pool.contains_txid(&children[0].txid()));
+                assert!(pool.contains_txid(&candidate.txid()));
+            } else {
+                let row = &result["tx-results"][candidate.wtxid().to_string().as_str()];
+                assert_eq!(row["error"], json!("TRUC-violation"));
+                assert_eq!(result["replaced-transactions"], json!([]));
+                assert_eq!(pool.sequence_number(), before);
+                assert!(children.iter().all(|tx| pool.contains_txid(&tx.txid())));
+                assert!(!pool.contains_txid(&candidate.txid()));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn sendrawtransaction_rebuilds_admission_context_after_transient_rejection() {
         let ctx = Arc::new(Context::new());
