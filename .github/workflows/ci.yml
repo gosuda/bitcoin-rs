@@ -51,6 +51,7 @@ jobs:
         run: |
           for f in deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+          python3 -m unittest discover -s tools/relay-reconciliation -p 'test_*.py' -v
 
   fuzz:
     name: fuzz${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
