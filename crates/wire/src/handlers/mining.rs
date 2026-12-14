@@ -572,7 +572,7 @@ fn ensure_client_supports_mandatory_rules(
     client_rules: &[MiningRule],
 ) -> Result<(), RpcError> {
     for rule in &template.rules {
-        if !rule_is_mandatory(rule.as_str()) {
+        if mandatory_rule_name(rule.as_str()).is_none() {
             continue;
         }
         if !client_supports_rule(client_rules, rule.as_str()) {
@@ -585,8 +585,12 @@ fn ensure_client_supports_mandatory_rules(
     Ok(())
 }
 
-fn rule_is_mandatory(rule: &str) -> bool {
-    matches!(rule, "segwit" | "signet")
+fn mandatory_rule_name(rule: &str) -> Option<&'static str> {
+    match rule {
+        "segwit" => Some("!segwit"),
+        "signet" => Some("!signet"),
+        _ => None,
+    }
 }
 
 fn ensure_template_ready(ctx: &Context) -> Result<(), RpcError> {
@@ -636,11 +640,9 @@ fn render_block_template(template: &BlockTemplate) -> Result<Value, RpcError> {
         .rules
         .iter()
         .map(|rule| {
-            if rule_is_mandatory(rule.as_str()) {
-                format!("!{}", rule.as_str())
-            } else {
-                rule.as_str().to_owned()
-            }
+            mandatory_rule_name(rule.as_str())
+                .unwrap_or(rule.as_str())
+                .to_owned()
         })
         .collect::<Vec<_>>();
     let version_bits_available = template
