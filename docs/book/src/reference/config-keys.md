@@ -69,7 +69,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 
 For an externally managed onion service, use `p2p_listen = ["127.0.0.1:8334=onion"]` in TOML or `bind=127.0.0.1:8334=onion` in `bitcoin.conf`. The `=onion` tag requires a single loopback listener with a fixed, nonzero port. It cannot share a socket with a proxy or SAM bridge or run with `tor_control`. If `onlynet` restricts the available networks, include `onion`. The tag does not supply an outbound route.
 
-`v2_only = true` requires encrypted BIP324 transport in both directions and disables v1 fallback. The node rejects `v2_only = true` together with `v2_transport = false`. The independent `blocksonly` setting disables high-bandwidth compact-block relay when true.
+`v2_only = true` requires encrypted BIP324 transport in both directions and disables v1 fallback. The node rejects `v2_only = true` together with `v2_transport = false`. With `blocksonly = true`, the node disables transaction relay and requests full blocks. It still serves compact blocks to peers that request them.
 
 `p2p_noban`, `connect`, and `onlynet` take TOML arrays of strings, and their environment form accepts a comma-separated list. A blank `BITCOIN_RS_ONLYNET` value is an error; unset it to keep the file value. `ua_comments` takes one comment per array entry or repeated `uacomment=` line and has no environment form.
 

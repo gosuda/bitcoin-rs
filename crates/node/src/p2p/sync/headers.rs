@@ -67,7 +67,11 @@ impl BlockSync {
         });
     }
 
-    pub(super) fn drain_inbound_headers(&self) {
+    pub(super) fn drain_inbound_headers(
+        &self,
+    ) -> smallvec::SmallVec<[PeerSource; MAX_HEADER_BATCHES_PER_TICK]> {
+        let mut embedded = smallvec::SmallVec::new();
+        let mut responses = smallvec::SmallVec::<[PeerSource; MAX_HEADER_BATCHES_PER_TICK]>::new();
         let mut total_headers = 0_usize;
         let mut credit_refresh_needed = false;
         let mut direct_fetch: Vec<(PeerSource, Hash256)> = Vec::new();
@@ -83,6 +87,11 @@ impl BlockSync {
             else {
                 break;
             };
+            if wire_response {
+                responses.extend(source);
+            } else {
+                embedded.extend(source);
+            }
             let batch_len = headers.len();
             total_headers = total_headers.saturating_add(batch_len);
             if source.is_some_and(|source| !self.peer_table.is_current(source)) {
@@ -140,6 +149,8 @@ impl BlockSync {
             );
         }
         self.post_headers_drain(credit_refresh_needed, direct_fetch, total_headers);
+        self.header_ingress.finish(&responses);
+        embedded
     }
 
     fn handle_header_admission(

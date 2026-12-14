@@ -459,7 +459,6 @@ impl BlockAnnouncer {
         }
         if peer_state.compact_high_bandwidth != Some(true)
             || peer_state.compact_version != Some(COMPACT_BLOCK_VERSION)
-            || self.config.blocksonly
         {
             return None;
         }
@@ -2306,8 +2305,9 @@ mod tests {
         );
     }
 
+    // P2P-01, P2P-07
     #[test]
-    fn test_blocksonly_suppresses_compact_announcement() {
+    fn blocksonly_honors_requested_compact_pushes_without_selecting_a_supplier() {
         let chain = Arc::new(MockAnnounceChain::new(3));
         let table = Arc::new(PeerTable::new());
         let announcer = BlockAnnouncer::new(
@@ -2316,25 +2316,25 @@ mod tests {
             BlockAnnounceConfig { blocksonly: true },
         );
 
-        let addr = test_addr(1041);
-        let (_lease, _rx) = setup_peer(&table, &announcer, addr, true);
-        note_compact_preference(&table, addr, true, 2);
-        assert!(table.note_useful_block(source(&table, addr)));
-        let promote_msgs = announcer.reconcile_high_bandwidth_peers();
-        assert!(
-            promote_msgs.is_empty(),
-            "blocksonly must suppress promotion to compact relay"
-        );
-        assert_eq!(announcer.high_bandwidth_requested_peers(), Vec::new());
+        let requested = test_addr(1041);
+        let ordinary = test_addr(1042);
+        let (_first, requested_rx) = setup_peer(&table, &announcer, requested, true);
+        let (_second, ordinary_rx) = setup_peer(&table, &announcer, ordinary, true);
+        for (addr, high_bandwidth) in [(requested, true), (ordinary, false)] {
+            note_compact_preference(&table, addr, high_bandwidth, 2);
+            assert!(table.note_useful_block(source(&table, addr)));
+            mark_known(&table, &announcer, addr, chain.hash_at(1));
+        }
+        assert!(announcer.reconcile_high_bandwidth_peers().is_empty());
+        assert!(announcer.high_bandwidth_requested_peers().is_empty());
 
-        mark_known(&table, &announcer, addr, chain.hash_at(1));
-        let sent = announcer.process_tip();
-
-        assert_eq!(sent.len(), 1);
-        assert!(
-            matches!(sent[0].1, Message::Headers(_)),
-            "blocksonly must announce via Headers, not CmpctBlock"
-        );
+        announcer.process_tip();
+        assert!(matches!(
+            requested_rx.try_recv(),
+            Ok(Message::CmpctBlock(_))
+        ));
+        assert!(matches!(ordinary_rx.try_recv(), Ok(Message::Headers(_))));
+        assert!(requested_rx.is_empty() && ordinary_rx.is_empty());
     }
 
     #[test]
