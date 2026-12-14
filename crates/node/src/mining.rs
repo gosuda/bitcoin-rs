@@ -247,7 +247,7 @@ impl MiningCoordinator {
         payload: &AccountedBlock,
         generation: Option<coordinator::GenerationKey>,
     ) -> Result<BlockValidationResult, MiningControlError> {
-        let still_current = generation.map(|key| move || self.service.live_generation_key() == key);
+        let still_current = generation.map(|key| move || self.service.chain_is_current(key));
         match self
             .chainstate
             .submit_block(&payload.image, &self.followers, still_current)
@@ -261,6 +261,11 @@ impl MiningCoordinator {
                 Ok(BlockValidationResult::Accepted)
             }
             Err(error) => match *error.source {
+                ConnectFailure::Apply(ApplyError::ConcurrentChainChange)
+                    if generation.is_some() =>
+                {
+                    Err(coordinator::generation_race())
+                }
                 ConnectFailure::Apply(source) | ConnectFailure::Settlement(source) => {
                     map_apply_error(source)
                 }
@@ -382,9 +387,7 @@ impl MempoolSnapshotSource for MempoolAdapter {
                 .applied_tip_snapshot()
                 .is_none_or(|tip| tip.hash != context.previous_block_hash)
             {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "applied tip changed during generate selection",
-                )));
+                return Err(coordinator::generation_race());
             }
             let snapshot = self.mempool.read().mining_snapshot();
             let mut prevouts = hashbrown::HashMap::new();
@@ -688,23 +691,18 @@ impl MiningControl for MiningCoordinator {
                     )));
                 }
                 self.refuse_while_quarantined()?;
-                let generation = matches!(request.selection, GenerateSelection::Mempool)
-                    .then(|| self.service.live_generation_key());
-                let assembled = match generation {
-                    Some(generation) => self
+                let generation = self.service.live_generation_key();
+                let assembled = match &request.selection {
+                    GenerateSelection::Mempool => self
                         .service
                         .assemble_fresh_for_generation(generation, &request.payout),
-                    None => self
-                        .service
-                        .assemble_fresh(&request.payout, &request.selection),
+                    selection => self.service.assemble_fresh(&request.payout, selection),
                 };
-                if generation.is_some_and(|key| self.service.live_generation_key() != key) {
+                if !self.service.chain_is_current(generation) {
                     continue;
                 }
                 let candidate = match assembled {
-                    Err(error) if generation.is_some() && error.is_template_generation_race() => {
-                        continue;
-                    }
+                    Err(error) if error.is_template_generation_race() => continue,
                     result => result?,
                 };
                 let mut block = candidate.into_unsolved_block().map_err(|error| {
@@ -712,16 +710,20 @@ impl MiningControl for MiningCoordinator {
                 })?;
                 if matches!(request.selection, GenerateSelection::Ordered(_)) {
                     let payload = AccountedBlock::encode(&self.block_memory, block)?;
-                    self.chainstate
-                        .validate_block(&payload.image)
-                        .map_err(|error| test_block_validity_error(&error))?;
+                    match self.chainstate.validate_block(&payload.image) {
+                        Ok(()) => {}
+                        Err(
+                            ApplyError::PrevHashMismatch { .. } | ApplyError::ConcurrentChainChange,
+                        ) => continue,
+                        Err(error) => return Err(test_block_validity_error(&error)),
+                    }
                     block = payload.image.into_block();
                 }
-                if generation.is_some_and(|key| self.service.live_generation_key() != key) {
+                if !self.service.chain_is_current(generation) {
                     continue;
                 }
                 let solved = solve_block_with_budget(&mut block, &mut remaining);
-                if generation.is_some_and(|key| self.service.live_generation_key() != key) {
+                if !self.service.chain_is_current(generation) {
                     continue;
                 }
                 solved.map_err(|error| {
@@ -738,39 +740,39 @@ impl MiningControl for MiningCoordinator {
                 let hash = block.block_hash();
                 let payload = AccountedBlock::encode(&self.block_memory, block)?;
                 let hex = bitcoin_rs_consensus::primitives::hex::hex_encode(payload.image.bytes());
-                if generation.is_some_and(|key| self.service.live_generation_key() != key) {
+                if !self.service.chain_is_current(generation) {
                     continue;
                 }
-                if request.submit {
-                    let clear = self.hold_clear()?;
-                    let submitted = self.submit(&payload, generation);
-                    drop(clear);
-                    match submitted {
-                        Ok(BlockValidationResult::Accepted) => {}
-                        Err(error)
-                            if generation.is_some() && error.is_template_generation_race() =>
-                        {
-                            continue;
-                        }
-                        result => {
-                            let other = result?;
-                            return Err(MiningControlError::Failed(CompactString::from(format!(
-                                "generated block was not accepted: {other:?}"
-                            ))));
-                        }
-                    }
+                let verdict = if request.submit {
+                    let _clear = self.hold_clear()?;
+                    self.submit(&payload, Some(generation))
                 } else {
                     let validation = self.propose(&payload.image);
-                    if generation.is_some_and(|key| self.service.live_generation_key() != key) {
+                    if !self.service.chain_is_current(generation) {
                         continue;
                     }
-                    let validation = validation?;
-                    if validation != BlockValidationResult::Accepted {
+                    self.refuse_while_quarantined()?;
+                    validation
+                };
+                match verdict {
+                    Ok(BlockValidationResult::Accepted) => {}
+                    Ok(BlockValidationResult::Rejected(reason))
+                        if reason.as_str() == bitcoin_rs_wire::mining::STALE_PARENT_REASON =>
+                    {
+                        continue;
+                    }
+                    Err(error) if error.is_template_generation_race() => continue,
+                    Err(error) => return Err(error),
+                    Ok(other) => {
+                        let reason = if request.submit {
+                            "was not accepted"
+                        } else {
+                            "failed validation"
+                        };
                         return Err(MiningControlError::Failed(CompactString::from(format!(
-                            "generated block failed validation: {validation:?}"
+                            "generated block {reason}: {other:?}"
                         ))));
                     }
-                    self.refuse_while_quarantined()?;
                 }
                 generated.push(GeneratedBlock { hash, hex });
                 continue 'blocks;
@@ -1537,7 +1539,7 @@ mod tests {
 
     // API-11, API-30, SYNC-05
     #[test]
-    fn fresh_submission_observes_fee_changes_while_waiting_for_admission()
+    fn fresh_submission_commits_across_fee_changes_while_waiting_for_admission()
     -> Result<(), crate::test_support::TestError> {
         use bitcoin_rs_consensus::primitives::{BlockImage, Network};
         use bitcoin_rs_wire::mining::{CoinbaseReserve, GenerateRequest, solve_block};
@@ -1569,10 +1571,7 @@ mod tests {
         let before_gate = gateway
             .stable_generation()
             .ok_or(crate::test_support::TestError::Missing("open admission"))?;
-        let before_tip = state
-            .chainstate()
-            .applied_tip_snapshot()
-            .map(|tip| tip.hash);
+        let expected = Hash256::from(payload.image.block_hash());
         let result = std::thread::scope(|scope| {
             let mut pool = gateway.pool().write();
             let (entered_tx, entered_rx) = mpsc::channel();
@@ -1597,13 +1596,13 @@ mod tests {
                 crate::test_support::TestError::ExpectationFailed("submission thread panicked")
             })
         })?;
-        assert!(matches!(result, Err(error) if error.is_template_generation_race()));
+        assert_eq!(result?, BlockValidationResult::Accepted);
         assert_eq!(
             state
                 .chainstate()
                 .applied_tip_snapshot()
                 .map(|tip| tip.hash),
-            before_tip
+            Some(expected)
         );
         assert_eq!(gateway.stable_generation(), Some(before_gate + 2));
         let fresh = mining.service.live_generation_key();

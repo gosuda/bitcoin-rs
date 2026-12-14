@@ -359,6 +359,17 @@ impl MiningService {
         }
     }
 
+    pub(super) fn chain_is_current(&self, generation: GenerationKey) -> bool {
+        if let Some(epoch) = self.applied_tip.applied_epoch()
+            && epoch.commit_id != 0
+        {
+            return epoch.tip.hash == generation.tip_hash
+                && epoch.commit_id == generation.commit_id;
+        }
+        let live = self.live_generation_key();
+        (live.tip_hash, live.commit_id) == (generation.tip_hash, generation.commit_id)
+    }
+
     fn publish_locked(&self, state: &mut CoordinatorState, key: GenerationKey) {
         if let Some(previous) = state.published
             && previous != key
@@ -985,16 +996,15 @@ impl MiningService {
         let context = self.context_for_generation(generation)?;
         let body = self
             .mempool
-            .select_template(
-                Some((generation.mempool_sequence, generation.fee_delta_sequence)),
-                &context,
-                payout,
-                None,
-            )?
+            .select_template(None, &context, payout, None)?
             .ok_or_else(generation_race)?;
         let candidate = finish_candidate(&context, &body, payout)
             .map_err(|error| MiningControlError::Failed(CompactString::from(error.to_string())))?;
-        self.validate_candidate_for_key(generation, &candidate)?;
+        let result = self.chain.validate_candidate(&candidate);
+        if !self.chain_is_current(generation) {
+            return Err(generation_race());
+        }
+        result?;
         Ok(candidate)
     }
 }
@@ -4204,7 +4214,7 @@ mod tests {
 
     // API-30, SYNC-05
     #[test]
-    fn fresh_mempool_validation_refuses_changed_membership_or_fee_revision() {
+    fn fresh_mempool_validation_preserves_verdict_across_pool_revisions() {
         for (sequence, fee_revision) in [(6, 2), (5, 3)] {
             for reject in [false, true] {
                 let pool = Arc::new(StaticPool::new(5, 2));
@@ -4226,99 +4236,137 @@ mod tests {
                     pool,
                     chain,
                 );
-                assert!(matches!(
-                    service.assemble_fresh(&[], &GenerateSelection::Mempool),
-                    Err(error) if error.is_template_generation_race()
-                ));
+                let result = service.assemble_fresh(&[], &GenerateSelection::Mempool);
+                if reject {
+                    assert!(matches!(result, Err(MiningControlError::Rejected(_))));
+                } else {
+                    assert!(result.is_ok());
+                }
             }
         }
     }
 
     // API-30, SYNC-05
     #[test]
-    fn generate_retries_changed_revisions_and_bounds_persistent_churn() -> TestResult {
+    fn generate_accepts_pool_churn_but_retries_commit_changes() -> TestResult {
         use bitcoin_rs_wire::mining::{GenerateRequest, MiningControl};
-        use std::sync::atomic::AtomicU64;
 
-        for membership in [false, true] {
-            for churn in [false, true] {
-                for reject in [false, true] {
-                    let directory = tempfile::tempdir()?;
-                    let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
-                    config.data_dir = directory.path().join("node");
-                    config.p2p.listen.clear();
-                    let state = crate::state::NodeState::open(config, None)?;
-                    let _ = state
-                        .apply_block(&BlockImage::from_local(Network::Regtest.genesis_block()))?;
-                    let tip = state
-                        .chainstate()
-                        .applied_tip_snapshot()
-                        .ok_or(TestError::Missing("applied genesis"))?;
-                    let pool = Arc::new(StaticPool::new(5, 2));
-                    let calls = Arc::new(AtomicU64::new(0));
-                    let chain = {
-                        let pool = Arc::clone(&pool);
-                        let calls = Arc::clone(&calls);
-                        Arc::new(ValidationChain(move |_candidate: &Candidate| {
-                            let call = calls.fetch_add(1, Ordering::SeqCst);
-                            if call == 0 || churn {
-                                let change = call + 1;
-                                let (sequence, fee) = if membership {
-                                    (5 + change, 2)
-                                } else {
-                                    (5, 2 + change)
-                                };
-                                pool.set(sequence, fee);
-                                if reject {
-                                    return Err(MiningControlError::Rejected(CompactString::from(
-                                        "obsolete candidate",
-                                    )));
-                                }
-                            }
-                            Ok(())
-                        }))
-                    };
-                    let mut mining = crate::mining::MiningCoordinator::new(
-                        state.mempool_reader(),
-                        state.chainstate(),
-                        state.block_memory(),
-                        state.stable_read(),
-                        state.chain_followers(),
-                        vec![0x51],
-                        CoinbaseReserve::default(),
-                    );
-                    mining.service = service_with_chain(Some((*tip).clone()), pool, chain);
-                    let result = mining.generate(GenerateRequest {
-                        payout: vec![0x51],
-                        count: 1,
-                        max_tries: if churn {
-                            0
-                        } else {
-                            GenerateRequest::DEFAULT_MAX_TRIES
-                        },
-                        selection: GenerateSelection::Mempool,
-                        submit: false,
-                    });
-                    if churn {
-                        assert!(matches!(
-                            result,
-                            Err(error) if error.is_template_generation_race()
-                        ));
-                        assert_eq!(calls.load(Ordering::SeqCst), 8);
-                    } else {
-                        assert_eq!(result?.len(), 1);
-                        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for (membership_step, fee_step, epoch_changes) in
+            [(1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, 8)]
+        {
+            let directory = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+            config.data_dir = directory.path().join("node");
+            config.p2p.listen.clear();
+            let state = crate::state::NodeState::open(config, None)?;
+            state.apply_block(&BlockImage::from_local(Network::Regtest.genesis_block()))?;
+            let tip = state
+                .chainstate()
+                .applied_tip_snapshot()
+                .ok_or(TestError::Missing("applied genesis"))?;
+            let tip_source = Arc::new(StaticTip::new(Some((*tip).clone())));
+            let pool = Arc::new(StaticPool::new(5, 2));
+            let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let chain = {
+                let pool = Arc::clone(&pool);
+                let calls = Arc::clone(&calls);
+                let tip_source = Arc::clone(&tip_source);
+                Arc::new(ValidationChain(move |_candidate: &Candidate| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    pool.set(5 + membership_step * call, 2 + fee_step * call);
+                    if call <= epoch_changes {
+                        tip_source.set_epoch(tip_source.applied_tip(), call);
+                        pool.set_settled_commit(call);
                     }
-                    assert_eq!(
-                        state
-                            .chainstate()
-                            .applied_tip_snapshot()
-                            .map(|tip| tip.hash),
-                        Some(tip.hash)
-                    );
-                }
+                    Ok(())
+                }))
+            };
+            let mut mining = crate::mining::MiningCoordinator::new(
+                state.mempool_reader(),
+                state.chainstate(),
+                state.block_memory(),
+                state.stable_read(),
+                state.chain_followers(),
+                vec![0x51],
+                CoinbaseReserve::default(),
+            );
+            mining.service = MiningService::new(
+                Network::Regtest,
+                tip_source,
+                pool,
+                chain,
+                Vec::new(),
+                CoinbaseReserve::default(),
+                bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+            );
+            let result = mining.generate(GenerateRequest {
+                payout: vec![0x51],
+                count: 1,
+                max_tries: GenerateRequest::DEFAULT_MAX_TRIES,
+                selection: GenerateSelection::Mempool,
+                submit: false,
+            });
+            if epoch_changes == 8 {
+                assert!(matches!(result, Err(error) if error.is_template_generation_race()));
+                assert_eq!(calls.load(Ordering::SeqCst), 8);
+            } else {
+                assert_eq!(result?.len(), 1);
+                assert_eq!(calls.load(Ordering::SeqCst), epoch_changes + 1);
             }
+            assert_eq!(
+                state
+                    .chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| tip.hash),
+                Some(tip.hash)
+            );
         }
+        Ok(())
+    }
+
+    // API-30, SYNC-05
+    #[test]
+    fn ordered_generation_bounds_stale_parent_retries_before_solving() -> TestResult {
+        use bitcoin_rs_wire::mining::{GenerateRequest, MiningControl};
+
+        let directory = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = directory.path().join("node");
+        config.p2p.listen.clear();
+        let state = crate::state::NodeState::open(config, None)?;
+        state.apply_block(&BlockImage::from_local(Network::Regtest.genesis_block()))?;
+        let mut mining = crate::mining::MiningCoordinator::new(
+            state.mempool_reader(),
+            state.chainstate(),
+            state.block_memory(),
+            state.stable_read(),
+            state.chain_followers(),
+            vec![0x51],
+            CoinbaseReserve::default(),
+        );
+        mining.service = service_with_chain(
+            Some(tip_snapshot(Hash256::from_le_bytes(&[0x18; 32]))),
+            Arc::new(StaticPool::new(0, 0)),
+            Arc::new(ResolvedChain),
+        );
+        let result = mining.generate(GenerateRequest {
+            payout: vec![0x51],
+            count: 1,
+            max_tries: 0,
+            selection: GenerateSelection::Ordered(Vec::new()),
+            submit: true,
+        });
+        assert!(
+            matches!(&result, Err(error) if error.is_template_generation_race()),
+            "{result:?}"
+        );
+        assert_eq!(
+            state
+                .chainstate()
+                .applied_tip_snapshot()
+                .map(|tip| tip.height),
+            Some(0)
+        );
         Ok(())
     }
 
