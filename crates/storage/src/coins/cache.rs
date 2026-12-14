@@ -270,8 +270,10 @@ impl CoinCache {
     /// and the shard epoch always advances, even when the new value is
     /// refused, so a stale read can never survive an install.
     pub fn install(&self, key: &CoinKey, record: Option<Bytes>) {
-        let released_prior = self.remove_resident_locked(key);
-        self.release_delta(released_prior);
+        if self.charge.is_some() && record.is_some() {
+            let released_prior = self.remove_resident_locked(key);
+            self.release_delta(released_prior);
+        }
         let wanted = record
             .as_ref()
             .map(|value| u64::try_from(value.len()).unwrap_or(u64::MAX));
@@ -772,6 +774,48 @@ mod tests {
     }
 
     #[test]
+    fn delete_fences_old_reads_but_keeps_reads_started_after_charge_release() {
+        let (cache, ledger) = equal_cap_cache();
+        let cache = Arc::new(cache);
+        let cold = key(9, 9);
+        let stale = cache.epoch(cold.shard());
+        cache.install(&cold, None);
+        cache.fill_after_read_guarded(&cold, value(200), stale);
+        assert!(cache.lookup(&cold).is_none());
+        assert_eq!(cache.resident_bytes(), 0);
+
+        let hot = key(9, 10);
+        let peer = key(9, 11);
+        let prior = Bytes::from_static(b"prior");
+        let stale = cache.epoch(hot.shard());
+        cache.fill_after_read_guarded(&hot, prior.clone(), stale);
+        assert_eq!(cache.lookup(&hot), Some(prior.clone()));
+
+        let guard = Arc::new(std::sync::OnceLock::new());
+        let started = Arc::clone(&guard);
+        let reader = Arc::downgrade(&cache);
+        *ledger.on_release.lock() = Some(Box::new(move || {
+            if let Some(reader) = reader.upgrade() {
+                assert!(reader.lookup(&hot).is_none());
+                assert!(reader.lookup(&peer).is_none());
+                started.get_or_init(|| reader.epoch(peer.shard()));
+            }
+        }));
+
+        cache.install(&hot, None);
+        cache.fill_after_read_guarded(&hot, prior, stale);
+        assert!(cache.lookup(&hot).is_none());
+        assert_eq!(ledger_outstanding(&ledger), 0);
+
+        let Some(&fresh) = guard.get() else {
+            panic!("deleting the resident coin did not release its charge");
+        };
+        let committed = Bytes::from_static(b"peer");
+        cache.fill_after_read_guarded(&peer, committed.clone(), fresh);
+        assert_eq!(cache.lookup(&peer), Some(committed));
+    }
+
+    #[test]
     fn install_delete_removes_resident_entry() {
         let cache = CoinCache::new(1_000);
         let k = key(9, 9);
@@ -906,6 +950,7 @@ mod tests {
     #[derive(Default)]
     struct CappedLedger {
         outstanding: Mutex<u64>,
+        on_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     const LEDGER_CAP: u64 = 301_024;
@@ -928,6 +973,11 @@ mod tests {
         fn release_bytes(&self, _owner: BudgetOwner, bytes: u64) {
             let mut outstanding = self.outstanding.lock();
             *outstanding = outstanding.saturating_sub(bytes);
+            drop(outstanding);
+            let on_release = self.on_release.lock().take();
+            if let Some(on_release) = on_release {
+                on_release();
+            }
         }
 
         fn available_bytes(&self, _owner: BudgetOwner) -> u64 {
