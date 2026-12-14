@@ -14,6 +14,7 @@ This file owns the formal toolchain pins, the run rules, and the per-module chec
 | Solver | `SMT_SOLVER=z3`, `JVM_ARGS` default `-Xmx4096m` |
 | SMT encoding | `funArrays` (`--smt-encoding=funArrays`) |
 | Lean | `leanprover/lean4:v4.35.0` (`docs/lean/lean-toolchain`) |
+| Kani | [0.68.0](https://github.com/model-checking/kani/releases/tag/kani-0.68.0), stable, released 2026-09-16. Checked 2026-12-14. No previous pin or floor. Use the latest stable release because no LTS track was identified. [Support end](https://endoflife.date/api/v1/products/kani/) unconfirmed (404). The [repository](https://github.com/model-checking/kani) is active and distributes Linux binaries. [Published advisories](https://github.com/model-checking/kani/security/advisories) listed none for 0.68.0. Follow the [release instructions](https://github.com/model-checking/kani/blob/kani-0.68.0/README.md) with `cargo install --locked kani-verifier --version '=0.68.0'`, then `cargo kani setup`. |
 | Aeneas | nightly `2026.10.30-de16f3c`, asset `aeneas-linux-x86_64.tar.gz`, SHA256 `0963dc77cab890de16b213b903091721961afca6303b9b0ea05ff8d76013f624` |
 | Charon | 0.1.301 at commit `373d84044d80f6eb44285c2c349bae1453f5b6ca` (the Aeneas revision's `charon-pin`) |
 | Aeneas Lean library | `backends/lean/lean-toolchain` of the Aeneas revision: `leanprover/lean4:v4.35.0` |
