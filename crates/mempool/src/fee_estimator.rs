@@ -155,10 +155,13 @@ impl FeeEstimator {
     }
 
     #[must_use]
+    pub fn effective_target(blocks: u32) -> u32 {
+        blocks.min(u32::try_from(MAX_CONF_TARGET).unwrap_or(u32::MAX))
+    }
+
+    #[must_use]
     pub fn estimate(&self, conf_target_blocks: u32) -> Option<FeeRate> {
-        let target = usize::try_from(conf_target_blocks)
-            .unwrap_or(0)
-            .min(MAX_CONF_TARGET);
+        let target = usize::try_from(Self::effective_target(conf_target_blocks)).ok()?;
         if target == 0 {
             return None;
         }

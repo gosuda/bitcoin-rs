@@ -622,7 +622,7 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 - Non-strings return `-3`.
 - Accepted modes are parsed only; the estimator does not split ECONOMICAL/CONSERVATIVE.
 - The estimator horizon is 25 blocks (`MAX_CONF_TARGET = 25`).
-- Larger `conf_target` values are answered with the 25-block rate.
+- For larger `conf_target` values, the estimator uses the 25-block rate. The RPC reports the effective target in `blocks`, including when it has insufficient data.
 - Insufficient data omits `fee_rate` and returns `errors: ["Insufficient data or no feerate found"]`.
 - Trailing parameters are refused.
 - Esplora `/fee-estimates` captures targets `1..=25`, `144`, `504`, `1008` from one mempool read view.

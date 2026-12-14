@@ -160,7 +160,8 @@ pub(crate) fn estimatesmartfee(ctx: &Arc<Context>, params: &Value) -> Result<Val
     parse_estimate_mode(params)?;
     let conf_target = u64::try_from(conf_target)
         .map_err(|_| RpcError::InvalidParameter(ESTIMATE_SMART_FEE_TARGET_ERROR.to_owned()))?;
-    let blocks = conf_target_blocks(conf_target);
+    let blocks =
+        bitcoin_rs_mempool::FeeEstimator::effective_target(conf_target_blocks(conf_target));
     let pool = ctx.mempool.gateway.read();
     match pool.estimate_fee_rate(blocks) {
         Some(rate) => typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
@@ -1494,6 +1495,20 @@ mod tests {
             result.get("blocks").and_then(JsonValueTrait::as_u64),
             Some(3)
         );
+    }
+
+    // API-26
+    #[test]
+    fn estimatesmartfee_reports_the_horizon_it_queried() {
+        let ctx = Arc::new(Context::new());
+        for (target, expected) in [(1, 1), (25, 25), (26, 25), (1008, 25)] {
+            let result = estimatesmartfee(&ctx, &json!([target]))
+                .unwrap_or_else(|err| panic!("target {target}: {err}"));
+            assert_eq!(
+                result.get("blocks").and_then(JsonValueTrait::as_u64),
+                Some(expected)
+            );
+        }
     }
 
     // API-26
