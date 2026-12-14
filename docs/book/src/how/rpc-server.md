@@ -34,7 +34,7 @@ The accept loop keeps a connection budget in `ActiveConnections` (`server.rs`). 
 
 ## Authentication
 
-JSON-RPC requires HTTP Basic credentials. The cookie file written at `$DATA/.cookie` (or `--rpc-cookie`) holds one line `__cookie__:<64 hex chars>` generated from `OsRng` with mode 0600 (`crates/node/src/config.rs`); explicit `--rpc-user`/`--rpc-password` replaces it. A non-loopback bind without explicit credentials is refused at startup (`RpcNonLoopbackNeedsAuth`, `crates/node/src/config.rs`).
+JSON-RPC requires HTTP Basic credentials. The cookie file written at `/.cookie` (or `--rpc-cookie`) holds one line `__cookie__:<64 hex chars>` generated from `OsRng` with mode 0600 (`crates/node/src/config.rs`); explicit `--rpc-user`/`--rpc-password` replaces it. A non-loopback bind without explicit credentials is refused at startup (`RpcNonLoopbackNeedsAuth`, `crates/node/src/config.rs`).
 
 Validation compares both the username and a SHA-256 digest of the password with a branchless `constant_time_eq` (`crates/wire/src/auth.rs:45-79`), so neither half leaks through timing. Three specifics an operator must know:
 
@@ -42,9 +42,7 @@ Validation compares both the username and a SHA-256 digest of the password with 
 - A request with credentials that fail pays a 250 ms delay before the 401 (`WRONG_CREDENTIALS_DELAY`); a request with no header fails immediately. The 401 carries `WWW-Authenticate: Basic realm="jsonrpc"` and `Connection: close` (`write_unauthorized`), and the server then drains the declared body up to 64 KiB within a 1 second budget before closing, so a pipelined request behind a refused one is never interpreted (`reject_unauthenticated_json_rpc`, `drain_request`).
 - Bitcoin Core's salted `rpcauth=` line is not implemented; the compatibility surface is `rpcuser`, `rpcpassword`, and `rpccookiefile` in `bitcoin.conf` format ([RPC chapter, Authenticate](../use/rpc.md)).
 
-Authenticated HTTP/1.1 JSON-RPC requests keep the connection open by default. Read each response by its `Content-Length`, or send `Connection: close` if the client reads until EOF. HTTP/1.0 and non-RPC routes still require explicit `Connection: keep-alive` for reuse. A close request takes precedence over a repeated keep-alive field. The request cap and deadlines still apply.
-
-## Envelope validation, batches, and the 16 MiB body
+Authenticated HTTP/1.1 JSON-RPC requests keep the connection open by default. Blocking calls such as `gettxoutsetinfo` close the connection. Treat HTTP 204 notification responses as bodyless. Read each response body by its `Content-Length`, or send `Connection: close` if the client reads until EOF. HTTP/1.0 and non-RPC routes still require explicit `Connection: keep-alive` for reuse. A close request takes precedence over a repeated keep-alive field. The request cap and deadlines still apply.## Envelope validation, batches, and the 16 MiB body
 
 `handle_json` (`server.rs`) checks UTF-8, rejects JSON nesting deeper than 512 by a byte scan before parsing (`check_json_depth`), and parses with `sonic-rs`. `sonic-rs` also refuses nesting deeper than 254 levels, so a request nested deeper than 254 levels answers `-32700` before dispatch. Envelope rules live in `handle_single_json`: `method` must be a present string, `params` must be array, object, or null, and a non-null `jsonrpc` field must be `"1.0"` or `"2.0"`; the absent or null field selects the legacy dialect. A refused envelope answers `-32600` and never dispatches; clause [API-02](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface) owns the rule set and Core's exact messages.
 
