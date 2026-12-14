@@ -487,6 +487,7 @@ fn verify_script<'a>(
     }
     let mut witness_used = false;
 
+    let redeem;
     let mut stack = Stack::new();
     let mut weight: Option<i64> = None;
     eval::eval_script(
@@ -540,7 +541,7 @@ fn verify_script<'a>(
             return Err(invalid(ScriptErrCode::SigPushonly));
         }
         stack = redeem_stack;
-        let redeem = match stack.pop() {
+        redeem = match stack.pop() {
             Ok(item) => item_bytes_owned(item),
             Err(_) => return Err(invalid(ScriptErrCode::InvalidStackOperation)),
         };
@@ -643,7 +644,7 @@ fn verify_witness_program<'a>(
         return Err(invalid(ScriptErrCode::CleanStack));
     }
     require_true_top(&witness_stack)?;
-    *stack = witness_stack;
+    succeed_witness_program(stack);
     Ok(())
 }
 
