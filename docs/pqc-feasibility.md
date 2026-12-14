@@ -414,6 +414,40 @@ queues the first nonempty check with the others. The queue holds at
 most 16 jobs. Four or more pending jobs can share the existing Rayon
 pool. A signature worker cannot accept an input or change a cache entry.
 
+#### Matched ML-DSA-44 runs
+
+For each workload, every candidate run had a lower median time than every
+parent run. Using only ML-DSA-44 excludes the effect of Falcon SIMD. These
+results cover valid scripts only. They do not isolate the effect of any
+one scheduling threshold or measure full-chain validation.
+
+| `max-inputs` | `max-checks` | Parent median (µs) | Candidate median (µs) | Parent sample variance (µs²) | Candidate sample variance (µs²) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 33 | 11767 | 4759 | 462406.40 | 566119.77 |
+| 4 | 8 | 11926.5 | 4803.5 | 874650.27 | 279808.40 |
+
+Both builds used rustc 1.100.1 and the optimized `test` profile on the
+shared dual Xeon Gold 6138 host. Use separate checkouts for parent A
+(`6920e93ae`) and candidate B (`f96d8aca6`). Copy only
+`crates/consensus/pq_block_validation_bench.rs` from B into A.
+
+For each row, run three blocks in the order A, B, B, A. Run this command
+from the corresponding checkout root. For the second row, replace the
+limits with `max-inputs=4 max-checks=8`.
+
+```sh
+RAYON_NUM_THREADS=4 PQ_BENCH_PROCESS_RSS=1 taskset -c 20-23 \
+  cargo bench --locked -p bitcoin-rs-consensus --no-default-features \
+  --features p2mr-pqsig --bench pq_block_validation --profile test \
+  -- rounds=7 max-inputs=1 max-checks=33 ml-dsa-44
+```
+
+Record the median of the seven valid script validation times from each
+run. For each revision and workload, calculate the median and sample
+variance of those six run medians.
+
+#### Earlier schedule
+
 The table below shows an earlier schedule for one input with 33 checks.
 On multiple workers it ran the first check synchronously, then two groups
 of 16. The current schedule can queue two groups of 16 and one final
