@@ -270,8 +270,10 @@ impl CoinCache {
     /// and the shard epoch always advances, even when the new value is
     /// refused, so a stale read can never survive an install.
     pub fn install(&self, key: &CoinKey, record: Option<Bytes>) {
-        let released_prior = self.remove_resident_locked(key);
-        self.release_delta(released_prior);
+        if self.charge.is_some() && record.is_some() {
+            let released_prior = self.remove_resident_locked(key);
+            self.release_delta(released_prior);
+        }
         let wanted = record
             .as_ref()
             .map(|value| u64::try_from(value.len()).unwrap_or(u64::MAX));
@@ -769,6 +771,17 @@ mod tests {
         );
         assert!(cache.lookup(&k4).is_some());
         assert!(cache.lookup(&k5).is_some());
+    }
+
+    #[test]
+    fn deleting_an_absent_key_invalidates_an_outstanding_read() {
+        let cache = CoinCache::new(1_000);
+        let k = key(9, 9);
+        let stale = cache.epoch(k.shard());
+        cache.install(&k, None);
+        cache.fill_after_read_guarded(&k, value(200), stale);
+        assert!(cache.lookup(&k).is_none());
+        assert_eq!(cache.resident_bytes(), 0);
     }
 
     #[test]
