@@ -850,8 +850,12 @@ impl DownloadWindow {
         if front.height != next_apply_height {
             return None;
         }
+        let cold_window = self
+            .budget
+            .max_pending_blocks
+            .min(self.budget.max_received_blocks);
         if self.front_interval_ewma_ms.is_none()
-            && stager.received_len() < self.budget.max_received_blocks / 2
+            && stager.received_len() < cold_window / 2
             && stager.retained_attributed_bytes() < self.budget.max_retained_bytes / 2
         {
             return None;
@@ -3461,6 +3465,32 @@ mod tests {
     }
 
     #[test]
+    fn a_deeper_stager_still_stops_at_the_wire_byte_limit() {
+        let slot = 2 * 1024 * 1024;
+        let now = Instant::now();
+        let owner = test_source(healthy_addr());
+        for (extra, fits) in [(0, true), (1, false)] {
+            let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
+            let mut stager = test_stager(&window);
+            window.ewma_block_bytes = slot;
+            stage_body(&mut stager, hash(255), slot + extra, None, now);
+            for height in 1..=254_u8 {
+                assert!(window.mark_owned_fetch(
+                    &mut stager,
+                    owner,
+                    hash(height),
+                    u32::from(height),
+                    now,
+                ));
+            }
+
+            assert_eq!(window.has_request_capacity(&stager), fits);
+            assert_eq!(window.request_peer_scan_limit(&stager, now) > 0, fits);
+            assert_eq!(window.pending_owner(&hash(1)), Some(owner));
+        }
+    }
+
+    #[test]
     fn request_sizing_clamped_to_staged_byte_headroom() {
         let slot = 256 * 1024;
         let mut window = DownloadWindow::new(SyncBudget {
@@ -3841,10 +3871,10 @@ mod tests {
 
     #[test]
     fn cold_arming_threshold_tracks_the_staging_limit() {
-        for depth in [128_usize, 256] {
+        for (depth, staged_limit) in [(128_usize, 128), (256, 256), (256, 1024)] {
             let mut window = DownloadWindow::new(SyncBudget {
                 max_pending_blocks: depth,
-                max_received_blocks: depth,
+                max_received_blocks: staged_limit,
                 max_peer_inflight: depth,
                 getdata_batch_limit: depth,
                 ..stall_budget()
@@ -7962,6 +7992,49 @@ mod tests {
                 budget.max_received_bytes
             );
             assert!(script.window.request_cursor() <= third.height);
+        }
+
+        #[test]
+        fn small_bodies_fill_the_shared_window_without_displacing_the_frontier() {
+            let budget = super::super::default_sync_budget(Network::Regtest);
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (mut tip, front_body) = script.append(&genesis, 0);
+            let front_hash = tip.hash;
+            let mut tail = Vec::with_capacity(1023);
+            for _ in 2..=1024 {
+                let (next, body) = script.append(&tip, 0);
+                tail.push(body);
+                tip = next;
+            }
+            let (tip, overflow) = script.append(&tip, 0);
+            script.request(OWNER, &tip, 1, 1);
+            let mut tail = tail.into_iter();
+            for batch in [255, 255, 255, 255, 3] {
+                script.request(ALTERNATE, &tip, 1, tip.height);
+                assert_eq!(script.window.pending_len(), batch + 1);
+                for body in tail.by_ref().take(batch) {
+                    script.deliver(ALTERNATE, body, front_hash);
+                }
+            }
+            assert_eq!(script.stager.received_len(), 1023);
+            assert!(!script.window.has_request_capacity(&script.stager));
+            assert!(matches!(
+                script.try_deliver_deferred(ALTERNATE, overflow, front_hash),
+                StagedBlock::DroppedForRetry { hash } if hash == tip.hash
+            ));
+            assert_eq!(
+                script.window.pending_owner(&front_hash),
+                Some(script.peers[OWNER].source)
+            );
+            script.deliver(OWNER, front_body, front_hash);
+            assert_eq!(script.stager.received_len(), 1024);
+            assert!(script.stager.retire_applied(&front_hash));
+            script.request(ALTERNATE, &tip, 2, tip.height);
+            assert_eq!(
+                script.window.pending_owner(&tip.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
         }
 
         // SYNC-03
