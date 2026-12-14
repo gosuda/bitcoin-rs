@@ -395,6 +395,7 @@ impl CoinStore {
                 .collect();
             let part = images
                 .par_iter()
+                .with_min_len(8)
                 .try_fold(StatsDelta::default, |mut stats, (key, before, record)| {
                     let txid = Hash256::from_le_bytes(key.as_bytes());
                     record_stats_change(
