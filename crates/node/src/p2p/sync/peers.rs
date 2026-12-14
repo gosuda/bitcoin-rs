@@ -230,6 +230,7 @@ impl BlockSync {
             return;
         }
         self.release_unowned_sessions();
+        self.probe_ready_peer(source);
     }
 
     pub(super) fn reconcile_peer_sessions(&self) {

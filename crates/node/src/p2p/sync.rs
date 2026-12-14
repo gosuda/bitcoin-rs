@@ -228,6 +228,7 @@ pub(crate) struct HeaderRequest {
 pub(super) enum HeaderRequestKind {
     Frontier,
     ChainSyncProbe,
+    ReadyProbe,
 }
 
 impl HeaderRequest {
@@ -333,10 +334,7 @@ impl BlockSync {
     }
 
     pub(crate) fn announce_block(&self, source: PeerSource, hash: Hash256) {
-        self.block_announcements
-            .lock()
-            .entry(source)
-            .or_insert(hash);
+        self.block_announcements.lock().insert(source, hash);
     }
 
     pub(crate) fn enqueue_owned_body_fetch(
@@ -7963,6 +7961,164 @@ mod tests {
                 expected_hashes[..2],
                 "the surviving peer must serve the bodies it demonstrated"
             );
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod initial_headers {
+        use super::super::HeaderRequestState;
+        use super::*;
+
+        fn getheaders_locator_tips(
+            rx: &bitcoin_rs_p2p::test_support::MessageReceiver,
+        ) -> Vec<Option<[u8; 32]>> {
+            rx.try_iter()
+                .filter_map(|message| match message {
+                    Message::GetHeaders(request) => Some(
+                        request
+                            .locator_hashes
+                            .first()
+                            .map(|hash| *hash.as_byte_array()),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // P2P-07
+        #[test]
+        fn inventory_during_a_ready_probe_survives_request_pacing() -> TestResult {
+            let (sync, peers, _, _, expected) = sync_with_header_chain(2)?;
+            let peer = test_addr(9804, 0)?;
+            let rx = connect_peer(&peers, synthetic_peer(peer, 2));
+            let source = current_source(&peers, peer);
+            sync.on_peer_ready(source);
+            let tip = expected.last().map(|hash| *hash.as_bytes());
+            assert_eq!(getheaders_locator_tips(&rx), [tip]);
+            sync.announce_block(
+                source,
+                Hash256::from_le_bytes(&tip.ok_or("missing header tip")?),
+            );
+            sync.announce_block(source, Hash256::from_le_bytes(&[42; 32]));
+            sync.drain_inbound_headers();
+            assert!(getheaders_locator_tips(&rx).is_empty());
+            {
+                let mut scheduler = sync.scheduler.lock();
+                let request = scheduler
+                    .headers_sync
+                    .get_mut(&source)
+                    .and_then(|owned| owned.request.as_mut())
+                    .ok_or("missing ready probe")?;
+                request.state = HeaderRequestState::Answered;
+                request.requested_at -= super::super::HEADER_REQUEST_TIMEOUT;
+            }
+            sync.drain_inbound_headers();
+            assert_eq!(getheaders_locator_tips(&rx), [tip]);
+            assert!(sync.block_announcements.lock().is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn ready_peer_at_or_below_header_height_gets_one_tip_getheaders() -> TestResult {
+            for advertised in [2, 1] {
+                let (sync, peers, _, _, expected) = sync_with_header_chain(2)?;
+                let tip = expected.last().map(|hash| *hash.as_bytes());
+                let peer = test_addr(9800, 0)?;
+                let rx = connect_peer(&peers, synthetic_peer(peer, advertised));
+                let source = current_source(&peers, peer);
+
+                sync.on_peer_ready(source);
+                sync.on_peer_ready(source);
+
+                assert_eq!(
+                    getheaders_locator_tips(&rx),
+                    [tip],
+                    "a ready peer at height {advertised} gets one getheaders from the header tip"
+                );
+                let scheduler = sync.scheduler.lock();
+                let request = scheduler
+                    .headers_sync
+                    .get(&source)
+                    .and_then(|owned| owned.request)
+                    .ok_or("the ready probe must be tracked against its connection")?;
+                assert_eq!(request.source, source);
+                assert_eq!(request.state, HeaderRequestState::AwaitingResponse);
+                assert!(
+                    scheduler.header_request().is_none(),
+                    "the ready probe must not take the frontier announcement gate"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stale_ready_event_probes_nobody_until_the_replacement_is_ready() -> TestResult {
+            let (sync, peers, _, _, _) = sync_with_header_chain(1)?;
+            let peer = test_addr(9801, 0)?;
+            let old_rx = connect_peer(&peers, synthetic_peer(peer, 1));
+            let stale = current_source(&peers, peer);
+            let replacement_rx = connect_peer(&peers, synthetic_peer(peer, 1));
+            let replacement = current_source(&peers, peer);
+
+            sync.on_peer_ready(stale);
+            assert_eq!(getheaders_locator_tips(&old_rx).len(), 0);
+            assert_eq!(
+                getheaders_locator_tips(&replacement_rx).len(),
+                0,
+                "a stale ready event must not probe the replacement"
+            );
+            assert!(sync.scheduler.lock().headers_sync.is_empty());
+
+            sync.on_peer_ready(replacement);
+            assert_eq!(getheaders_locator_tips(&replacement_rx).len(), 1);
+            assert_eq!(getheaders_locator_tips(&old_rx).len(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn ineligible_ready_peer_gets_no_probe_and_holds_no_probe_slot() -> TestResult {
+            let (sync, peers, _, _, _) = sync_with_header_chain(1)?;
+            let ineligible = test_addr(9802, 0)?;
+            let eligible = test_addr(9802, 1)?;
+            let ineligible_rx = connect_peer(&peers, ineligible_peer(ineligible, 1));
+            let eligible_rx = connect_peer(&peers, synthetic_peer(eligible, 1));
+
+            sync.on_peer_ready(current_source(&peers, ineligible));
+            assert_eq!(getheaders_locator_tips(&ineligible_rx).len(), 0);
+            assert!(
+                sync.scheduler.lock().headers_sync.is_empty(),
+                "a peer without NETWORK and WITNESS must leave no tracked request"
+            );
+
+            sync.on_peer_ready(current_source(&peers, eligible));
+            assert_eq!(getheaders_locator_tips(&eligible_rx).len(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn ready_probe_waits_for_live_header_sync_only_during_ibd() -> TestResult {
+            for (ibd, second_probes) in [
+                (crate::p2p::sync::syncing_ibd_latch(), 0),
+                (synced_ibd_latch(), 1),
+            ] {
+                let (tree, _blocks) = mined_chain(1, 0)?;
+                let SyncHarness { sync, peers, .. } = SyncHarness::with_ibd(tree, ibd);
+                let first = test_addr(9803, 0)?;
+                let second = test_addr(9803, 1)?;
+                let first_rx = connect_peer(&peers, synthetic_peer(first, 1));
+                let second_rx = connect_peer(&peers, synthetic_peer(second, 1));
+
+                sync.on_peer_ready(current_source(&peers, first));
+                sync.on_peer_ready(current_source(&peers, second));
+
+                assert_eq!(getheaders_locator_tips(&first_rx).len(), 1);
+                assert_eq!(
+                    getheaders_locator_tips(&second_rx).len(),
+                    second_probes,
+                    "only initial block download serializes ready probes behind a live request"
+                );
+            }
             Ok(())
         }
     }

@@ -263,10 +263,16 @@ impl BlockSync {
                 (tree.lookup(hash).is_some(), height)
             };
             if !known {
-                if self.scheduler.lock().header_request().is_some() {
+                let frontier_busy = self
+                    .scheduler
+                    .lock()
+                    .header_request()
+                    .is_some_and(|request| request.is_live(Instant::now()));
+                if frontier_busy
+                    || self.request_tip_headers(source, HeaderRequestKind::Frontier)
+                        != GetheadersOutcome::Sent
+                {
                     deferred.push((source, hash));
-                } else {
-                    self.request_headers_from(Some(source));
                 }
                 continue;
             }
@@ -277,7 +283,7 @@ impl BlockSync {
         if !deferred.is_empty() {
             let mut announcements = self.block_announcements.lock();
             for (source, hash) in deferred {
-                announcements.insert(source, hash);
+                announcements.entry(source).or_insert(hash);
             }
         }
         if credit_refresh_needed {
@@ -539,9 +545,36 @@ impl BlockSync {
     }
 
     fn request_headers_from(&self, source: Option<PeerSource>) {
-        let Some(source) = source else {
+        if let Some(source) = source {
+            self.request_tip_headers(source, HeaderRequestKind::Frontier);
+        }
+    }
+
+    pub(super) fn probe_ready_peer(&self, source: PeerSource) {
+        let serves_headers = self
+            .peer_table
+            .info_of_source(source)
+            .as_ref()
+            .is_some_and(serves_header_probe);
+        if !serves_headers {
             return;
-        };
+        }
+        if self.in_initial_block_download()
+            && self
+                .scheduler
+                .lock()
+                .tracks_live_header_sync(Instant::now())
+        {
+            return;
+        }
+        self.request_tip_headers(source, HeaderRequestKind::ReadyProbe);
+    }
+
+    fn request_tip_headers(
+        &self,
+        source: PeerSource,
+        kind: HeaderRequestKind,
+    ) -> GetheadersOutcome {
         let header_height = self.chain.chain_tip().map_or(0, |tip| tip.height);
         let target_height = self
             .peer_table
@@ -551,22 +584,23 @@ impl BlockSync {
             .map_or(i32::MAX, |session| {
                 headers_target_height(session.headers_horizon, session.info.as_ref())
             });
-        self.send_getheaders(source, header_height, target_height, self.build_locator());
+        self.send_getheaders_tracked(
+            source,
+            header_height,
+            target_height,
+            self.build_locator(),
+            kind,
+        )
     }
 
     pub(super) fn request_headers_from_eligible(&self) {
-        let required = bitcoin::p2p::ServiceFlags::NETWORK.to_u64()
-            | bitcoin::p2p::ServiceFlags::WITNESS.to_u64();
         let source = self
             .peer_table
             .sessions()
             .into_iter()
             .filter(|session| {
                 !session.lease.is_cancelled()
-                    && session
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.services & required == required)
+                    && session.info.as_ref().is_some_and(serves_header_probe)
             })
             .min_by_key(|session| session.endpoint)
             .map(|session| session.lease.source(session.endpoint));
@@ -1201,6 +1235,18 @@ impl SchedulerState {
             self.header_request_owner = None;
         }
     }
+
+    fn tracks_live_header_sync(&self, now: Instant) -> bool {
+        self.headers_sync.values().any(|owned| {
+            owned.presync.is_some() || owned.request.is_some_and(|request| request.is_live(now))
+        })
+    }
+}
+
+fn serves_header_probe(info: &PeerInfo) -> bool {
+    let required =
+        bitcoin::p2p::ServiceFlags::NETWORK.to_u64() | bitcoin::p2p::ServiceFlags::WITNESS.to_u64();
+    info.services & required == required
 }
 
 fn headers_target_height(horizon: Option<u32>, info: Option<&PeerInfo>) -> i32 {

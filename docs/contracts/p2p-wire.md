@@ -319,8 +319,8 @@ Queue accounting:
 - The header drain asks headers for unknown ones.
 - Bodies come only from header admission plus the download window (Core 31.1 `net_processing.cpp`).
 - Transaction vectors keep relay gate, have-filter, and witness upgrade.
-- The queue holds one entry per connection (first unprocessed wins).
-- While the frontier-owned `getheaders` is outstanding, further unknown announcements wait.
+- The queue keeps the latest announcement per connection. A deferred entry MUST NOT replace a newer announcement.
+- Unknown announcements wait while a frontier request is live. If request pacing or a full send queue prevents a request, the next drain retries the announcement for that connection.
 - The owner never changes mid-flight.
 - Near-tip direct fetch: `direct_fetch_announced_tip` asks the proving connection for the body inside the admitting drain (Core `HeadersDirectFetchBlocks` and `CanDirectFetch`).
 - The call proceeds via `send_getdata_for_pending_blocks`.
