@@ -1310,8 +1310,8 @@ mod model_tests {
                 .filter_map(|t| self.entries.get(t))
                 .map(|e| e.fee)
                 .sum();
-            let min_relay_bump = u64::from(candidate_vsize);
-            let min_required = victims_fee.saturating_add(min_relay_bump);
+            let incremental_fee = u64::from(candidate_vsize) * MODEL_INCREMENT_SAT_PER_VBYTE;
+            let min_required = victims_fee.saturating_add(incremental_fee);
             if candidate_fee <= victims_fee || candidate_fee < min_required {
                 return None;
             }
@@ -1487,6 +1487,8 @@ mod model_tests {
         outputs_count: u32,
     }
 
+    const MODEL_INCREMENT_SAT_PER_VBYTE: u64 = 1;
+
     struct ModelDriver {
         pool: Mempool,
         naive: NaiveMempool,
@@ -1502,6 +1504,7 @@ mod model_tests {
                 pool: Mempool::new(MempoolLimits {
                     max_total_bytes: 0,
                     min_relay_fee_sat_per_kvb: 0,
+                    incremental_relay_fee_sat_per_kvb: MODEL_INCREMENT_SAT_PER_VBYTE * 1_000,
                     cluster_count: 64,
                     ..MempoolLimits::default()
                 }),
@@ -1604,7 +1607,12 @@ mod model_tests {
                 return;
             }
             let expected = self.naive.evaluate_bip125_replacement(&candidate, fee, 200);
-            let repl = ReplacementCandidate::new(Arc::clone(&candidate), 200, fee, 0);
+            let repl = ReplacementCandidate::new(
+                Arc::clone(&candidate),
+                200,
+                fee,
+                self.pool.limits.incremental_relay_fee_sat_per_kvb,
+            );
             let outcome = self
                 .pool
                 .replace_transaction(&repl, self.current_time, self.height);
@@ -2472,14 +2480,13 @@ impl Mempool {
 
     #[must_use]
     pub fn min_fee_sat_per_kvb(&self, now: u64) -> u64 {
-        let incremental = crate::policy::DEFAULT_INCREMENTAL_RELAY_FEE_SAT_PER_KVB;
         let rate = {
             let mut rolling = self.rolling_min_fee.lock();
             rolling.current(
                 now,
                 self.dynamic_memory_usage(),
                 self.limits.max_total_bytes,
-                incremental,
+                self.limits.incremental_relay_fee_sat_per_kvb,
             )
         };
         rate.max(self.limits.min_relay_fee_sat_per_kvb)
@@ -3087,10 +3094,7 @@ impl Mempool {
 
     #[must_use]
     pub fn policy_snapshot(&self) -> MempoolPolicySnapshot {
-        MempoolPolicySnapshot::from_enforced(
-            self.limits,
-            crate::standardness::StandardnessPolicy::default(),
-        )
+        MempoolPolicySnapshot::from_enforced(self.limits)
     }
 
     #[must_use]
@@ -4992,11 +4996,6 @@ mod tests {
     }
 
     #[test]
-    fn default_min_relay_fee_is_1_sat_per_vbyte() {
-        let pool = Mempool::new(MempoolLimits::default());
-        assert_eq!(pool.min_relay_fee_sat_per_kvb(), 1_000);
-    }
-    #[test]
     fn min_fee_floors_at_min_relay_while_the_rolling_rate_is_zero() {
         let pool = Mempool::new(MempoolLimits {
             min_relay_fee_sat_per_kvb: 1_000,
@@ -6672,6 +6671,7 @@ mod tests {
         let mut pool = Mempool::new(MempoolLimits {
             max_total_bytes: unit() * 3 / 2,
             min_relay_fee_sat_per_kvb: 0,
+            incremental_relay_fee_sat_per_kvb: 1_000,
             ..MempoolLimits::default()
         });
         let seated = single_output_tx(&[], Sequence::MAX, 1_001, vec![0x51, 1].into());
@@ -6689,6 +6689,7 @@ mod tests {
     fn remove_for_block_stamps_the_floor_for_decay_even_when_empty() {
         let mut pool = Mempool::new(MempoolLimits {
             min_relay_fee_sat_per_kvb: 1_000,
+            incremental_relay_fee_sat_per_kvb: 2_000,
             max_total_bytes: 2 * unit(),
             ..MempoolLimits::default()
         });
@@ -6711,9 +6712,14 @@ mod tests {
         ))
         .expect("high");
         crate::eviction::evict_lowest_fee_packages(&mut pool, unit()).expect("eviction");
-        assert_eq!(pool.min_fee_sat_per_kvb(1_000), 3_000);
+        assert_eq!(pool.min_fee_sat_per_kvb(1_000), 4_000);
         pool.remove_for_block(&crate::settlement::TransitionFacts::from_txs(&[]), 8, 1_000);
-        assert_eq!(pool.min_fee_sat_per_kvb(1_000 + 12 * 60 * 60), 1_500);
+        let after_half_lives = |count: u64| {
+            pool.min_fee_sat_per_kvb(1_000 + count * crate::policy::ROLLING_FEE_HALFLIFE_SECS)
+        };
+        assert_eq!(after_half_lives(1), 2_000);
+        assert_eq!(after_half_lives(2), 2_000, "exactly half the increment");
+        assert_eq!(after_half_lives(3), 1_000);
     }
 
     // MPL-02

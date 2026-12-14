@@ -29,6 +29,76 @@ pub enum PackageTxResult {
 pub struct PackageSubmission {
     pub package_error: Option<AcceptanceRejectReason>,
     pub tx_results: Vec<PackageTxResult>,
+    pub replaced_transactions: Vec<Txid>,
+}
+
+#[derive(Clone, Copy)]
+enum PackagePass {
+    Atomic,
+    Individual { index: usize, count: usize },
+    Reconsider { count: usize },
+}
+
+impl PackagePass {
+    fn conflicts(
+        self,
+        original_count: usize,
+        pending: &[Tx],
+        prepared: &[crate::gateway::PreparedAdmission],
+    ) -> Result<(Vec<crate::EntryId>, bool), AcceptanceRejectReason> {
+        let mut direct = Vec::new();
+        let mut sibling = false;
+        for job in prepared {
+            let (conflicts, sibling_eviction) = job.package_conflicts();
+            direct.extend_from_slice(conflicts);
+            sibling |= sibling_eviction;
+        }
+        if direct.is_empty() {
+            return Ok((direct, false));
+        }
+        let allowed = match self {
+            Self::Atomic => original_count <= 2,
+            Self::Individual { index, count } => count <= 2 && index + 1 == count,
+            Self::Reconsider { count } => count == 2,
+        };
+        let connected = match pending {
+            [_] => true,
+            [parent, child] => {
+                let id = parent.txid();
+                child
+                    .inputs
+                    .iter()
+                    .any(|input| input.previous_output.txid == id)
+            }
+            _ => false,
+        };
+        if !allowed || !connected {
+            return Err(AcceptanceRejectReason::MempoolConflict);
+        }
+        direct.sort_unstable();
+        direct.dedup();
+        Ok((direct, sibling))
+    }
+}
+
+impl PackageSubmission {
+    fn record_replacements(&mut self, mutation: &MutationResult) {
+        use crate::mutation::{MutationOutcome, RemovalReason};
+        self.replaced_transactions.extend(
+            mutation
+                .changes
+                .iter()
+                .filter(|change| {
+                    matches!(
+                        change.outcome,
+                        MutationOutcome::Removed(
+                            RemovalReason::Replaced | RemovalReason::Descendant
+                        )
+                    )
+                })
+                .map(|change| Txid::from(change.txid)),
+        );
+    }
 }
 
 struct PackageAttempt {
@@ -129,32 +199,41 @@ impl MempoolGateway {
         time: u64,
         chain: &dyn AdmissionChain,
     ) -> Result<PackageSubmission, SubmitError> {
-        if txs.len() > 2 {
-            return Err(AcceptanceRejectReason::PackageUnsupported.into());
+        if txs.len() > crate::standardness::MAX_PACKAGE_COUNT {
+            return Err(AcceptanceRejectReason::PackageCount.into());
         }
         let structure_error = crate::package::check_structure(txs).err();
-        if txs.len() == 2
-            && (!txs[1]
-                .inputs
-                .iter()
-                .any(|input| input.previous_output.txid == txs[0].txid())
-                || txs[0]
-                    .inputs
-                    .iter()
-                    .any(|input| input.previous_output.txid == txs[1].txid()))
+        if let Some((child, parents)) = txs.split_last()
+            && !parents.is_empty()
         {
-            return Err(AcceptanceRejectReason::PackageTopology.into());
+            let mut required: hashbrown::HashSet<_> = parents.iter().map(Tx::txid).collect();
+            let child_id = child.txid();
+            if parents.iter().any(|parent| {
+                parent.inputs.iter().any(|input| {
+                    input.previous_output.txid == child_id
+                        || required.contains(&input.previous_output.txid)
+                })
+            }) {
+                return Err(AcceptanceRejectReason::PackageTopology.into());
+            }
+            for input in &child.inputs {
+                required.remove(&input.previous_output.txid);
+            }
+            if !required.is_empty() {
+                return Err(AcceptanceRejectReason::PackageTopology.into());
+            }
         }
         if let Some(reason) = structure_error {
             return Ok(PackageSubmission {
                 package_error: Some(reason),
                 tx_results: vec![PackageTxResult::Unvalidated; txs.len()],
+                replaced_transactions: Vec::new(),
             });
         }
-        let mode = AdmissionMode::PackageRpcSubmit(max_rate.filter(|rate| *rate != 0));
         let mut result = PackageSubmission {
             package_error: None,
             tx_results: Vec::with_capacity(txs.len()),
+            replaced_transactions: Vec::new(),
         };
         let mut reconsider: Vec<(usize, Arc<Tx>)> = Vec::new();
         let mut quit_early = false;
@@ -166,13 +245,19 @@ impl MempoolGateway {
                 max_rate,
                 |_| time,
                 chain,
-                mode,
+                PackagePass::Individual {
+                    index,
+                    count: txs.len(),
+                },
             ) {
-                Ok(attempt) => attempt
-                    .results
-                    .into_iter()
-                    .next()
-                    .unwrap_or(PackageTxResult::Unvalidated),
+                Ok(attempt) => {
+                    result.record_replacements(&attempt.mutation);
+                    attempt
+                        .results
+                        .into_iter()
+                        .next()
+                        .unwrap_or(PackageTxResult::Unvalidated)
+                }
                 Err(error) => PackageTxResult::Rejected(error),
             };
             if let PackageTxResult::Rejected(error) = row {
@@ -181,6 +266,9 @@ impl MempoolGateway {
                     SubmitError::Policy(
                         AcceptanceRejectReason::MinRelayFeeNotMet
                             | AcceptanceRejectReason::MissingInputs
+                            | AcceptanceRejectReason::MissingEphemeralSpends
+                            | AcceptanceRejectReason::MempoolConflict
+                            | AcceptanceRejectReason::Mempool(crate::MempoolError::Full)
                     )
                 ) {
                     reconsider.push((index, single));
@@ -190,7 +278,12 @@ impl MempoolGateway {
             }
             result.tx_results.push(row);
         }
-        if !quit_early && reconsider.len() > 1 {
+        if !quit_early
+            && reconsider.len() > 1
+            && reconsider
+                .last()
+                .is_some_and(|(index, _)| *index + 1 == txs.len())
+        {
             let pending: Vec<Arc<Tx>> = reconsider.iter().map(|(_, tx)| Arc::clone(tx)).collect();
             match self.submit_package_attempt(
                 &pending,
@@ -198,9 +291,10 @@ impl MempoolGateway {
                 max_rate,
                 |_| time,
                 chain,
-                mode,
+                PackagePass::Reconsider { count: txs.len() },
             ) {
                 Ok(attempt) => {
+                    result.record_replacements(&attempt.mutation);
                     result.package_error = attempt.package_error;
                     if attempt.results.iter().any(|row| {
                         matches!(
@@ -357,14 +451,8 @@ impl MempoolGateway {
         time: impl Fn(&Tx) -> u64,
         chain: &dyn AdmissionChain,
     ) -> Result<MutationResult, SubmitError> {
-        let attempt = self.submit_package_attempt(
-            txs,
-            origin,
-            max_rate,
-            time,
-            chain,
-            AdmissionMode::PackageSubmit,
-        )?;
+        let attempt =
+            self.submit_package_attempt(txs, origin, max_rate, time, chain, PackagePass::Atomic)?;
         if let Some(error) = attempt.error {
             return Err(error);
         }
@@ -378,8 +466,12 @@ impl MempoolGateway {
         max_rate: Option<u64>,
         time: impl Fn(&Tx) -> u64,
         chain: &dyn AdmissionChain,
-        mode: AdmissionMode,
+        pass: PackagePass,
     ) -> Result<PackageAttempt, SubmitError> {
+        let mode = match pass {
+            PackagePass::Atomic => AdmissionMode::PackageSubmit,
+            _ => AdmissionMode::PackageRpcSubmit(max_rate.filter(|rate| *rate != 0)),
+        };
         'attempt: for _ in 0..MAX_ADMISSION_RETRIES {
             let Some(generation) = self.stable_generation() else {
                 continue;
@@ -457,7 +549,7 @@ impl MempoolGateway {
                 .iter()
                 .map(|request| (*request.tx).clone())
                 .collect();
-            let (mut prepared, checks, plan, entry_fees) = {
+            let (mut prepared, checks, plan) = {
                 let pool = self.read();
                 if self
                     .check_admission_state(
@@ -492,22 +584,16 @@ impl MempoolGateway {
                     })
                     .collect();
                 let entries = crate::package::package_entries(&requests, &prepared);
-                let entry_fees: Option<Vec<_>> = entries
-                    .iter()
-                    .map(|entry| {
-                        pool.modified_fee_for(entry.txid, entry.fee)
-                            .ok()
-                            .map(|fee| (entry.txid, fee, entry.vsize))
-                    })
-                    .collect();
-                let checks = crate::package::capture_package_checks(&pool, &pending, &entries);
-                (
-                    prepared,
-                    checks,
-                    pool.prepare_package(entries, unix_time_secs()),
-                    entry_fees,
-                )
+                let checks =
+                    crate::package::capture_submission_checks(&pool, &pending, &entries, mode);
+                let plan =
+                    pass.conflicts(txs.len(), &pending, &prepared)
+                        .and_then(|(direct, sibling)| {
+                            pool.capture_package(entries, unix_time_secs(), direct, sibling)
+                        });
+                (prepared, checks, plan)
             };
+            let plan = plan.and_then(|inputs| inputs.verify());
             let aggregate_error = plan.as_ref().err().copied();
             let facts = crate::package::finish_package(
                 &pending,
@@ -533,17 +619,7 @@ impl MempoolGateway {
                 .iter()
                 .filter_map(|job| job.script_cache_key)
                 .collect();
-            let effective_rate = entry_fees.as_ref().and_then(|fees| {
-                let (fee, size): (i128, u64) =
-                    fees.iter()
-                        .fold((0, 0), |(fee, size), (_, member_fee, vsize)| {
-                            (fee + member_fee, size + u64::from(*vsize))
-                        });
-                fee.max(0)
-                    .checked_mul(1_000)
-                    .and_then(|total| (size != 0).then(|| total / i128::from(size)))
-                    .and_then(|rate| u64::try_from(rate).ok())
-            });
+            let effective_rate = plan.as_ref().ok().and_then(|plan| plan.effective_fee_rate);
             let includes: Vec<_> = pending.iter().map(Tx::wtxid).collect();
             for ((tx, row), job) in pending.iter().zip(&facts.results).zip(&prepared) {
                 if let Some(index) = txs.iter().position(|original| original.txid() == tx.txid()) {
@@ -552,6 +628,11 @@ impl MempoolGateway {
                             Some((crate::AdmitError::Consensus, _)) => SubmitError::Consensus,
                             _ => SubmitError::Policy(reason),
                         })
+                    } else if let Some(reason) = facts.package_error
+                        && (pending.last().is_some_and(|last| last.txid() == row.txid)
+                            || !job.package_conflicts().0.is_empty())
+                    {
+                        PackageTxResult::Rejected(reason.into())
                     } else if verdict.is_none() {
                         PackageTxResult::Accepted {
                             vsize: row.vsize,
@@ -579,10 +660,17 @@ impl MempoolGateway {
                         return Err(error);
                     }
                     let plan = plan.map_err(crate::AdmitError::Policy)?;
-                    pool.commit_package(plan).map_err(|error| match error {
-                        crate::MempoolError::StalePolicy => crate::AdmitError::MempoolChanged,
-                        other => crate::AdmitError::Policy(other.into()),
-                    })
+                    let replaced: Vec<_> = plan
+                        .change
+                        .replaced_entries(pool)
+                        .map(|entry| (entry.txid, entry.wtxid, Arc::clone(&entry.tx)))
+                        .collect();
+                    pool.commit_package(plan)
+                        .inspect(|_| self.retain_replaced(&replaced))
+                        .map_err(|error| match error {
+                            crate::MempoolError::StalePolicy => crate::AdmitError::MempoolChanged,
+                            other => crate::AdmitError::Policy(other.into()),
+                        })
                 },
                 |result| Some(result),
                 || crate::AdmitError::DeliveryQueueFull,
@@ -612,13 +700,6 @@ impl MempoolGateway {
                         crate::AdmitError::DeliveryQueueFull => SubmitError::RetryExhausted,
                         _ => SubmitError::Consensus,
                     };
-                    if facts.package_error == Some(AcceptanceRejectReason::MinRelayFeeNotMet) {
-                        if let Some(index) = txs.iter().position(|tx| {
-                            pending.last().is_some_and(|last| last.txid() == tx.txid())
-                        }) {
-                            results[index] = PackageTxResult::Rejected(error);
-                        }
-                    }
                     if txs.len() == 1 {
                         results[0] = PackageTxResult::Rejected(error);
                     }
@@ -764,6 +845,224 @@ mod tests {
 
     fn ids(txs: &[Tx]) -> Vec<Hash256> {
         txs.iter().map(|tx| Hash256::from(tx.txid())).collect()
+    }
+
+    #[test]
+    fn rpc_package_accepts_twenty_four_parents_but_not_a_chain() -> TestResult {
+        let gateway = gateway(1_000, None);
+        let tags: Vec<u32> = (1..=24).collect();
+        let chain = funded(&tags);
+        let mut txs: Vec<_> = tags
+            .iter()
+            .rev()
+            .map(|tag| spend_coins(&[coin(*tag)], &[100_000]))
+            .collect();
+        let inputs: Vec<_> = txs.iter().map(|tx| OutPoint::new(tx.txid(), 0)).collect();
+        txs.push(spend_outputs(&inputs, &[2_390_000]));
+        let now = unix_time_secs();
+        assert_eq!(
+            gateway.submit_rpc_package(&chain_of(3), None, now, &chain),
+            Err(AcceptanceRejectReason::PackageTopology.into())
+        );
+        assert_eq!(
+            gateway.submit_rpc_package(&chain_of(26), None, now, &chain),
+            Err(AcceptanceRejectReason::PackageCount.into())
+        );
+        assert!(gateway.read().is_empty());
+        let result = gateway.submit_rpc_package(&txs, None, now, &chain)?;
+        assert_eq!(gateway.read().len(), 25);
+        let includes: Vec<_> = txs.iter().map(Tx::wtxid).collect();
+        assert!(result.tx_results.iter().all(|row| matches!(
+            row,
+            PackageTxResult::Accepted {
+                effective_includes,
+                ..
+            } if *effective_includes == includes
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_package_zero_floor_dust_waits_for_a_valid_spend() -> TestResult {
+        let gateway = gateway(0, None);
+        let chain = funded(&[1]);
+        let parent = spend_coins(&[coin(1)], &[100_000, 0]);
+        let spend = OutPoint::new(parent.txid(), 0);
+        let anchor = OutPoint::new(parent.txid(), 1);
+        let now = unix_time_secs();
+        let alone =
+            gateway.submit_rpc_package(core::slice::from_ref(&parent), None, now, &chain)?;
+        assert_eq!(
+            alone.tx_results,
+            vec![PackageTxResult::Rejected(
+                AcceptanceRejectReason::MissingEphemeralSpends.into()
+            )]
+        );
+        let missing = spend_outputs(&[spend], &[97_000]);
+        let refused = gateway.submit_rpc_package(&[parent.clone(), missing], None, now, &chain)?;
+        assert_eq!(
+            refused.package_error,
+            Some(AcceptanceRejectReason::MissingEphemeralSpends)
+        );
+        assert_eq!(gateway.read().sequence_number(), 0);
+        let child = spend_outputs(&[spend, anchor], &[97_000]);
+        let accepted = gateway.submit_rpc_package(&[parent, child], None, now, &chain)?;
+        assert_eq!(accepted.package_error, None);
+        assert_eq!(gateway.read().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_package_replacement_rolls_back_bad_child_and_reports_all_victims() -> TestResult {
+        let gateway = gateway(1_000, None);
+        let chain = funded(&[1]);
+        let now = unix_time_secs();
+        let old = chain_of(2);
+        gateway.submit_rpc_package(&old, None, now, &chain)?;
+        let before = gateway.read().sequence_number();
+        let parent = spend_coins(&[coin(1)], &[96_000]);
+        let child = spend_outputs(&[OutPoint::new(parent.txid(), 0)], &[90_000]);
+        let mut bad = child.clone();
+        bad.inputs[0].witness = Witness::from_stack(vec![vec![0x00]]);
+        let failed = gateway.submit_rpc_package(&[parent.clone(), bad], None, now, &chain)?;
+        assert_eq!(
+            failed.tx_results[1],
+            PackageTxResult::Rejected(SubmitError::Consensus)
+        );
+        assert!(failed.replaced_transactions.is_empty());
+        assert_eq!(gateway.read().sequence_number(), before);
+        assert!(
+            old.iter()
+                .all(|tx| gateway.read().contains_txid(&tx.txid()))
+        );
+        let result = gateway.submit_rpc_package(&[parent, child], None, now, &chain)?;
+        assert_eq!(
+            result.replaced_transactions,
+            vec![old[0].txid(), old[1].txid()]
+        );
+        assert_eq!(gateway.read().len(), 2);
+        assert!(
+            old.iter()
+                .all(|tx| !gateway.read().contains_txid(&tx.txid()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_package_truc_sibling_pays_for_its_eviction() -> TestResult {
+        let gateway = gateway(1_000, None);
+        let chain = funded(&[1]);
+        let now = unix_time_secs();
+        let mut parent = spend_coins(&[coin(1)], &[49_000, 49_000]);
+        parent.version = 3;
+        let child = |vout, value| {
+            let mut tx = spend_outputs(&[OutPoint::new(parent.txid(), vout)], &[value]);
+            tx.version = 3;
+            tx
+        };
+        let old = child(0, 47_000);
+        gateway.submit_rpc_package(&[parent.clone(), old.clone()], None, now, &chain)?;
+        let refused =
+            gateway.submit_rpc_package(&[parent.clone(), child(1, 48_000)], None, now, &chain)?;
+        assert_eq!(
+            refused.tx_results[1],
+            PackageTxResult::Rejected(
+                AcceptanceRejectReason::Replacement(crate::RbfError::SiblingAbsoluteFee).into()
+            )
+        );
+        assert!(gateway.read().contains_txid(&old.txid()));
+        let strong = child(1, 43_000);
+        let accepted = gateway.submit_rpc_package(&[parent, strong.clone()], None, now, &chain)?;
+        assert_eq!(accepted.replaced_transactions, vec![old.txid()]);
+        assert!(gateway.read().contains_txid(&strong.txid()));
+        assert_eq!(gateway.read().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_package_capacity_trims_only_the_lower_rate_chunk() -> TestResult {
+        let gateway = gateway(1_000, None);
+        let chain = funded(&[1, 2, 3]);
+        let now = unix_time_secs();
+        let cheap = spend_coins(&[coin(1)], &[99_000]);
+        let dear = spend_coins(&[coin(2)], &[80_000]);
+        for tx in [&cheap, &dear] {
+            gateway.submit_rpc_package(core::slice::from_ref(tx), None, now, &chain)?;
+        }
+        let parent = spend_coins(&[coin(3)], &[100_000]);
+        let child = spend_outputs(&[OutPoint::new(parent.txid(), 0)], &[90_000]);
+        let target = gateway.read().dynamic_memory_usage()
+            + crate::pool::entry_memory_usage(&child)
+            + crate::pool::link_memory_usage(1, 2);
+        gateway.pool.write().limits.max_total_bytes = target;
+        let result =
+            gateway.submit_rpc_package(&[parent.clone(), child.clone()], None, now, &chain)?;
+        assert_eq!(result.package_error, None);
+        assert!(result.replaced_transactions.is_empty());
+        let pool = gateway.read();
+        assert!(!pool.contains_txid(&cheap.txid()));
+        assert!(pool.contains_txid(&dear.txid()));
+        assert!(pool.contains_txid(&parent.txid()));
+        assert!(pool.contains_txid(&child.txid()));
+        assert_eq!(pool.dynamic_memory_usage(), target);
+        assert!(pool.min_fee_sat_per_kvb(now) > 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_package_fee_increase_must_also_improve_the_diagram() -> TestResult {
+        let gateway = gateway(1_000, None);
+        let chain = funded(&[1]);
+        let now = unix_time_secs();
+        let old = spend_coins(&[coin(1)], &[96_000]);
+        gateway.submit_rpc_package(core::slice::from_ref(&old), None, now, &chain)?;
+        let parent = spend_coins(&[coin(1)], &[100_000]);
+        let spend = OutPoint::new(parent.txid(), 0);
+        let weak = spend_outputs(&[spend], &[95_000]);
+        let refused = gateway.submit_rpc_package(&[parent.clone(), weak], None, now, &chain)?;
+        assert_eq!(
+            refused.package_error,
+            Some(AcceptanceRejectReason::Replacement(
+                crate::RbfError::InsufficientFeerateDiagram
+            ))
+        );
+        assert_eq!(gateway.read().sequence_number(), 1);
+        assert!(gateway.read().contains_txid(&old.txid()));
+        let strong = spend_outputs(&[spend], &[88_000]);
+        let result = gateway.submit_rpc_package(&[parent, strong], None, now, &chain)?;
+        assert_eq!(result.replaced_transactions, vec![old.txid()]);
+        assert_eq!(gateway.read().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_package_resident_parent_does_not_turn_wider_replacement_into_one_pair() -> TestResult {
+        let gateway = gateway(1_000, None);
+        let chain = funded(&[1, 2]);
+        let now = unix_time_secs();
+        let old = spend_coins(&[coin(1)], &[99_000]);
+        let resident = spend_coins(&[coin(2)], &[99_000]);
+        for tx in [&old, &resident] {
+            gateway.submit_rpc_package(core::slice::from_ref(tx), None, now, &chain)?;
+        }
+        let replacement = spend_coins(&[coin(1)], &[100_000]);
+        let child = spend_outputs(
+            &[
+                OutPoint::new(replacement.txid(), 0),
+                OutPoint::new(resident.txid(), 0),
+            ],
+            &[175_000],
+        );
+        let result =
+            gateway.submit_rpc_package(&[resident, replacement, child], None, now, &chain)?;
+        assert_eq!(
+            result.package_error,
+            Some(AcceptanceRejectReason::MempoolConflict)
+        );
+        assert!(result.replaced_transactions.is_empty());
+        assert!(gateway.read().contains_txid(&old.txid()));
+        assert_eq!(gateway.read().sequence_number(), 2);
+        Ok(())
     }
 
     fn chain_of(length: usize) -> Vec<Tx> {

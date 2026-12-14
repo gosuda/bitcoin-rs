@@ -357,6 +357,21 @@ impl CoreValue for Option<bool> {
     }
 }
 
+impl CoreValue for Option<bitcoin_rs_node::options::RelayFee> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+        *slot = Some(
+            value
+                .parse()
+                .map_err(|_| format!("{key}={value:?} is not a valid fee in BTC/kvB"))?,
+        );
+        Ok(())
+    }
+
+    fn negate(key: &str, _stored: bool, _slot: &mut Self) -> Result<(), String> {
+        Err(format!("{key} cannot negate a fee in BTC/kvB"))
+    }
+}
+
 impl CoreValue for Option<u64> {
     fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
         *slot = Some(
@@ -638,6 +653,16 @@ uacomment=foo
             ("dbcache=-450\n", "dbcache"),
             ("dbcache=450MiB\n", "dbcache"),
             ("prune=-1\n", "prune"),
+            ("minrelaytxfee=0.000000001\n", "minrelaytxfee"),
+            ("incrementalrelayfee=-0.00000001\n", "incrementalrelayfee"),
+            ("dustrelayfee=1sat\n", "dustrelayfee"),
+            ("nominrelaytxfee=1\n", "nominrelaytxfee"),
+            ("noincrementalrelayfee=0\n", "noincrementalrelayfee"),
+            ("nodustrelayfee=1\n", "nodustrelayfee"),
+            ("maxmempool=300MB\n", "maxmempool"),
+            ("datacarriersize=-1\n", "datacarriersize"),
+            ("limitclustercount=1.5\n", "limitclustercount"),
+            ("limitclustersize=101k\n", "limitclustersize"),
         ] {
             match parse_for_network(conf, Network::Regtest) {
                 Err(super::BinError::InvalidBitcoinConf { details }) => assert!(
@@ -685,6 +710,8 @@ noscripthash-limit=1
 notxindex=1
 noblockfilterindex=1
 nomaxmempool=1
+nodatacarrier=1
+nopermitbaremultisig=1
 ",
             Network::Regtest,
         )
@@ -710,6 +737,9 @@ nomaxmempool=1
         assert_eq!(layer.indexes.scripthash_limit, Some(0));
         assert_eq!(layer.indexes.txindex, Some(false));
         assert_eq!(layer.indexes.blockfilterindex, Some(false));
+        assert_eq!(layer.maxmempool, Some(0));
+        assert_eq!(layer.datacarrier, Some(false));
+        assert_eq!(layer.permitbaremultisig, Some(false));
     }
 
     #[test]
@@ -1100,6 +1130,102 @@ mod feature_option_tests {
         match load(args, vars) {
             Ok(_) => panic!("configuration must be refused"),
             Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn policy_units_and_layer_precedence_are_exact() -> Result<(), TestError> {
+        let dir = tempfile::tempdir().expect("temporary config directory");
+        let toml = dir.path().join("node.toml");
+        std::fs::write(&toml, "minrelaytxfee = \"0.00000199\"\n").expect("write node.toml");
+        let toml = toml.to_str().expect("UTF-8 config path");
+        let base = load(&["--config", toml], &[])?.mempool_limits;
+        assert_eq!(base.min_relay_fee_sat_per_kvb, 199);
+
+        let path = dir.path().join("bitcoin.conf");
+        std::fs::write(
+            &path,
+            "\
+minrelaytxfee=0.00000200
+incrementalrelayfee=0.00000001
+dustrelayfee=0.00003007
+maxmempool=123
+datacarrier=1
+datacarriersize=147
+permitbaremultisig=0
+limitclustercount=17
+limitclustersize=75
+[regtest]
+minrelaytxfee=0.00000201
+[main]
+minrelaytxfee=0.00000202
+",
+        )
+        .expect("write bitcoin.conf");
+        let path = path.to_str().expect("UTF-8 config path");
+        let global = load(
+            &["--config", toml, "--bitcoin-conf", path, "--network=signet"],
+            &[],
+        )?;
+        assert_eq!(global.mempool_limits.min_relay_fee_sat_per_kvb, 200);
+        let args = ["--bitcoin-conf", path, "--network=regtest"];
+        let conf = load(&args, &[])?.mempool_limits;
+        assert_eq!(conf.min_relay_fee_sat_per_kvb, 201);
+        assert_eq!(conf.incremental_relay_fee_sat_per_kvb, 1);
+        assert_eq!(conf.standardness.dust_relay_fee, 3_007);
+        assert_eq!(conf.max_total_bytes, 123_000_000);
+        assert_eq!(conf.standardness.max_datacarrier_bytes, Some(147));
+        assert!(!conf.standardness.permit_bare_multisig);
+        assert_eq!(conf.cluster_count, 17);
+        assert_eq!(conf.cluster_size_vbytes, 75_000);
+
+        let vars = [("BITCOIN_RS_MINRELAYTXFEE", "0.00000301")];
+        let env = load(&args, &vars)?.mempool_limits;
+        assert_eq!(env.min_relay_fee_sat_per_kvb, 301);
+        assert_eq!(env.incremental_relay_fee_sat_per_kvb, 1);
+
+        let cli = load(
+            &[
+                "--bitcoin-conf",
+                path,
+                "--network=regtest",
+                "--minrelaytxfee=0.00000401",
+                "--incrementalrelayfee=0.00000103",
+                "--dustrelayfee=0.00005007",
+                "--maxmempool=234",
+                "--datacarrier=true",
+                "--datacarriersize=199",
+                "--permitbaremultisig=true",
+                "--limitclustercount=25",
+                "--limitclustersize=95",
+            ],
+            &vars,
+        )?
+        .mempool_limits;
+        assert_eq!(cli.min_relay_fee_sat_per_kvb, 401);
+        assert_eq!(cli.incremental_relay_fee_sat_per_kvb, 103);
+        assert_eq!(cli.standardness.dust_relay_fee, 5_007);
+        assert_eq!(cli.max_total_bytes, 234_000_000);
+        assert_eq!(cli.standardness.max_datacarrier_bytes, Some(199));
+        assert!(cli.standardness.permit_bare_multisig);
+        assert_eq!(cli.cluster_count, 25);
+        assert_eq!(cli.cluster_size_vbytes, 95_000);
+
+        let disabled = load(&["--bitcoin-conf", path, "--datacarrier=false"], &[])?;
+        assert!(
+            disabled
+                .mempool_limits
+                .standardness
+                .max_datacarrier_bytes
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relay_fee_flags_refuse_fractional_satoshis_per_kvb() {
+        for flag in ["--minrelaytxfee", "--incrementalrelayfee", "--dustrelayfee"] {
+            assert!(refusal(&[flag, "0.000000001"], &[]).contains(flag));
         }
     }
 
