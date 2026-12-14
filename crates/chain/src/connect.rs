@@ -3466,7 +3466,7 @@ fn replay_coin_delta(
             .get(&key)
             .map_err(ApplyError::DurableHeadCommit)?
         {
-            Some(bytes) => UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+            Some(bytes) => UtxoRecord::from_encoded(&key, bytes.to_vec().into_boxed_slice())
                 .map_err(ApplyError::UtxoCommit)?
                 .outputs()
                 .map(|out| OwnedUtxoOut {

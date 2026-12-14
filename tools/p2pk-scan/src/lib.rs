@@ -6,7 +6,8 @@ use bitcoin_rs_consensus::primitives::layout::ParsedBlock;
 use bitcoin_rs_consensus::primitives::{Block, BlockHash, OutPoint, Tx, TxOut, Txid};
 use bitcoin_rs_storage::utxo::UtxoError;
 use bitcoin_rs_storage::utxo::contract::{BlockChanges, UtxoAdd, populate_block_changes};
-use bitcoin_rs_storage::{CoinStore, ColumnFamily, MemoryKvStore};
+use bitcoin_rs_storage::utxo::record::UtxoRecord;
+use bitcoin_rs_storage::{CoinKey, CoinStore, ColumnFamily, KvStore, MemoryKvStore};
 use serde::Serialize;
 use std::sync::Arc;
 use thiserror::Error;
@@ -131,7 +132,8 @@ pub fn scan_blocks<R: BufRead>(mut reader: R) -> Result<ScanReport, ScanError> {
         }
         tip_height = height;
     }
-    let (utxo_outputs, p2pk) = collect_p2pk(&store)?;
+    let (utxo_outputs, p2pk) =
+        collect_p2pk(&store).map_err(|source| ScanError::Apply { line: 0, source })?;
     let p2pk_value_sat = p2pk
         .iter()
         .fold(0_u64, |total, coin| total.saturating_add(coin.value_sat));
@@ -198,25 +200,13 @@ fn same_block_spends(block: &Block, txids: &[Txid]) -> HashSet<OutPoint> {
         .collect()
 }
 
-fn collect_p2pk(store: &MemoryKvStore) -> Result<(usize, Vec<P2pkCoin>), ScanError> {
-    use bitcoin_rs_storage::KvStore;
+fn collect_p2pk(store: &MemoryKvStore) -> Result<(usize, Vec<P2pkCoin>), UtxoError> {
     let mut total_outputs = 0;
     let mut coins = Vec::new();
-    let iter = store
-        .iter_prefix(ColumnFamily::Coins, &[])
-        .map_err(|e| ScanError::Apply {
-            line: 0,
-            source: UtxoError::Storage(e),
-        })?;
-    for pair in iter {
-        let (_key, val) = pair.map_err(|e| ScanError::Apply {
-            line: 0,
-            source: UtxoError::Storage(e),
-        })?;
-        let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
-            val.to_vec().into_boxed_slice(),
-        )
-        .map_err(|e| ScanError::Apply { line: 0, source: e })?;
+    for pair in store.iter_prefix(ColumnFamily::Coins, &[])? {
+        let (key, val) = pair?;
+        let key = CoinKey::from_slice(&key)?;
+        let record = UtxoRecord::from_encoded(&key, val.into_boxed_slice())?;
         let txid = record.txid();
         for out in record.outputs() {
             total_outputs += 1;

@@ -1,6 +1,7 @@
 #![no_main]
 
 use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+use bitcoin_rs_storage::{COIN_KEY_LEN, CoinKey};
 use libfuzzer_sys::fuzz_target;
 
 mod undo_roundtrip;
@@ -15,8 +16,13 @@ fuzz_target!(|data: &[u8]| {
 
     match selector {
         0 => {
-            if let Ok(record) = UtxoRecord::from_encoded(payload.to_vec().into_boxed_slice()) {
-                let _ = record.txid();
+            let Some((raw_key, value)) = payload.split_first_chunk::<COIN_KEY_LEN>() else {
+                return;
+            };
+            let key = CoinKey(*raw_key);
+            if let Ok(record) = UtxoRecord::from_encoded(&key, value.into()) {
+                assert_eq!(&record.txid().to_le_bytes(), raw_key);
+                assert_eq!(record.bytes(), value);
                 let _ = record.max_vout();
                 let _ = record.is_empty();
                 let count = record.outputs().count();
@@ -34,9 +40,8 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
 
-                if let Ok(roundtripped) =
-                    UtxoRecord::from_encoded(record.bytes().to_vec().into_boxed_slice())
-                {
+                if let Ok(roundtripped) = UtxoRecord::from_encoded(&key, record.bytes().into()) {
+                    assert_eq!(roundtripped.txid(), record.txid());
                     assert_eq!(roundtripped.bytes(), record.bytes());
                 } else {
                     panic!("re-encoded UTXO record failed to decode");

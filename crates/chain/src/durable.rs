@@ -2150,16 +2150,19 @@ mod tests {
                 "authoritative KV must hold the child coinbase row exactly when the block is committed"
             );
             if is_state_after {
-                let committed_bytes = authoritative_coin.as_ref().ok_or_else(|| {
-                    TestCaseError::fail("committed coin row missing from authoritative store")
-                })?;
                 prop_assert_eq!(
                     reopened_coin.as_deref(),
                     authoritative_coin.as_deref(),
                     "reopened coin store must read the committed authoritative row unchanged"
                 );
-                let record = UtxoRecord::from_encoded(committed_bytes.to_vec().into_boxed_slice())
-                    .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                let committed_bytes = authoritative_coin.ok_or_else(|| {
+                    TestCaseError::fail("committed coin row missing from authoritative store")
+                })?;
+                let record = UtxoRecord::from_encoded(
+                    &child_coinbase_key,
+                    committed_bytes.into_boxed_slice(),
+                )
+                .map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
                 prop_assert_eq!(record.txid(), child_coinbase_txid.0);
                 let coinbase_out = record
                     .find_output(0)

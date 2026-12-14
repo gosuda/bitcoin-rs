@@ -1,17 +1,26 @@
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
 use bitcoin_rs_chain::recovery::ResumeSource;
-use bitcoin_rs_consensus::primitives::{Header, Network, consensus_bytes, deserialize};
+use bitcoin_rs_consensus::primitives::{
+    Header, Network, consensus_bytes, deserialize, hex::hex_encode,
+};
 use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
+use bitcoin_rs_storage::checkpoint::{
+    CHECKPOINT_ROOT, COINSTATS_FILE, CURRENT_FILE, CheckpointManifestV1, CurrentV1,
+    ENGINE_IMAGE_DIR, HEADERS_FILE, MANIFEST_FILE, digest_engine_dir,
+};
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
 use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::core_snapshot::{SnapshotLimits, read_and_verify};
+use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::snapshot::{V4Declaration, write_snapshot_records_v4};
 use bitcoin_rs_storage::utxo::stats::scan_coin_stats;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+use bitcoin_rs_storage::{CoinKey, ColumnFamily, KvStore, RocksDbStore};
 
+use super::epoch8_to_9::legacy_coin_value;
 use super::support::error::{TestError, TestResult};
 use super::support::harness::{parse_report, run_converter};
 use super::support::oracle::write_schema_marker;
@@ -103,17 +112,12 @@ fn write_snapshot_engine(from: &Path) -> TestResult<()> {
         SnapshotLimits::default(),
     )
     .map_err(|error| TestError::Assertion(error.to_string()))?;
-    let mut rows = Vec::new();
-    for record in loaded.set.all_records() {
-        rows.push((
-            record.txid().to_le_bytes().to_vec(),
-            record.bytes().to_vec(),
-        ));
-    }
     let store = RocksDbStore::open(from.join("chainstate"))?;
     let mut batch = store.new_batch();
-    for (key, value) in &rows {
-        batch.put(ColumnFamily::Coins, key, value);
+    for record in loaded.set.all_records() {
+        let key = record.txid().to_le_bytes();
+        let value = legacy_coin_value(&key, record.bytes());
+        batch.put(ColumnFamily::Coins, &key, &value);
     }
     let head = DurableHead {
         assumeutxo: AssumeUtxoDiskStatus::Validating {
@@ -146,6 +150,31 @@ pub(super) fn write_valid_epoch4_snapshot_source(from: &Path) -> TestResult<()> 
     Ok(())
 }
 
+fn stage_epoch4_checkpoint(from: &Path, published: &Path) -> TestResult<()> {
+    let published_root = published.join(CHECKPOINT_ROOT);
+    let mut current: CurrentV1 =
+        sonic_rs::from_slice(&fs::read(published_root.join(CURRENT_FILE))?)?;
+    let template = published_root.join(&current.directory);
+    let mut manifest: CheckpointManifestV1 =
+        sonic_rs::from_slice(&fs::read(template.join(MANIFEST_FILE))?)?;
+    let root = from.join(CHECKPOINT_ROOT);
+    let generation = root.join(&current.directory);
+    fs::create_dir_all(&generation)?;
+    for file in [HEADERS_FILE, COINSTATS_FILE] {
+        fs::copy(template.join(file), generation.join(file))?;
+    }
+    let image = generation.join(ENGINE_IMAGE_DIR);
+    RocksDbStore::open(from.join("chainstate"))?.checkpoint(&image)?;
+    let dir = cap_std::fs::Dir::open_ambient_dir(image, cap_std::ambient_authority())?;
+    manifest.engine =
+        Some(digest_engine_dir(&dir).map_err(|error| TestError::Assertion(error.to_string()))?);
+    let bytes = sonic_rs::to_vec(&manifest)?;
+    current.manifest_sha256 = hex_encode(&Sha256::digest(&bytes));
+    fs::write(generation.join(MANIFEST_FILE), bytes)?;
+    fs::write(root.join(CURRENT_FILE), sonic_rs::to_vec(&current)?)?;
+    Ok(())
+}
+
 fn converted_report(
     to: &Path,
     from: &Path,
@@ -170,9 +199,9 @@ fn epoch4_valid_archive_converts_and_node_resumes_at_base() -> TestResult<()> {
     write_valid_epoch4_snapshot_source(from)?;
 
     let report = converted_report(&to, from)?;
-    if report.source_epoch != 4 || report.target_epoch != 8 {
+    if report.source_epoch != 4 || report.target_epoch != 9 {
         return Err(TestError::Assertion(format!(
-            "expected report 4 -> 8, got {} -> {}",
+            "expected report 4 -> 9, got {} -> {}",
             report.source_epoch, report.target_epoch
         )));
     }
@@ -186,9 +215,9 @@ fn epoch4_valid_archive_converts_and_node_resumes_at_base() -> TestResult<()> {
             "the archive must not be copied into the new datadir".into(),
         ));
     }
-    if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "8\n" {
+    if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "9\n" {
         return Err(TestError::Assertion(
-            "destination marker must be epoch 8".into(),
+            "destination marker must be epoch 9".into(),
         ));
     }
     let store = RocksDbStore::open(to.join("chainstate"))?;
@@ -219,10 +248,10 @@ fn epoch4_valid_archive_converts_and_node_resumes_at_base() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("restored engine image missing".into()))?;
     let restored_coins = bitcoin_rs_storage::utxo::UtxoSet::new();
     for row in engine.iter_prefix(ColumnFamily::Coins, &[])? {
-        let (_key, value) = row?;
-        let record =
-            bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(value.into_boxed_slice())
-                .map_err(|error| TestError::Assertion(error.to_string()))?;
+        let (key, value) = row?;
+        let key = CoinKey::from_slice(&key)?;
+        let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())
+            .map_err(|error| TestError::Assertion(error.to_string()))?;
         restored_coins.insert_parsed_record(record);
     }
     let restored_hash = restored_coins
@@ -359,23 +388,25 @@ fn epoch4_head_above_base_refuses_without_marker() -> TestResult<()> {
 #[test]
 fn epoch4_checkpoint_compatible_source_drops_archive() -> TestResult<()> {
     let pinned = regtest_pin()?;
+    let source = tempdir()?;
+    let from = source.path();
+    write_valid_epoch4_snapshot_source(from)?;
     let first = tempdir()?;
-    let from = first.path().join("converted-once");
-    let seed = tempdir()?;
-    write_valid_epoch4_snapshot_source(seed.path())?;
-    let seed_report = converted_report(&from, seed.path())?;
+    let published = first.path().join("converted-once");
+    let seed_report = converted_report(&published, from)?;
+    assert_eq!((seed_report.source_epoch, seed_report.target_epoch), (4, 9));
     if !seed_report.published_checkpoint {
         return Err(TestError::Assertion("seed conversion must publish".into()));
     }
-    fs::write(from.join("CURRENT_SCHEMA"), "4\n")?;
+    stage_epoch4_checkpoint(from, &published)?;
     let archive = from.join("assumeutxo").join(pinned.block_hash.to_string());
-    fs::create_dir_all(&archive)?;
+    fs::remove_file(archive.join("headers.dat"))?;
     fs::write(archive.join("coins.dat"), b"operator-planted archive")?;
     let second = tempdir()?;
     let to = second.path().join("converted-twice");
     let output = run_converter(&[
         "--from",
-        path_str(&from)?,
+        path_str(from)?,
         "--to",
         path_str(&to)?,
         "--to-engine",
@@ -388,12 +419,13 @@ fn epoch4_checkpoint_compatible_source_drops_archive() -> TestResult<()> {
         )));
     }
     let report = parse_report(&output)?;
-    if report.source_epoch != 4 || report.target_epoch != 8 {
+    if report.source_epoch != 4 || report.target_epoch != 9 {
         return Err(TestError::Assertion(format!(
-            "expected report 4 -> 8, got {} -> {}",
+            "expected report 4 -> 9, got {} -> {}",
             report.source_epoch, report.target_epoch
         )));
     }
+    assert_eq!(fs::read_to_string(to.join("CURRENT_SCHEMA"))?, "9\n");
     if report.published_checkpoint {
         return Err(TestError::Assertion(
             "a compatible checkpoint must not be republished".into(),

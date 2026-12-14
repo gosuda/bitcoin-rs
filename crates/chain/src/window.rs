@@ -2332,7 +2332,33 @@ mod bip30_presence_tests {
         Ok(())
     }
 
-    // WIN-04, RCV-19
+    // RCV-22
+    #[test]
+    fn coin_stats_scan_rejects_malformed_engine_keys() -> TestResult {
+        let record = UtxoRecord::from_owned_outputs(
+            Hash256::from_le_bytes(&[0x42; 32]),
+            &[OwnedUtxoOut::new(0, 50_000, vec![0x51], true, 1)],
+        )?;
+        for len in [31, 32, 33] {
+            let (chain, _) = counted_chain(Network::Regtest);
+            chain.commit_authority.store().put(
+                ColumnFamily::Coins,
+                &[0x42; 33][..len],
+                record.bytes(),
+            )?;
+            let scan = chain
+                .utxo_reader()
+                .with_stable_view(|view| scan_coin_stats(view, 1, false));
+            if len == 32 {
+                assert_eq!(scan??.utxo_count, 1);
+            } else {
+                assert!(scan.is_err(), "accepted a {len}-byte coin key");
+            }
+        }
+        Ok(())
+    }
+
+    // WIN-04, RCV-22
     #[test]
     fn a_fresh_spend_creation_commits_a_row_equal_to_a_full_scan() -> TestResult {
         let network = Network::Testnet3;
@@ -2401,15 +2427,13 @@ mod bip30_presence_tests {
             })
             .map_err(|_| TestError::Missing("epoch commit"))?;
 
+        let key = CoinKey(created.txid().0.to_le_bytes());
         let row = chain
             .commit_authority
             .store()
-            .get(
-                ColumnFamily::Coins,
-                CoinKey(created.txid().0.to_le_bytes()).as_bytes(),
-            )?
+            .get(ColumnFamily::Coins, key.as_bytes())?
             .ok_or(TestError::Missing("row of the partly spent transaction"))?;
-        let record = UtxoRecord::from_encoded(row.into_boxed_slice())?;
+        let record = UtxoRecord::from_encoded(&key, row.into_boxed_slice())?;
         assert_eq!(
             record.outputs().map(|out| out.vout).collect::<Vec<_>>(),
             vec![1]
@@ -2587,7 +2611,7 @@ mod bip30_presence_tests {
         SameWindow,
     }
 
-    // WIN-07, RCV-19
+    // WIN-07, RCV-22
     #[test]
     fn exception_blocks_drop_the_overwritten_coin_from_the_window_statistics() -> TestResult {
         let fixtures = [
@@ -2794,7 +2818,7 @@ mod coin_stats_tests {
         }
     }
 
-    // RCV-19, SYNC-05
+    // RCV-22, SYNC-05
     #[test]
     fn reopened_coin_stats_equal_a_full_scan_at_the_durable_head() -> TestResult {
         let corpus = Corpus::build(&[
@@ -2863,7 +2887,7 @@ mod coin_stats_tests {
         Ok(())
     }
 
-    // RCV-19
+    // RCV-22
     #[test]
     fn failed_disconnect_batch_leaves_the_listener_at_the_old_head() -> TestResult {
         let corpus = Corpus::build(&[
@@ -2943,7 +2967,7 @@ mod coin_stats_tests {
         Ok(())
     }
 
-    // RCV-19
+    // RCV-22
     #[test]
     fn a_row_that_names_an_older_commit_falls_back_to_a_full_scan() -> TestResult {
         let corpus = Corpus::build(&[CorpusBlockPlan {
@@ -3139,7 +3163,7 @@ mod coin_stats_tests {
         Ok(())
     }
 
-    // RCV-19, SYNC-05
+    // RCV-22, SYNC-05
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: std::env::var("PROPTEST_CASES")

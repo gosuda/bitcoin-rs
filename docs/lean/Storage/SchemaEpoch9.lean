@@ -1,4 +1,4 @@
-namespace Storage.SchemaEpoch8
+namespace Storage.SchemaEpoch9
 
 inductive Marker where
   | absent
@@ -21,21 +21,23 @@ structure Plan where
   target : Nat
   rewriteBlocks : Bool
   recodeUndoFrom : Nat
+  rewriteCoins : Bool
   images : Images
 
 def route : Nat → Option Plan
-  | 2 => some ⟨3, false, 0, .copy⟩
-  | 3 => some ⟨8, true, 1, .replay⟩
-  | 4 | 5 => some ⟨8, true, 1, .convert⟩
-  | 6 => some ⟨8, true, 2, .convert⟩
-  | 7 => some ⟨8, false, 2, .convert⟩
-  | 8 => some ⟨8, false, 0, .convert⟩
+  | 2 => some ⟨3, false, 0, false, .copy⟩
+  | 3 => some ⟨9, true, 1, false, .replay⟩
+  | 4 | 5 => some ⟨9, true, 1, true, .convert⟩
+  | 6 => some ⟨9, true, 2, true, .convert⟩
+  | 7 => some ⟨9, false, 2, true, .convert⟩
+  | 8 => some ⟨9, false, 0, true, .convert⟩
+  | 9 => some ⟨9, false, 0, false, .convert⟩
   | _ => none
 
 -- RCV-09
 theorem supported_routes (source target : Nat) :
     (route source).map Plan.target = some target ↔
-      (source = 2 ∧ target = 3) ∨ (3 ≤ source ∧ source ≤ 8 ∧ target = 8) := by
+      (source = 2 ∧ target = 3) ∨ (3 ≤ source ∧ source ≤ 9 ∧ target = 9) := by
   unfold route
   split <;> simp <;> grind
 
@@ -50,20 +52,62 @@ inductive Request where
   | node (marker : Marker) (fresh : Bool)
   | convert (marker : Marker) (targetsEmpty : Bool) (roots : Roots)
 
+-- A decoded legacy row carries a second txid inside the value. The epoch 9
+-- digest takes (key, outputs) rows, with no txid in the value.
+structure LegacyCoin where
+  key : Nat
+  embeddedTxid : Nat
+  outputs : List Nat
+
+abbrev CoinDigest := List (Nat × List Nat) → Nat
+
+inductive FamilyKind where
+  | copied
+  | undo
+  | coins (rows : List LegacyCoin)
+
 structure Family where
   sourceRows : Nat
   targetRows : Nat
   sourceDigest : Nat
   targetDigest : Nat
-  recodableUndo : Bool
+  kind : FamilyKind
 
-def Family.matchesCopy (p : Plan) (f : Family) : Bool :=
-  f.sourceRows == f.targetRows &&
-    (f.sourceDigest == f.targetDigest || (f.recodableUndo && p.recodeUndoFrom != 0))
+def Family.matchesCopy (p : Plan) (digest : CoinDigest) (f : Family) : Bool :=
+  f.targetRows == f.sourceRows &&
+    match f.kind with
+    | .copied => f.targetDigest == f.sourceDigest
+    | .undo => f.targetDigest == f.sourceDigest || p.recodeUndoFrom != 0
+    | .coins rows =>
+      if p.rewriteCoins then
+        f.sourceRows == rows.length &&
+          (rows.all (fun c => c.embeddedTxid == c.key) &&
+            f.targetDigest == digest (rows.map fun c => (c.key, c.outputs)))
+      else f.targetDigest == f.sourceDigest
+
+def Family.Correct (p : Plan) (digest : CoinDigest) (f : Family) : Prop :=
+  f.targetRows = f.sourceRows ∧
+    match f.kind with
+    | .copied => f.targetDigest = f.sourceDigest
+    | .undo => f.targetDigest = f.sourceDigest ∨ p.recodeUndoFrom ≠ 0
+    | .coins rows =>
+      if p.rewriteCoins then
+        f.sourceRows = rows.length ∧ (∀ c ∈ rows, c.embeddedTxid = c.key) ∧
+          f.targetDigest = digest (rows.map fun c => (c.key, c.outputs))
+      else f.targetDigest = f.sourceDigest
+
+-- RCV-09, RCV-10
+theorem Family.matchesCopy_iff (p : Plan) (digest : CoinDigest) (f : Family) :
+    f.matchesCopy p digest = true ↔ f.Correct p digest := by
+  cases k : f.kind with
+  | copied => simp [Family.matchesCopy, Family.Correct, k]
+  | undo => simp [Family.matchesCopy, Family.Correct, k]
+  | coins _ => cases h : p.rewriteCoins <;> simp [Family.matchesCopy, Family.Correct, k, h]
 
 structure Evidence where
   checkpointComplete : Bool
   families : List Family
+  coinDigest : CoinDigest
   routeVerified : Plan → Bool
   scratchRemoved : Bool
   filesSynced : Bool
@@ -74,17 +118,16 @@ structure Evidence where
 
 def Evidence.verify (e : Evidence) (p : Plan) : Bool :=
   (p.images != .replay || e.checkpointComplete) &&
-    e.families.all (Family.matchesCopy p) && e.routeVerified p
+    e.families.all (Family.matchesCopy p e.coinDigest) && e.routeVerified p
 
 def Verified (e : Evidence) (p : Plan) : Prop :=
   (p.images = .replay → e.checkpointComplete = true) ∧ e.routeVerified p = true ∧
-    ∀ f ∈ e.families, f.targetRows = f.sourceRows ∧
-      (f.targetDigest = f.sourceDigest ∨ (f.recodableUndo = true ∧ p.recodeUndoFrom ≠ 0))
+    ∀ f ∈ e.families, f.Correct p e.coinDigest
 
 -- RCV-09, RCV-10
 theorem verify_iff (e : Evidence) (p : Plan) : e.verify p = true ↔ Verified e p := by
-  simp only [Evidence.verify, Verified, List.all_eq_true, Family.matchesCopy,
-    Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne]
+  simp only [Evidence.verify, Verified, List.all_eq_true, Family.matchesCopy_iff,
+    Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne]
   grind
 
 inductive Phase where
@@ -104,8 +147,8 @@ inductive Phase where
 
 def admit : Request → Phase
   | .node m fresh =>
-    if m = .canonical 8 then .opened
-    else if m = .absent ∧ fresh = true then .ready 8 else .refused
+    if m = .canonical 9 then .opened
+    else if m = .absent ∧ fresh = true then .ready 9 else .refused
   | .convert m empty roots =>
     if empty = true ∧ roots = .disjoint then
       match route m.epoch with
@@ -116,15 +159,15 @@ def admit : Request → Phase
 -- RCV-09
 theorem node_refusal (m : Marker) (fresh : Bool) :
     admit (.node m fresh) = .refused ↔
-      m ≠ .canonical 8 ∧ (m ≠ .absent ∨ fresh = false) := by
+      m ≠ .canonical 9 ∧ (m ≠ .absent ∨ fresh = false) := by
   simp only [admit]
   split <;> grind
 
 -- RCV-09
 theorem converter_refusal (m : Marker) (empty : Bool) (roots : Roots) :
     admit (.convert m empty roots) = .refused ↔
-      empty = false ∨ roots ≠ .disjoint ∨ m.epoch < 2 ∨ 8 < m.epoch := by
-  have unsupported : route m.epoch = none ↔ m.epoch < 2 ∨ 8 < m.epoch := by
+      empty = false ∨ roots ≠ .disjoint ∨ m.epoch < 2 ∨ 9 < m.epoch := by
+  have unsupported : route m.epoch = none ↔ m.epoch < 2 ∨ 9 < m.epoch := by
     unfold route
     split <;> grind
   simp only [admit]
@@ -155,19 +198,40 @@ theorem refusal_stops_before_copy (r : Request) (e : Evidence) (h : admit r = .r
   | zero => exact h
   | succ _ ih => rw [run, ih]; rfl
 
+-- RCV-09
+theorem retired_nodes_refused (epoch : Nat) (retired : epoch < 9) (fresh : Bool)
+    (e : Evidence) (n : Nat) :
+    run (.node (.canonical epoch) fresh) e (n + 1) = .refused := by
+  apply refusal_stops_before_copy
+  rw [node_refusal]
+  grind
+
 def Eligible (r : Request) (p : Plan) : Prop :=
   ∃ m, r = .convert m true .disjoint ∧ route m.epoch = some p
 
 def Prepared (r : Request) (e : Evidence) (t : Nat) : Prop :=
-  (r = .node .absent true ∧ t = 8) ∨
+  (r = .node .absent true ∧ t = 9) ∨
     ∃ p, Eligible r p ∧ Verified e p ∧ e.scratchRemoved = true ∧ e.filesSynced = true ∧ p.target = t
 
 def Published (r : Request) (e : Evidence) (t : Nat) : Prop :=
   Prepared r e t ∧ e.tempSynced = true ∧ e.renamed = true
 
+-- RCV-09, RCV-10
+theorem epoch8_publication (m : Marker) (empty : Bool) (roots : Roots) (e : Evidence) (t : Nat)
+    (epoch : m.epoch = 8) (h : Published (.convert m empty roots) e t) :
+    empty = true ∧ roots = .disjoint ∧ t = 9 ∧
+      Verified e ⟨9, false, 0, true, .convert⟩ := by
+  rcases h.1 with ⟨bad, _⟩ | ⟨p, ⟨source, req, hr⟩, hv, _, _, ht⟩
+  · cases bad
+  · cases req
+    rw [epoch] at hr
+    simp [route] at hr
+    subst p
+    exact ⟨rfl, rfl, ht.symm, hv⟩
+
 def invariant (r : Request) (e : Evidence) : Phase → Prop
   | .start | .refused | .aborted => True
-  | .opened => ∃ fresh, r = .node (.canonical 8) fresh
+  | .opened => ∃ fresh, r = .node (.canonical 9) fresh
   | .copy p => Eligible r p
   | .verified p => Eligible r p ∧ Verified e p
   | .ready t => Prepared r e t
@@ -255,4 +319,4 @@ theorem conversion_completes (m : Marker) (p : Plan) (e : Evidence)
   obtain ⟨hs, hf, ht, hrn, hd, hw⟩ := hio
   simp [run, step, admit, hr, (verify_iff e p).mpr hv, hs, hf, ht, hrn, hd, hw]
 
-end Storage.SchemaEpoch8
+end Storage.SchemaEpoch9

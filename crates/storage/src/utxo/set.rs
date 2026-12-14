@@ -394,7 +394,7 @@ impl UtxoReader {
         let key = crate::CoinKey(txid.to_le_bytes());
         self.coin_store
             .get_committed(&key)?
-            .map(|bytes| CoinRow::decode(&key, bytes))
+            .map(CoinRow::decode)
             .transpose()
     }
 
@@ -438,10 +438,7 @@ impl UtxoReader {
         for row in rows {
             let (key, value) = row?;
             let key = crate::CoinKey::from_slice(&key)?;
-            let record = UtxoRecord::from_encoded(value.to_vec().into_boxed_slice())?;
-            if key.0 != record.txid().to_le_bytes() {
-                return Err(UtxoError::CorruptRecord);
-            }
+            let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
             set.insert_parsed_record(record);
         }
         Ok(UtxoSetView {
@@ -458,7 +455,7 @@ mod tests {
 
     // ARCH-07a
     #[test]
-    fn point_queries_reject_miskeyed_and_unselected_corrupt_outputs() -> Result<(), UtxoError> {
+    fn point_queries_reject_legacy_rows_and_unselected_corrupt_outputs() -> Result<(), UtxoError> {
         use crate::{CoinStore, ColumnFamily, KvStore, MemoryKvStore};
 
         let txid = Hash256::from_le_bytes(&[0xb1; 32]);
@@ -473,12 +470,11 @@ mod tests {
                 OwnedUtxoOut::new(3, 70, p2sh, true, 91),
             ],
         )?;
-        let mut wrong_key = record.bytes().to_vec();
-        wrong_key[0] ^= 1;
+        let legacy = [txid.to_le_bytes().as_slice(), record.bytes()].concat();
         let mut corrupt = record.bytes().to_vec();
         let tag = corrupt.len() - 21;
         corrupt[tag] = 4;
-        for row in [wrong_key, corrupt] {
+        for row in [legacy, corrupt] {
             let store = Arc::new(MemoryKvStore::new());
             store.put(ColumnFamily::Coins, &txid.to_le_bytes(), &row)?;
             let reader = UtxoReader::from_coin_store(Arc::new(CoinStore::open(store, 0)));

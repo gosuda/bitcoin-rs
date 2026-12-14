@@ -11,7 +11,7 @@ import P2p.BlockMemory
 import Storage.Lease
 import Storage.Schema
 import Storage.SchemaEpoch4
-import Storage.SchemaEpoch8
+import Storage.SchemaEpoch9
 import IndexOpen.Safety
 import ProjectionIndex.HandoffSafety
 import ProjectionIndex.GenerationsSafety
