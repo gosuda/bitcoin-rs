@@ -15,36 +15,18 @@ impl BlockSync {
         if let Some(reason) = plan.no_progress
             && reason != crate::p2p::sync::NoProgressReason::AtTip
         {
-            tracing::warn!(
-                applied_height,
-                connected_height,
-                header_height,
-                gap,
-                peers = live_peers,
-                ibd = in_ibd,
-                %reason,
-                "sync progress: frontier cannot advance"
+            log::warn!(
+                "sync progress: frontier cannot advance: applied_height={applied_height} connected_height={connected_height} header_height={header_height} gap={gap} peers={live_peers} ibd={in_ibd} reason={reason}"
             );
             return;
         }
         if in_ibd {
-            tracing::info!(
-                applied_height,
-                connected_height,
-                header_height,
-                gap,
-                peers = live_peers,
-                ibd = true,
-                "sync progress"
+            log::info!(
+                "sync progress: applied_height={applied_height} connected_height={connected_height} header_height={header_height} gap={gap} peers={live_peers} ibd=true"
             );
         } else {
-            tracing::info!(
-                applied_height,
-                connected_height,
-                header_height,
-                peers = live_peers,
-                ibd = false,
-                "sync progress"
+            log::info!(
+                "sync progress: applied_height={applied_height} connected_height={connected_height} header_height={header_height} peers={live_peers} ibd=false"
             );
         }
     }

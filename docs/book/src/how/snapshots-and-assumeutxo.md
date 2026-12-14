@@ -45,7 +45,7 @@ bitcoin-rs-storage-convert snapshot-export \
   --datadir /srv/node --network regtest --out /srv/snapshot
 ```
 
-`--network` takes `mainnet`, `testnet` (or `testnet3`), `testnet4`, `signet` or `regtest`. Add `--utxo-only` to leave out the indexes. The export refuses a running node, a node that is not at a clean checkpoint, a pruned node, a data directory that does not use RocksDB, or an imported chain state that has not passed full revalidation. If you export indexes, the tool also refuses an index that is behind the tip or came from a trusted snapshot. See First start. It prints a JSON report that includes `manifest_sha256`. Publish that value through a channel your users trust, separately from the files.
+`--network` takes `mainnet`, `testnet` (or `testnet3`), `testnet4`, `signet` or `regtest`. Add `--utxo-only` to leave out the indexes. The export refuses a running node, a node that is not at a clean checkpoint, a pruned node, a data directory that does not use RocksDB, a data directory with a `RULE_PROFILE` marker, or an imported chain state that has not passed full revalidation. If you export indexes, the tool also refuses an index that is behind the tip or came from a trusted snapshot. See First start. It prints a JSON report that includes `manifest_sha256`. Publish that value through a channel your users trust, separately from the files.
 
 ### Import
 

@@ -13,8 +13,7 @@ fn scanned_heap(txs: &[Tx]) -> u64 {
             heap = heap
                 .saturating_add(input.script_sig.as_bytes().len() as u64)
                 .saturating_add(
-                    (input.witness.len() as u64)
-                        .saturating_mul(core::mem::size_of::<Vec<u8>>() as u64),
+                    (input.witness.len() as u64).saturating_mul(core::mem::size_of::<u32>() as u64),
                 );
             for item in input.witness.iter() {
                 heap = heap.saturating_add(item.len() as u64);

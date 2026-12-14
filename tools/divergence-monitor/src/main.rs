@@ -47,6 +47,8 @@ struct Args {
     #[arg(long)]
     set_quarantine: bool,
     #[arg(long)]
+    allow_insecure_remote_rpc: bool,
+    #[arg(long)]
     verbose: bool,
 }
 
@@ -197,12 +199,19 @@ fn run(args: Args) -> Result<ExitCode, SetupError> {
         LevelFilter::Info
     });
     let timeout = Duration::from_secs(args.request_timeout_secs);
-    let local = Endpoint::new(&args.local_url, &args.local_auth_file, timeout)?;
+    let endpoint = |url: &str, auth: &PathBuf| {
+        if args.allow_insecure_remote_rpc {
+            Endpoint::new_insecure_remote(url, auth, timeout)
+        } else {
+            Endpoint::new(url, auth, timeout)
+        }
+    };
+    let local = endpoint(&args.local_url, &args.local_auth_file)?;
     let references = args
         .reference_urls
         .iter()
         .zip(&args.reference_auth_files)
-        .map(|(url, auth)| Endpoint::new(url, auth, timeout))
+        .map(|(url, auth)| endpoint(url, auth))
         .collect::<Result<Vec<_>, _>>()?;
     let mut monitor = Monitor::new(
         local,

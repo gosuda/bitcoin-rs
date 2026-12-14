@@ -3279,6 +3279,18 @@ mod tests {
             ))
         }
 
+        fn submit_pool_block(
+            &self,
+            _payload: bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<
+            bitcoin_rs_wire::mining::BlockValidationResult,
+            bitcoin_rs_wire::mining::MiningControlError,
+        > {
+            Err(bitcoin_rs_wire::mining::MiningControlError::Unavailable(
+                CompactString::from("unused"),
+            ))
+        }
+
         fn submit_header(
             &self,
             _header: bitcoin_rs_consensus::primitives::Header,

@@ -40,7 +40,7 @@ Four peer types drive the model:
 
 - Good serves its oldest request within GoodLat ticks.
 - Dead accepts requests and never answers.
-- Trickle sends bytes and never completes a body.
+- Trickle is exempt from idle release and never completes a body.
 - Liar answers each request with notfound or a mutated body.
 
 Apply can wedge the received head at most MaxWedges times. Time advances

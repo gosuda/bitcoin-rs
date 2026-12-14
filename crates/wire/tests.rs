@@ -909,6 +909,14 @@ mod core_compat {
             ))
         }
 
+        fn get_block_template_cancel(
+            &self,
+            request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            self.get_block_template(request)
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Ok(mining_fixture::canned_info())
         }
@@ -918,6 +926,13 @@ mod core_compat {
             _payload: BlockImage,
         ) -> Result<BlockValidationResult, MiningControlError> {
             Ok(BlockValidationResult::Accepted)
+        }
+
+        fn submit_pool_block(
+            &self,
+            payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            self.submit_block(payload)
         }
 
         fn submit_header(
@@ -1064,6 +1079,14 @@ mod core_compat {
                 Err(MiningControlError::Unavailable("not wired".into()))
             }
 
+            fn get_block_template_cancel(
+                &self,
+                request: BlockTemplateRequest,
+                _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+            ) -> Result<BlockTemplateResult, MiningControlError> {
+                self.get_block_template(request)
+            }
+
             fn submit_block(
                 &self,
                 payload: BlockImage,
@@ -1081,6 +1104,13 @@ mod core_compat {
                 _header: bitcoin_rs_consensus::primitives::Header,
             ) -> Result<(), MiningControlError> {
                 Err(MiningControlError::Unavailable("not wired".into()))
+            }
+
+            fn submit_pool_block(
+                &self,
+                payload: BlockImage,
+            ) -> Result<BlockValidationResult, MiningControlError> {
+                self.submit_block(payload)
             }
 
             fn publish_generation(&self) {}
@@ -6666,6 +6696,30 @@ mod transaction_methods {
     }
 
     #[test]
+    fn createrawtransaction_locktime_keeps_default_inputs_nonfinal() -> Result<(), TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = Handler::new(Arc::clone(&ctx));
+
+        let inputs = json!([{
+            "txid": "0000000000000000000000000000000000000000000000000000000000000001",
+            "vout": 0
+        }]);
+        let outputs = json!({
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT": 0.001
+        });
+
+        let result = handler.dispatch("createrawtransaction", &json!([inputs, outputs, 500]))?;
+        let hex = result
+            .as_str()
+            .ok_or("createrawtransaction should return a hex string")?;
+        let bytes = hex_decode(hex)?;
+        let tx: Tx = deserialize(&bytes)?;
+        assert_eq!(tx.lock_time.to_consensus(), 500);
+        assert_eq!(tx.inputs[0].sequence, Sequence::from_consensus(0xFFFF_FFFE));
+        Ok(())
+    }
+
+    #[test]
     fn createrawtransaction_creates_op_return_data_output() -> Result<(), TestError> {
         let mut ctx = Context::from_handles(bitcoin_rs_wire::context::ContextHandles {
             allow_bip125_argument: true,
@@ -10920,6 +10974,14 @@ mod mining_pool_jobs {
             }
         }
 
+        fn get_block_template_cancel(
+            &self,
+            request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            self.get_block_template(request)
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Err(unused())
         }
@@ -10934,6 +10996,13 @@ mod mining_pool_jobs {
         ) -> Result<BlockValidationResult, MiningControlError> {
             lock(&self.submitted).push(payload);
             lock(&self.verdict).clone()
+        }
+
+        fn submit_pool_block(
+            &self,
+            payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            self.submit_block(payload)
         }
 
         fn submit_header(&self, _header: Header) -> Result<(), MiningControlError> {
@@ -15529,6 +15598,14 @@ mod mining_pool_sv2 {
             Err(unused_backend())
         }
 
+        fn get_block_template_cancel(
+            &self,
+            request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            self.get_block_template(request)
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Err(unused_backend())
         }
@@ -15542,6 +15619,13 @@ mod mining_pool_sv2 {
             _payload: BlockImage,
         ) -> Result<BlockValidationResult, MiningControlError> {
             Ok(BlockValidationResult::Rejected(STALE_PARENT_REASON.into()))
+        }
+
+        fn submit_pool_block(
+            &self,
+            payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            self.submit_block(payload)
         }
 
         fn submit_header(&self, _header: Header) -> Result<(), MiningControlError> {

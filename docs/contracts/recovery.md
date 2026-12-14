@@ -436,6 +436,7 @@ The crash and error points produce exactly these results:
 - The anchor is the durable head. The current checkpoint MUST have the height, hash and chain transaction count of the head. If it does not, the export MUST stop.
 - The attestation of the head MUST be `Full` or `AssumeValid`. If the attestation is `Unattested`, the export MUST stop. Thus an imported datadir cannot export its chainstate until a full revalidation gives `Full` to it.
 - If the index namespace has the snapshot provenance mark (`IDX-13`), an export with indexes MUST stop. Thus index rows from a snapshot cannot go into a new snapshot, also after a full revalidation of the chainstate.
+- An export MUST stop when the source datadir has a `RULE_PROFILE` marker. Snapshot export supports only the default `bitcoin` rule profile.
 - A full revalidation marker, a derived index reset intent or a disconnect marker MUST stop the export.
 - For each exported index capability, the watermark MUST be at the anchor and the floor MUST be 0. If a capability is not complete at the anchor, the export MUST stop.
 - A pruned source MUST stop the export, also with `--utxo-only`. The import needs undo data from height 1.

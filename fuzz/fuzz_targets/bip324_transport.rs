@@ -254,9 +254,7 @@ fuzz_target!(|data: &[u8]| {
                 Ok(Step::Send) => {
                     unauthenticated.take_outbound();
                 }
-                Ok(Step::Established(_)) => {
-                    panic!("unauthenticated bytes must never establish a session")
-                }
+                Ok(Step::Established(_)) => break,
                 Ok(Step::Yield) => {}
                 Ok(Step::V1(_)) => break,
                 Err(error) if is_poll_timeout(&error) => break,

@@ -9015,6 +9015,16 @@ mod tx_ingress_e2e {
             ))
         }
 
+        fn get_block_template_cancel(
+            &self,
+            _request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            Err(MiningControlError::Failed(
+                "not implemented".to_owned().into(),
+            ))
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Err(MiningControlError::Failed(
                 "not implemented".to_owned().into(),
@@ -9028,6 +9038,15 @@ mod tx_ingress_e2e {
         }
 
         fn submit_block(
+            &self,
+            _payload: BlockImage,
+        ) -> Result<BlockValidationResult, MiningControlError> {
+            Err(MiningControlError::Failed(
+                "not implemented".to_owned().into(),
+            ))
+        }
+
+        fn submit_pool_block(
             &self,
             _payload: BlockImage,
         ) -> Result<BlockValidationResult, MiningControlError> {

@@ -57,6 +57,15 @@ fn run_consumer_loop(
     shutdown: &bitcoin_rs_consensus::latch::LatchReader,
     tx_rx: &Receiver<crate::p2p::InboundBody>,
 ) {
+    run_consumer_loop_with_poll(consumer, shutdown, tx_rx, TX_INGRESS_POLL)
+}
+
+fn run_consumer_loop_with_poll(
+    consumer: &TxIngressConsumer,
+    shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+    tx_rx: &Receiver<crate::p2p::InboundBody>,
+    poll: Duration,
+) {
     while !shutdown.is_triggered() {
         let made_progress = consumer.process_retries();
         if made_progress {
@@ -74,7 +83,7 @@ fn run_consumer_loop(
                     Err(_) => break,
                 },
                 recv(shutdown.closed()) -> _ => break,
-                recv(crossbeam_channel::after(TX_INGRESS_POLL)) -> _ => {}
+                recv(crossbeam_channel::after(poll)) -> _ => {}
             }
         }
     }
@@ -1086,14 +1095,14 @@ mod tests {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
             *super::WAIT_ENTERED_HOOK.lock() = Some(entered_tx);
-            run_consumer_loop(&consumer, &shutdown, &tx_rx);
+            run_consumer_loop_with_poll(&consumer, &shutdown, &tx_rx, Duration::from_secs(60));
             let _ = done_tx.send(());
         });
         entered_rx
             .recv_timeout(Duration::from_secs(10))
             .unwrap_or_else(|_| panic!("tx ingress consumer never entered its wait path"));
         writer.trigger();
-        let res = done_rx.recv_timeout(Duration::from_secs(10));
+        let res = done_rx.recv_timeout(Duration::from_secs(5));
         assert!(
             res.is_ok(),
             "tx ingress consumer did not exit promptly: timed out waiting for trigger"

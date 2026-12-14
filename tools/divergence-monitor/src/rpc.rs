@@ -1,5 +1,5 @@
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,18 @@ pub(crate) enum ConfigError {
     UrlCredentials,
     #[error("the RPC URL {url} is not http://host:port[/path]")]
     Url { url: String },
+    #[error(
+        "the RPC URL {url} is remote plain HTTP; use a loopback tunnel, or pass --allow-insecure-remote-rpc"
+    )]
+    InsecureRemote { url: String },
+    #[error("cannot resolve RPC host {host}")]
+    Resolve {
+        host: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot resolve RPC host {host} to an address")]
+    ResolveEmpty { host: String },
 }
 
 #[derive(Debug, Error)]
@@ -128,16 +140,67 @@ fn authorization(path: &Path) -> Result<String, ConfigError> {
     }
 }
 
+fn host_ip_text(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn is_loopback_address(address: &IpAddr) -> bool {
+    address.is_loopback()
+        || match address {
+            IpAddr::V6(address) => address
+                .to_ipv4_mapped()
+                .is_some_and(|address| address.is_loopback()),
+            IpAddr::V4(_) => false,
+        }
+}
+
+fn resolve_loopback_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, ConfigError> {
+    let host_text = host_ip_text(host);
+    let addresses = (host_text, port)
+        .to_socket_addrs()
+        .map_err(|source| ConfigError::Resolve {
+            host: host.to_owned(),
+            source,
+        })?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err(ConfigError::ResolveEmpty {
+            host: host.to_owned(),
+        });
+    }
+    Ok(addresses)
+}
+
 #[derive(Debug)]
 pub(crate) struct Endpoint {
     name: String,
     path: String,
     auth_file: PathBuf,
     timeout: Duration,
+    loopback_addresses: Option<Vec<SocketAddr>>,
 }
 
 impl Endpoint {
     pub(crate) fn new(url: &str, auth_file: &Path, timeout: Duration) -> Result<Self, ConfigError> {
+        Self::with_insecure_remote(url, auth_file, timeout, false)
+    }
+
+    pub(crate) fn new_insecure_remote(
+        url: &str,
+        auth_file: &Path,
+        timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::with_insecure_remote(url, auth_file, timeout, true)
+    }
+
+    fn with_insecure_remote(
+        url: &str,
+        auth_file: &Path,
+        timeout: Duration,
+        allow_insecure_remote: bool,
+    ) -> Result<Self, ConfigError> {
         if url.contains('@') {
             return Err(ConfigError::UrlCredentials);
         }
@@ -147,20 +210,42 @@ impl Endpoint {
                 url: url.to_owned(),
             })?;
         let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
-        let valid_port = authority
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
-        if !valid_port || path.bytes().any(|byte| byte <= b' ' || byte == 127) {
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            return Err(ConfigError::Url {
+                url: url.to_owned(),
+            });
+        };
+        let Ok(port_number) = port.parse::<u16>() else {
+            return Err(ConfigError::Url {
+                url: url.to_owned(),
+            });
+        };
+        if host.is_empty() || path.bytes().any(|byte| byte <= b' ' || byte == 127) {
             return Err(ConfigError::Url {
                 url: url.to_owned(),
             });
         }
+        let loopback_addresses = if allow_insecure_remote {
+            None
+        } else {
+            let addresses = resolve_loopback_host(host, port_number)?;
+            if addresses
+                .iter()
+                .any(|address| !is_loopback_address(&address.ip()))
+            {
+                return Err(ConfigError::InsecureRemote {
+                    url: url.to_owned(),
+                });
+            }
+            Some(addresses)
+        };
         authorization(auth_file)?;
         Ok(Self {
             name: authority.to_owned(),
             path: path.to_owned(),
             auth_file: auth_file.to_owned(),
             timeout,
+            loopback_addresses,
         })
     }
 
@@ -188,7 +273,10 @@ impl Endpoint {
             "method": method,
             "params": params,
         }))?;
-        let mut stream = connect(self.name.to_socket_addrs()?, deadline)?;
+        let mut stream = match &self.loopback_addresses {
+            Some(addresses) => connect(addresses.iter().copied(), deadline)?,
+            None => connect(self.name.to_socket_addrs()?, deadline)?,
+        };
         let mut request = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.path,
@@ -516,6 +604,38 @@ mod tests {
         let debug = format!("{node:?}");
         assert!(!debug.contains("hunter2"));
         assert!(!debug.contains("X19jb29raWVfXzpodW50ZXIy"));
+        Ok(())
+    }
+
+    // CORE-08
+    #[test]
+    fn remote_plain_http_needs_an_explicit_operator_opt_in() -> Result<(), TestError> {
+        let (_dir, auth) = auth_file("u:p")?;
+        for url in ["http://10.0.0.5:8332", "http://192.0.2.10:8332"] {
+            assert!(matches!(
+                Endpoint::new(url, &auth, Duration::from_secs(1)),
+                Err(ConfigError::InsecureRemote { .. })
+            ));
+            assert!(
+                Endpoint::new_insecure_remote(url, &auth, Duration::from_secs(1)).is_ok(),
+                "{url}"
+            );
+        }
+        assert!(
+            Endpoint::new_insecure_remote("http://example.com:8332", &auth, Duration::from_secs(1))
+                .is_ok()
+        );
+        for url in [
+            "http://127.0.0.1:8332",
+            "http://[::1]:8332",
+            "http://[::ffff:127.0.0.1]:8332",
+            "http://localhost:8332",
+        ] {
+            assert!(
+                Endpoint::new(url, &auth, Duration::from_secs(1)).is_ok(),
+                "{url}"
+            );
+        }
         Ok(())
     }
 

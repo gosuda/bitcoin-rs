@@ -135,7 +135,7 @@ impl ServerConfig {
         Self {
             max_connections: 1024,
             max_connections_per_ip: 64,
-            max_frame_bytes: 64 * 1024,
+            max_frame_bytes: super::DEFAULT_MAX_FRAME_BYTES,
             max_notify_bytes: 1024 * 1024,
             poll_interval: Duration::from_millis(100),
             handshake_timeout: Duration::from_secs(30),
