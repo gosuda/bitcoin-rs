@@ -95,6 +95,9 @@ inductive Action
   | refuseIngress (amt : Nat)
   | allocateIngress (amt : Nat)
   | applyBlock (amt : Nat)
+  | reserveStagedExecution (amt : Nat)
+  | allocateStagedExecution (amt : Nat)
+  | releaseStagedExecution (amt : Nat)
   | reserveFactsQueue (amt : Nat)
   | allocateFactsQueue (amt : Nat)
   | releaseFactsQueue (amt : Nat)
@@ -130,12 +133,18 @@ def step (s : State) : Action → State
        imageIngressCap < s.stagedImages + s.reservedStagedImages + amt then
       { s with ingressRefused := true }
     else s
-  | .allocateIngress amt =>
+  | .reserveStagedExecution amt =>
+    if totalCommitted s + amt ≤ totalBudget ∧
+       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap ∧
+       s.stagedImages + s.reservedStagedImages + amt ≤ imageCap then
+      { s with reservedStagedImages := s.reservedStagedImages + amt }
+    else s
+  | .allocateIngress amt | .allocateStagedExecution amt =>
     if amt ≤ s.reservedStagedImages then
       { s with reservedStagedImages := s.reservedStagedImages - amt,
                stagedImages := s.stagedImages + amt }
     else s
-  | .applyBlock amt =>
+  | .applyBlock amt | .releaseStagedExecution amt =>
     if amt ≤ s.stagedImages then
       { s with stagedImages := s.stagedImages - amt }
     else s
@@ -262,6 +271,17 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
     first
       | exact hMdbx
       | (intro h1; exfalso; rename_i he; exact he.1 h1)
+
+theorem staged_execution_uses_foreground_reserve (isMdbx : Bool) :
+    let start := init isMdbx
+    let reserved := step start (.reserveStagedExecution imageCap)
+    let allocated := step reserved (.allocateStagedExecution imageCap)
+    (step start (.reserveIngress imageCap)).reservedStagedImages = 0 ∧
+    reserved.reservedStagedImages = imageCap ∧
+    allocated.reservedStagedImages = 0 ∧
+    allocated.stagedImages = imageCap ∧
+    (step allocated (.releaseStagedExecution imageCap)).stagedImages = 0 := by
+  cases isMdbx <;> decide
 
 -- BUD-03
 theorem refusal_preserves_consensus_validity (s : State) (h : safety s) :
