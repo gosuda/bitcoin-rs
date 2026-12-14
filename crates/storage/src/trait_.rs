@@ -257,6 +257,13 @@ pub trait KvStore: Send + Sync + 'static {
 
     fn delete_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> Result<(), StorageError>;
 
+    /// Requests physical reclamation for `[start, end)` without changing any
+    /// logical view. `true` means the store submitted the request, not that
+    /// all files are gone. A snapshot may still need an older version.
+    fn compact_range(&self, _cf: ColumnFamily, _start: &[u8], _end: &[u8]) -> bool {
+        false
+    }
+
     fn checkpoint(&self, dir: &Path) -> Result<(), StorageError>;
 
     fn engine_cache_bytes(&self) -> u64;
