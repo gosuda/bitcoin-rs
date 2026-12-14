@@ -541,35 +541,67 @@ fn run_prepared_checks(units: &[BlockScriptChecks<'_>]) -> Vec<Result<(), Consen
         .enumerate()
         .flat_map(|(index, unit)| unit.checks.iter().map(move |check| (index, check)))
         .collect();
-    let parallel = flat.len() >= MIN_PARALLEL_SCRIPT_CHECKS;
-    #[cfg(feature = "p2mr-pqsig")]
-    let parallel = parallel || (flat.len() > 1 && has_parallel_pq_work(units, &flat));
-    if parallel {
-        flat.par_iter().map(run).collect()
-    } else {
-        flat.iter().map(run).collect()
+    if flat.len() >= MIN_PARALLEL_SCRIPT_CHECKS {
+        return flat.par_iter().map(run).collect();
     }
+    #[cfg(feature = "p2mr-pqsig")]
+    if flat.len() > 2 {
+        let required = VerifyFlags::WITNESS
+            .union(VerifyFlags::P2MR)
+            .union(VerifyFlags::P2MR_PQSIG);
+        let mut estimates = flat.iter().map(|&(index, check)| {
+            let unit = &units[index];
+            if unit.flags.filled().contains(required)
+                && let Some(crate::kernel::PreparedTx::Native(tx)) =
+                    &unit.prepared[check.prepared_index].script_state
+            {
+                tx.estimated_pq_checks(check.input_index, unit.flags)
+            } else {
+                0
+            }
+        });
+        if let Some((index, count)) = estimates
+            .by_ref()
+            .take(flat.len() - 2)
+            .enumerate()
+            .find(|&(_, count)| count != 0)
+            && rayon::current_num_threads() > 1
+        {
+            let mut results = Vec::with_capacity(flat.len());
+            results.extend(flat[..index].iter().map(run));
+            let started = Instant::now();
+            results.push(run(&flat[index]));
+            let elapsed = started.elapsed();
+            let tail = &flat[index + 1..];
+            if results.iter().all(Result::is_ok) && has_parallel_pq_work(elapsed, count, estimates)
+            {
+                results.par_extend(tail.par_iter().map(run));
+            } else {
+                results.extend(tail.iter().map(run));
+            }
+            return results;
+        }
+    }
+    flat.iter().map(run).collect()
 }
 
 #[cfg(feature = "p2mr-pqsig")]
-fn has_parallel_pq_work(units: &[BlockScriptChecks<'_>], flat: &[(usize, &InputCheck)]) -> bool {
-    let required = VerifyFlags::WITNESS
-        .union(VerifyFlags::P2MR)
-        .union(VerifyFlags::P2MR_PQSIG);
-    let mut remaining = crate::script::MIN_PARALLEL_PQ_CHECKS;
-    for &(index, check) in flat {
-        let unit = &units[index];
-        if !unit.flags.filled().contains(required) {
-            continue;
-        }
-        if let Some(crate::kernel::PreparedTx::Native(tx)) =
-            &unit.prepared[check.prepared_index].script_state
-        {
-            let count = tx.estimated_pq_checks(check.input_index, unit.flags);
-            if count >= remaining {
-                return true;
-            }
-            remaining -= count;
+fn has_parallel_pq_work(
+    elapsed: std::time::Duration,
+    sample_checks: usize,
+    estimates: impl Iterator<Item = usize>,
+) -> bool {
+    const MIN_PQ_SAMPLE_TIME: std::time::Duration = std::time::Duration::from_micros(1_600);
+    if elapsed < MIN_PQ_SAMPLE_TIME {
+        return false;
+    }
+    let mut remaining = sample_checks.max(crate::script::MIN_PARALLEL_PQ_CHECKS);
+    let mut inputs = 0;
+    for count in estimates.filter(|&count| count != 0) {
+        inputs += 1;
+        remaining = remaining.saturating_sub(count);
+        if inputs >= 2 && remaining == 0 {
+            return true;
         }
     }
     false
@@ -780,6 +812,23 @@ mod tests {
     use crate::ValidationEngine;
 
     use crate::test_error::TestError;
+
+    // BUD-04
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn pq_dispatch_requires_elapsed_work_and_independent_inputs() {
+        use std::time::Duration;
+
+        let dispatch = |micros, sample, tail: &[usize]| {
+            super::has_parallel_pq_work(Duration::from_micros(micros), sample, tail.iter().copied())
+        };
+        assert!(!dispatch(1_599, 1, &[16, 16]));
+        assert!(dispatch(1_600, 1, &[1, 3]));
+        assert!(!dispatch(1_600, 1, &[0, 16, 0]));
+        assert!(!dispatch(1_600, 1, &[1, 2]));
+        assert!(!dispatch(2_000, 16, &[7, 8]));
+        assert!(dispatch(2_000, 16, &[7, 0, 9]));
+    }
 
     fn parsed_block_for(txs: &[Tx], engine: ValidationEngine) -> crate::kernel::BlockScriptSource {
         let block = Block {

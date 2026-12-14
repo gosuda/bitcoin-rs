@@ -946,9 +946,6 @@ impl<'a> PqBatch<'a> {
         }
         if self.pending.capacity() == 0 {
             self.pending.reserve_exact(self.limit);
-            if self.limit > crate::script::MIN_PARALLEL_PQ_CHECKS {
-                return job.verify(self.verifiers);
-            }
         }
         self.pending.push(job);
         if self.pending.len() == self.limit {
@@ -1495,6 +1492,43 @@ mod consensus_tests {
                 result.is_err(),
                 "malformed script must fail with typed error, not panic"
             );
+        }
+    }
+
+    // BUD-04, SCR-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn pq_batches_queue_the_first_check_and_flush_at_the_bound() {
+        use super::{PqBatch, PqJob, PqScheme, ScriptItem, Verifiers};
+
+        let forged = || PqJob {
+            scheme: PqScheme::Falcon512,
+            pubkey: ScriptItem::Borrowed(&[0; 897]),
+            sig: ScriptItem::Borrowed(&[0; 666]),
+            sighash: crate::primitives::Hash256::default(),
+        };
+        let verifiers = Verifiers::built().expect("PQ verifiers enabled");
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .expect("bounded test pool");
+            pool.install(|| {
+                for (checks, bound) in [(3, 1), (4, 4), (5, 5), (16, 16), (17, 16)] {
+                    let mut batch = PqBatch::new(verifiers, checks);
+                    let flush_at = if workers == 1 { 1 } else { bound };
+                    for _ in 1..flush_at {
+                        assert_eq!(batch.check(forged()), Ok(()));
+                    }
+                    assert_eq!(
+                        batch.check(forged()),
+                        Err(ScriptError::Invalid {
+                            code: ScriptErrCode::PqSig,
+                        })
+                    );
+                    assert_eq!(batch.verify_pending(), Ok(()));
+                }
+            });
         }
     }
 
