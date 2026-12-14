@@ -25,7 +25,7 @@ pub(super) enum PublishMode<'a> {
 
 pub(super) struct PendingBlockCommit {
     pub outcome: ConnectOutcome,
-    pub body: bytes::Bytes,
+    pub payload_digest: Option<[u8; 32]>,
     pub undo_record: bitcoin_rs_storage::utxo::contract::UndoRecord,
     pub prev_hash: Hash256,
     pub attestation: Option<bitcoin_rs_storage::ScriptAttestation>,
@@ -36,7 +36,6 @@ pub(super) struct PendingBlockCommit {
 #[derive(Default)]
 pub(super) struct EpochState {
     pending: Vec<PendingBlockCommit>,
-    retained_bytes: usize,
     undo_bytes: usize,
     opened: Option<quanta::Instant>,
     newest: Option<BlockImage>,
@@ -66,10 +65,15 @@ impl EpochState {
 
     pub(super) fn matches_prefix(&self, payloads: &[&BlockImage]) -> bool {
         payloads.len() >= self.len()
-            && self.pending.iter().zip(payloads).all(|(pending, payload)| {
-                std::ptr::eq(pending.body.as_ref(), payload.bytes().as_ref())
-                    || pending.body == *payload.bytes()
+            && self.pending.iter().zip(payloads).all(|(pending, image)| {
+                pending.payload_digest.as_ref() == Some(image.wire_digest())
             })
+    }
+
+    pub(super) fn bind_held_suffix(&mut self, added: &[&BlockImage]) {
+        for (pending, image) in self.pending.iter_mut().rev().zip(added.iter().rev()) {
+            pending.payload_digest = Some(*image.wire_digest());
+        }
     }
 
     pub(super) fn predecessor(
@@ -95,28 +99,34 @@ impl EpochState {
 
     pub(super) fn stage(&mut self, pending: PendingBlockCommit) {
         self.opened.get_or_insert_with(quanta::Instant::now);
-        let undo_bytes = pending.undo_record.retained_heap_bytes();
-        self.retained_bytes += pending.body.len() + undo_bytes;
-        self.undo_bytes += undo_bytes;
+        self.undo_bytes = self
+            .undo_bytes
+            .saturating_add(pending.undo_record.retained_heap_bytes());
         self.pending.push(pending);
     }
 
     fn must_close(&mut self, handles: &Chainstate) -> bool {
-        let dirty_bytes = handles.coins.dirty_bytes();
-        self.charge_retained(dirty_bytes);
+        let retained = self.undo_bytes.saturating_add(handles.coins.dirty_bytes());
+        self.charge_retained(retained);
+        let newest = self.newest.as_ref().map_or(0, |image| {
+            image
+                .bytes()
+                .len()
+                .saturating_add(image.retained_heap_bytes())
+        });
         let limits = handles.epoch_limits;
         self.refused
-            || self.retained_bytes.saturating_add(dirty_bytes) >= limits.max_bytes
+            || retained.saturating_add(newest) >= limits.max_bytes
             || self
                 .opened
                 .is_some_and(|opened| opened.elapsed() >= limits.max_age)
     }
 
-    fn charge_retained(&mut self, dirty_bytes: usize) {
+    fn charge_retained(&mut self, retained: usize) {
         let Some(charge) = self.charge.as_ref() else {
             return;
         };
-        let wanted = u64::try_from(self.undo_bytes.saturating_add(dirty_bytes)).unwrap_or(u64::MAX);
+        let wanted = u64::try_from(retained).unwrap_or(u64::MAX);
         if wanted > self.charged {
             if charge.charge(wanted - self.charged).is_err() {
                 self.refused = true;
@@ -359,7 +369,6 @@ impl EpochState {
     }
 
     fn reset(&mut self) {
-        self.retained_bytes = 0;
         self.undo_bytes = 0;
         self.opened = None;
         self.newest = None;
@@ -1768,7 +1777,7 @@ mod workspace_guard_tests {
                 raw_txs: None,
                 committed_facts: None,
             },
-            body: bytes::Bytes::new(),
+            payload_digest: None,
             undo_record: UndoRecord::new(raw),
             prev_hash: Hash256::from_le_bytes(&[0; 32]),
             attestation: None,
@@ -1776,6 +1785,41 @@ mod workspace_guard_tests {
         assert!(!epoch.must_close(&chain));
         chain.epoch_limits.max_bytes = capacity;
         assert!(epoch.must_close(&chain));
+    }
+
+    // BUD-06, BUD-07, RCV-02
+    #[test]
+    fn epoch_byte_limit_counts_only_the_newest_image() -> crate::test_fixtures::TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        chain.epoch_limits.max_age = std::time::Duration::MAX;
+        let genesis = Network::Regtest.genesis_block();
+        let first = mined_regtest_child_at(genesis.block_hash(), 1)?;
+        let second = mined_regtest_child_at(first.block_hash(), 2)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        let first = BlockImage::from_local(first);
+        let second = BlockImage::from_local(second);
+        let mut epoch = EpochState::new(&chain);
+        for image in [&first, &second] {
+            assert!(epoch.connect(&chain, &[image])?.is_empty());
+        }
+        let dirty = chain.coins.dirty_bytes();
+        assert!(dirty > 0);
+        let undo: usize = epoch
+            .pending
+            .iter()
+            .map(|pending| pending.undo_record.retained_heap_bytes())
+            .sum();
+        let retained = dirty + undo + second.bytes().len() + second.retained_heap_bytes();
+        chain.epoch_limits.max_bytes = retained + 1;
+        assert!(!epoch.must_close(&chain));
+        chain.epoch_limits.max_bytes = retained;
+        assert!(epoch.must_close(&chain));
+        assert_eq!(epoch.connect(&chain, &[])?.len(), 2);
+        assert!(epoch.is_empty());
+        assert_eq!(chain.coins.dirty_bytes(), 0);
+        assert!(!epoch.must_close(&chain));
+        Ok(())
     }
 
     // CMT-02, CMT-03, SYNC-05, WIN-03

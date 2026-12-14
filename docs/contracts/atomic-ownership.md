@@ -345,6 +345,9 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 ### `QRY-02`: Mutation-isolated query traversal
 
 - A query must traverse its serving view without observing concurrent mutations in progress.
+- In one transition domain, several `StableRead` guards can be active at the same time. A writer must hold the domain alone.
+- When a writer waits, new readers must not join the active readers. The last reader must release its guard before a writer can start.
+- When a writer releases the domain, the oldest waiting reader gets one turn before the next writer. If no writer waits, other readers can join it. A timeout must not reserve a turn. `ARCH-07` sets the order of foreground and background writers.
 - `DerivedIndexQuery::transaction_block` MUST return the transaction body, occurrence height, and occurrence block hash from one captured read prefix. A caller MUST resolve confirmation metadata by that block hash. It MUST NOT join the occurrence height to a later active-chain publication.
 
 ### `QRY-03`: Extension stability for historical queries
