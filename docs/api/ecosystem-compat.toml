@@ -36,11 +36,11 @@
 # counts do not (`ECO-03`, `ECO-09`).
 
 [[row]]
-surface = "BIP352 public scan codec and getblocktweaks RPC extension"
+surface = "BIP352 public scan codec, tweak index and getblocktweaks RPC extension"
 core_reference = "BIP352 v0; not a Bitcoin Core RPC"
 status = "experimental"
-representative_consumer = "REST sidecar verified: BlindBit Oracle f9ab7fd8bc35467c492324f743ba1b69049a2bb6; native RPC consumer and funded wallet discovery unverified"
-evidence = "Pinned BIP352 vectors, adapter failure/publication tests and signed-spend HTTP reorg/restart coverage. A recorded unmodified Oracle run verified the exact block/tweak result through existing REST without the native tweak feature; its historical reproducer is documented separately. Source budgets can refuse valid blocks; wallet discovery and native RPC benefit remain unverified. See docs/silent-payments.md for provenance, reproducer and coverage limits."
+representative_consumer = "Historical REST sidecar only: BlindBit Oracle f9ab7fd8bc35467c492324f743ba1b69049a2bb6; no verified native index or RPC consumer"
+evidence = "The opt-in index backfills from retained history. Authenticated getblocktweaks reads one saved row only when the index tip matches the applied height and hash. In-tree evidence: pinned vectors, index rewind and restart tests, and signed-spend HTTP queries without txindex (crates/index/src/runtime.rs; bin/bitcoin-rs/tests/silent_payments.rs). Unmodified Oracle verified the block hash and tweak through existing REST with the native feature disabled. A valid block can exceed a resource limit and stop backfill. Complete coverage, funded wallet discovery and any cost benefit remain unverified. See docs/silent-payments.md for provenance, reproducer and limits."
 
 [[row]]
 surface = "P2P v1 wire protocol"
@@ -89,7 +89,7 @@ surface = "JSON-RPC"
 core_reference = "Bitcoin Core 31.1 RPC schema (crates/wire/core-compat.toml reference pins)"
 status = "implemented"
 representative_consumer = "planned: an existing Core-compatible RPC client (issue #1122 follow-up)"
-evidence = "in-tree only: dispatch, handler, and pinned-shape suites (crates/wire/tests.rs), per-method schema status in crates/wire/src/registry.rs. A scripted in-repo client does not upgrade this row; see ECO-08."
+evidence = "In-tree dispatch, handler and pinned-shape suites (crates/wire/tests.rs); per-method status in crates/wire/src/registry.rs. The retained CLN run-2 startup failure and separate method-not-found probe predate the getblockfrompeer implementation. Its queue-only result and the release-derived getnetworkinfo.version have no new CLN qualification (docs/lightning-interop-matrix.md). A scripted in-repo client does not upgrade this row; see ECO-08."
 
 [[row]]
 surface = "REST"
