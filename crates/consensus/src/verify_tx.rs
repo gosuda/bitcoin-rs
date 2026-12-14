@@ -541,11 +541,38 @@ fn run_prepared_checks(units: &[BlockScriptChecks<'_>]) -> Vec<Result<(), Consen
         .enumerate()
         .flat_map(|(index, unit)| unit.checks.iter().map(move |check| (index, check)))
         .collect();
-    if flat.len() < MIN_PARALLEL_SCRIPT_CHECKS {
-        flat.iter().map(run).collect()
-    } else {
+    let parallel = flat.len() >= MIN_PARALLEL_SCRIPT_CHECKS;
+    #[cfg(feature = "p2mr-pqsig")]
+    let parallel = parallel || (flat.len() > 1 && has_parallel_pq_work(units, &flat));
+    if parallel {
         flat.par_iter().map(run).collect()
+    } else {
+        flat.iter().map(run).collect()
     }
+}
+
+#[cfg(feature = "p2mr-pqsig")]
+fn has_parallel_pq_work(units: &[BlockScriptChecks<'_>], flat: &[(usize, &InputCheck)]) -> bool {
+    let required = VerifyFlags::WITNESS
+        .union(VerifyFlags::P2MR)
+        .union(VerifyFlags::P2MR_PQSIG);
+    let mut remaining = crate::script::MIN_PARALLEL_PQ_CHECKS;
+    for &(index, check) in flat {
+        let unit = &units[index];
+        if !unit.flags.filled().contains(required) {
+            continue;
+        }
+        if let Some(crate::kernel::PreparedTx::Native(tx)) =
+            &unit.prepared[check.prepared_index].script_state
+        {
+            let count = tx.estimated_pq_checks(check.input_index, unit.flags);
+            if count >= remaining {
+                return true;
+            }
+            remaining -= count;
+        }
+    }
+    false
 }
 
 fn first_unit_failure(

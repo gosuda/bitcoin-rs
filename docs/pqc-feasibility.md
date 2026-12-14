@@ -336,11 +336,11 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The node checks
-the scripts of one input on one thread. It checks the inputs of a block in
-parallel only when the block has 32 or more inputs
-(`MIN_PARALLEL_SCRIPT_CHECKS`). Thus each post-quantum block above, and the
-31-input Schnorr block, runs on one thread, although the pool has 80 threads.
+The stack limit allows at most 999 such checks in one input. The version
+measured here checked each input on one thread. It dispatched inputs in
+parallel only when the block had at least 32 inputs. Each post-quantum
+block above and the 31-input Schnorr block ran on one thread, although
+the pool had 80 threads.
 Compare the post-quantum rows with the Schnorr rows that run on one thread, not
 with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
 the block weight limit, because 31 inputs hold at most 31 × 999 checks.
@@ -383,6 +383,110 @@ validations on 2026-12-06. The other load on the host can make a validation
 slower, so the minimum is the value with the least interference. The ML-DSA-44
 and SLH-DSA rows have medians 66% and 22% above their minimums. These numbers
 come from one host. They do not give a bound for other hardware.
+
+### Bounded P2MR scheduling experiment
+
+The current input threshold is 16. In the opt-in regtest profile the
+native verifier also dispatches two or more inputs when their P2MR leaves
+have at least four candidate PQ opcodes in total. It skips bytes inside
+pushes. A count can include inactive branches. It is not a fee, a validity
+check or a reason to skip any input.
+
+Within one leaf, an invalid nonempty signature is fatal. The interpreter can
+therefore queue its verification while it reads more key pushes and checks.
+It computes each digest at the original opcode. It drains pending work before
+a control-flow change, another kind of operation, a later error or success.
+All invalid cryptographic results have the same error. The first nonempty
+check in a leaf with more than four candidate checks runs synchronously.
+The queue holds at most 16 jobs, independent of the witness and the pool
+size. Four or more pending jobs can share the existing Rayon pool. No
+worker can accept an input or change a cache entry on its own.
+
+A scaled probe uses one input and 33 checks (a first check and two groups
+of 16). It does not predict full-block throughput. For example, use:
+
+```sh
+for threads in 1 4; do
+  PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=$threads \
+    cargo bench --locked -p bitcoin-rs-consensus --no-default-features \
+    --features p2mr-pqsig --bench pq_block_validation --profile test \
+    -- rounds=7 max-inputs=1 max-checks=33 ml-dsa-44 falcon-512 slh-dsa-sha2-128s schnorr
+done
+```
+
+These are medians in microseconds from one run per pool width on a shared
+dual Xeon Gold 6138 (rustc 1.100.1, optimized test profile, x86-64 with
+AVX2). Valid times cover script validation only. Rejections include parsing.
+The last column gives the validation child's peak RSS in KiB from process
+start, **including** setup. Omit `PQ_BENCH_PROCESS_RSS` to reset the peak
+after setup on a host that permits writes to `/proc/self/clear_refs`.
+
+| Scheme | Workers | Valid | Invalid first | Invalid last | Peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 1 | 9999 | 1577 | 12874 | 3904 |
+| ML-DSA-44 | 4 | 5490 | 1934 | 6670 | 4360 |
+| Falcon-512 | 1 | 2140 | 725 | 2225 | 3560 |
+| Falcon-512 | 4 | 2107 | 763 | 1791 | 3852 |
+| SLH-DSA-SHA2-128s | 1 | 55724 | 3849 | 66809 | 4288 |
+| SLH-DSA-SHA2-128s | 4 | 15995 | 3675 | 18575 | 4452 |
+| Schnorr | 1 | 3250 | 178 | 3282 | 4628 |
+| Schnorr | 4 | 3446 | 173 | 3438 | 4700 |
+
+For a CPU-cost experiment, take the larger of the valid and last-invalid
+single-worker medians. Divide by the valid Schnorr median, multiply by
+50 and round up to a multiple of 50. Never reduce a draft charge on this
+evidence alone. This suggests testing 200, 1100 and 100 for ML-DSA, SLH-DSA
+and Falcon respectively. These are **not** rule changes. This proxy mixes
+parsing and script time and does not isolate CPU cycles. Even these charges
+are below each signature's byte contribution. To bound aggregate CPU cost,
+evaluate a separate block work limit against mixed blocks and slower
+machines before proposing any consensus limit. These measurements do not
+establish a portable speedup or a worst-case memory bound.
+
+### Alternative leaf version
+
+The draft reuses `0xc0` and assigns `0xd0` through `0xd8` to its checks.
+A separate leaf version could keep the new operation table, larger stack
+elements and digest domain out of existing tapscript. The leaf version
+already contributes to the TapLeaf commitment. A new specification would
+still need to assign the version and bind each signature scheme, without
+assuming that BIP 342 key-version values are available. It would need new
+construction, spending and policy vectors. An older verifier accepts a
+committed unknown leaf version without checking the signatures. Thus a
+version change does not protect funds if a wallet starts using that leaf
+before enforcement. This experiment keeps both rules together and does
+not allocate a version or activate a new spending path.
+
+### Independent verifier comparison
+
+The test emits the six raw signatures with a published digest from the
+[pinned draft vectors](../testdata/consensus/vectors/pq-vector-provenance.md).
+It changes one bit at the first, middle and last byte of each key, message
+and signature. Run the comparison from the workspace root:
+
+```sh
+set -o pipefail
+BITCOIN_RS_PQ_ORACLE=1 cargo test --locked -p bitcoin-rs-consensus \
+  --no-default-features --features p2mr-pqsig --lib \
+  script::pq::tests::one_changed_key_message_or_signature_bit_fails_each_valid_signature \
+  -- --exact --nocapture | python3 scripts/check_pq_verifiers.py
+```
+
+The script uses OpenSSL with ML-DSA and SLH-DSA support and a separate
+[Falcon v1.2](https://falcon-sign.info/falcon.pdf) verifier. The latter
+implements algorithms 3, 16 and 18 with integer polynomial multiplication
+and Python's SHAKE-256. Repeat with the features
+`p2mr-pqsig,fn-dsa-vrfy/no_avx2` to force the scalar path. To use the
+draft's library instead, append `--liboqs /absolute/path/to/liboqs.so` to
+the Python command. This requires a trusted liboqs 0.16.0 build with all
+three algorithms. Missing algorithms, version differences, incomplete
+output and disagreements fail the comparison.
+
+[FIPS 206 planning](https://csrc.nist.gov/presentations/2025/fips-206-fn-dsa-falcon)
+describes changes including little-endian encoding, pure and prehashed
+messages, key binding and an additional norm limit. Do not reinterpret the
+draft's padded round-3 signatures as FN-DSA. A new rule requires its own
+specification pin, domain and positive and negative vectors.
 
 ## Circuit breaker: soft mode to hard mode
 
@@ -675,11 +779,12 @@ wallet path is out of scope, because the [wallet contract][wallet] keeps keys
 and signing in external processes.
 
 1. Partly established. The verifiers pass pinned NIST ACVP subsets and the
-   vectors of a third-party draft. No differential test against an
-   independent verifier, such as liboqs, exists. A Falcon-512 spend signed with
-   `fn-dsa-sign` 0.3.0 passes, and a changed signature fails. That signer has
-   the same author as the verifier and shares its `fn-dsa-comm` crate, so it is
-   not an independent check.
+   vectors of a third-party draft. The
+   [independent comparison](#independent-verifier-comparison) covers six valid
+   signatures and 54 mutations, not every encoding. A Falcon-512 spend signed
+   with `fn-dsa-sign` 0.3.0 passes, and a changed signature fails. That signer
+   has the same author as the verifier and shares its `fn-dsa-comm` crate, so
+   it is not an independent check.
 2. Established. The evidence is only the blocks in the process test file
    `bin/bitcoin-rs/tests/bip360_p2mr.rs`. Their P2MR spends use ML-DSA-44,
    SLH-DSA-SHA2-128s, and BIP 340 Schnorr leaves. Unmodified Bitcoin Core 31.1

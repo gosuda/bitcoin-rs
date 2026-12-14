@@ -58,7 +58,7 @@ enum BenchError {
     #[error("the measurement process failed: {0}")]
     Child(std::process::ExitStatus),
     #[error(
-        "unknown argument {0:?}; use rounds=N, max-inputs=N, ml-dsa-44, slh-dsa-sha2-128s, falcon-512, or schnorr"
+        "unknown argument {0:?}; use rounds=N, max-inputs=N, max-checks=N (per input, at most 999), ml-dsa-44, slh-dsa-sha2-128s, falcon-512, or schnorr"
     )]
     Usage(String),
 }
@@ -321,30 +321,36 @@ fn fits(signer: &mut Signer, layout: &[usize]) -> Result<bool, BenchError> {
     Ok(weight(&shape(signer, layout, false)?.tx) <= SPEND_WEIGHT_LIMIT)
 }
 
-fn packed_layout(signer: &mut Signer, max_inputs: usize) -> Result<Vec<usize>, BenchError> {
-    let mut layout = Vec::new();
-    while layout.len() < max_inputs {
-        layout.push(MAX_CHECKS_PER_INPUT);
-        if fits(signer, &layout)? {
-            continue;
-        }
-        let (mut low, mut high) = (0, MAX_CHECKS_PER_INPUT);
+fn packed_layout(
+    signer: &mut Signer,
+    max_inputs: usize,
+    max_checks: usize,
+) -> Result<Vec<usize>, BenchError> {
+    let one = weight(&shape(signer, &[max_checks], false)?.tx);
+    let two = weight(&shape(signer, &[max_checks, max_checks], false)?.tx);
+    let step = two - one;
+    let fixed = one - step;
+    let whole = max_inputs.min((SPEND_WEIGHT_LIMIT - fixed) / step);
+    let mut layout = vec![max_checks; whole];
+    if whole > 0 && !fits(signer, &layout)? {
+        layout.pop();
+    }
+    if layout.len() < max_inputs {
+        let (mut low, mut high) = (0, max_checks);
         while low < high {
             let middle = (low + high).div_ceil(2);
-            if let Some(last) = layout.last_mut() {
-                *last = middle;
-            }
-            if fits(signer, &layout)? {
+            layout.push(middle);
+            let fits_limit = fits(signer, &layout)?;
+            layout.pop();
+            if fits_limit {
                 low = middle;
             } else {
                 high = middle - 1;
             }
         }
-        layout.pop();
         if low > 0 {
             layout.push(low);
         }
-        break;
     }
     Ok(layout)
 }
@@ -433,15 +439,27 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     let block: Block = deserialize(&read(Path::new(block_path))?).map_err(BenchError::Decode)?;
     let holder: Tx = deserialize(&read(Path::new(prevouts_path))?).map_err(BenchError::Decode)?;
     rayon::broadcast(|_| ());
-    reset_peak_rss()?;
+    let interval = if std::env::var_os("PQ_BENCH_PROCESS_RSS").is_some() {
+        "since process start, including setup"
+    } else {
+        reset_peak_rss()?;
+        "while parsing and validating"
+    };
     let start_rss = status_kib("VmRSS")?;
     let mut samples = Vec::with_capacity(rounds.get());
     for _ in 0..rounds.get() {
         samples.push(verify_block(&block, &holder.outputs)?);
     }
     let peak_rss = status_kib("VmHWM")?;
+    println!(
+        "  memory: peak RSS {peak_rss} KiB {interval}, RSS {start_rss} KiB after loading the serialized block and prevouts"
+    );
     let fastest = samples.iter().min().copied().unwrap_or_default();
     let slowest = samples.iter().max().copied().unwrap_or_default();
+    println!(
+        "  valid samples (us): {:?}",
+        samples.iter().map(Duration::as_micros).collect::<Vec<_>>()
+    );
     let middle = median(samples);
     println!(
         "  validation: median {:.1} ms (min {:.1}, max {:.1}) over {rounds} runs, {:.1} us per check, {} rayon threads",
@@ -451,15 +469,17 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
         (middle / count(checks.max(1))?).as_secs_f64() * 1e6,
         rayon::current_num_threads(),
     );
-    println!(
-        "  memory: peak RSS {peak_rss} KiB while parsing and validating, RSS {start_rss} KiB after loading the serialized block and prevouts"
-    );
     Ok(())
 }
 
-fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result<(), BenchError> {
+fn run(
+    scheme: Scheme,
+    rounds: NonZeroUsize,
+    max_inputs: NonZeroUsize,
+    max_checks: usize,
+) -> Result<(), BenchError> {
     let mut signer = Signer::new(scheme)?;
-    let layout = packed_layout(&mut signer, max_inputs.get())?;
+    let layout = packed_layout(&mut signer, max_inputs.get(), max_checks)?;
     let built = shape(&mut signer, &layout, true)?;
     let checks: usize = layout.iter().sum();
     let shape = match layout.as_slice() {
@@ -473,35 +493,42 @@ fn run(scheme: Scheme, rounds: NonZeroUsize, max_inputs: NonZeroUsize) -> Result
         layout.len(),
         weight(&built.tx),
     );
-    let block = block_of(built.tx.clone());
+    let block = block_of(built.tx);
     verify_block(&block, &built.prevouts)?;
-    let mut forged = built.tx;
-    if let Some(input) = forged.inputs.last_mut() {
-        let mut stack: Vec<Vec<u8>> = input.witness.iter().map(<[u8]>::to_vec).collect();
-        if let Some(byte) = stack
-            .first_mut()
-            .and_then(|signature| signature.get_mut(10))
-        {
-            *byte ^= 1;
-        }
-        input.witness = Witness::from_stack(stack);
-    }
     let expected = ScriptError::Invalid {
         code: scheme.forged_signature_code(),
     }
     .to_string();
-    match verify_block(&block_of(forged), &built.prevouts) {
-        Err(BenchError::Consensus(ConsensusError::Script {
-            input_index,
-            reason,
-            ..
-        })) if input_index + 1 == layout.len() && reason == expected => {}
-        _ => {
-            return Err(BenchError::Unexpected {
-                scheme,
-                expected: "fail with a signature error at the input whose signature bit changed",
-            });
+    for (position, index, signature) in [("first", 0, layout[0] - 1), ("last", layout.len() - 1, 0)]
+    {
+        let mut forged = block.clone();
+        let input = &mut forged.txs[0].inputs[index];
+        let mut stack: Vec<Vec<u8>> = input.witness.iter().map(<[u8]>::to_vec).collect();
+        stack[signature][10] ^= 1;
+        input.witness = Witness::from_stack(stack);
+        let mut samples = Vec::with_capacity(rounds.get());
+        for _ in 0..rounds.get() {
+            let start = Instant::now();
+            let result = verify_block(&forged, &built.prevouts);
+            let elapsed = start.elapsed();
+            match result {
+                Err(BenchError::Consensus(ConsensusError::Script {
+                    input_index,
+                    reason,
+                    ..
+                })) if input_index == index && reason == expected => samples.push(elapsed),
+                _ => {
+                    return Err(BenchError::Unexpected {
+                        scheme,
+                        expected: "fail with a signature error at the input whose signature bit changed",
+                    });
+                }
+            }
         }
+        println!(
+            "  invalid {position} check, including parsing: median {} us over {rounds} runs",
+            median(samples).as_micros()
+        );
     }
 
     let dir = tempfile::tempdir().map_err(|source| BenchError::Io {
@@ -560,6 +587,7 @@ fn main() -> Result<(), BenchError> {
     }
     let mut rounds = DEFAULT_ROUNDS;
     let mut max_inputs = NonZeroUsize::MAX;
+    let mut max_checks = MAX_CHECKS_PER_INPUT;
     let mut schemes = Vec::new();
     for arg in &args {
         let usage = || BenchError::Usage(arg.clone());
@@ -567,6 +595,11 @@ fn main() -> Result<(), BenchError> {
             rounds = value.parse().map_err(|_| usage())?;
         } else if let Some(value) = arg.strip_prefix("max-inputs=") {
             max_inputs = value.parse().map_err(|_| usage())?;
+        } else if let Some(value) = arg.strip_prefix("max-checks=") {
+            max_checks = value.parse::<NonZeroUsize>().map_err(|_| usage())?.get();
+            if max_checks > MAX_CHECKS_PER_INPUT {
+                return Err(usage());
+            }
         } else {
             schemes.push(Scheme::named(arg).ok_or_else(usage)?);
         }
@@ -575,7 +608,7 @@ fn main() -> Result<(), BenchError> {
         schemes = Scheme::ALL.to_vec();
     }
     for scheme in schemes {
-        run(scheme, rounds, max_inputs)?;
+        run(scheme, rounds, max_inputs, max_checks)?;
     }
     Ok(())
 }

@@ -74,13 +74,13 @@ impl PqScheme {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PqLeaf {
     Disabled,
-    Enabled(Verifiers),
+    Enabled(Verifiers, usize),
 }
 
 impl PqLeaf {
-    pub(crate) fn enabled() -> Result<Self, ScriptError> {
+    pub(crate) fn enabled(checks: usize) -> Result<Self, ScriptError> {
         Verifiers::built()
-            .map(Self::Enabled)
+            .map(|verifiers| Self::Enabled(verifiers, checks))
             .ok_or(ScriptError::PqVerifiersNotBuilt)
     }
 
@@ -88,7 +88,7 @@ impl PqLeaf {
     pub(crate) const fn max_element_size(self) -> usize {
         match self {
             Self::Disabled => MAX_SCRIPT_ELEMENT_SIZE,
-            Self::Enabled(_) => MAX_PQ_SCRIPT_ELEMENT_SIZE,
+            Self::Enabled(..) => MAX_PQ_SCRIPT_ELEMENT_SIZE,
         }
     }
 }
@@ -296,12 +296,25 @@ mod tests {
     }
 
     fn verify(entry: &DraftSignature) -> bool {
-        verifiers().verify(
+        let verified = verifiers().verify(
             entry.scheme,
             &entry.pubkey,
             &entry.message,
             &entry.signature,
-        )
+        );
+        if std::env::var_os("BITCOIN_RS_PQ_ORACLE").is_some() {
+            use bitcoin::hex::DisplayHex as _;
+            println!(
+                "PQVERIFY {} {} {} {} {} {}",
+                entry.id,
+                entry.scheme.key_version(),
+                entry.pubkey.as_hex(),
+                entry.message.as_hex(),
+                entry.signature.as_hex(),
+                u8::from(verified)
+            );
+        }
+        verified
     }
 
     // SCR-07
@@ -309,6 +322,7 @@ mod tests {
     fn one_changed_key_message_or_signature_bit_fails_each_valid_signature() {
         let mut accepted = Vec::new();
         for entry in valid_draft_signatures() {
+            assert!(verify(entry), "{}", entry.id);
             for (part, len) in [
                 ("public key", entry.pubkey.len()),
                 ("message", entry.message.len()),

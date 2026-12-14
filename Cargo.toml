@@ -104,7 +104,7 @@ chacha20poly1305 = { version = ">=0.11, <0.12", default-features = false }
 hkdf = { version = ">=0.13, <0.14", default-features = false }
 ml-dsa = { version = "=0.1.2", default-features = false }
 slh-dsa = { version = "=0.2.0", default-features = false }
-fn-dsa-vrfy = { version = "=0.3.0", default-features = false, features = ["no_avx2"] }
+fn-dsa-vrfy = { version = "=0.3.0", default-features = false }
 fn-dsa-kgen = { version = "=0.3.0", default-features = false }
 fn-dsa-sign = { version = "=0.3.0", default-features = false }
 cap-std = "=4.0.3"
