@@ -272,6 +272,7 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
       | exact hMdbx
       | (intro h1; exfalso; rename_i he; exact he.1 h1)
 
+-- BUD-05
 theorem staged_execution_uses_foreground_reserve (isMdbx : Bool) :
     let start := init isMdbx
     let reserved := step start (.reserveStagedExecution imageCap)
