@@ -442,32 +442,16 @@ fn execute_spend(
         cache,
         sig_cache,
     );
-    match spending {
-        TxView::Owned(tx) => {
-            verify_script(
-                script_sig,
-                script_pubkey,
-                &tx.inputs[input_idx].witness,
-                flags.filled(),
-                &mut checker,
-            )?;
-        }
-        TxView::View(v) => {
-            let count = v.witness_item_count(input_idx);
-            let total_bytes = (0..count).map(|j| v.witness_item(input_idx, j).len()).sum();
-            let mut witness = Witness::with_capacity(count, total_bytes);
-            for j in 0..count {
-                witness.push(v.witness_item(input_idx, j));
-            }
-            verify_script(
-                script_sig,
-                script_pubkey,
-                &witness,
-                flags.filled(),
-                &mut checker,
-            )?;
-        }
-    }
+    verify_script(
+        script_sig,
+        script_pubkey,
+        InputWitness {
+            tx: spending,
+            input: input_idx,
+        },
+        flags.filled(),
+        &mut checker,
+    )?;
     Ok(true)
 }
 
@@ -475,10 +459,34 @@ fn invalid(code: ScriptErrCode) -> ScriptError {
     ScriptError::Invalid { code }
 }
 
+#[derive(Clone, Copy)]
+struct InputWitness<'a> {
+    tx: TxView<'a>,
+    input: usize,
+}
+
+impl<'a> InputWitness<'a> {
+    fn len(self) -> usize {
+        self.tx.witness_item_count(self.input)
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn item(self, index: usize) -> &'a [u8] {
+        self.tx.witness_item(self.input, index)
+    }
+
+    fn iter(self) -> impl DoubleEndedIterator<Item = &'a [u8]> {
+        (0..self.len()).map(move |index| self.item(index))
+    }
+}
+
 fn verify_script<'a>(
     script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     flags: VerifyFlags,
     checker: &mut TxSignatureChecker<'a>,
 ) -> Result<(), ScriptError> {
@@ -584,7 +592,7 @@ fn verify_script<'a>(
 }
 
 fn verify_witness_program<'a>(
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     version: u8,
     program: &[u8],
     flags: VerifyFlags,
@@ -603,7 +611,7 @@ fn verify_witness_program<'a>(
     let p2wpkh_code;
     let (witness_script, element_count): (&[u8], usize) = match program.len() {
         32 => {
-            let Some(script) = witness.last() else {
+            let Some(script) = witness.iter().next_back() else {
                 return Err(invalid(ScriptErrCode::WitnessProgramWitnessEmpty));
             };
             if Sha256::digest(script).as_slice() != program {
@@ -685,7 +693,7 @@ fn require_true_top(stack: &Stack<'_>) -> Result<(), ScriptError> {
 
 // SCR-01
 pub(crate) struct TaprootWitnessView<'a> {
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     stack_len: usize,
     script_index: Option<usize>,
     control_index: Option<usize>,
@@ -693,20 +701,12 @@ pub(crate) struct TaprootWitnessView<'a> {
 }
 
 impl<'a> TaprootWitnessView<'a> {
-    pub(crate) fn from_witness(witness: &'a Witness) -> Self {
+    fn from_witness(witness: InputWitness<'a>) -> Self {
         assert!(!witness.is_empty(), "witness must not be empty");
         let len = witness.len();
-        let (annex_index, annex_present) = if len >= 2 {
-            let last = witness.get(len - 1);
-            if last.is_some_and(|item| !item.is_empty() && item[0] == taproot::ANNEX_TAG) {
-                (Some(len - 1), 1)
-            } else {
-                (None, 0)
-            }
-        } else {
-            (None, 0)
-        };
-        let rest = len - annex_present;
+        let annex_index = (len >= 2 && witness.item(len - 1).first() == Some(&taproot::ANNEX_TAG))
+            .then_some(len - 1);
+        let rest = len - usize::from(annex_index.is_some());
         if rest == 1 {
             Self {
                 witness,
@@ -727,23 +727,20 @@ impl<'a> TaprootWitnessView<'a> {
     }
 
     pub(crate) fn annex(&self) -> Option<&'a [u8]> {
-        self.annex_index.and_then(|idx| self.witness.get(idx))
+        self.annex_index.map(|idx| self.witness.item(idx))
     }
 
     pub(crate) fn script(&self) -> Option<&'a [u8]> {
-        self.script_index.and_then(|idx| self.witness.get(idx))
+        self.script_index.map(|idx| self.witness.item(idx))
     }
 
     pub(crate) fn control(&self) -> Option<&'a [u8]> {
-        self.control_index.and_then(|idx| self.witness.get(idx))
+        self.control_index.map(|idx| self.witness.item(idx))
     }
 
     pub(crate) fn stack_item(&self, index: usize) -> &'a [u8] {
         assert!(index < self.stack_len, "stack_item index out of bounds");
-        match self.witness.get(index) {
-            Some(bytes) => bytes,
-            None => unreachable!("witness item within stack_len"),
-        }
+        self.witness.item(index)
     }
 
     pub(crate) fn stack_len(&self) -> usize {
@@ -757,7 +754,7 @@ impl<'a> TaprootWitnessView<'a> {
 
 fn verify_taproot<'a>(
     program: &[u8],
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     flags: VerifyFlags,
     checker: &mut TxSignatureChecker<'a>,
 ) -> Result<(), ScriptError> {
@@ -803,7 +800,7 @@ fn verify_taproot<'a>(
 
 fn verify_p2mr<'a>(
     program: &[u8; 32],
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     flags: VerifyFlags,
     checker: &mut TxSignatureChecker<'a>,
 ) -> Result<(), ScriptError> {
@@ -1014,47 +1011,53 @@ mod tests {
 
     #[test]
     fn taproot_witness_view_partitions_key_and_script_paths() {
-        use super::TaprootWitnessView;
-        let mut single = Witness::new();
-        single.push(b"sig");
-        let view_single = TaprootWitnessView::from_witness(&single);
-        assert!(view_single.is_key_path());
-        assert_eq!(view_single.stack_len(), 1);
-        assert_eq!(view_single.stack_item(0), b"sig");
-        assert_eq!(view_single.annex(), None);
+        use super::{InputWitness, TaprootWitnessView};
 
-        let mut key_with_annex = Witness::new();
-        key_with_annex.push(b"sig");
-        key_with_annex.push(&[0x50, 0x01]);
-        let view_kwa = TaprootWitnessView::from_witness(&key_with_annex);
-        assert!(view_kwa.is_key_path());
-        assert_eq!(view_kwa.stack_len(), 1);
-        assert_eq!(view_kwa.stack_item(0), b"sig");
-        assert_eq!(view_kwa.annex(), Some(&[0x50, 0x01][..]));
+        fn view(tx: &Tx) -> TaprootWitnessView<'_> {
+            TaprootWitnessView::from_witness(InputWitness {
+                tx: tx.into(),
+                input: 0,
+            })
+        }
 
-        let mut script_no_stack = Witness::new();
-        script_no_stack.push(b"script");
-        script_no_stack.push(b"control");
-        let view_sns = TaprootWitnessView::from_witness(&script_no_stack);
-        assert!(!view_sns.is_key_path());
-        assert_eq!(view_sns.stack_len(), 0);
-        assert_eq!(view_sns.script(), Some(&b"script"[..]));
-        assert_eq!(view_sns.control(), Some(&b"control"[..]));
-        assert_eq!(view_sns.annex(), None);
+        let mut tx = unsigned_spend();
+        tx.inputs[0].witness.push(b"sig");
+        let single = view(&tx);
+        assert!(single.is_key_path());
+        assert_eq!(single.stack_len(), 1);
+        assert_eq!(single.stack_item(0), b"sig");
+        assert_eq!(single.annex(), None);
 
-        let mut script_full = Witness::new();
-        script_full.push(b"arg0");
-        script_full.push(b"arg1");
-        script_full.push(b"script");
-        script_full.push(b"control");
-        script_full.push(&[0x50, 0xff]);
-        let view_full = TaprootWitnessView::from_witness(&script_full);
-        assert!(!view_full.is_key_path());
-        assert_eq!(view_full.stack_len(), 2);
-        assert_eq!(view_full.stack_item(0), b"arg0");
-        assert_eq!(view_full.stack_item(1), b"arg1");
-        assert_eq!(view_full.script(), Some(&b"script"[..]));
-        assert_eq!(view_full.control(), Some(&b"control"[..]));
-        assert_eq!(view_full.annex(), Some(&[0x50, 0xff][..]));
+        tx.inputs[0].witness.push(&[0x50, 0x01]);
+        let key_with_annex = view(&tx);
+        assert!(key_with_annex.is_key_path());
+        assert_eq!(key_with_annex.stack_len(), 1);
+        assert_eq!(key_with_annex.stack_item(0), b"sig");
+        assert_eq!(key_with_annex.annex(), Some(&[0x50, 0x01][..]));
+
+        tx.inputs[0].witness.clear();
+        tx.inputs[0].witness.push(b"script");
+        tx.inputs[0].witness.push(b"control");
+        let no_stack = view(&tx);
+        assert!(!no_stack.is_key_path());
+        assert_eq!(no_stack.stack_len(), 0);
+        assert_eq!(no_stack.script(), Some(&b"script"[..]));
+        assert_eq!(no_stack.control(), Some(&b"control"[..]));
+        assert_eq!(no_stack.annex(), None);
+
+        tx.inputs[0].witness.clear();
+        tx.inputs[0].witness.push(b"arg0");
+        tx.inputs[0].witness.push(b"arg1");
+        tx.inputs[0].witness.push(b"script");
+        tx.inputs[0].witness.push(b"control");
+        tx.inputs[0].witness.push(&[0x50, 0xff]);
+        let full = view(&tx);
+        assert!(!full.is_key_path());
+        assert_eq!(full.stack_len(), 2);
+        assert_eq!(full.stack_item(0), b"arg0");
+        assert_eq!(full.stack_item(1), b"arg1");
+        assert_eq!(full.script(), Some(&b"script"[..]));
+        assert_eq!(full.control(), Some(&b"control"[..]));
+        assert_eq!(full.annex(), Some(&[0x50, 0xff][..]));
     }
 }

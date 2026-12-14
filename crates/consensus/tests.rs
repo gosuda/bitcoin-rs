@@ -9617,6 +9617,18 @@ mod script_taproot_spend_rules {
                 0
             )
         );
+        let image = bitcoin_rs_consensus::primitives::BlockImage::from_local(
+            bitcoin_rs_consensus::primitives::Block {
+                header: Default::default(),
+                txs: vec![tx],
+            },
+        );
+        assert_eq!(
+            result,
+            PreparedTransaction::from_view(image.tx(0), rows)
+                .expect("matching block input")
+                .verify_input(0, flags, None)
+        );
         result
     }
 
