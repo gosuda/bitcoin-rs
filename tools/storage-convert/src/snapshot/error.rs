@@ -206,7 +206,7 @@ pub(crate) enum BootstrapError {
     HintOnUnspendable { height: u32, index: u64 },
     #[error("block {height} spends {outpoint} before the block that creates it")]
     SpendOrder { height: u32, outpoint: String },
-    #[error("block {height} carries an overwrite record outside a BIP30 exception")]
+    #[error("block {height} overwrite records do not match the BIP30 removals")]
     Overwrite { height: u32 },
     #[error("BIP30: block {height} repeats txid {txid} while an earlier output is unspent")]
     Bip30 { height: u32, txid: String },
@@ -224,6 +224,8 @@ pub(crate) enum BootstrapError {
         "SwiftSync aggregate is not zero after {added} additions and {removed} removals; every chunk matches the trusted manifest, so a refetch cannot fix it"
     )]
     AggregateUnbalanced { added: u64, removed: u64 },
+    #[error("SwiftSync hints at height 0 mark a genesis output live or carry an overwrite")]
+    GenesisHints,
     #[error(
         "SwiftSync created coins minus spends, overwrites and hinted live coins did not fold to the MuHash identity"
     )]
@@ -330,6 +332,7 @@ impl BootstrapError {
             Self::DuplicateTxid { .. } => "duplicate_txid",
             Self::UnspentBeyondChunk { .. } => "unspent_beyond_chunk",
             Self::AggregateUnbalanced { .. } => "aggregate_unbalanced",
+            Self::GenesisHints => "genesis_hints",
             Self::FoldMismatch => "fold_mismatch",
             Self::UndoLength { .. } => "undo_length",
             Self::UnknownPrevout { .. } => "unknown_prevout",

@@ -979,6 +979,20 @@ mod tests {
         }
     }
 
+    fn assert_ibd_refusal(error: ibd::Error, kind: &str) {
+        use sonic_rs::JsonValueTrait as _;
+
+        let message = error.to_string();
+        let mut stdout = Vec::new();
+        let code = crate::ibd_outcome(Err(error), &mut stdout);
+        assert_eq!(code, std::process::ExitCode::FAILURE);
+        let output = std::str::from_utf8(&stdout).expect("UTF-8 refusal");
+        assert_eq!(output.lines().count(), 1);
+        let refusal: sonic_rs::Value = sonic_rs::from_str(output).expect("JSON refusal");
+        assert_eq!(refusal["error"].as_str(), Some(kind));
+        assert_eq!(refusal["message"].as_str(), Some(message.as_str()));
+    }
+
     #[test]
     fn ibd_requires_an_unbroken_chain_from_the_selected_genesis() {
         let mut images = ibd_images(&regtest_fixture().blocks[..=3]);
@@ -987,12 +1001,13 @@ mod tests {
             (genesis.height, genesis.coins, genesis.total_amount),
             (0, 0, 0)
         );
+        let unsupported = ibd::replay(Network::Signet, &images, None).expect_err("signet");
+        assert_ibd_refusal(unsupported, "unsupported_network");
         images.swap(1, 2);
         for gap in [&images[..0], &images[2..3], &images[..]] {
-            assert!(matches!(
-                ibd::replay(Network::Regtest, gap, None),
-                Err(ibd::Error::Ancestry)
-            ));
+            let error = ibd::replay(Network::Regtest, gap, None).expect_err("broken ancestry");
+            assert!(matches!(error, ibd::Error::Ancestry));
+            assert_ibd_refusal(error, "ibd_ancestry");
         }
     }
 
@@ -1024,6 +1039,9 @@ mod tests {
         check(replay(Some(produced.manifest)), "swiftsync_chunks");
         check(replay(Some(reseal(&out))), "fold_mismatch");
         flip_hint(&first, 1);
+        flip_hint(&first, 0);
+        check(replay(Some(reseal(&out))), "genesis_hints");
+        flip_hint(&first, 0);
         flip_hint(&first, 4);
         let pin = reseal(&out);
         check(replay(Some(pin)), "fold_mismatch");
@@ -1053,10 +1071,9 @@ mod tests {
         );
         let images = ibd_images(&invalid);
         for source in [hints, None] {
-            assert!(matches!(
-                ibd::replay(Network::Regtest, &images, source),
-                Err(ibd::Error::Apply { height: 350, .. })
-            ));
+            let error = ibd::replay(Network::Regtest, &images, source).expect_err("bad script");
+            assert!(matches!(error, ibd::Error::Apply { height: 350, .. }));
+            assert_ibd_refusal(error, "ibd_apply");
         }
     }
 

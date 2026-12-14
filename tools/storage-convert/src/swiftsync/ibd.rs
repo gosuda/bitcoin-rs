@@ -43,7 +43,7 @@ pub(crate) struct Request {
     height: u32,
     #[arg(
         long,
-        help = "Directory containing manifest.bin and its SwiftSync chunks"
+        help = "Try manifest.bin and chunks in this directory. A successful fold skips full replay. To compare, run again without --hints or --trust-manifest-sha256"
     )]
     hints: Option<PathBuf>,
     #[arg(
@@ -108,6 +108,18 @@ pub(crate) enum Error {
     },
     #[error("the replay did not commit the selected tip")]
     Incomplete,
+}
+
+impl Error {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Input(error) => error.kind(),
+            Self::Ancestry => "ibd_ancestry",
+            Self::Scratch(_) => "ibd_scratch",
+            Self::Apply { .. } => "ibd_apply",
+            Self::Incomplete => "ibd_incomplete",
+        }
+    }
 }
 
 impl From<BootstrapError> for Error {
