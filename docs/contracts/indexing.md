@@ -1,6 +1,6 @@
 # Indexing contract
 
-**Contract version: 1.9** (2026-12-06)
+**Contract version: 1.10** (2026-12-15)
 
 The normative contract for node-owned indexing runtimes, capability gating, and asynchronous reconciliation across restarts, reorganizations, and selective rebuilds.
 
@@ -264,6 +264,15 @@ Owners:
 - A crash before the atomic batch is visible leaves previous watermarks and rows intact.
 - A crash after visibility leaves both the rows and the watermark.
 - Partial rows without the corresponding watermark are not queryable and reconcile on restart.
+
+#### Physical reclamation after a commit
+
+- A range delete makes rows invisible to new views. Compaction MUST preserve each open snapshot. It MUST NOT publish or retire a generation.
+- RocksDB applies deletion pressure to `TxDir`, `SpendDir`, `ScriptDict`, `ScriptPost`, `ScriptStats`, `Filters`, and `IdxMeta`. It marks a table for compaction at 1,024 point deletes in a 4,096-entry window or a delete ratio of 25%. It requests a memtable flush at 16 range deletes.
+- After a successful batch, RocksDB requests compaction for the retired generation ranges. It combines only adjacent or overlapping requests in the same family. Each request covers at most 16 generation IDs. The bounds are big-endian 64-bit prefixes, with the upper bound excluded. Other key formats and wider ranges use only automatic engine maintenance.
+- Each batch that deletes the generation-zero range or a range of tail logs counts as one cut. Every eighth cut in one open store requests compaction of `[0, 1)` in the six generation families and `[tail/log/, tail/log0)` in `IdxMeta`. A direct range delete requests compaction immediately within the same limits.
+- The store releases its write lock before nonexclusive manual compaction. The caller waits for the engine call. A maintenance request does not change the commit result. The bounds limit the requested key ranges, not the size of overlapping files, the duration of the call, or the time to remove obsolete files.
+- Proof: `crates/storage/src/rocksdb_impl.rs` (`dense_point_deletes_reclaim_filter_ssts_without_a_manual_cut`, `retired_generations_reclaim_live_ssts_and_preserve_snapshot_rows`, `tail_cuts_reclaim_filter_and_log_ssts_without_crossing_live_keys`).
 
 ### `IDX-09`: Canonical electrs row cardinality
 

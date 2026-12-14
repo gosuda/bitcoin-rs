@@ -21,6 +21,7 @@ pub struct IndexWriter<S: KvStore> {
     pub(super) indexer: Indexer<S>,
     pub(super) generation: u64,
     pub(super) tail: Option<TailWriterState>,
+    pub(super) tail_has_filter_head: bool,
     pub(super) tail_fence: Option<IndexWriteFence>,
     pub(super) seal_scratch: Option<std::path::PathBuf>,
 }
@@ -58,6 +59,7 @@ impl<S: KvStore> IndexWriter<S> {
             indexer,
             generation,
             tail: None,
+            tail_has_filter_head: false,
             tail_fence: None,
             seal_scratch: None,
         })
@@ -857,6 +859,8 @@ impl<S: KvStore> IndexWriter<S> {
         *fence = published;
         self.tail_fence = Some(published);
         if let Some(tail) = next_tail {
+            self.tail_has_filter_head |=
+                tail_capabilities.contains(IndexCapability::CompactFilters);
             self.tail = Some(tail);
         }
         Ok(final_watermark)

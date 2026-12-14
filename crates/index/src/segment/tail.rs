@@ -31,6 +31,8 @@ thread_local! {
     static SCALED_BLOCK_BOUNDS: core::cell::Cell<Option<BlockBounds>> =
         const { core::cell::Cell::new(None) };
     pub(crate) static DICT_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static FILTER_HEAD_PROBES: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
 }
 
 fn block_bounds() -> BlockBounds {
@@ -1267,6 +1269,14 @@ pub(crate) fn validate_latest_log(snapshot: &dyn KvSnapshot) -> Result<(), Index
 /// Rebuilds the tail state from generation-0 rows, the undo logs, and the
 /// sealed descriptors.
 pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
+    let mut state = load_without_filter_head(snapshot)?;
+    state.prev_filter_header = filter_chain_head(snapshot)?;
+    Ok(state)
+}
+
+pub(crate) fn load_without_filter_head(
+    snapshot: &dyn KvSnapshot,
+) -> Result<TailWriterState, IndexError> {
     let mut sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
     let mut history = sealed_generations(snapshot, IndexCapability::ScriptHistory)?;
     let next_ordinal = sealed
@@ -1368,7 +1378,6 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
             }
         }
     }
-    state.prev_filter_header = filter_chain_head(snapshot)?;
     Ok(state)
 }
 
@@ -1412,24 +1421,24 @@ fn log_hash_for(snapshot: &dyn KvSnapshot, height: u32) -> Result<[u8; 32], Inde
     Err(IndexError::CorruptTailLog { height })
 }
 
-fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], IndexError> {
-    if let Some((_, value)) = snapshot.last_prefix(ColumnFamily::Filters, &0u64.to_be_bytes())?
-        && let Some((_, _, header, _)) = format::decode_filter_value(&value)
-    {
-        return Ok(header);
+pub(crate) fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], IndexError> {
+    let header = |gen_id: u64| -> Result<Option<[u8; 32]>, IndexError> {
+        #[cfg(test)]
+        FILTER_HEAD_PROBES.with(|count| count.set(count.get() + 1));
+        Ok(snapshot
+            .last_prefix(ColumnFamily::Filters, &gen_id.to_be_bytes())?
+            .as_ref()
+            .and_then(|(_, value)| format::decode_filter_value(value))
+            .map(|(_, _, header, _)| header))
+    };
+    if let Some(head) = header(0)? {
+        return Ok(head);
     }
     let capability = IndexCapability::CompactFilters;
     let Some(newest) = newest_sealed_for(snapshot, capability)? else {
         return Ok([0; 32]);
     };
-    let header = |sealed: SealedGen| -> Result<Option<[u8; 32]>, IndexError> {
-        Ok(snapshot
-            .last_prefix(ColumnFamily::Filters, &sealed.gen_id.to_be_bytes())?
-            .as_ref()
-            .and_then(|(_, value)| format::decode_filter_value(value))
-            .map(|(_, _, header, _)| header))
-    };
-    if let Some(head) = header(newest)? {
+    if let Some(head) = header(newest.gen_id)? {
         return Ok(head);
     }
     for record in sealed_generations(snapshot, capability)?
@@ -1437,7 +1446,7 @@ fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], IndexError> 
         .rev()
         .skip(1)
     {
-        if let Some(head) = header(record)? {
+        if let Some(head) = header(record.gen_id)? {
             return Ok(head);
         }
     }

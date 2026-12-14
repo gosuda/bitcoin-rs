@@ -2566,7 +2566,7 @@ pub fn retire_generation<S: bitcoin_rs_storage::KvStore>(
 ) -> Result<(), crate::IndexError> {
     retire_generation_rows(store, capability, gen_id)?;
     let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-    let mut state = tail::load(snapshot.as_ref())?;
+    let mut state = tail::load_without_filter_head(snapshot.as_ref())?;
     drop(snapshot);
     state.sealed.retain(|sealed| sealed.gen_id != gen_id);
     let mut batch = store.new_batch();
@@ -3117,7 +3117,7 @@ fn finish_retirement<S: bitcoin_rs_storage::KvStore>(
 ) -> Result<(), crate::IndexError> {
     clear_retirement_rows(store, capability, gen_id)?;
     let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-    let mut state = tail::load(snapshot.as_ref())?;
+    let mut state = tail::load_without_filter_head(snapshot.as_ref())?;
     drop(snapshot);
     state.sealed.retain(|sealed| sealed.gen_id != gen_id);
     let mut batch = store.new_batch();

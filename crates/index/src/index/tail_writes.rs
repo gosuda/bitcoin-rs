@@ -131,7 +131,8 @@ impl<S: KvStore> IndexWriter<S> {
             return Ok(state);
         }
         let snapshot = self.indexer.store.snapshot()?;
-        tail::load(snapshot.as_ref())
+        self.tail_has_filter_head = false;
+        tail::load_without_filter_head(snapshot.as_ref())
     }
 
     pub(super) fn append_forward_tail(
@@ -141,6 +142,13 @@ impl<S: KvStore> IndexWriter<S> {
         batch: &mut BufferedWriteBatch,
     ) -> Result<(), IndexError> {
         let snapshot = self.indexer.store.snapshot()?;
+        if !self.tail_has_filter_head
+            && let Some(first) = blocks.first()
+            && first.height != 0
+            && first.capabilities.contains(IndexCapability::CompactFilters)
+        {
+            state.prev_filter_header = tail::filter_chain_head(snapshot.as_ref())?;
+        }
         for block in blocks {
             tail::append_prepared_tail_block(
                 batch,
@@ -1294,6 +1302,99 @@ mod rollback_retire_tests {
             actual, expected,
             "fixture-derived transaction identities and positions"
         );
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn cold_history_skips_filter_probes_even_with_empty_filter_generations()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::tail::FILTER_HEAD_PROBES;
+
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(17);
+        let history = IndexCapabilities::HISTORICAL;
+        for (height, block) in blocks.iter().take(16).enumerate() {
+            let tip =
+                commit_frontier_block(&mut writer, history, u32::try_from(height)?, block, &coins)?;
+            let state = writer.tail_for(Some(tip))?;
+            writer.seal_through(state, tip.height, IndexCapabilities::ALL)?;
+        }
+        drop(writer);
+        assert_eq!(sealed_count(&store, IndexCapability::CompactFilters)?, 16);
+        FILTER_HEAD_PROBES.with(|count| count.set(0));
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        writer.restore_tail_bounds()?;
+        commit_frontier_block(&mut writer, history, 16, &blocks[16], &coins)?;
+        assert_eq!(writer.watermarks()?.compact_filters, None);
+        assert_eq!(FILTER_HEAD_PROBES.with(core::cell::Cell::get), 0);
+        assert_frontier_queries(&writer, &blocks, blocks.len())?;
+        Ok(())
+    }
+
+    // PRJ-03, PRJ-05
+    #[test]
+    fn enabling_filters_on_a_warm_history_tail_resumes_the_durable_chain()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::tail::FILTER_HEAD_PROBES;
+
+        let (blocks, coins) = frontier_chain(3);
+        for seal in [false, true] {
+            let scratch = tempfile::tempdir()?;
+            let store = Arc::new(MemoryKvStore::new());
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+            commit_frontier_block(
+                &mut writer,
+                IndexCapabilities::COMPACT_FILTERS,
+                0,
+                &blocks[0],
+                &coins,
+            )?;
+            let first = writer
+                .snapshot()?
+                .compact_filter(0, blocks[0].block_hash().as_bytes())?
+                .ok_or("initial filter")?;
+            drop(writer);
+
+            FILTER_HEAD_PROBES.with(|count| count.set(0));
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+                .with_seal_scratch(scratch.path().to_path_buf());
+            writer.restore_tail_bounds()?;
+            let history = IndexCapabilities::HISTORICAL;
+            let base = commit_frontier_block(&mut writer, history, 0, &blocks[0], &coins)?;
+            if seal {
+                let state = writer.tail_for(Some(base))?;
+                writer.seal_through(state, base.height, history)?;
+                assert_eq!(sealed_count(&store, IndexCapability::CompactFilters)?, 1);
+            }
+            assert_eq!(FILTER_HEAD_PROBES.with(core::cell::Cell::get), 0);
+
+            let both = history.with_compact_filters(true);
+            for (height, block) in blocks.iter().enumerate().skip(1) {
+                commit_frontier_block(&mut writer, both, u32::try_from(height)?, block, &coins)?;
+            }
+            assert!(FILTER_HEAD_PROBES.with(core::cell::Cell::get) <= 1 + usize::from(seal));
+            let snapshot = writer.snapshot()?;
+            let mut previous = first.header;
+            assert_eq!(
+                snapshot.compact_filter(0, blocks[0].block_hash().as_bytes())?,
+                Some(first)
+            );
+            for (height, block) in blocks.iter().enumerate().skip(1) {
+                let filter = snapshot
+                    .compact_filter(u32::try_from(height)?, block.block_hash().as_bytes())?
+                    .ok_or("resumed filter")?;
+                let mut input = [0_u8; 64];
+                input[..32].copy_from_slice(&filter.hash);
+                input[32..].copy_from_slice(&previous);
+                previous = encode::double_sha256(&input).to_le_bytes();
+                assert_eq!(filter.header, previous, "seal={seal}, height={height}");
+            }
+            assert_frontier_queries(&writer, &blocks, blocks.len())?;
+        }
         Ok(())
     }
 
