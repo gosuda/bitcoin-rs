@@ -399,6 +399,30 @@ impl<'tx> PreparedTransaction<'tx> {
         })
     }
 
+    #[cfg(feature = "p2mr-pqsig")]
+    pub(crate) fn estimated_pq_checks(&self, input: usize, flags: VerifyFlags) -> usize {
+        let program = &self.prevouts[input].script_pubkey;
+        if !matches!(witness_program(program), Some((2, bytes)) if bytes.len() == 32) {
+            return 0;
+        }
+        let mut tail = (0..self.tx.witness_item_count(input))
+            .rev()
+            .map(|item| self.tx.witness_item(input, item));
+        let mut control = tail.next();
+        if control.and_then(<[u8]>::first) == Some(&taproot::ANNEX_TAG) {
+            control = tail.next();
+        }
+        let (Some(control), Some(script)) = (control, tail.next()) else {
+            return 0;
+        };
+        if !taproot::control_size_is_valid(control.len(), taproot::P2MR_CONTROL_BASE_SIZE)
+            || control[0] != (taproot::TAPROOT_LEAF_TAPSCRIPT | 1)
+        {
+            return 0;
+        }
+        eval::p2mr_pq_signature_opcodes(script, flags)
+    }
+
     pub fn verify_input(
         &self,
         input_idx: usize,

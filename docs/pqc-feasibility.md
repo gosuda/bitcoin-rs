@@ -336,11 +336,11 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The node checks
-the scripts of one input on one thread. It checks the inputs of a block in
-parallel only when the block has 32 or more inputs
-(`MIN_PARALLEL_SCRIPT_CHECKS`). Thus each post-quantum block above, and the
-31-input Schnorr block, runs on one thread, although the pool has 80 threads.
+The stack limit allows at most 999 such checks in one input. The version
+measured here checked each input on one thread. It dispatched inputs in
+parallel only when the block had at least 32 inputs. Each post-quantum
+block above and the 31-input Schnorr block ran on one thread, although
+the pool had 80 threads.
 Compare the post-quantum rows with the Schnorr rows that run on one thread, not
 with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
 the block weight limit, because 31 inputs hold at most 31 × 999 checks.
@@ -383,6 +383,178 @@ validations on 2026-12-06. The other load on the host can make a validation
 slower, so the minimum is the value with the least interference. The ML-DSA-44
 and SLH-DSA rows have medians 66% and 22% above their minimums. These numbers
 come from one host. They do not give a bound for other hardware.
+
+### Bounded P2MR scheduling experiment
+
+A batch of 16 or more input checks uses the Rayon pool. For a smaller
+batch, the native verifier starts on the calling thread. It times the
+first enabled P2MR input with at least one candidate PQ opcode. Let `n`
+be the candidate count for that input. The verifier can dispatch the
+remaining inputs only if all these conditions hold:
+
+- The pool has more than one worker.
+- All checks through the timed input succeeded.
+- The timed input took at least 1600 microseconds.
+- At least two remaining inputs have candidate PQ opcodes in enabled
+  P2MR leaves. Together they have at least `max(4, n)` candidates.
+
+The time threshold uses the [reference cost of about 100 microseconds
+per script check](../CONCEPTS.md#parallel-granularity-per-item-cost-rule)
+for 16 checks. It does not establish a speedup. The count excludes
+data in pushes but can include inactive branches. Neither the count nor
+the elapsed time affects validity, charges or the order of results.
+
+Within one leaf, an invalid nonempty signature is fatal. The interpreter can
+therefore queue its verification while it reads more key pushes and checks.
+It computes each digest at the original opcode. It drains pending work before
+a control-flow change, another kind of operation, a later error or success.
+If cryptographic verification fails, the interpreter returns `PQ_SIG`.
+With multiple workers and at least four candidate checks, the interpreter
+queues the first nonempty check with the others. The queue holds at
+most 16 jobs. Four or more pending jobs can share the existing Rayon
+pool. A signature worker cannot accept an input or change a cache entry.
+
+#### Matched ML-DSA-44 runs
+
+For each workload, every candidate run had a lower median time than every
+parent run. Using only ML-DSA-44 excludes the effect of Falcon SIMD. These
+results cover valid scripts only. They do not isolate the effect of any
+one scheduling threshold or measure full-chain validation.
+
+| `max-inputs` | `max-checks` | Parent median (µs) | Candidate median (µs) | Parent sample variance (µs²) | Candidate sample variance (µs²) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 33 | 11767 | 4759 | 462406.40 | 566119.77 |
+| 4 | 8 | 11926.5 | 4803.5 | 874650.27 | 279808.40 |
+
+Both builds used rustc 1.100.1 and the optimized `test` profile on the
+shared dual Xeon Gold 6138 host. Use separate checkouts for parent A
+(`6920e93ae`) and candidate B (`f96d8aca6`). Copy only
+`crates/consensus/pq_block_validation_bench.rs` from B into A.
+
+For each row, run three blocks in the order A, B, B, A. Run this command
+from the corresponding checkout root. For the second row, replace the
+limits with `max-inputs=4 max-checks=8`.
+
+```sh
+RAYON_NUM_THREADS=4 PQ_BENCH_PROCESS_RSS=1 taskset -c 20-23 \
+  cargo bench --locked -p bitcoin-rs-consensus --no-default-features \
+  --features p2mr-pqsig --bench pq_block_validation --profile test \
+  -- rounds=7 max-inputs=1 max-checks=33 ml-dsa-44
+```
+
+Record the median of the seven valid script validation times from each
+run. For each revision and workload, calculate the median and sample
+variance of those six run medians.
+
+#### Earlier schedule
+
+The table below shows an earlier schedule for one input with 33 checks.
+On multiple workers it ran the first check synchronously, then two groups
+of 16. The current schedule can queue two groups of 16 and one final
+check. The table does not measure the current schedule or predict
+full-block throughput. To run the same workload, use:
+
+```sh
+for threads in 1 4; do
+  PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=$threads \
+    cargo bench --locked -p bitcoin-rs-consensus --no-default-features \
+    --features p2mr-pqsig --bench pq_block_validation --profile test \
+    -- rounds=7 max-inputs=1 max-checks=33 ml-dsa-44 falcon-512 slh-dsa-sha2-128s schnorr
+done
+```
+
+These are medians in microseconds from one run per pool width on a shared
+dual Xeon Gold 6138 (rustc 1.100.1, optimized test profile, x86-64 with
+AVX2). Valid times cover script validation only. Rejections include parsing.
+The last column gives the validation child's peak RSS in KiB from process
+start, **including** setup. Omit `PQ_BENCH_PROCESS_RSS` to reset the peak
+after setup on a host that permits writes to `/proc/self/clear_refs`.
+
+| Scheme | Workers | Valid | Invalid first | Invalid last | Peak KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 1 | 9999 | 1577 | 12874 | 3904 |
+| ML-DSA-44 | 4 | 5490 | 1934 | 6670 | 4360 |
+| Falcon-512 | 1 | 2140 | 725 | 2225 | 3560 |
+| Falcon-512 | 4 | 2107 | 763 | 1791 | 3852 |
+| SLH-DSA-SHA2-128s | 1 | 55724 | 3849 | 66809 | 4288 |
+| SLH-DSA-SHA2-128s | 4 | 15995 | 3675 | 18575 | 4452 |
+| Schnorr | 1 | 3250 | 178 | 3282 | 4628 |
+| Schnorr | 4 | 3446 | 173 | 3438 | 4700 |
+
+For the CPU-cost experiment, let `t` be the larger of the valid and
+last-invalid single-worker medians in microseconds. The valid single-worker
+Schnorr median is 3250 microseconds. The time estimate is
+`50 × ceil(t / 3250)`. Use the larger of this estimate and the draft
+charge. These measurements alone do not justify a lower charge.
+
+| Scheme | t (µs) | Time estimate | Draft charge | Charge to test |
+| --- | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 12874 | 200 | 150 | 200 |
+| SLH-DSA-SHA2-128s | 66809 | 1050 | 1100 | 1100 |
+| Falcon-512 | 2225 | 50 | 100 | 100 |
+
+These are **not** rule changes. The estimate mixes parsing and script
+time and does not isolate CPU cycles. Even the proposed test charges
+are below each signature's byte contribution. To bound aggregate CPU cost,
+evaluate a separate block work limit against mixed blocks and slower
+machines before proposing any consensus limit. These measurements do not
+establish a portable speedup or a worst-case memory bound.
+
+### Alternative leaf version
+
+The draft reuses `0xc0` and assigns `0xd0` through `0xd8` to its checks.
+A separate leaf version could keep the new operation table, larger stack
+elements and digest domain out of existing tapscript. The leaf version
+already contributes to the TapLeaf commitment. A new specification would
+still need to assign the version and bind each signature scheme, without
+assuming that BIP 342 key-version values are available. It would need new
+construction, spending and policy vectors. An older verifier accepts a
+committed unknown leaf version without checking the signatures. Thus a
+version change does not protect funds if a wallet starts using that leaf
+before enforcement. This experiment keeps both rules together and does
+not allocate a version or activate a new spending path.
+
+### Independent verifier comparison
+
+The test emits the six raw signatures with a published digest from the
+[pinned draft vectors](../testdata/consensus/vectors/pq-vector-provenance.md).
+For each key, message and signature, it flips the low bit of one byte at
+a time. The zero-based offsets are `0`, `length // 2` and `length - 1`.
+The checker requires all six originals and all 54 mutations exactly once,
+in any order.
+
+To reproduce the corpus fingerprint from the vectors, encode the vector ID,
+decimal key version and verdict as ASCII. Append one space after each
+field. Use `1` for an original and `0` for a mutation. Append the raw key,
+32-byte digest and signature without the optional hash-type byte. Compute
+the SHA-256 hash of each record. Sort the 60 binary hashes in byte order
+and compute the SHA-256 hash of their concatenation.
+
+Run the comparison from the workspace root:
+
+```sh
+set -o pipefail
+BITCOIN_RS_PQ_ORACLE=1 cargo test --locked -p bitcoin-rs-consensus \
+  --no-default-features --features p2mr-pqsig --lib \
+  script::pq::tests::one_changed_key_message_or_signature_bit_fails_each_valid_signature \
+  -- --exact --nocapture | python3 scripts/check_pq_verifiers.py
+```
+
+The script uses OpenSSL with ML-DSA and SLH-DSA support and a separate
+[Falcon v1.2](https://falcon-sign.info/falcon.pdf) verifier. The latter
+implements algorithms 3, 16 and 18 with integer polynomial multiplication
+and Python's SHAKE-256. Repeat with the features
+`p2mr-pqsig,fn-dsa-vrfy/no_avx2` to force the scalar path. To use the
+draft's library instead, append `--liboqs /absolute/path/to/liboqs.so` to
+the Python command. This requires a trusted liboqs 0.16.0 build with all
+three algorithms. Missing algorithms, version differences, incomplete
+output and disagreements fail the comparison.
+
+[FIPS 206 planning](https://csrc.nist.gov/presentations/2025/fips-206-fn-dsa-falcon)
+describes changes including little-endian encoding, pure and prehashed
+messages, key binding and an additional norm limit. Do not reinterpret the
+draft's padded round-3 signatures as FN-DSA. A new rule requires its own
+specification pin, domain and positive and negative vectors.
 
 ## Circuit breaker: soft mode to hard mode
 
@@ -675,11 +847,12 @@ wallet path is out of scope, because the [wallet contract][wallet] keeps keys
 and signing in external processes.
 
 1. Partly established. The verifiers pass pinned NIST ACVP subsets and the
-   vectors of a third-party draft. No differential test against an
-   independent verifier, such as liboqs, exists. A Falcon-512 spend signed with
-   `fn-dsa-sign` 0.3.0 passes, and a changed signature fails. That signer has
-   the same author as the verifier and shares its `fn-dsa-comm` crate, so it is
-   not an independent check.
+   vectors of a third-party draft. The
+   [independent comparison](#independent-verifier-comparison) covers six valid
+   signatures and 54 mutations, not every encoding. A Falcon-512 spend signed
+   with `fn-dsa-sign` 0.3.0 passes, and a changed signature fails. That signer
+   has the same author as the verifier and shares its `fn-dsa-comm` crate, so
+   it is not an independent check.
 2. Established. The evidence is only the blocks in the process test file
    `bin/bitcoin-rs/tests/bip360_p2mr.rs`. Their P2MR spends use ML-DSA-44,
    SLH-DSA-SHA2-128s, and BIP 340 Schnorr leaves. Unmodified Bitcoin Core 31.1

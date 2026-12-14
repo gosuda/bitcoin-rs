@@ -7734,6 +7734,75 @@ mod script_p2mr_spend_rules {
             vector.spend.with_witness(stack)
         }
 
+        // BUD-04, SCR-07
+        #[test]
+        fn mixed_pq_units_keep_the_first_block_error_across_worker_counts() {
+            use bitcoin_rs_consensus::kernel::BlockParse;
+            use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+            use bitcoin_rs_consensus::verify_tx::{
+                prepare_block_script_checks, verify_prepared_units,
+            };
+            use bitcoin_rs_consensus::{BlockView, ValidationEngine};
+
+            let vector = |id: &str| {
+                draft_vectors()
+                    .iter()
+                    .find(|case| case.id == id)
+                    .expect("pinned draft spend")
+            };
+            let ml = vector("ml_valid_hashtype_00");
+            let slh = vector("p2mr_slh_4_checks_ok");
+            let falcon = vector("falcon_valid_hashtype_81");
+            let forged = with_signature(slh, |sig| sig[11] ^= 1);
+            let short = with_signature(falcon, Vec::clear);
+            for workers in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .expect("bounded test pool");
+                for (second, third, expected) in [
+                    (&slh.spend, &falcon.spend, None),
+                    (&forged, &short, Some(1)),
+                    (&slh.spend, &short, Some(2)),
+                ] {
+                    let spends = [&ml.spend, second, third];
+                    let blocks = spends.map(|spend| {
+                        let mut block = Network::Regtest.genesis_block();
+                        block.txs = vec![spend.tx.clone()];
+                        block
+                    });
+                    let parsed = blocks.each_ref().map(|block| {
+                        BlockParse::parse(&consensus_bytes(block), ValidationEngine::Native)
+                            .expect("draft transaction parses")
+                            .into_parts(&block.txs)
+                            .expect("block facts")
+                    });
+                    let mut units = Vec::new();
+                    for (index, (source, facts)) in parsed.iter().enumerate() {
+                        let mut view = BlockView::from_facts(&blocks[index].txs, facts.clone());
+                        view.set_resolved(vec![vec![Some(spends[index].prevouts[0].1.clone())]]);
+                        units.push(
+                            prepare_block_script_checks(
+                                &mut view,
+                                0,
+                                0,
+                                P2MR_PQ_ACTIVE,
+                                source,
+                                None,
+                            )
+                            .expect("one prevout per spend"),
+                        );
+                    }
+                    let failure = pool.install(|| verify_prepared_units(&units).err());
+                    assert_eq!(
+                        failure.map(|error| error.unit),
+                        expected,
+                        "{workers} workers"
+                    );
+                }
+            }
+        }
+
         // SCR-07
         #[test]
         fn planted_signature_faults_fail_each_valid_spend_with_their_own_error() {
@@ -8127,6 +8196,82 @@ mod script_p2mr_spend_rules {
             );
         }
 
+        // SCR-07
+        #[test]
+        fn p2mr_many_checks_preserve_the_first_failure_and_the_unexecuted_branch() {
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x37; 32]),
+            );
+            let key = push(&signer.verifying_key().encode());
+            let op = [key, vec![OP_CHECKMLSIGVERIFY]].concat();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("bounded verification pool");
+            for checks in [1, 15, 16, 17, 33] {
+                let mut leaf = op.repeat(checks);
+                leaf.extend([OP_0, OP_IF, OP_CHECKSLHSIG, OP_ENDIF, OP_1]);
+                let spend = p2mr_leaf(&leaf, Vec::new());
+                let digest = leaf_sighash(&spend, &leaf, 1);
+                let sig = signer
+                    .sign_deterministic(&digest, &[])
+                    .expect("ML-DSA signature")
+                    .encode()
+                    .to_vec();
+                let verify = |mut signatures: Vec<Vec<u8>>| {
+                    signatures.extend(spend.witness());
+                    let spend = spend.with_witness(signatures);
+                    pool.install(|| spend.verify(P2MR_PQ_ACTIVE))
+                };
+                let valid = vec![sig; checks];
+                assert_eq!(verify(valid.clone()), Ok(true));
+                for index in [0, checks / 2, checks - 1] {
+                    let mut changed = valid.clone();
+                    changed[index][0] ^= 1;
+                    assert_eq!(verify(changed), Err(script_error(ScriptErrCode::PqSig)));
+                }
+                if checks > 1 {
+                    let mut competing = valid;
+                    competing[checks - 1][0] ^= 1;
+                    competing[checks - 2].clear();
+                    assert_eq!(
+                        verify(competing.clone()),
+                        Err(script_error(ScriptErrCode::PqSig))
+                    );
+                    competing.swap(checks - 2, checks - 1);
+                    assert_eq!(
+                        verify(competing),
+                        Err(script_error(ScriptErrCode::CheckSigVerify))
+                    );
+                }
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn liboqs_multi_check_leaf_rejects_a_fault_in_every_position_before_a_later_size_error() {
+            let vector = draft_vectors()
+                .iter()
+                .find(|vector| vector.id == "p2mr_slh_4_checks_ok")
+                .expect("liboqs four-signature vector");
+            assert_eq!(vector.spend.verify(P2MR_PQ_ACTIVE), Ok(true));
+            let stack = vector.spend.witness();
+            for at in 0..4 {
+                let mut bad = stack.clone();
+                bad[at][7_855] ^= 0x80;
+                if at > 0 {
+                    bad[at - 1].truncate(12);
+                }
+                let spend = vector.spend.with_witness(bad);
+                assert_eq!(
+                    spend.verify(P2MR_PQ_ACTIVE),
+                    Err(script_error(ScriptErrCode::PqSig)),
+                    "corrupt signature at witness index {at}"
+                );
+                assert_eq!(spend.verify(P2MR_ACTIVE), Ok(true));
+            }
+        }
+
         fn soft_fork_runner() -> proptest::test_runner::TestRunner {
             proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
                 cases: 256,
@@ -8289,6 +8434,50 @@ mod script_p2mr_spend_rules {
                 .encode()
                 .to_vec();
             (unsigned, signature)
+        }
+
+        // BUD-04, SCR-07
+        #[test]
+        fn deferred_signature_errors_outrank_the_branch_the_result_selects() {
+            const OP_ELSE: u8 = 0x67;
+            const OP_RETURN: u8 = 0x6a;
+            let pools = [1, 4].map(|workers| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .expect("bounded verification pool")
+            });
+            for check in [OP_CHECKMLSIG, OP_CHECKMLSIGADD] {
+                let mut before = vec![
+                    OP_0,
+                    OP_IF,
+                    OP_CHECKMLSIG,
+                    OP_CHECKMLSIG,
+                    OP_CHECKMLSIG,
+                    OP_ENDIF,
+                ];
+                if check == OP_CHECKMLSIGADD {
+                    before.push(OP_0);
+                }
+                let (spend, valid) = ml_dsa_signed_leaf_spend(
+                    &[check, OP_IF, OP_RETURN, OP_ELSE, OP_1, OP_ENDIF],
+                    &before,
+                );
+                let mut forged = valid.clone();
+                forged[20] ^= 1;
+                for (signature, expected) in [
+                    (Vec::new(), Ok(true)),
+                    (valid, Err(script_error(ScriptErrCode::OpReturn))),
+                    (forged, Err(script_error(ScriptErrCode::PqSig))),
+                ] {
+                    let mut stack = spend.witness();
+                    stack.insert(0, signature);
+                    let signed = spend.with_witness(stack);
+                    for pool in &pools {
+                        assert_eq!(pool.install(|| signed.verify(P2MR_PQ_ACTIVE)), expected);
+                    }
+                }
+            }
         }
 
         // SCR-07
