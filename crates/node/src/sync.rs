@@ -2609,6 +2609,13 @@ mod tests {
             handles.applied_tip_snapshot().map(|tip| tip.height)
         }
 
+        fn blocks_below_header_frontier() -> Result<super::fatal_halt::RegtestChainstate, TestError>
+        {
+            let (handles, mut blocks, store) = regtest_chainstate(4)?;
+            blocks.truncate(3);
+            Ok((handles, blocks, store))
+        }
+
         fn assert_epoch_exclusion_during_settlement(
             settle: impl FnOnce(&SyncEndpoint, &BlockImage) -> Result<(), TestError>,
         ) -> Result<(), TestError> {
@@ -2926,7 +2933,7 @@ mod tests {
         // SYNC-03
         #[test]
         fn a_waiting_transition_ends_the_live_epoch_on_the_next_tick() -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -2966,7 +2973,7 @@ mod tests {
         #[test]
         fn the_live_epoch_closes_after_one_second_without_a_connected_block()
         -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -2980,7 +2987,7 @@ mod tests {
         // RCV-02, SYNC-03
         #[test]
         fn a_stopping_event_loop_commits_the_open_epoch() -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -3037,7 +3044,7 @@ mod tests {
         // BUD-06, SYNC-03
         #[test]
         fn a_staged_image_reclaim_ends_the_live_epoch() -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -3080,7 +3087,7 @@ mod tests {
         #[test]
         fn a_branch_switch_commits_the_open_epoch_before_it_takes_the_transition()
         -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -3089,7 +3096,7 @@ mod tests {
             let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
             let mut prev = genesis.block_hash();
             let mut fork = Vec::new();
-            for height in 1..=4_u32 {
+            for height in 1..=5_u32 {
                 let block = bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time(
                     prev,
                     genesis.header.time.saturating_add(height + 1000),
@@ -3102,13 +3109,13 @@ mod tests {
             assert!(
                 matches!(
                     sync.chain.admit_headers(&fork_headers),
-                    crate::p2p::sync::chain::HeaderAdmission::Accepted { accepted: 4, .. }
+                    crate::p2p::sync::chain::HeaderAdmission::Accepted { accepted: 5, .. }
                 ),
                 "the sync owner admits headers under the held epoch"
             );
             let (done_tx, done_rx) = bounded(1);
             let switching = Arc::clone(&sync);
-            let fork_body = fork[3].clone();
+            let fork_body = fork[4].clone();
             std::thread::spawn(move || {
                 let _ = inbound.send(bitcoin_rs_p2p::InboundBlock::from_local(fork_body));
                 switching.tick();
