@@ -176,6 +176,18 @@ impl RocksDbStore {
         db_options.create_missing_column_families(true);
         db_options.set_compression_type(DBCompressionType::Lz4);
         db_options.set_atomic_flush(false);
+        #[cfg(target_os = "linux")]
+        {
+            const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+            let filesystem =
+                rustix::fs::statfs(path).or_else(|error| match (error, path.parent()) {
+                    (rustix::io::Errno::NOENT, Some(parent)) => rustix::fs::statfs(parent),
+                    _ => Err(error),
+                });
+            if filesystem.is_ok_and(|fs| fs.f_type == TMPFS_MAGIC) {
+                db_options.set_allow_fallocate(false);
+            }
+        }
 
         let write_buffer_size = resources.as_ref().map_or(WRITE_BUFFER_SIZE, |resources| {
             db_options.set_write_buffer_manager(&resources.write_buffers);
