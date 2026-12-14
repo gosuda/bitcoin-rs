@@ -2777,6 +2777,30 @@ impl Mempool {
         }
     }
 
+    pub(crate) fn record_package_arrival(
+        &mut self,
+        members: &[crate::standardness::TxAcceptanceFact],
+    ) {
+        let mut total_fee = 0_u128;
+        let mut total_size = 0_u128;
+        for member in members {
+            let Some(entry) = self.entry_by_txid(&member.txid) else {
+                continue;
+            };
+            total_fee += u128::from(entry.fee);
+            total_size += u128::from(entry.vsize);
+        }
+        let Some(rate) = (total_fee * 1_000).checked_div(total_size) else {
+            return;
+        };
+        let rate = u64::try_from(rate).unwrap_or(u64::MAX);
+        for member in members {
+            if let Some(height) = self.entry_by_txid(&member.txid).map(|entry| entry.height) {
+                self.estimator.tx_entered(member.txid, rate, height);
+            }
+        }
+    }
+
     fn in_pool_children(&self, txid: Txid) -> Vec<EntryId> {
         let start = (
             SpendingKey::from(OutPoint::new(txid, u32::MIN)),
@@ -3163,6 +3187,16 @@ impl Mempool {
     #[must_use]
     pub fn estimate_fee_rate(&self, conf_target_blocks: u32) -> Option<FeeRate> {
         self.estimator.estimate(conf_target_blocks)
+    }
+
+    #[must_use]
+    pub fn estimate_smart_fee(&self, blocks: u32, conservative: bool) -> Option<FeeRate> {
+        self.estimator.estimate_smart_fee(blocks, conservative)
+    }
+
+    #[must_use]
+    pub fn estimate_raw_fee(&self, blocks: u32, threshold: f64) -> [Option<FeeRate>; 3] {
+        self.estimator.estimate_raw_fee(blocks, threshold)
     }
 
     #[cfg(any(test, feature = "test-seam"))]

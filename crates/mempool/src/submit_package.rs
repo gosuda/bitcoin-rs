@@ -666,7 +666,14 @@ impl MempoolGateway {
                         .map(|entry| (entry.txid, entry.wtxid, Arc::clone(&entry.tx)))
                         .collect();
                     pool.commit_package(plan)
-                        .inspect(|_| self.retain_replaced(&replaced))
+                        .inspect(|_| {
+                            if crate::rbf::FeeEstimation::from_origin(&origin)
+                                == crate::rbf::FeeEstimation::Estimate
+                            {
+                                pool.record_package_arrival(&facts.results);
+                            }
+                            self.retain_replaced(&replaced);
+                        })
                         .map_err(|error| match error {
                             crate::MempoolError::StalePolicy => crate::AdmitError::MempoolChanged,
                             other => crate::AdmitError::Policy(other.into()),

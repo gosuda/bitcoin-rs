@@ -23,8 +23,7 @@ The deviation notes in that registry carry the rationale.
 - `MAX_PACKAGE_COUNT` is 25.
 - Raw trusted insertion MAY supply a policy vsize.
 - Production admission derives sigop-adjusted weight and size.
-- A dedicated resolved and versioned `AdmissionPolicy` startup object remains a target design.
-- The current preparation stamp copies the actual enforced settings and rechecks them.
+- The preparation stamp captures the enforced settings. The writer rechecks them before admission.
 - The replacement implementation introduces no new configuration or persistence authority.
 
 ### `POL-02`: One admission owner and admission mode
@@ -39,12 +38,12 @@ The deviation notes in that registry carry the rationale.
 - New members pay one aggregate relay and pressure floor.
 - Resident fees and positively confirmed fees are excluded.
 - Native package admission uses the same preparation, scripts, graph/TRUC, and ephemeral-spend owners.
-- It does not perform replacement or capacity eviction.
+- Native and RPC submissions use the replacement and capacity rules in `POL-05`.
 - `submit_rpc_package` accepts a singleton or one child after its independent direct parents.
 - Like pinned Core `AcceptPackage`, it first admits individually eligible members.
-- It then retries fee and missing-input failures together.
+- If the child and at least one parent qualify for reconsideration, it retries them together.
 - An independently accepted parent survives child refusal.
-- The gateway commits the remaining fee-dependent members together.
+- Each successful attempt contributes only its own new members to [fee estimation](#fee-estimation-and-history).
 - Chain reads, script execution, and fee-diagram solving run outside write locks.
 - Callbacks run after pool and lifecycle locks are released.
 
@@ -142,7 +141,9 @@ The deviation notes in that registry carry the rationale.
 - RPC submission excludes resident fees, reports different-witness residents, and caps each new member's modified feerate before scripts.
 - Native submission retains its existing base-fee guard and confirmed-member deduplication.
 - RPC treats confirmed transactions as new input-resolution attempts.
-- No package RBF or capacity eviction is implied.
+- Replacement is limited to singletons and one-parent, one-child packages. It can include direct conflicts and eligible TRUC siblings.
+- Removing resident members from the submission does not make a wider package eligible for replacement.
+- Capacity trimming can remove lower-ranked resident chunks. If the trim would remove a new member, the pool refuses the attempt before insertion.
 - TRUC requires matching unconfirmed versions and at most one ancestor or descendant.
 - TRUC requires at most 10,000 adjusted vB for a root.
 - TRUC requires at most 1,000 adjusted vB for a child.
@@ -235,6 +236,37 @@ The deviation notes in that registry carry the rationale.
 - The node holds an orphan only if `is_standard_tx` accepts it under the same next-block script flags.
 - A block template that the node builds from the mempool selects only admitted transactions. A raw transaction that an operator gives to `generateblock` does not go through admission.
 - Template validation and block connection compute the block flags from the same chain rule profile.
+
+## Fee estimation and history
+
+`FeeEstimator` in `crates/mempool/src/fee_estimator.rs` uses local observations of mempool admissions and block confirmations.
+The estimator tracks at most 10,000 pending transactions. If the pending set is full, it skips new samples without refusing admission.
+A tracked transaction that confirms by a target counts as a success for that target.
+A transaction still pending at the deadline counts as a miss.
+Admission alone does not count as a confirmation.
+[MPL-04](mempool-mutations.md#mpl-04-generation-validated-admission-and-chain-change-fencing) defines which admissions supply samples.
+
+| Horizon | Exact targets for smart estimates (blocks) | Maximum raw target (blocks) | Raw scale (blocks) | Decay per block |
+| --- | ---: | ---: | ---: | ---: |
+| `short` | 1–12 | 12 | 1 | 0.962 |
+| `medium` | 13–48 | 48 | 2 | 0.9952 |
+| `long` | 49–1008 | 1008 | 24 | 0.99931 |
+
+Each horizon weights older observations by its own decay factor.
+The estimator combines each observed fee bucket with all higher buckets.
+The cumulative weight of resolved observations must be at least 1.
+It returns the lowest observed bucket rate whose cumulative success fraction meets the query threshold and whose weight meets this minimum.
+The lowest bucket starts at 100 sat/kvB (0.1 sat/vB). This is not a fallback estimate or a check of the current relay floor.
+[API-26](external-api.md#api-26-estimatesmartfee-parameters-and-esplora-fee-estimates) specifies the thresholds, rounding, units, and results when no rate qualifies.
+
+`fee_history` loads `fee-estimator-history.dat` at startup and writes version 2 on a successful save.
+This file is independent of `mempool-snapshot.dat` and `CURRENT_SCHEMA`.
+When it reads version 1, the estimator retains the original bucket boundaries starting at 1,000 sat/kvB.
+It imports measured counts for targets through 25 into each horizon that covers them.
+It preserves pending entries and confirmation records. It does not copy the 25-block counts to later targets.
+Missing history gives no initial estimate.
+If the file is unreadable, corrupt, or has an unknown version, the node starts without estimates and leaves the file intact.
+The save path rechecks the file and does not overwrite rejected history.
 
 ## Restart snapshots
 
@@ -363,11 +395,14 @@ Successfully re-admitted entries survive budget exhaustion.
 The next clean shutdown snapshots the then-current pool.
 Startup aborts and failed clean checkpoints do not save.
 
-Setting `persist_mempool=false` disables both load and save.
-It leaves existing files untouched.
-There is no periodic writer.
-`savemempool` and `importmempool` remain unsupported RPCs.
-This format makes no Core disk-format claim.
+Setting `persist_mempool=false` disables startup restore, shutdown save, and both snapshot RPCs. It leaves the snapshot file untouched. There is no periodic writer.
+
+The authenticated [snapshot RPCs](external-api.md#authenticated-management-methods) use the same bounded native file, not Core's `mempool.dat`. Neither RPC accepts a caller-selected path.
+`savemempool` saves the live pool. `importmempool` checks the file and dependency order before changing membership.
+Unlike startup restore, live import submits eligible candidates individually in parent-first order through `MempoolGateway`.
+It does not apply saved fee deltas, restore pending broadcast flags, or replace or evict resident transactions.
+If the admission deadline expires, earlier commits remain in the pool. The `skipped` count includes retry-limited and unprocessed candidates.
+`live_import_only_publishes_new_members_and_preserves_local_priorities` and `live_import_never_replaces_expires_or_trims_residents` in `crates/mempool/src/snapshot.rs` cover these membership rules.
 
 ## Verification boundaries
 
