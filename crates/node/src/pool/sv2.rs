@@ -120,7 +120,7 @@ impl Sv2Service {
         for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 self.worker_panicked = true;
-                tracing::warn!("SV2 connection worker panicked");
+                log::warn!("SV2 connection worker panicked");
             }
         }
         if listener_panicked {
@@ -204,14 +204,14 @@ impl Ingress {
             match shard.sender.try_send(incoming) {
                 Ok(()) => {
                     if let Err(error) = shard.wake.wake() {
-                        tracing::warn!(%error, "could not wake SV2 worker");
+                        log::warn!("could not wake SV2 worker: {error}");
                     }
                     return;
                 }
                 Err(error) => incoming = error.into_inner(),
             }
         }
-        tracing::debug!(peer = %incoming.peer, "SV2 admission queues full");
+        log::debug!("SV2 admission queues full for {}", incoming.peer);
     }
 }
 
@@ -284,7 +284,7 @@ fn start_listener(
             let _wake = listener_wake;
             let _guard = guard;
             if let Err(error) = accept_clients(poll, listener, shards, &limiter, &cancel) {
-                tracing::error!(%error, "SV2 listener failed");
+                log::error!("SV2 listener failed: {error}");
             }
         })
         .map_err(|source| RunError::PoolSv2ListenerSpawn { source })?;
@@ -309,7 +309,7 @@ fn spawn_shard(
         .spawn(move || {
             let _guard = guard;
             if let Err(error) = serve_shard(poll, receiver, &endpoint, &cancel) {
-                tracing::error!(%error, "SV2 worker poll failed");
+                log::error!("SV2 worker poll failed: {error}");
             }
         })
         .map_err(|source| RunError::PoolSv2ListenerSpawn { source })?;
@@ -413,7 +413,7 @@ impl Shard<'_> {
                     self.clients.remove(&token);
                 }
                 Err(error) => {
-                    tracing::debug!(peer = %client.peer, %error, "SV2 connection closed");
+                    log::debug!("SV2 connection closed for {}: {error}", client.peer);
                     self.clients.remove(&token);
                 }
             }
@@ -452,7 +452,7 @@ fn serve_shard(
             }
             let peer = incoming.peer;
             if let Err(error) = shard.admit(&poll, incoming) {
-                tracing::debug!(%peer, %error, "SV2 admission failed");
+                log::debug!("SV2 admission failed for {peer}: {error}");
             }
         }
         shard.schedule(&events);
@@ -591,7 +591,7 @@ impl<'a> Client<'a> {
                     .expire_tickets(book, Instant::now())
             });
             if !expired.is_empty() {
-                tracing::debug!(count = expired.len(), "SV2 pending tickets expired");
+                log::debug!("SV2 pending tickets expired: {}", expired.len());
             }
         }
         Ok(Turn::Again)
@@ -642,7 +642,7 @@ impl<'a> Client<'a> {
             return result;
         }
         let turn = result.unwrap_or_else(|error| {
-            tracing::debug!(peer = %self.peer, %error, "SV2 connection draining");
+            log::debug!("SV2 connection draining for {}: {error}", self.peer);
             Turn::Close
         });
         if matches!(turn, Turn::Close) || self.connection.is_closing() {
@@ -886,11 +886,11 @@ fn handle_events(
                     },
                 )?;
             }
-            Event::SetupRejected { code } => tracing::debug!(code, "SV2 setup rejected"),
+            Event::SetupRejected { code } => log::debug!("SV2 setup rejected: {code}"),
             Event::ChannelOpenRejected { code, .. } => {
-                tracing::debug!(code, "SV2 channel open rejected");
+                log::debug!("SV2 channel open rejected: {code}");
             }
-            Event::ShareRejected { code, .. } => tracing::debug!(code, "SV2 share rejected"),
+            Event::ShareRejected { code, .. } => log::debug!("SV2 share rejected: {code}"),
             Event::SetupCompleted { .. } => {}
         }
     }
