@@ -34,8 +34,10 @@ The checker engine is configured per module in the `checker` column below (`tlc`
 
 When a module runs under `tlc`:
 
+Concurrent lanes share the available CPU count capped by `--jobs` if specified; each TLC process gets the integer quotient of this budget divided by concurrent lanes, at least one.
+
 ```text
-java -Xmx4096m -cp <apalache.jar> tlc2.TLC -workers 1 -fp 1 -metadir <out>/states -noGenerateSpecTE -teSpecOutDir <out>/te -config <generated_cfg> docs/models/<Owner>/<Machine>.tla
+java -Xmx4096m -cp <apalache.jar> tlc2.TLC -workers <workers> -fp 1 -metadir <out>/states -noGenerateSpecTE -teSpecOutDir <out>/te -config <generated_cfg> docs/models/<Owner>/<Machine>.tla
 ```
 
 - A per-run `.cfg` copies the pinned `.cfg` verbatim and appends `INVARIANT TypeOK`, `INVARIANT Safety`, and `PROPERTY ConditionalProgress`.
