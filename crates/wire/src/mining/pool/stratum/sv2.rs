@@ -339,13 +339,13 @@ impl Transport {
                 continue;
             }
             let want = self.decoder.read_len();
-            if self.inbuf.len() < want {
-                break;
-            }
             if self.fed.saturating_add(want) > self.ceiling() {
                 return Err(TransportError::FrameTooLarge {
                     limit: self.max_payload,
                 });
+            }
+            if self.inbuf.len() < want {
+                break;
             }
             let window = self.decoder.read_buf();
             window.copy_from_slice(&self.inbuf[..want]);
