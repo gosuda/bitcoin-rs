@@ -55,12 +55,12 @@ Research isolation is a branch, build, runtime, and release boundary, not a feat
 | `main` | Stable production releases (`v*` tags, GHCR images, Helm charts, and handbook publication). |
 | `dev` | Production development: active Bitcoin consensus, correctness, performance, reliability, and verified compatibility. |
 | `research/<topic>` | Independently reviewable protocol experiments pinned to a recorded `dev` baseline commit and specification revision. |
-| Short-lived working branches | `feat/*`, `fix/*`, `perf/*` targeting `dev`; topic-scoped branches targeting `research/<topic>`. |
+| Short-lived working branches | `feat/*`, `fix/*`, `perf/*` targeting `dev`; `experiment/*` branches targeting `research/<topic>`. |
 
 ### Branch and synchronization rules
 - Keep competing proposals in separate `research/<topic>` branches. Do not create a permanent omnibus research branch.
 - Sync production fixes from `dev` into `research/<topic>` by controlled merge or rebase. Record the production baseline SHA and draft specification revision with each experiment.
-- Do not merge a `research/<topic>` branch wholesale into `dev` or `main`. The CI `lint` job rejects pull requests whose head matches `research/*` and whose base is `dev` or `main`.
+- Do not merge a `research/<topic>` branch wholesale into `dev` or `main`. The CI `lint` job rejects pull requests whose head matches `research/*` or `experiment/*` and whose base is `dev` or `main`.
 - Return shared bug fixes or performance improvements from research through focused production pull requests with their own regression evidence. Pull requests must pass `ci-gate`. The resulting merge groups must pass `deep-gate`.
 
 ### Isolation boundaries by research class

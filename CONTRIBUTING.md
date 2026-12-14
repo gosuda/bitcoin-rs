@@ -330,7 +330,7 @@ lifecycle decisions; contributors can follow this lightweight path:
    dedicated `research/<topic>` branch cut from a recorded `dev` commit rather
    than merging them into `dev`. Keep competing proposals in separate topic
    branches, sync `dev` into `research/<topic>` by controlled merge or rebase,
-   and target topic PRs at `research/<topic>` (the lint job fails for direct `research/*`
+   and target `experiment/*` PRs at `research/<topic>` (the lint job fails for direct `research/*` or `experiment/*`
    PRs against `dev` or `main`). Read-only analytics and justified
    non-consensus extensions may target `dev` behind small, reversible,
    default-off PRs with zero consensus impact. State which existing crate and

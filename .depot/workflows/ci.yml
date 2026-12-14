@@ -39,7 +39,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           BASE_REF: ${{ github.base_ref }}
         run: |
-          if [[ "$HEAD_REF" == research/* && ( "$BASE_REF" == "dev" || "$BASE_REF" == "main" ) ]]; then
+          if [[ ( "$HEAD_REF" == research/* || "$HEAD_REF" == experiment/* ) && ( "$BASE_REF" == dev || "$BASE_REF" == main ) ]]; then
             echo "::error::Research branch ${HEAD_REF} must not target ${BASE_REF}. Open a focused production PR instead (docs/policies/bip-adoption.md#8-branch-release-and-promotion-isolation)."
             exit 1
           fi
