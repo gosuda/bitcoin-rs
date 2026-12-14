@@ -178,7 +178,7 @@ fn connectivity_control_drops_and_restores_the_peer() -> Result<()> {
 
     assert_eq!(node.rpc("setnetworkactive", &json!([true]))?, json!(true));
     assert_eq!(
-        node.rpc("addnode", &json!([core_addr, "add"]))?,
+        node.rpc("addnode", &json!([core_addr, "onetry"]))?,
         Value::new()
     );
     wait_for_peers(&mut node, "network on", 1)?;

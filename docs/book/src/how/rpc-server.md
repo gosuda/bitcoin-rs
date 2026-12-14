@@ -34,7 +34,7 @@ The accept loop keeps a connection budget in `ActiveConnections` (`server.rs`). 
 
 ## Authentication
 
-JSON-RPC requires HTTP Basic credentials. The cookie file written at `$DATA/.cookie` (or `--rpc-cookie`) holds one line `__cookie__:<64 hex chars>` generated from `OsRng` with mode 0600 (`crates/node/src/config.rs`); explicit `--rpc-user`/`--rpc-password` replaces it. A non-loopback bind without explicit credentials is refused at startup (`RpcNonLoopbackNeedsAuth`, `crates/node/src/config.rs`).
+JSON-RPC requires HTTP Basic credentials. The cookie file written in the node data directory as `.cookie` (or `--rpc-cookie`) holds one line `__cookie__:<64 hex chars>` generated from `OsRng` with mode 0600 (`crates/node/src/config.rs`); explicit `--rpc-user`/`--rpc-password` replaces it. A non-loopback bind without explicit credentials is refused at startup (`RpcNonLoopbackNeedsAuth`, `crates/node/src/config.rs`).
 
 Validation compares both the username and a SHA-256 digest of the password with a branchless `constant_time_eq` (`crates/wire/src/auth.rs:45-79`), so neither half leaks through timing. Three specifics an operator must know:
 
@@ -42,7 +42,7 @@ Validation compares both the username and a SHA-256 digest of the password with 
 - A request with credentials that fail pays a 250 ms delay before the 401 (`WRONG_CREDENTIALS_DELAY`); a request with no header fails immediately. The 401 carries `WWW-Authenticate: Basic realm="jsonrpc"` and `Connection: close` (`write_unauthorized`), and the server then drains the declared body up to 64 KiB within a 1 second budget before closing, so a pipelined request behind a refused one is never interpreted (`reject_unauthenticated_json_rpc`, `drain_request`).
 - Bitcoin Core's salted `rpcauth=` line is not implemented; the compatibility surface is `rpcuser`, `rpcpassword`, and `rpccookiefile` in `bitcoin.conf` format ([RPC chapter, Authenticate](../use/rpc.md)).
 
-One framing quirk follows from the parser: keep-alive requires the client to send `Connection: keep-alive` explicitly (`read_headers`, `server.rs`). An HTTP/1.1 client that omits the header gets one response with `Connection: close`. The keep-alive trace below shows both requests answered on one socket once the header is present.
+Authenticated HTTP/1.1 JSON-RPC requests keep the connection open by default. Blocking calls such as `gettxoutsetinfo` close the connection. Treat HTTP 204 notification responses as bodyless. Read each response body by its `Content-Length`, or send `Connection: close` if the client reads until EOF. HTTP/1.0 and non-RPC routes still require explicit `Connection: keep-alive` for reuse. A close request takes precedence over a repeated keep-alive field. The request cap and deadlines still apply.
 
 ## Envelope validation, batches, and the 16 MiB body
 
@@ -65,7 +65,6 @@ The registry tags each dispatchable row with an `Execution` class (`crates/wire/
 The blocking budget is a counter, not a queue: `configure_blocking_admission` sets it to the per-source connection limit minus one (`crates/wire/src/handlers.rs:50-52`), which is 95 slots at the default 128 connections. `reserve_blocking_request` (`handlers.rs:54`) refuses with `RPC blocking request limit reached` when the counter is exhausted, and the guard releases the slot on drop. Tests pin the two boundary behaviors: an exhausted budget still serves an `Interruptible` decode, and the refusal of a `scantxoutset` start keeps the connection alive because the connection carries no slot (`crates/wire/src/server.rs`).
 
 Every cancellable dispatch receives `stop.reader()` from `Handler::dispatch` (`handlers.rs:107`), so `Handler::stop` (`handlers.rs:69`) unlatches parked `waitfor*` calls through `ActiveTipWait::wake_waiters`. The keep-alive consequences are visible on the wire: a classified blocking request sets `close` on the response (`registry::blocking_request`, `registry.rs`), so `gettxoutsetinfo` closes the connection after answering, while `decoderawtransaction` leaves it open. Wait-for-tip specifics, including the bounded-wait refusal, are owned by [API-34](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-34-active-tip-waits).
-
 ## The registry owns method status
 
 `REGISTRY` (`crates/wire/src/registry.rs`) is the single inventory for JSON-RPC, REST, and ZMQ rows; clause [API-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-01-single-manifest-owner) states the ownership rules. Each row binds a name, a feature gate, a status (`Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, `Unimplemented`), a `since` version, and per-method notes that carry the owning source path. Dispatch is the same table: `Handler::dispatch` finds the row, and a `None` handler answers `-32601 method not found` (`handlers.rs:82-89`). The manifest and the generated reference are projections of the same rows, and `crates/wire/tests.rs` enforces set equality with live dispatch in both directions.
