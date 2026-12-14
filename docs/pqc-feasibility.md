@@ -386,24 +386,39 @@ come from one host. They do not give a bound for other hardware.
 
 ### Bounded P2MR scheduling experiment
 
-The current input threshold is 16. In the opt-in regtest profile the
-native verifier also dispatches two or more inputs when their P2MR leaves
-have at least four candidate PQ opcodes in total. It skips bytes inside
-pushes. A count can include inactive branches. It is not a fee, a validity
-check or a reason to skip any input.
+A batch of 16 or more input checks uses the Rayon pool. For a smaller
+batch, the native verifier starts on the calling thread. It times the
+first enabled P2MR input with at least one candidate PQ opcode. Let `n`
+be the candidate count for that input. The verifier can dispatch the
+remaining inputs only if all these conditions hold:
+
+- The pool has more than one worker.
+- All checks through the timed input succeeded.
+- The timed input took at least 1600 microseconds.
+- At least two remaining inputs have candidate PQ opcodes in enabled
+  P2MR leaves. Together they have at least `max(4, n)` candidates.
+
+The time threshold uses the [reference cost of about 100 microseconds
+per script check](../CONCEPTS.md#parallel-granularity-per-item-cost-rule)
+for 16 checks. It does not establish a speedup. The count excludes
+data in pushes but can include inactive branches. Neither the count nor
+the elapsed time affects validity, charges or the order of results.
 
 Within one leaf, an invalid nonempty signature is fatal. The interpreter can
 therefore queue its verification while it reads more key pushes and checks.
 It computes each digest at the original opcode. It drains pending work before
 a control-flow change, another kind of operation, a later error or success.
-All invalid cryptographic results have the same error. The first nonempty
-check in a leaf with more than four candidate checks runs synchronously.
-The queue holds at most 16 jobs, independent of the witness and the pool
-size. Four or more pending jobs can share the existing Rayon pool. No
-worker can accept an input or change a cache entry on its own.
+If cryptographic verification fails, the interpreter returns `PQ_SIG`.
+With multiple workers and at least four candidate checks, the interpreter
+queues the first nonempty check with the others. The queue holds at
+most 16 jobs. Four or more pending jobs can share the existing Rayon
+pool. A signature worker cannot accept an input or change a cache entry.
 
-A scaled probe uses one input and 33 checks (a first check and two groups
-of 16). It does not predict full-block throughput. For example, use:
+The table below shows an earlier schedule for one input with 33 checks.
+On multiple workers it ran the first check synchronously, then two groups
+of 16. The current schedule can queue two groups of 16 and one final
+check. The table does not measure the current schedule or predict
+full-block throughput. To run the same workload, use:
 
 ```sh
 for threads in 1 4; do
@@ -432,12 +447,20 @@ after setup on a host that permits writes to `/proc/self/clear_refs`.
 | Schnorr | 1 | 3250 | 178 | 3282 | 4628 |
 | Schnorr | 4 | 3446 | 173 | 3438 | 4700 |
 
-For a CPU-cost experiment, take the larger of the valid and last-invalid
-single-worker medians. Divide by the valid Schnorr median, multiply by
-50 and round up to a multiple of 50. Never reduce a draft charge on this
-evidence alone. This suggests testing 200, 1100 and 100 for ML-DSA, SLH-DSA
-and Falcon respectively. These are **not** rule changes. This proxy mixes
-parsing and script time and does not isolate CPU cycles. Even these charges
+For the CPU-cost experiment, let `t` be the larger of the valid and
+last-invalid single-worker medians in microseconds. The valid single-worker
+Schnorr median is 3250 microseconds. The time estimate is
+`50 × ceil(t / 3250)`. Use the larger of this estimate and the draft
+charge. These measurements alone do not justify a lower charge.
+
+| Scheme | t (µs) | Time estimate | Draft charge | Charge to test |
+| --- | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 12874 | 200 | 150 | 200 |
+| SLH-DSA-SHA2-128s | 66809 | 1050 | 1100 | 1100 |
+| Falcon-512 | 2225 | 50 | 100 | 100 |
+
+These are **not** rule changes. The estimate mixes parsing and script
+time and does not isolate CPU cycles. Even the proposed test charges
 are below each signature's byte contribution. To bound aggregate CPU cost,
 evaluate a separate block work limit against mixed blocks and slower
 machines before proposing any consensus limit. These measurements do not
@@ -461,8 +484,19 @@ not allocate a version or activate a new spending path.
 
 The test emits the six raw signatures with a published digest from the
 [pinned draft vectors](../testdata/consensus/vectors/pq-vector-provenance.md).
-It changes one bit at the first, middle and last byte of each key, message
-and signature. Run the comparison from the workspace root:
+For each key, message and signature, it flips the low bit of one byte at
+a time. The zero-based offsets are `0`, `length // 2` and `length - 1`.
+The checker requires all six originals and all 54 mutations exactly once,
+in any order.
+
+To reproduce the corpus fingerprint from the vectors, encode the vector ID,
+decimal key version and verdict as ASCII. Append one space after each
+field. Use `1` for an original and `0` for a mutation. Append the raw key,
+32-byte digest and signature without the optional hash-type byte. Compute
+the SHA-256 hash of each record. Sort the 60 binary hashes in byte order
+and compute the SHA-256 hash of their concatenation.
+
+Run the comparison from the workspace root:
 
 ```sh
 set -o pipefail

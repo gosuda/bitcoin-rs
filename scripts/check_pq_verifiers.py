@@ -5,7 +5,6 @@ import ctypes as c
 import hashlib
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +13,8 @@ SCHEMES = {
     2: (b"SLH_DSA_PURE_SHA2_128S", 32, 7856),
     3: (b"Falcon-padded-512", 897, 666),
 }
+
+DRAFT_CORPUS_SHA256 = "4f9665c86566b8bf224225506198cdca03b7cf02f15d356e6bcc9e346181489d"
 
 
 def falcon(key: bytes, message: bytes, signature: bytes) -> bool:
@@ -154,7 +155,7 @@ def oqs_verify(
 
 
 def compare(lib: c.CDLL | None) -> None:
-    counts: Counter[tuple[int, bool]] = Counter()
+    fingerprints: set[bytes] = set()
     for line in sys.stdin:
         if not line.startswith("PQVERIFY "):
             continue
@@ -164,6 +165,16 @@ def compare(lib: c.CDLL | None) -> None:
         key, message, signature = map(bytes.fromhex, (pk, msg, sig))
         if (len(key), len(message), len(signature)) != (key_size, 32, sig_size):
             raise ValueError(f"{label}: invalid raw verifier input lengths")
+        if len(fingerprints) == 60:
+            raise ValueError(f"{label}: extra verification case")
+        row = hashlib.sha256(f"{label} {scheme} {verdict} ".encode("ascii"))
+        row.update(key)
+        row.update(message)
+        row.update(signature)
+        fingerprint = row.digest()
+        if fingerprint in fingerprints:
+            raise ValueError(f"{label}: duplicate verification case")
+        fingerprints.add(fingerprint)
         expected = (
             independent(scheme, key, message, signature)
             if lib is None
@@ -171,12 +182,10 @@ def compare(lib: c.CDLL | None) -> None:
         )
         if verdict != str(int(expected)):
             raise ValueError(f"{label}: Rust {verdict}, reference {int(expected)}")
-        counts[scheme, expected] += 1
-    for scheme, (name, _, _) in SCHEMES.items():
-        if (counts[scheme, True], counts[scheme, False]) != (2, 18):
-            raise ValueError(
-                f"{name!r}: incomplete or unexpected verification corpus: {counts}"
-            )
+    corpus = hashlib.sha256(b"".join(sorted(fingerprints))).hexdigest()
+    if corpus != DRAFT_CORPUS_SHA256:
+        raise ValueError(f"incomplete or unexpected verification corpus: {corpus}")
+    for name, _, _ in SCHEMES.values():
         print(f"{name.decode()}: 2 accepts and 18 rejects agree")
 
 
