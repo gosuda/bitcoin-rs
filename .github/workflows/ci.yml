@@ -5,7 +5,7 @@ on:
     types: [opened, synchronize, reopened, edited]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -20,7 +20,7 @@ env:
 
 jobs:
   lint:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -52,7 +52,7 @@ jobs:
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   fuzz:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 60
     steps:
@@ -75,7 +75,7 @@ jobs:
           cargo +"${NIGHTLY_TOOLCHAIN}" fuzz build --target x86_64-unknown-linux-gnu
 
   template-provider:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -95,7 +95,7 @@ jobs:
           cargo clippy --locked --manifest-path "$m" --all-targets -- -D warnings
 
   template-provider-image:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 45
     steps:
@@ -128,7 +128,7 @@ jobs:
           trap - EXIT
 
   deploy:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-8
     timeout-minutes: 120
     steps:
@@ -146,7 +146,7 @@ jobs:
           ./scripts/deploy-check.sh kind bitcoin-rs:ci
 
   exposure-explorer:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 20
     steps:
@@ -160,7 +160,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src/tools/exposure-explorer node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 sh -c "npm ci && npm run typecheck && npm test && npm run build"
 
   lane:
-    if: github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 90
     env:
@@ -187,7 +187,7 @@ jobs:
 
   ci-gate:
     needs: [lint, fuzz, template-provider, template-provider-image, deploy, exposure-explorer, lane]
-    if: always() && github.event.pull_request.head.repo.full_name != github.repository
+    if: always() && github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     steps:
