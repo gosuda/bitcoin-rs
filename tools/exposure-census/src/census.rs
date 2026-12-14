@@ -14,7 +14,7 @@ use bitcoin_rs_storage::utxo::contract::{
 };
 use bitcoin_rs_storage::utxo::core_snapshot::SnapshotError;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
-use bitcoin_rs_storage::{CoinStore, ColumnFamily, KvStore, StorageError};
+use bitcoin_rs_storage::{CoinKey, CoinStore, ColumnFamily, KvStore, StorageError};
 use hashbrown::{HashMap, HashSet};
 use serde::Serialize;
 use thiserror::Error;
@@ -338,8 +338,52 @@ pub(crate) fn visit_replayed(
 ) -> Result<(), Error> {
     let snapshot = coins.scan_snapshot()?;
     for row in snapshot.iter_prefix(ColumnFamily::Coins, &[])? {
-        let (_, bytes) = row?;
-        visit(&UtxoRecord::from_encoded(bytes.into_boxed_slice())?)?;
+        let (key, bytes) = row?;
+        let key = CoinKey::from_slice(&key)?;
+        visit(&UtxoRecord::from_encoded(&key, bytes.into_boxed_slice())?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bitcoin_rs_consensus::primitives::Hash256;
+    use bitcoin_rs_storage::MemoryKvStore;
+    use bitcoin_rs_storage::utxo::record::OwnedUtxoOut;
+
+    use super::*;
+
+    #[test]
+    fn replay_uses_only_exact_width_coin_keys_for_txids() -> Result<(), Error> {
+        let record = UtxoRecord::from_owned_outputs(
+            Hash256::default(),
+            &[OwnedUtxoOut::new(0, 1, vec![0x51], false, 1)],
+        )?;
+        let mut key = [0x42; 32];
+        key[0] = 0x21;
+        for raw_key in [&key[..31], key.as_slice(), &[0x42; 33]] {
+            let coins = CoinStore::open(Arc::new(MemoryKvStore::new()), 1024);
+            coins
+                .store()
+                .put(ColumnFamily::Coins, raw_key, record.bytes())?;
+            let mut seen = None;
+            let result = visit_replayed(&coins, |row| {
+                seen = Some(row.txid().to_le_bytes());
+                Ok(())
+            });
+            if raw_key.len() == key.len() {
+                result?;
+                assert_eq!(seen, Some(key));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Storage(StorageError::InvalidOperation(_)))
+                ));
+                assert_eq!(seen, None);
+            }
+        }
+        Ok(())
+    }
 }

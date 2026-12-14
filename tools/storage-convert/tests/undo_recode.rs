@@ -180,9 +180,9 @@ fn assert_undo_compaction(source_epoch: u32) -> TestResult<()> {
     ])?)?;
     assert_eq!(
         (report.source_epoch, report.target_epoch),
-        (source_epoch, 8)
+        (source_epoch, 9)
     );
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"8\n");
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"9\n");
     if source_epoch == 7 {
         assert_eq!(
             fs::read(to.join("blocks/blk00000.dat"))?,

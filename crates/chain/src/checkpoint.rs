@@ -1945,12 +1945,13 @@ mod tests {
         }
 
         #[test]
-        fn engine_image_value_flip_requires_resync() -> TestResult {
+        fn engine_image_coin_key_or_value_flip_requires_resync() -> TestResult {
             let dir = tempfile::tempdir()?;
             let (tree, _, applied) = chain_with_applied_height(0, 0)?;
             let applied_tip = tip_snapshot(&tree, applied)?;
             let data_dir = super::super::open_data_dir(dir.path())?;
             let store = bitcoin_rs_storage::memory_kv::MemoryKvStore::new();
+            let key = bitcoin_rs_storage::CoinKey([7u8; 32]);
             let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_owned_outputs(
                 Hash256::from_le_bytes(&[7u8; 32]),
                 &[bitcoin_rs_storage::utxo::record::OwnedUtxoOut {
@@ -1966,7 +1967,7 @@ mod tests {
                 let mut batch = store.new_batch();
                 batch.put(
                     bitcoin_rs_storage::ColumnFamily::Coins,
-                    bitcoin_rs_storage::CoinKey([7u8; 32]).as_bytes(),
+                    key.as_bytes(),
                     record.bytes(),
                 );
                 store.write(batch)?;
@@ -1990,22 +1991,27 @@ mod tests {
                 .join("chainstate")
                 .join(bitcoin_rs_storage::memory_kv::MEMORY_KV_FILE);
             let mut image_bytes = fs::read(&image)?;
-            let needle = record.bytes().to_vec();
-            let Some(offset) = image_bytes
-                .windows(needle.len())
-                .position(|window| window == needle.as_slice())
-            else {
-                return Err(TestError::UnexpectedSuccess(
-                    "checkpoint image lacks the minted coin record",
-                ));
-            };
-            image_bytes[offset + needle.len() / 2] ^= 0x01;
-            fs::write(&image, &image_bytes)?;
-            let Err(CheckpointLoadError::Corrupt(_)) = load_checkpoint(dir.path(), config()) else {
-                return Err(TestError::UnexpectedSuccess(
-                    "flipped engine coin value unexpectedly loaded",
-                ));
-            };
+            let fields: [&[u8]; 2] = [key.as_bytes(), record.bytes()];
+            for needle in fields {
+                let Some(offset) = image_bytes
+                    .windows(needle.len())
+                    .position(|window| window == needle)
+                else {
+                    return Err(TestError::Missing(
+                        "checkpoint image lacks the minted coin row",
+                    ));
+                };
+                let index = offset + needle.len() / 2;
+                image_bytes[index] ^= 0x01;
+                fs::write(&image, &image_bytes)?;
+                image_bytes[index] ^= 0x01;
+                let Err(CheckpointLoadError::Corrupt(_)) = load_checkpoint(dir.path(), config())
+                else {
+                    return Err(TestError::UnexpectedSuccess(
+                        "flipped engine coin key or value unexpectedly loaded",
+                    ));
+                };
+            }
             Ok(())
         }
 
@@ -2375,11 +2381,9 @@ mod tests {
         ) -> Result<UtxoSet, TestError> {
             let utxo = UtxoSet::new();
             for row in engine.iter_prefix(bitcoin_rs_storage::ColumnFamily::Coins, &[])? {
-                let (_key, value) = row?;
-                let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
-                    value.into_boxed_slice(),
-                )
-                .map_err(|_| TestError::Missing("the engine image holds a corrupt coin record"))?;
+                let (key, value) = row?;
+                let key = bitcoin_rs_storage::CoinKey::from_slice(&key)?;
+                let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
                 utxo.insert_parsed_record(record);
             }
             Ok(utxo)

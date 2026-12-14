@@ -2,13 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bitcoin_rs_chain::recovery::ResumeSource;
-use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
+use bitcoin_rs_consensus::primitives::{OutPoint, Txid};
 use bitcoin_rs_storage::checkpoint::{CHECKPOINT_ROOT, CheckpointManifestV1, MANIFEST_FILE};
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
 use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::snapshot::read_snapshot_strict_v4;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+use bitcoin_rs_storage::{CoinKey, ColumnFamily, KvStore, RocksDbStore};
 use tempfile::tempdir;
 
 use super::support::error::{TestError, TestResult};
@@ -157,9 +157,9 @@ fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> 
 
     let source_digest_before = recursive_dir_digest(from)?;
     let report = convert(from, &to)?;
-    if report.source_epoch != 3 || report.target_epoch != 8 {
+    if report.source_epoch != 3 || report.target_epoch != 9 {
         return Err(TestError::Assertion(format!(
-            "expected report 3 -> 8, got {} -> {}",
+            "expected report 3 -> 9, got {} -> {}",
             report.source_epoch, report.target_epoch
         )));
     }
@@ -170,12 +170,12 @@ fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> 
     }
     if to.join("assumeutxo").exists() {
         return Err(TestError::Assertion(
-            "the epoch-8 target retires the archive consumer and must not copy assumeutxo/".into(),
+            "the epoch-9 target retires the archive consumer and must not copy assumeutxo/".into(),
         ));
     }
-    if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "8\n" {
+    if fs::read_to_string(to.join("CURRENT_SCHEMA"))? != "9\n" {
         return Err(TestError::Assertion(
-            "destination marker must be epoch 8".into(),
+            "destination marker must be epoch 9".into(),
         ));
     }
     let source_digest_after = recursive_dir_digest(from)?;
@@ -240,13 +240,10 @@ fn epoch3_archive_source_retires_archive_and_publishes_readable_checkpoint() -> 
         u64::try_from(rows.len()).map_err(|error| TestError::Assertion(error.to_string()))?;
     let mut outputs = 0_u64;
     for (key, value) in rows {
-        let txid_bytes: [u8; 32] = key
-            .as_slice()
-            .try_into()
-            .map_err(|_| TestError::Assertion("coin key must be a 32-byte txid".into()))?;
-        let txid = Txid(Hash256::from_le_bytes(&txid_bytes));
-        let record = UtxoRecord::from_encoded(value.into_boxed_slice())
+        let key = CoinKey::from_slice(&key)?;
+        let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())
             .map_err(|error| TestError::Assertion(format!("coin record: {error}")))?;
+        let txid = Txid(record.txid());
         for out in record.outputs() {
             outputs += 1;
             let coin = snapshot

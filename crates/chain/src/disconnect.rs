@@ -216,20 +216,21 @@ pub(crate) fn build_disconnect_delta(
         .iter()
         .map(|txid| CoinKey(txid.0.to_le_bytes()))
         .collect();
-    let current_records = coins.multi_get(&coin_keys)?;
+    let mut current_records = coins.multi_get(&coin_keys)?;
 
     let mut delta = WindowDelta::default();
     for (i, txid) in txids.iter().enumerate() {
         let (to_restore, to_remove) = &affected[txid];
-        let mut outputs: Vec<OwnedUtxoOut> = match &current_records[i] {
+        let key = coin_keys[i];
+        let mut outputs: Vec<OwnedUtxoOut> = match current_records[i].take() {
             Some(bytes) => {
-                let record =
-                    UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|e| {
-                        bitcoin_rs_storage::StorageError::IncompatibleData(format!(
-                            "corrupt coin record for txid {}: {e}",
-                            txid.0.to_string_be()
-                        ))
-                    })?;
+                let buf = Vec::from(bytes).into_boxed_slice();
+                let record = UtxoRecord::from_encoded(&key, buf).map_err(|e| {
+                    bitcoin_rs_storage::StorageError::IncompatibleData(format!(
+                        "corrupt coin record for txid {}: {e}",
+                        txid.0.to_string_be()
+                    ))
+                })?;
                 record
                     .outputs()
                     .map(|out| {
@@ -256,15 +257,10 @@ pub(crate) fn build_disconnect_delta(
             }
         }
 
-        let key = CoinKey(txid.0.to_le_bytes());
         if outputs.is_empty() {
             delta.push_final(key, None);
         } else {
-            let record = UtxoRecord::from_owned_outputs(
-                Hash256::from_le_bytes(&txid.0.to_le_bytes()),
-                &outputs,
-            )
-            .map_err(|e| {
+            let record = UtxoRecord::from_owned_outputs(txid.0, &outputs).map_err(|e| {
                 bitcoin_rs_storage::StorageError::IncompatibleData(format!(
                     "failed to rebuild coin record for txid {}: {e}",
                     txid.0.to_string_be()

@@ -5128,6 +5128,9 @@ mod tests {
             assert!(ensure_current_schema(&dir).is_err());
 
             std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"8\n")?;
+            assert!(ensure_current_schema(&dir).is_err());
+
+            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"9\n")?;
             assert!(ensure_current_schema(&dir).is_ok());
             Ok(())
         }
@@ -6599,9 +6602,19 @@ mod tests {
                 .get(&key)?
                 .ok_or(TestError::Missing("coin must reload from engine"))?;
             let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
+                &key,
                 reloaded.to_vec().into_boxed_slice(),
             )?;
             assert_eq!(record.txid(), cb_txid.0);
+
+            let output = record
+                .outputs()
+                .next()
+                .ok_or(TestError::Missing("coinbase output"))?;
+            let expected = &b1.txs[0].outputs[0];
+            assert_eq!((output.vout, output.height, output.coinbase), (0, 1, true));
+            assert_eq!(output.value, expected.value.to_sat());
+            assert_eq!(output.script_pubkey, expected.script_pubkey.as_bytes());
 
             Ok(())
         }

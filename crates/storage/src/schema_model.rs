@@ -1,9 +1,9 @@
-//! Executable reference model for schema epoch 8 admission and offline conversion.
+//! Executable reference model for schema epoch 9 admission and offline conversion.
 //!
-//! Models admission and the conversion of epochs 3 through 7 to epoch 8 per RCV-09
-//! and RCV-10. It treats retired epochs as one convertible class and does not
-//! model snapshot archive verification, block recoding, or undo recoding. It is
-//! a standalone design model, not an implementation-refinement claim.
+//! Epochs 3 through 8 convert to epoch 9. Epoch 9 can copy to a new backend.
+//! Cells represent logical contents, not encoded rows. The model groups the
+//! routes under RCV-09 and RCV-10 and does not prove codec or implementation
+//! refinement.
 
 #[cfg(kani)]
 mod proofs;
@@ -30,8 +30,10 @@ pub enum MarkerClassification {
     RetiredEpoch6,
     /// Datadir schema epoch 7 (retired epoch; undo format version 2, chunked zstd `BRSZ` block records).
     RetiredEpoch7,
-    /// Datadir schema epoch 8 (current epoch; chunked `BRSZ` block records and undo version 3).
-    CurrentEpoch8,
+    /// Epoch 8 repeats the coin key's txid in the value.
+    RetiredEpoch8,
+    /// Epoch 9 derives the txid from the key and keeps epoch 8 block and undo formats.
+    CurrentEpoch9,
     /// Future schema epoch not recognized by this version.
     FutureEpoch,
 }
@@ -39,7 +41,7 @@ pub enum MarkerClassification {
 impl MarkerClassification {
     #[must_use]
     pub const fn is_current(self) -> bool {
-        matches!(self, Self::CurrentEpoch8)
+        matches!(self, Self::CurrentEpoch9)
     }
 
     #[must_use]
@@ -51,7 +53,8 @@ impl MarkerClassification {
                 | Self::RetiredEpoch5
                 | Self::RetiredEpoch6
                 | Self::RetiredEpoch7
-                | Self::CurrentEpoch8
+                | Self::RetiredEpoch8
+                | Self::CurrentEpoch9
         )
     }
 
@@ -387,7 +390,7 @@ fn step_node_init(state: &State, action: Action) -> Option<State> {
                 return None;
             }
             let mut next = *state;
-            next.source_marker = MarkerClassification::CurrentEpoch8;
+            next.source_marker = MarkerClassification::CurrentEpoch9;
             next.phase = Phase::NodeInitPendingSync;
             Some(next)
         }
@@ -567,7 +570,7 @@ fn step_conversion_publish(state: &State, action: Action) -> Option<State> {
                 return None;
             }
             let mut next = *state;
-            next.dest_marker = Some(MarkerClassification::CurrentEpoch8);
+            next.dest_marker = Some(MarkerClassification::CurrentEpoch9);
             next.phase = Phase::PublishedPendingSync;
             Some(next)
         }
@@ -663,7 +666,7 @@ fn is_verified_prefix(dest: &[u8; NUM_CELLS], src: &[u8; NUM_CELLS], verify_curs
 fn is_node_admission_terminal_coherent(state: &State) -> bool {
     match state.outcome {
         Outcome::Refused => {
-            state.inputs.source_marker != MarkerClassification::CurrentEpoch8
+            state.inputs.source_marker != MarkerClassification::CurrentEpoch9
                 && !(state.inputs.source_marker == MarkerClassification::Absent
                     && state.inputs.source_dir_empty)
                 && state.source_marker == state.inputs.source_marker
@@ -676,8 +679,8 @@ fn is_node_admission_terminal_coherent(state: &State) -> bool {
                 && !state.observed_final_sync
         }
         Outcome::Success => {
-            state.source_marker == MarkerClassification::CurrentEpoch8
-                && if state.inputs.source_marker == MarkerClassification::CurrentEpoch8 {
+            state.source_marker == MarkerClassification::CurrentEpoch9
+                && if state.inputs.source_marker == MarkerClassification::CurrentEpoch9 {
                     !state.observed_final_sync
                 } else if state.inputs.source_marker == MarkerClassification::Absent
                     && state.inputs.source_dir_empty
@@ -690,7 +693,7 @@ fn is_node_admission_terminal_coherent(state: &State) -> bool {
         Outcome::PublicationUnknown => {
             state.inputs.source_marker == MarkerClassification::Absent
                 && state.inputs.source_dir_empty
-                && state.source_marker == MarkerClassification::CurrentEpoch8
+                && state.source_marker == MarkerClassification::CurrentEpoch9
                 && !state.observed_final_sync
         }
         Outcome::RefusedNoCheckpoint | Outcome::MissingData { .. } => false,
@@ -729,7 +732,7 @@ fn is_node_admission_coherent(state: &State) -> bool {
         Phase::NodeInitPendingSync => {
             state.inputs.source_marker == MarkerClassification::Absent
                 && state.inputs.source_dir_empty
-                && state.source_marker == MarkerClassification::CurrentEpoch8
+                && state.source_marker == MarkerClassification::CurrentEpoch9
                 && !state.observed_final_sync
         }
         Phase::Terminal => is_node_admission_terminal_coherent(state),
@@ -798,7 +801,7 @@ fn is_conversion_terminal_coherent(state: &State) -> bool {
                 && state.verify_cursor == NUM_CELLS_U8
                 && state.dest_cells == state.source_contents
                 && state.dest_coins == state.inputs.oracle_coins(state.inputs.durable_head)
-                && state.dest_marker == Some(MarkerClassification::CurrentEpoch8)
+                && state.dest_marker == Some(MarkerClassification::CurrentEpoch9)
                 && state.required_files_durable
                 && state.scratch_deleted
                 && state.replay_applied
@@ -810,7 +813,7 @@ fn is_conversion_terminal_coherent(state: &State) -> bool {
                 && state.verify_cursor == NUM_CELLS_U8
                 && state.dest_cells == state.source_contents
                 && state.dest_coins == state.inputs.oracle_coins(state.inputs.durable_head)
-                && state.dest_marker == Some(MarkerClassification::CurrentEpoch8)
+                && state.dest_marker == Some(MarkerClassification::CurrentEpoch9)
                 && state.required_files_durable
                 && state.scratch_deleted
                 && state.replay_applied
@@ -979,7 +982,7 @@ fn is_conversion_coherent(state: &State) -> bool {
                 && state.copy_cursor == NUM_CELLS_U8
                 && state.verify_cursor == NUM_CELLS_U8
                 && state.dest_cells == state.source_contents
-                && state.dest_marker == Some(MarkerClassification::CurrentEpoch8)
+                && state.dest_marker == Some(MarkerClassification::CurrentEpoch9)
                 && state.required_files_durable
                 && state.scratch_deleted
                 && !state.observed_final_sync
@@ -1111,14 +1114,14 @@ mod tests {
     // RCV-09
     #[test]
     fn node_exact_current_opens_without_alteration() {
-        let inputs = node_inputs(MarkerClassification::CurrentEpoch8, false);
+        let inputs = node_inputs(MarkerClassification::CurrentEpoch9, false);
         let s0 = State::init(inputs);
         assert!(safety(&s0));
         let s1 = step(&s0, Action::NodeOpenDirect);
         assert!(safety(&s1));
         assert_eq!(s1.outcome, Outcome::Success);
         assert!(s1.engine_opened());
-        assert_eq!(s1.source_marker, MarkerClassification::CurrentEpoch8);
+        assert_eq!(s1.source_marker, MarkerClassification::CurrentEpoch9);
         assert_eq!(s1.source_contents, [10, 20, 30, 40]);
         assert_eq!(s1.dest_marker, None);
         assert!(!s1.observed_final_sync);
@@ -1142,14 +1145,14 @@ mod tests {
         let s3 = step(&s2, Action::NodeInitRenameSuccess);
         assert!(safety(&s3));
         assert_eq!(s3.phase, Phase::NodeInitPendingSync);
-        assert_eq!(s3.source_marker, MarkerClassification::CurrentEpoch8);
+        assert_eq!(s3.source_marker, MarkerClassification::CurrentEpoch9);
         assert!(!s3.engine_opened());
 
         let s4 = step(&s3, Action::FinalSyncSuccess);
         assert!(safety(&s4));
         assert_eq!(s4.outcome, Outcome::Success);
         assert!(s4.engine_opened());
-        assert_eq!(s4.source_marker, MarkerClassification::CurrentEpoch8);
+        assert_eq!(s4.source_marker, MarkerClassification::CurrentEpoch9);
         assert_eq!(s4.source_contents, [10, 20, 30, 40]);
         assert!(s4.observed_final_sync);
     }
@@ -1193,7 +1196,7 @@ mod tests {
         let s4 = step(&s3, Action::FinalSyncFailure);
         assert!(safety(&s4));
         assert_eq!(s4.outcome, Outcome::PublicationUnknown);
-        assert_eq!(s4.source_marker, MarkerClassification::CurrentEpoch8);
+        assert_eq!(s4.source_marker, MarkerClassification::CurrentEpoch9);
         assert!(!s4.engine_opened());
         assert!(!s4.observed_final_sync);
     }
@@ -1215,6 +1218,8 @@ mod tests {
             (MarkerClassification::RetiredEpoch6, false),
             (MarkerClassification::RetiredEpoch7, true),
             (MarkerClassification::RetiredEpoch7, false),
+            (MarkerClassification::RetiredEpoch8, true),
+            (MarkerClassification::RetiredEpoch8, false),
             (MarkerClassification::FutureEpoch, true),
             (MarkerClassification::FutureEpoch, false),
         ];
@@ -1224,6 +1229,8 @@ mod tests {
             let inputs = node_inputs(marker, empty);
             let s0 = State::init(inputs);
             assert!(safety(&s0));
+            assert_eq!(step(&s0, Action::NodeOpenDirect), s0);
+            assert_eq!(step(&s0, Action::NodeInitStart), s0);
             let s1 = step(&s0, Action::RejectAdmission);
             assert!(safety(&s1));
             assert_eq!(s1.outcome, Outcome::Refused);
@@ -1233,13 +1240,13 @@ mod tests {
             assert!(!marker.is_current());
         }
 
-        assert!(MarkerClassification::CurrentEpoch8.is_current());
-        assert!(!MarkerClassification::CurrentEpoch8.refusal_names_converter());
+        assert!(MarkerClassification::CurrentEpoch9.is_current());
+        assert!(!MarkerClassification::CurrentEpoch9.refusal_names_converter());
     }
 
     #[test]
     fn node_out_of_turn_actions_stutter() {
-        let inputs = node_inputs(MarkerClassification::CurrentEpoch8, false);
+        let inputs = node_inputs(MarkerClassification::CurrentEpoch9, false);
         let s0 = State::init(inputs);
         let s1 = step(&s0, Action::ConvertAcceptAdmission);
         assert_eq!(s0, s1);
@@ -1300,6 +1307,7 @@ mod tests {
             let inputs = converter_inputs(marker);
             let s0 = State::init(inputs);
             assert!(safety(&s0));
+            assert_eq!(step(&s0, Action::ConvertAcceptAdmission), s0);
             let s1 = step(&s0, Action::RejectAdmission);
             assert!(safety(&s1));
             assert_eq!(s1.outcome, Outcome::Refused);
@@ -1312,7 +1320,8 @@ mod tests {
         assert!(MarkerClassification::RetiredEpoch5.is_convertible());
         assert!(MarkerClassification::RetiredEpoch6.is_convertible());
         assert!(MarkerClassification::RetiredEpoch7.is_convertible());
-        assert!(MarkerClassification::CurrentEpoch8.is_convertible());
+        assert!(MarkerClassification::RetiredEpoch8.is_convertible());
+        assert!(MarkerClassification::CurrentEpoch9.is_convertible());
     }
 
     // RCV-09, RCV-10
@@ -1405,14 +1414,14 @@ mod tests {
         let mut s = State::init(converter_inputs(MarkerClassification::RetiredEpoch3));
         s = run_pipeline(s);
         assert_eq!(s.phase, Phase::PublishedPendingSync);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
+        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch9));
         assert_eq!(s.dest_coins, 12);
         assert!(safety(&s));
 
         s = step(&s, Action::FinalSyncFailure);
         assert!(safety(&s));
         assert_eq!(s.outcome, Outcome::PublicationUnknown);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
+        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch9));
         assert_eq!(s.dest_cells, [5, 6, 7, 8]);
         assert_eq!(s.dest_coins, 12);
         assert!(s.required_files_durable);
@@ -1424,14 +1433,14 @@ mod tests {
     // RCV-09, RCV-10
     #[test]
     fn converter_successful_current_epoch_copy() {
-        let mut s = State::init(converter_inputs(MarkerClassification::CurrentEpoch8));
+        let mut s = State::init(converter_inputs(MarkerClassification::CurrentEpoch9));
         assert!(safety(&s));
         s = run_pipeline(s);
         s = step(&s, Action::FinalSyncSuccess);
 
         assert!(safety(&s));
         assert_eq!(s.outcome, Outcome::Success);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
+        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch9));
         assert_eq!(s.dest_cells, [5, 6, 7, 8]);
         assert_eq!(s.dest_coins, 12);
         assert!(s.required_files_durable);
@@ -1440,64 +1449,43 @@ mod tests {
         assert!(s.has_success_receipt());
         assert!(s.observed_final_sync);
         assert_eq!(s.source_contents, [5, 6, 7, 8]);
-        assert_eq!(s.source_marker, MarkerClassification::CurrentEpoch8);
+        assert_eq!(s.source_marker, MarkerClassification::CurrentEpoch9);
         assert_eq!(s.dest_coins, s.inputs.oracle_coins(s.inputs.durable_head));
     }
 
     // RCV-09, RCV-10
     #[test]
-    fn converter_successful_retired_epoch3_migration() {
-        let mut s = State::init(converter_inputs(MarkerClassification::RetiredEpoch3));
-        assert!(safety(&s));
-        s = run_pipeline(s);
-        s = step(&s, Action::FinalSyncSuccess);
-
-        assert!(safety(&s));
-        assert_eq!(s.outcome, Outcome::Success);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
-        assert_eq!(s.dest_cells, [5, 6, 7, 8]);
-        assert!(s.required_files_durable);
-        assert!(s.scratch_deleted);
-        assert!(s.has_success_receipt());
-        assert!(s.observed_final_sync);
-        assert_eq!(s.source_marker, MarkerClassification::RetiredEpoch3);
-        assert_eq!(s.source_contents, [5, 6, 7, 8]);
-    }
-    // RCV-09, RCV-10
-    #[test]
-    fn converter_successful_retired_epoch5_migration() {
-        let mut s = State::init(converter_inputs(MarkerClassification::RetiredEpoch5));
-        assert!(safety(&s));
-        s = run_pipeline(s);
-        s = step(&s, Action::FinalSyncSuccess);
-        assert!(safety(&s));
-        assert_eq!(s.outcome, Outcome::Success);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
-        assert_eq!(s.dest_cells, [5, 6, 7, 8]);
-        assert!(s.required_files_durable);
-        assert!(s.scratch_deleted);
-        assert!(s.has_success_receipt());
-        assert!(s.observed_final_sync);
-        assert_eq!(s.source_marker, MarkerClassification::RetiredEpoch5);
-        assert_eq!(s.source_contents, [5, 6, 7, 8]);
-    }
-    // RCV-09, RCV-10
-    #[test]
-    fn converter_successful_retired_epoch6_migration() {
-        let mut s = State::init(converter_inputs(MarkerClassification::RetiredEpoch6));
-        assert!(safety(&s));
-        s = run_pipeline(s);
-        s = step(&s, Action::FinalSyncSuccess);
-        assert!(safety(&s));
-        assert_eq!(s.outcome, Outcome::Success);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
-        assert_eq!(s.dest_cells, [5, 6, 7, 8]);
-        assert!(s.required_files_durable);
-        assert!(s.scratch_deleted);
-        assert!(s.has_success_receipt());
-        assert!(s.observed_final_sync);
-        assert_eq!(s.source_marker, MarkerClassification::RetiredEpoch6);
-        assert_eq!(s.source_contents, [5, 6, 7, 8]);
+    fn converter_migrates_each_retired_epoch_without_changing_the_source() {
+        for marker in [
+            MarkerClassification::RetiredEpoch3,
+            MarkerClassification::RetiredEpoch4,
+            MarkerClassification::RetiredEpoch5,
+            MarkerClassification::RetiredEpoch6,
+            MarkerClassification::RetiredEpoch7,
+            MarkerClassification::RetiredEpoch8,
+        ] {
+            let initial = State::init(converter_inputs(marker));
+            assert!(safety(&initial));
+            let published = run_pipeline(initial);
+            assert!(safety(&published));
+            assert_eq!(
+                published.dest_marker,
+                Some(MarkerClassification::CurrentEpoch9)
+            );
+            assert!(!published.has_success_receipt());
+            let s = step(&published, Action::FinalSyncSuccess);
+            assert!(safety(&s));
+            assert_eq!(s.outcome, Outcome::Success);
+            assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch9));
+            assert_eq!(s.dest_cells, [5, 6, 7, 8]);
+            assert_eq!(s.dest_coins, 12);
+            assert!(s.required_files_durable);
+            assert!(s.scratch_deleted);
+            assert!(s.has_success_receipt());
+            assert!(s.observed_final_sync);
+            assert_eq!(s.source_marker, marker);
+            assert_eq!(s.source_contents, [5, 6, 7, 8]);
+        }
     }
 
     // RCV-10
@@ -1620,7 +1608,7 @@ mod tests {
     // RCV-09, RCV-10
     #[test]
     fn terminal_outcomes_absorb_all_actions() {
-        let mut s = State::init(converter_inputs(MarkerClassification::CurrentEpoch8));
+        let mut s = State::init(converter_inputs(MarkerClassification::CurrentEpoch9));
         s = run_pipeline(s);
         s = step(&s, Action::FinalSyncSuccess);
         assert!(s.is_terminal());
@@ -1659,7 +1647,7 @@ mod tests {
     fn empty_namespaces_representable_by_content_identity() {
         let inputs = ModelInputs {
             initial_source_contents: [0, 42, 0, 99],
-            ..converter_inputs(MarkerClassification::CurrentEpoch8)
+            ..converter_inputs(MarkerClassification::CurrentEpoch9)
         };
         let mut s = State::init(inputs);
         s = run_pipeline(s);
@@ -1667,6 +1655,6 @@ mod tests {
 
         assert_eq!(s.outcome, Outcome::Success);
         assert_eq!(s.dest_cells, [0, 42, 0, 99]);
-        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch8));
+        assert_eq!(s.dest_marker, Some(MarkerClassification::CurrentEpoch9));
     }
 }

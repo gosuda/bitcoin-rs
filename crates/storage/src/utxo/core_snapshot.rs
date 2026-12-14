@@ -521,10 +521,7 @@ pub fn write_core_v2_snapshot<W: Write + ?Sized>(
             return Err(SnapshotError::TransactionOrder);
         }
         previous = Some(key);
-        let record = UtxoRecord::from_encoded(value.into_boxed_slice())?;
-        if key.as_bytes() != &record.txid().to_le_bytes() {
-            return Err(SnapshotError::Utxo(UtxoError::CorruptRecord));
-        }
+        let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
         encoder.write_record(&record)?;
     }
     encoder.finish()
@@ -1697,6 +1694,33 @@ mod tests {
             report.txoutset_hash.to_string_be(),
             "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a"
         );
+    }
+
+    // RCV-17
+    #[test]
+    fn engine_snapshot_writer_rejects_malformed_keys_before_decoding_values() {
+        use crate::utxo::UtxoError;
+        use crate::{ColumnFamily, KvStore, MemoryKvStore, StorageError};
+
+        let base = CoreV2Base {
+            network: Network::Regtest,
+            base_hash: Hash256::default(),
+            base_height: 200,
+            coins_count: 1,
+        };
+        for len in [31, 33] {
+            let store = MemoryKvStore::new();
+            store
+                .put(ColumnFamily::Coins, &[0x42; 33][..len], &[0xff; 3])
+                .expect("put");
+            let snapshot = store.snapshot().expect("snapshot");
+            assert!(matches!(
+                super::write_core_v2_snapshot(snapshot.as_ref(), &base, &mut io::sink(), &|| false),
+                Err(SnapshotError::Utxo(UtxoError::Storage(
+                    StorageError::InvalidOperation(_)
+                )))
+            ));
+        }
     }
 
     #[test]
