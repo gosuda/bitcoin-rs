@@ -71,8 +71,14 @@ Research isolation is a branch, build, runtime, and release boundary, not a feat
 | Unstable relay protocols (for example BIP330 Erlay, #1501) | Dedicated `research/<topic>` branch, default-off negotiation, bounded state, and standard relay fallback. |
 | Read-only analytics, benchmark tools, and justified non-consensus extensions | May remain in `dev` when consensus authority and default-path behavior remain unchanged. |
 
+### Existing P2MR research
+
+The source tree still includes the regtest experiment from #1896 and #2102. The node binary forwards the opt-in `p2mr-pqsig` feature through `bitcoin-rs-node` to `bitcoin-rs-consensus`. It enables `ml-dsa`, `slh-dsa`, and `fn-dsa-vrfy`. The default binary and the kernel-only image MUST exclude these verifiers. Test builds can enable them independently.
+
+Before removing the experiment from production source, preserve the pinned revisions in section 6, the [BIP360 vectors](../../testdata/consensus/vectors/bip360-vector-provenance.md), the [PQ vectors](../../testdata/consensus/vectors/pq-vector-provenance.md), the `pq_block_validation` benchmark, and the profile tests on a remote research branch. Verify that branch against its recorded baseline. Then remove the feature, CLI and configuration options, interpreter paths, and experiment-only CI together. Production builds MUST continue to refuse experimental data directories. Never delete or rewrite [RULE_PROFILE](db-migration.md) to reuse one. Start with a separate empty directory.
+
 ### Release, runtime, and retirement rules
-- Production release workflows (`.github/workflows/image.yml`, `chart.yml`, `book.yml`) publish only from `main` and `v*` tags. Research branches MUST NOT publish or overwrite production tags, images, charts, or package coordinates.
+- Production release workflows (`.github/workflows/image.yml`, `chart.yml`, `book.yml`) publish from `main`. The image workflow also accepts `v*` tags only when the tagged commit is reachable from `main`. Research branches MUST NOT publish or overwrite production tags, images, charts, or package coordinates.
 - Tag research snapshots under `research/<topic>/v<semver>` and record commit, baseline, draft revision, and profile metadata.
 - Branch isolation complements runtime isolation and never replaces it: experimental consensus profiles remain immutable per run, refused on mainnet, and fail closed on incompatible `RULE_PROFILE` data directories.
 - Promotion of a protocol capability into `dev` requires explicit focused pull requests meeting the Section 4 `Shipped` criteria. Unactivated consensus rules MUST NOT run on Bitcoin mainnet.
