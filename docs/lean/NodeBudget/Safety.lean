@@ -44,6 +44,7 @@ structure State where
   ingressRefused : Bool
   consensusInvalid : Bool
   isMdbx : Bool
+deriving DecidableEq
 
 def totalCharges (s : State) : Nat :=
   s.coinCache + s.engineCache + s.factsQueue + s.indexBuilder + s.stagedImages + s.queryViews +
@@ -127,17 +128,17 @@ def step (s : State) : Action → State
        s.stagedImages + s.reservedStagedImages + amt ≤ imageIngressCap then
       { s with reservedStagedImages := s.reservedStagedImages + amt }
     else s
-  | .refuseIngress amt =>
-    if totalBudget < totalCommitted s + amt ∨
-       totalBudget - receiveCap < nonReceiveCommitted s + amt ∨
-       imageIngressCap < s.stagedImages + s.reservedStagedImages + amt then
-      { s with ingressRefused := true }
-    else s
   | .reserveStagedExecution amt =>
     if totalCommitted s + amt ≤ totalBudget ∧
        nonReceiveCommitted s + amt ≤ totalBudget - receiveCap ∧
        s.stagedImages + s.reservedStagedImages + amt ≤ imageCap then
       { s with reservedStagedImages := s.reservedStagedImages + amt }
+    else s
+  | .refuseIngress amt =>
+    if totalBudget < totalCommitted s + amt ∨
+       totalBudget - receiveCap < nonReceiveCommitted s + amt ∨
+       imageIngressCap < s.stagedImages + s.reservedStagedImages + amt then
+      { s with ingressRefused := true }
     else s
   | .allocateIngress amt | .allocateStagedExecution amt =>
     if amt ≤ s.reservedStagedImages then
@@ -289,5 +290,15 @@ theorem refusal_preserves_consensus_validity (s : State) (h : safety s) :
     s.ingressRefused → ¬s.consensusInvalid := by
   intro _
   exact h.2.2.1
+
+theorem execution_uses_foreground_reserve (mdbx : Bool) :
+    let s := step (init mdbx) (.reserveIngress imageIngressCap)
+    let reserved := step s (.reserveStagedExecution imageForegroundReserve)
+    let allocated := step reserved (.allocateStagedExecution imageForegroundReserve)
+    step s (.reserveIngress imageForegroundReserve) = s ∧
+    reserved.reservedStagedImages = imageCap ∧
+    allocated.stagedImages = imageForegroundReserve ∧
+    step allocated (.releaseStagedExecution imageForegroundReserve) = s := by
+  cases mdbx <;> decide
 
 end NodeBudget
