@@ -40,7 +40,8 @@ impl MiningGenerationSignal {
 
     #[cfg(feature = "pool")]
     fn wake_pool(&self) {
-        if let Some(worker) = self.pool_worker.read().upgrade() {
+        let worker = self.pool_worker.read().upgrade();
+        if let Some(worker) = worker {
             worker.unpark();
         }
     }
