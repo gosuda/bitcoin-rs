@@ -495,6 +495,7 @@ fn verify_script<'a>(
     }
     let mut witness_used = false;
 
+    let redeem;
     let mut stack = Stack::new();
     let mut weight: Option<i64> = None;
     eval::eval_script(
@@ -548,8 +549,10 @@ fn verify_script<'a>(
             return Err(invalid(ScriptErrCode::SigPushonly));
         }
         stack = redeem_stack;
-        let redeem = match stack.pop() {
-            Ok(item) => item_bytes_owned(item),
+        redeem = match stack.pop() {
+            Ok(ScriptItem::Borrowed(bytes)) => Cow::Borrowed(bytes),
+            Ok(ScriptItem::Bytes(bytes)) => Cow::Owned(bytes.into_vec()),
+            Ok(ScriptItem::Num(value)) => Cow::Owned(crate::script::push_int(value)),
             Err(_) => return Err(invalid(ScriptErrCode::InvalidStackOperation)),
         };
         eval::eval_script(
@@ -590,13 +593,13 @@ fn verify_script<'a>(
     Ok(())
 }
 
-fn verify_witness_program<'a>(
-    witness: InputWitness<'a>,
+fn verify_witness_program(
+    witness: InputWitness<'_>,
     version: u8,
     program: &[u8],
     flags: VerifyFlags,
     checker: &TxSignatureChecker<'_>,
-    stack: &mut Stack<'a>,
+    stack: &mut Stack<'_>,
 ) -> Result<(), ScriptError> {
     if version != 0 {
         if flags.contains(VerifyFlags::DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
@@ -651,7 +654,7 @@ fn verify_witness_program<'a>(
         return Err(invalid(ScriptErrCode::CleanStack));
     }
     require_true_top(&witness_stack)?;
-    *stack = witness_stack;
+    succeed_witness_program(stack);
     Ok(())
 }
 
@@ -669,14 +672,6 @@ fn p2wpkh_script_code(program: &[u8]) -> [u8; 25] {
     script[23] = crate::script::opcode::OP_EQUALVERIFY;
     script[24] = crate::script::opcode::OP_CHECKSIG;
     script
-}
-
-fn item_bytes_owned(item: ScriptItem<'_>) -> Vec<u8> {
-    match item {
-        ScriptItem::Num(value) => crate::script::push_int(value),
-        ScriptItem::Bytes(bytes) => bytes.into_vec(),
-        ScriptItem::Borrowed(bytes) => bytes.to_vec(),
-    }
 }
 
 fn require_true_top(stack: &Stack<'_>) -> Result<(), ScriptError> {
