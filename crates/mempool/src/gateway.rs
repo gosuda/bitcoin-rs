@@ -17,6 +17,7 @@ use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(test, feature = "test-seam"))]
 use std::sync::mpsc;
+use std::time::Instant;
 
 struct PrevoutMap<'a> {
     index: HashMap<OutPoint, &'a TxOut>,
@@ -882,7 +883,7 @@ impl MempoolGateway {
         fence: crate::admission::AdmissionFence,
     ) -> Result<AdmitOutcome, AdmitError> {
         let mut prepared = {
-            let pool = self.pool.read();
+            let pool = fence.read(self).ok_or(AdmitError::GenerationChanged)?;
             self.check_admission_state(
                 &pool,
                 request.expected_generation,
@@ -905,8 +906,13 @@ impl MempoolGateway {
 
         let cache_key = prepared.script_cache_key;
 
-        let outcome = self.commit(
+        let deadline = match fence {
+            crate::admission::AdmissionFence::Import(end) => Some(end),
+            _ => None,
+        };
+        let outcome = self.commit_until(
             request.origin,
+            deadline,
             |pool| {
                 self.check_admission_state(
                     pool,
@@ -929,7 +935,9 @@ impl MempoolGateway {
                     return Ok(AdmitOutcome::AlreadyKnown);
                 }
                 if let Some((error, scope)) = prepared.rejection {
-                    if let Some(bump) = prepared.refused_bump {
+                    if deadline.is_none()
+                        && let Some(bump) = prepared.refused_bump
+                    {
                         if pool.track_refused_trim(bump).is_err() {
                             return Err(AdmitError::MempoolChanged);
                         }
@@ -942,6 +950,9 @@ impl MempoolGateway {
                 let ReplacementStage::Verified(plan) = prepared.replacement else {
                     return Err(AdmitError::MempoolChanged);
                 };
+                if deadline.is_some() && !plan.removals.is_empty() {
+                    return Err(AdmitError::Policy(MempoolError::Full.into()));
+                }
                 let replaced: Vec<_> = plan
                     .replaced_entries(pool)
                     .map(|entry| (entry.txid, entry.wtxid, Arc::clone(&entry.tx)))
@@ -1446,14 +1457,26 @@ impl MempoolGateway {
         IN_DRAIN.with(|active| active.get())
     }
 
-    fn reserve_delivery(&self) -> bool {
-        if self.observer.is_none() || Self::in_drain() {
-            return false;
-        }
-        let mut publish = self.publish.lock();
+    fn reserve_delivery(&self, deadline: Option<Instant>) -> bool {
+        let mut publish = match deadline {
+            Some(end) => {
+                let Some(guard) = self.publish.try_lock_until(end) else {
+                    return false;
+                };
+                guard
+            }
+            None => self.publish.lock(),
+        };
         publish.waiters += 1;
         while publish.queue.len() + publish.reserved >= DELIVERY_QUEUE_CAPACITY {
-            self.publish_ready.wait(&mut publish);
+            if let Some(end) = deadline {
+                if self.publish_ready.wait_until(&mut publish, end).timed_out() {
+                    publish.waiters -= 1;
+                    return false;
+                }
+            } else {
+                self.publish_ready.wait(&mut publish);
+            }
         }
         publish.waiters -= 1;
         publish.reserved += 1;
@@ -1484,6 +1507,17 @@ impl MempoolGateway {
         mutation: impl FnOnce(&T) -> Option<&MutationResult>,
         refused: impl FnOnce() -> E,
     ) -> Result<T, E> {
+        self.commit_until(origin, None, mutate, mutation, refused)
+    }
+
+    fn commit_until<T, E>(
+        &self,
+        origin: AdmissionOrigin,
+        deadline: Option<Instant>,
+        mutate: impl FnOnce(&mut Mempool) -> Result<T, E>,
+        mutation: impl FnOnce(&T) -> Option<&MutationResult>,
+        refused: impl FnOnce() -> E,
+    ) -> Result<T, E> {
         if self.reentrant_over_ceiling() {
             return Err(refused());
         }
@@ -1491,12 +1525,27 @@ impl MempoolGateway {
             .observer
             .as_ref()
             .is_some_and(|observer| observer.wants_bodies());
-        let reserved = self.reserve_delivery();
-        let order = self.commit_order.lock();
+        let reserved = self.observer.is_some() && !Self::in_drain();
+        if reserved && !self.reserve_delivery(deadline) {
+            return Err(refused());
+        }
+        let locks = match deadline {
+            Some(end) => self
+                .commit_order
+                .try_lock_until(end)
+                .and_then(|order| self.pool.try_write_until(end).map(|pool| (order, pool))),
+            None => Some((self.commit_order.lock(), self.pool.write())),
+        };
+        let Some((order, pool)) = locks else {
+            if reserved {
+                self.release_reservation();
+            }
+            return Err(refused());
+        };
         let mut elected = false;
         let mut pending = None;
         let outcome = {
-            let mut pool = self.pool.write();
+            let mut pool = pool;
             pool.accepted_capture = bodies_wanted.then(Vec::new);
             let outcome = mutate(&mut pool);
             let captured = pool.accepted_capture.take().unwrap_or_default();

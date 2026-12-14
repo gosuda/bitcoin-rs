@@ -73,10 +73,10 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - The pool removes those expired transactions along with their descendants.
 - Normal submission plans capacity against the post-expiry pool.
 - It then commits acceptance before expiry and remaining capacity removals in the same writer interval and ordered batch.
-- Package insertion is all-or-nothing.
+- Each package attempt inserts its new members atomically. An RPC request can contain several attempts.
 - Package insertion runs expiry after member inserts.
 - It uses the max member entry time cutoff rather than wall-clock `now`.
-- Package insertion MUST NOT capacity-evict resident transactions.
+- The pool removes replacement victims before insertion and applies planned capacity removals after expiry.
 - Expiry also runs during reorg trim.
 - Preview operations MUST NOT expire entries.
 - If expiry removes an admitted member, admission MUST return a mempool-full error.
@@ -174,16 +174,19 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Stale insertion plans remain retryable rather than becoming replacement-policy refusals.
 - The writer revalidates the same generation, sequence, and policy stamp.
 - The writer installs all members through the ordinary insertion funnel.
-- It does not register package members as fee-estimation samples.
+- For a live admission, the pool sends each newly committed transaction to the [fee estimator](mempool-policy.md#fee-estimation-and-history).
+- Members that commit together share one fee rate: the sum of their base fees divided by the sum of their policy virtual sizes.
+- The estimator tracks each member's confirmation separately. It does not include priority deltas, resident fees, or fees from earlier attempts in the shared rate.
+- A preview, a refused attempt, a duplicate, snapshot restoration, and reorg re-admission supply no new samples.
 - The writer publishes one ordered envelope.
 - Submission preserves the prepared consensus or policy error class.
 - Preview keeps its existing rejection facts.
 - Refusal changes no membership, sequence, fee overlay, estimator state, or observer output.
 - Four attempts bound stale facts.
-- Package submission does not implement package RBF.
-- RPC `submitpackage` uses this same atomic owner for singletons and 1p1c.
-- It preserves independently accepted members before reconsidering a fee-dependent pair.
-- It captures resident and modified-fee response facts under the same stamp.
+- RPC `submitpackage` uses this atomic operation for each individual admission and for the group it reconsiders together.
+- If the group fails, earlier individual admissions and their estimator observations remain committed.
+- [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy) limits which submissions can replace conflicts.
+- The gateway captures resident and modified-fee response facts under the same stamp.
 - It applies the RPC modified-feerate cap before scripts.
 - Preview and native caller-cap semantics are unchanged.
 - Chain facts come through `AdmissionChain` as provisional inputs for a submission attempt.

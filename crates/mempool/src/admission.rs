@@ -3,6 +3,7 @@ use alloc::{sync::Arc, vec::Vec};
 use bitcoin_rs_consensus::primitives::unix_time_secs;
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Tx, TxOut, Txid, Wtxid};
 use hashbrown::{HashMap, HashSet};
+use std::time::Instant;
 
 use crate::standardness::{AcceptanceRejectReason, StandardnessPolicy, is_standard_tx};
 use crate::{
@@ -15,14 +16,26 @@ pub(crate) const MAX_ADMISSION_RETRIES: usize = 4;
 #[derive(Clone, Copy)]
 pub(crate) enum AdmissionFence {
     Stable,
+    Import(Instant),
     ChainChange(u64),
 }
 
 impl AdmissionFence {
     pub(crate) fn current(self, gateway: &MempoolGateway) -> Option<u64> {
         match self {
-            Self::Stable => gateway.stable_generation(),
+            Self::Import(deadline) if Instant::now() >= deadline => None,
+            Self::Stable | Self::Import(_) => gateway.stable_generation(),
             Self::ChainChange(odd) => (gateway.chain_generation() == odd).then_some(odd),
+        }
+    }
+
+    pub(crate) fn read(
+        self,
+        gateway: &MempoolGateway,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, crate::Mempool>> {
+        match self {
+            Self::Import(deadline) => gateway.pool.try_read_until(deadline),
+            _ => Some(gateway.read()),
         }
     }
 }
@@ -461,6 +474,24 @@ impl MempoolGateway {
         )
     }
 
+    pub(crate) fn submit_import(
+        &self,
+        tx: Arc<Tx>,
+        time: u64,
+        chain: &dyn AdmissionChain,
+        deadline: Instant,
+    ) -> Result<SubmitOutcome, SubmitError> {
+        self.submit_transaction_claimed(
+            tx,
+            AdmissionOrigin::Snapshot,
+            None,
+            time,
+            chain,
+            None,
+            AdmissionFence::Import(deadline),
+        )
+    }
+
     pub fn submit_local_transaction(
         &self,
         tx: Arc<Tx>,
@@ -537,12 +568,13 @@ impl MempoolGateway {
     ) -> Result<SubmitOutcome, SubmitError> {
         let txid = tx.txid();
         let peer = matches!(origin, AdmissionOrigin::Peer(_));
+        let importing = matches!(fence, AdmissionFence::Import(_));
         for _ in 0..MAX_ADMISSION_RETRIES {
             let Some(generation) = fence.current(self) else {
                 continue;
             };
             let (sequence, mempool_prevouts, unspendable_input, standardness) = {
-                let pool = self.pool.read();
+                let pool = fence.read(self).ok_or(SubmitError::RetryExhausted)?;
                 let sequence = pool.sequence_number();
                 if self
                     .check_admission_state(&pool, generation, sequence, fence, None)
@@ -577,7 +609,12 @@ impl MempoolGateway {
             } else {
                 None
             };
-            let confirmed = if peer && snapshot.is_some() {
+            let confirmed = if (peer || importing) && snapshot.is_some() {
+                if let AdmissionFence::Import(deadline) = fence
+                    && Instant::now() >= deadline
+                {
+                    return Err(SubmitError::RetryExhausted);
+                }
                 let Some(confirmed) = chain.is_confirmed(txid) else {
                     continue;
                 };
@@ -585,13 +622,16 @@ impl MempoolGateway {
             } else {
                 false
             };
-            if peer && confirmed {
-                let pool = self.pool.read();
+            if confirmed {
+                let pool = fence.read(self).ok_or(SubmitError::RetryExhausted)?;
                 if self
                     .check_admission_state(&pool, generation, sequence, fence, None)
                     .is_err()
                 {
                     continue;
+                }
+                if importing {
+                    return Ok(SubmitOutcome::AlreadyConfirmed);
                 }
                 let mut lifecycle = self.lifecycle.lock();
                 if claim.is_some_and(|(claim, announcer)| {
@@ -647,7 +687,10 @@ impl MempoolGateway {
         admitted: &[Txid],
     ) -> Result<(), SubmitError> {
         let readmission = matches!(origin, AdmissionOrigin::Reorg)
-            || matches!(fence, AdmissionFence::ChainChange(_));
+            || matches!(
+                fence,
+                AdmissionFence::ChainChange(_) | AdmissionFence::Import(_)
+            );
         if readmission {
             return Ok(());
         }
