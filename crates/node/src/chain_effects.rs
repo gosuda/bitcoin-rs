@@ -262,6 +262,8 @@ impl ChainFollowers {
         if let Some(facts_queue) = &self.facts_queue {
             if let Some(facts) = &outcome.committed_facts {
                 facts_queue.try_push(Arc::clone(facts));
+            } else {
+                facts_queue.set_gap();
             }
         }
         self.wake_index();
@@ -650,6 +652,28 @@ mod tests {
             raw_txs: None,
             committed_facts: None,
         }
+    }
+
+    #[test]
+    fn missing_committed_facts_require_history_reconciliation() -> Result<(), TestError> {
+        use bitcoin_rs_storage::budget::{BudgetOwner, ChargeHandle};
+
+        let budget = Arc::new(crate::budget::NodeBudget::from_chainstate_cache_budget(
+            bitcoin_rs_storage::split_chainstate_cache_budget(32 << 20),
+            1,
+        ));
+        let queue = Arc::new(FactsQueue::new(
+            1,
+            ChargeHandle::new(budget, BudgetOwner::FactsQueue),
+        ));
+        let followers = ChainFollowers::noop().with_facts_queue(Some(Arc::clone(&queue)));
+        let genesis = Network::Regtest.genesis_block();
+        let tip = genesis_tip(&genesis)?;
+        let image = BlockImage::from_local(genesis);
+        assert!(!queue.has_gap());
+        followers.on_connect(&image, &connect_outcome(&tip, &image))?;
+        assert!(queue.has_gap());
+        Ok(())
     }
 
     // EVT-02
