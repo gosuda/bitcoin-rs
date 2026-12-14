@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 #[cfg(any(test, feature = "test-seam"))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -156,12 +157,12 @@ pub(crate) struct TrimBump {
     rate: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub(crate) enum Refusal {
     #[error(transparent)]
     Reject(RbfError),
     #[error("mempool full")]
-    Full(Option<TrimBump>),
+    Full(Option<Box<TrimBump>>),
 }
 
 impl From<RbfError> for Refusal {
@@ -174,7 +175,7 @@ impl Refusal {
     pub(crate) fn into_parts(self) -> (RbfError, Option<TrimBump>) {
         match self {
             Self::Reject(error) => (error, None),
-            Self::Full(bump) => (MempoolError::Full.into(), bump),
+            Self::Full(bump) => (MempoolError::Full.into(), bump.map(|bump| *bump)),
         }
     }
 }
@@ -299,7 +300,7 @@ impl CapacityTrim {
         self,
         after: &PolicyGraph,
         chunks: Vec<(ChunkKey, crate::fee_diagram::Chunk)>,
-        stamp: crate::pool::fee_policy::PolicyStamp,
+        stamp: &crate::pool::fee_policy::PolicyStamp,
         incremental: u64,
         priority: &mut Vec<EntryId>,
     ) -> Result<Option<u64>, Refusal> {
@@ -325,7 +326,7 @@ impl CapacityTrim {
             let live = indexed.peek().map(|chunk| chunk.key);
             let next = projected.last().map(|(key, _)| *key);
             let Some(key) = live.max(next) else {
-                return Err(refuse_full(stamp, bump));
+                return Err(refuse_full(*stamp, bump));
             };
             bump = bump.max(trim_bump(key.modified_fee, key.charged_weight, incremental));
             if live == Some(key) {
@@ -336,7 +337,7 @@ impl CapacityTrim {
                 let (_, chunk) = projected.pop().ok_or(RbfError::InconsistentGraph)?;
                 for member in chunk.members {
                     let Some(id) = graph.nodes[member].id else {
-                        return Err(refuse_full(stamp, bump));
+                        return Err(refuse_full(*stamp, bump));
                     };
                     priority.push(id);
                     excess = excess.saturating_sub(releases[member]);
@@ -403,7 +404,7 @@ impl RemovalInputs {
             Some(trim) => trim.select(
                 &after_graph,
                 after_chunks,
-                self.stamp,
+                &self.stamp,
                 self.incremental_relay_fee,
                 &mut removal_priority,
             )?,
@@ -446,7 +447,7 @@ impl RemovalInputs {
 }
 
 fn refuse_full(stamp: crate::pool::fee_policy::PolicyStamp, bump: Option<u64>) -> Refusal {
-    Refusal::Full(bump.map(|rate| TrimBump { stamp, rate }))
+    Refusal::Full(bump.map(|rate| Box::new(TrimBump { stamp, rate })))
 }
 
 impl Mempool {
