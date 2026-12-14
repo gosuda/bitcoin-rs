@@ -12,7 +12,7 @@ use bitcoin_rs_wire::{
     RpcServer, RpcSurface,
     context::{
         ChainControl, ChainControlError, ChainHandles, Context, ContextHandles, IndexHandles,
-        MempoolHandles, MiningHandles, NetworkHandles,
+        LoggingControl, MempoolHandles, MiningHandles, NetworkHandles,
     },
 };
 
@@ -24,6 +24,8 @@ use crate::embed::Node;
 use crate::event_loop::EventLoop;
 use crate::run::RunError;
 use crate::state::NodeState;
+
+mod snapshots;
 
 mod shutdown {
     #[cfg(test)]
@@ -64,7 +66,6 @@ fn rpc_network_handles(state: &NodeState) -> NetworkHandles {
         local_services: state.p2p().local_services().to_u64(),
         user_agent: state.p2p().user_agent().to_owned(),
         overlay: state.p2p().overlay_config().clone(),
-        v2_transport: state.config().p2p.v2_transport,
     }
 }
 
@@ -219,6 +220,7 @@ fn verify_request(check_level: u8, nblocks: u32) -> VerifyRequest {
 struct RpcBindings {
     context: Arc<Context>,
     listeners: Vec<(RpcServer, RpcSurface)>,
+    mempool_snapshots: Option<Arc<snapshots::MempoolSnapshots>>,
 }
 
 fn rpc_context_handles(
@@ -234,7 +236,6 @@ fn rpc_context_handles(
         Arc::new(move || chainstate.request_shutdown())
     };
     ContextHandles {
-        silent_payments: config.rpc.silent_payments,
         allow_bip125_argument: config.rpc.allow_bip125_argument,
         compressed_transactions: config.rpc.compressed_transactions,
         shutdown_request: Some(shutdown_request),
@@ -292,39 +293,59 @@ fn public_policy_from_config(config: &NodeConfig) -> bitcoin_rs_wire::PublicPoli
     }
 }
 
-fn bind_rpc_with_pool(
+fn bind_rpc(
     state: &NodeState,
-    mining_control: &Arc<dyn MiningControl>,
-    block_body_source: Arc<dyn BlockBodySource>,
-    pool: bitcoin_rs_wire::context::PoolHandles,
+    handles: ContextHandles,
+    block_fetcher: Arc<dyn bitcoin_rs_p2p::dispatch::BlockFetcher>,
+    logging: Option<Arc<dyn LoggingControl>>,
 ) -> Result<RpcBindings, RunError> {
     let config = state.config();
     let rpc_auth = Arc::new(config.rpc.auth.to_rpc_auth(&config.data_dir)?);
-    let handles = rpc_context_handles(state, mining_control, block_body_source, pool);
     let readiness = state.readiness();
-    let context = Context::from_handles(handles)
+    let mut context = Context::from_handles(handles)
+        .with_block_fetcher(block_fetcher)
         .with_readiness(move || readiness.is_ready())
         .with_esplora_derived_index(state.esplora_derived_index_query())
         .with_esplora_query_limit(
             std::num::NonZeroUsize::new(config.rpc.esplora_max_queries)
                 .ok_or(ConfigError::EsploraMaxQueries)?,
         );
+    if let Some(logging) = logging {
+        context = context.with_logging_control(logging);
+    }
+    #[cfg(feature = "silent-payments")]
+    if let Some(index) = state.tweak_index_query() {
+        context = context.with_tweak_index(index);
+    }
+    let mempool_snapshots = config
+        .persist_mempool
+        .then(|| Arc::new(snapshots::MempoolSnapshots::new(state)));
+    if let Some(control) = &mempool_snapshots {
+        context = context.with_mempool_snapshot_control(control.clone());
+    }
     let context = Arc::new(context);
     let handler = Arc::new(bitcoin_rs_wire::Handler::new(Arc::clone(&context)));
-    let mut server = RpcServer::bind(
-        state.config().rpc.bind,
-        Arc::clone(&rpc_auth),
-        Arc::clone(&handler),
-        config.rpc.max_connections,
-        RPC_IDLE_TIMEOUT,
-        state.config().rpc.rest,
-    )
-    .map_err(|source| RunError::RpcBind {
-        address: config.rpc.bind,
-        source,
-    })?;
-    server.public_policy = public_policy_from_config(config);
-    let mut servers = Vec::with_capacity(2);
+    let surface = if config.rpc.public_bind.is_some() {
+        RpcSurface::Management
+    } else {
+        RpcSurface::Shared
+    };
+    let mut servers = Vec::with_capacity(
+        1 + config.rpc.additional_binds.len() + usize::from(config.rpc.public_bind.is_some()),
+    );
+    for address in config.rpc.binds() {
+        let mut server = RpcServer::bind(
+            address,
+            Arc::clone(&rpc_auth),
+            Arc::clone(&handler),
+            config.rpc.max_connections,
+            RPC_IDLE_TIMEOUT,
+            config.rpc.rest,
+        )
+        .map_err(|source| RunError::RpcBind { address, source })?;
+        server.public_policy = public_policy_from_config(config);
+        servers.push((server, surface));
+    }
     if let Some(address) = config.rpc.public_bind {
         let mut public = RpcServer::bind(
             address,
@@ -336,14 +357,12 @@ fn bind_rpc_with_pool(
         )
         .map_err(|source| RunError::PublicRpcBind { address, source })?;
         public.public_policy = public_policy_from_config(config);
-        servers.push((server, RpcSurface::Management));
         servers.push((public, RpcSurface::Public));
-    } else {
-        servers.push((server, RpcSurface::Shared));
     }
     Ok(RpcBindings {
         context,
         listeners: servers,
+        mempool_snapshots,
     })
 }
 
@@ -476,6 +495,7 @@ pub(crate) struct NodeServices {
     metrics: Option<crate::metrics::MetricsServer>,
     rpc_threads: Vec<std::thread::JoinHandle<std::io::Result<()>>>,
     rpc_addresses: Vec<(RpcSurface, std::net::SocketAddr)>,
+    mempool_snapshots: Option<Arc<snapshots::MempoolSnapshots>>,
     maintenance_worker: Option<std::thread::JoinHandle<()>>,
     tx_ingress: Option<std::thread::JoinHandle<()>>,
     readiness_sampler: Option<std::thread::JoinHandle<()>>,
@@ -659,6 +679,17 @@ impl NodeServices {
                     );
                 }
             }
+        }
+        if let Some(control) = self.mempool_snapshots.take()
+            && !control.drain(deadline)
+        {
+            quiescent = false;
+            set_first_error(
+                first_error,
+                RunError::ShutdownJoinTimeout {
+                    worker: "mempool snapshot RPC",
+                },
+            );
         }
         quiescent
     }
@@ -848,8 +879,7 @@ impl NodeServices {
 }
 
 fn save_mempool_snapshot(state: &NodeState) {
-    let budget = Duration::from_secs(10);
-    let deadline = std::time::Instant::now() + budget;
+    let deadline = std::time::Instant::now() + snapshots::SAVE_TIMEOUT;
     let gateway = state.mempool_gateway();
     let data_dir = state.data_dir().to_path_buf();
     let network = state.config().network;
@@ -985,6 +1015,15 @@ pub(crate) fn start_node(
     runtime: RuntimeInputs,
     install_signals: bool,
 ) -> Result<Node, RunError> {
+    start_node_with_logging(config, runtime, install_signals, None)
+}
+
+pub(crate) fn start_node_with_logging(
+    config: NodeConfig,
+    runtime: RuntimeInputs,
+    install_signals: bool,
+    logging: Option<Arc<dyn LoggingControl>>,
+) -> Result<Node, RunError> {
     config.validate()?;
     bitcoin_rs_consensus::trace::register_probes();
     cap_global_thread_pool();
@@ -1099,15 +1138,13 @@ pub(crate) fn start_node(
     signal.attach_sequence_wake(&sequence_wake);
     let gateway = state.mempool_gateway();
     let node_tx_inv = Arc::new(crate::p2p::NodeTxInventory(gateway.clone()));
-    let tx_inventory: Arc<dyn bitcoin_rs_p2p::TxInventory> =
-        Arc::new(crate::p2p::NodeTxInventory(gateway.clone()));
-    let compact_hints: Arc<dyn bitcoin_rs_p2p::CompactBlockHints> =
-        Arc::new(crate::p2p::NodeTxInventory(gateway.clone()));
     let block_announcer = Arc::new(
         crate::p2p::BlockAnnouncer::new(
             state.peer_table(),
             Arc::clone(&p2p_chain_query),
-            crate::p2p::BlockAnnounceConfig::default(),
+            crate::p2p::BlockAnnounceConfig {
+                blocksonly: state.config().p2p.blocksonly,
+            },
         )
         .with_ibd(state.ibd(), state.config().network)
         .with_recent_block(recent_block)
@@ -1128,56 +1165,57 @@ pub(crate) fn start_node(
             state.shutdown_reader(),
         )?);
     }
-    let tx_ingress: Arc<dyn bitcoin_rs_p2p::listener::TxIngressObserver> =
-        Arc::new(crate::p2p::NodeTxIngress::new(
+    let node_ibd: Arc<dyn bitcoin_rs_p2p::listener::IbdState> =
+        Arc::new(crate::p2p::NodeIbd(state.ibd()));
+    let mut listener_extras = bitcoin_rs_p2p::ListenerExtras {
+        compact_hints: Some(node_tx_inv.clone()),
+        ibd: Some((node_ibd, state.config().network)),
+        block_sync: Some(peer_ready_sync.clone()),
+        block_announcer: Some(block_announcer.clone()),
+        block_memory: Some(state.block_memory()),
+        ..bitcoin_rs_p2p::ListenerExtras::default()
+    };
+    if !state.config().p2p.blocksonly {
+        listener_extras.tx_ingress = Some(Arc::new(crate::p2p::NodeTxIngress::new(
             state.inbound_tx_sender(),
             state.package_capacity(),
             Arc::clone(&state.tx_policy),
             Arc::clone(&node_tx_inv),
             state.shutdown_reader(),
-        ));
-    let node_ibd: Arc<dyn bitcoin_rs_p2p::listener::IbdState> =
-        Arc::new(crate::p2p::NodeIbd(state.ibd()));
-    let listener_extras = bitcoin_rs_p2p::ListenerExtras {
-        tx_inventory: Some(tx_inventory),
-        compact_hints: Some(compact_hints),
-        tx_ingress: Some(tx_ingress),
-        tx_policy: Some(state.tx_policy.clone()),
-        ibd: Some((node_ibd, state.config().network)),
-        block_sync: Some(peer_ready_sync.clone()),
-        block_announcer: Some(block_announcer.clone()),
-        block_memory: Some(state.block_memory()),
-    };
-    let (relay_queue, relay_rx) =
-        crate::p2p::TxRelayQueue::new(crate::p2p::DEFAULT_TX_RELAY_QUEUE_CAPACITY);
-    guard.services.tx_relay = Some(crate::p2p::spawn_tx_relay_worker(
-        crate::p2p::PeerRelaySink::new(Arc::clone(&state.tx_policy))
-            .with_ibd(state.ibd(), state.config().network),
-        relay_rx,
-        Arc::downgrade(&gateway),
-        state.shutdown_reader(),
-    )?);
-    let inbound_tx_rx = state
-        .take_inbound_tx_receiver()
-        .ok_or(RunError::InboundTxReceiverTaken)?;
-    guard.services.tx_ingress = Some(crate::tx_ingress::spawn_tx_ingress_consumer(
-        state,
-        Arc::clone(&gateway),
-        Arc::clone(&mining_control),
-        state.shutdown_reader(),
-        inbound_tx_rx,
-        relay_queue.clone(),
-    )?);
-    gateway
-        .attach_observer_leg(
-            "tx-relay",
-            Arc::new(crate::p2p::LocalTxRelayObserver::new(
-                relay_queue,
-                Arc::downgrade(&gateway),
-            )),
-            bitcoin_rs_mempool::BodyInterest::Metadata,
-        )
-        .map_err(RunError::GatewayObserverLeg)?;
+        )));
+        listener_extras.tx_inventory = Some(node_tx_inv);
+        listener_extras.tx_policy = Some(state.tx_policy.clone());
+        let (relay_queue, relay_rx) =
+            crate::p2p::TxRelayQueue::new(crate::p2p::DEFAULT_TX_RELAY_QUEUE_CAPACITY);
+        guard.services.tx_relay = Some(crate::p2p::spawn_tx_relay_worker(
+            crate::p2p::PeerRelaySink::new(Arc::clone(&state.tx_policy))
+                .with_ibd(state.ibd(), state.config().network),
+            relay_rx,
+            Arc::downgrade(&gateway),
+            state.shutdown_reader(),
+        )?);
+        let inbound_tx_rx = state
+            .take_inbound_tx_receiver()
+            .ok_or(RunError::InboundTxReceiverTaken)?;
+        guard.services.tx_ingress = Some(crate::tx_ingress::spawn_tx_ingress_consumer(
+            state,
+            Arc::clone(&gateway),
+            Arc::clone(&mining_control),
+            state.shutdown_reader(),
+            inbound_tx_rx,
+            relay_queue.clone(),
+        )?);
+        gateway
+            .attach_observer_leg(
+                "tx-relay",
+                Arc::new(crate::p2p::LocalTxRelayObserver::new(
+                    relay_queue,
+                    Arc::downgrade(&gateway),
+                )),
+                bitcoin_rs_mempool::BodyInterest::Metadata,
+            )
+            .map_err(RunError::GatewayObserverLeg)?;
+    }
 
     #[cfg(test)]
     if let Some(pending) = &external_shutdown {
@@ -1203,8 +1241,13 @@ pub(crate) fn start_node(
     );
     #[cfg(not(feature = "pool"))]
     let pool_handles = bitcoin_rs_wire::context::PoolHandles::default();
-    let RpcBindings { context, listeners } =
-        bind_rpc_with_pool(state, &mining_control, block_body_source, pool_handles)?;
+    let handles = rpc_context_handles(state, &mining_control, block_body_source, pool_handles);
+    let RpcBindings {
+        context,
+        listeners,
+        mempool_snapshots,
+    } = bind_rpc(state, handles, peer_ready_sync.clone(), logging)?;
+    guard.services.mempool_snapshots = mempool_snapshots;
     #[cfg(feature = "pool")]
     if let Some(pool) = guard.services.pool.as_mut() {
         pool.start()?;
@@ -1287,6 +1330,8 @@ fn start_rpc_listeners(
     listeners: Vec<(RpcServer, RpcSurface)>,
     services: &mut NodeServices,
 ) -> Result<(), RunError> {
+    services.rpc_threads.reserve_exact(listeners.len());
+    services.rpc_addresses.reserve_exact(listeners.len());
     for (rpc_server, surface) in listeners {
         let rpc_local_addr = rpc_server.local_addr()?;
         services.rpc_addresses.push((surface, rpc_local_addr));
@@ -1377,42 +1422,127 @@ mod tests {
         }
     }
 
+    // WF-02
     #[test]
     fn split_rpc_listeners_start_and_join_through_node_services() -> Result<(), TestError> {
+        for split in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut config = isolated_config(dir.path());
+            config.rpc.additional_binds.push(config.rpc.bind);
+            config.rpc.public_bind = split.then_some(config.rpc.bind);
+            let node = start_node(config, RuntimeInputs::default(), false)?;
+            let services = node
+                .services
+                .as_ref()
+                .ok_or(TestError::Missing("node services"))?;
+            let expected = if split {
+                RpcSurface::Management
+            } else {
+                RpcSurface::Shared
+            };
+            let addresses = &services.rpc_addresses;
+            assert_eq!(services.rpc_threads.len(), 2 + usize::from(split));
+            assert_eq!(addresses.len(), services.rpc_threads.len());
+            assert_ne!(addresses[0].1, addresses[1].1);
+            for (index, &(surface, address)) in addresses.iter().enumerate() {
+                assert_eq!(
+                    surface,
+                    if index < 2 {
+                        expected
+                    } else {
+                        RpcSurface::Public
+                    }
+                );
+                let public = surface == RpcSurface::Public;
+                for (request, status) in [
+                    (
+                        "OPTIONS /api/tx HTTP/1.1\r\nConnection: close\r\n\r\n",
+                        if split && !public { 404 } else { 204 },
+                    ),
+                    (
+                        "POST / HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        if public { 404 } else { 401 },
+                    ),
+                ] {
+                    let mut stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
+                    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+                    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+                    stream.write_all(request.as_bytes())?;
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response)?;
+                    assert!(
+                        response.starts_with(&format!("HTTP/1.1 {status} ")),
+                        "{response}"
+                    );
+                }
+                if !public {
+                    let stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
+                    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+                    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+                    let response = send_verifychain(stream)?;
+                    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+                }
+            }
+            node.shutdown_blocking()?;
+        }
+        Ok(())
+    }
+
+    // WF-02
+    #[test]
+    fn authenticated_logging_changes_are_confined_to_management() -> Result<(), TestError> {
+        use bitcoin_rs_wire::context::LoggingError;
+        use std::collections::BTreeMap;
+
+        struct NetworkLog(AtomicBool);
+
+        impl LoggingControl for NetworkLog {
+            fn logging(
+                &self,
+                include: &[&str],
+                exclude: &[&str],
+            ) -> Result<BTreeMap<&'static str, bool>, LoggingError> {
+                if let Some(&name) = include.iter().chain(exclude).find(|&&name| name != "net") {
+                    return Err(LoggingError::UnknownCategory(name.to_owned()));
+                }
+                if !exclude.is_empty() || !include.is_empty() {
+                    self.0.store(exclude.is_empty(), Ordering::SeqCst);
+                }
+                Ok(BTreeMap::from([("net", self.0.load(Ordering::SeqCst))]))
+            }
+        }
+
         let dir = tempfile::tempdir()?;
         let mut config = isolated_config(dir.path());
-        config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-        config.rpc.public_bind = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-        let node = start_node(config, RuntimeInputs::default(), false)?;
+        config.rpc.public_bind = Some(config.rpc.bind);
+        let logging = Arc::new(NetworkLog(AtomicBool::new(false)));
+        let node = start_node_with_logging(
+            config,
+            RuntimeInputs::default(),
+            false,
+            Some(logging.clone()),
+        )?;
         let services = node
             .services
             .as_ref()
             .ok_or(TestError::Missing("node services"))?;
-        assert_eq!(services.rpc_threads.len(), 2);
-        let management_address = services
-            .rpc_address(bitcoin_rs_wire::RpcSurface::Management)
-            .ok_or(TestError::Missing("management address"))?;
-        let public_address = services
-            .rpc_address(bitcoin_rs_wire::RpcSurface::Public)
-            .ok_or(TestError::Missing("public address"))?;
-        for (address, request, expected) in [
-            (
-                public_address,
-                "OPTIONS /api/tx HTTP/1.1\r\nConnection: close\r\n\r\n",
-                "HTTP/1.1 204 No Content",
-            ),
-            (
-                management_address,
-                "POST / HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                "HTTP/1.1 401 Unauthorized",
-            ),
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"logging","params":[["net"]]}"#;
+        for (surface, status, enabled) in [
+            (RpcSurface::Public, 404, false),
+            (RpcSurface::Management, 200, true),
         ] {
-            let mut stream = TcpStream::connect(address)?;
-            stream.set_read_timeout(Some(WITNESS_BOUND))?;
-            stream.write_all(request.as_bytes())?;
-            let mut response = String::new();
-            stream.read_to_string(&mut response)?;
-            assert!(response.starts_with(expected), "{response}");
+            let address = services
+                .rpc_address(surface)
+                .ok_or(TestError::Missing("RPC listener"))?;
+            let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
+            socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+            socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+            let response = send_authenticated(socket, body)?;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+            assert_eq!(logging.0.load(Ordering::SeqCst), enabled);
         }
         node.shutdown_blocking()?;
         Ok(())
@@ -1598,6 +1728,32 @@ mod tests {
             &lease,
             std::time::Instant::now() + window,
         )
+    }
+
+    // P2P-01
+    #[test]
+    fn blocksonly_controls_the_local_relay_bit_on_the_wire_and_in_rpc() -> Result<(), TestError> {
+        for blocksonly in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let listener = loopback_listener()?;
+            let mut config = isolated_config(dir.path());
+            config.p2p.connect = vec![listener.local_addr()?.to_string()];
+            config.p2p.dns_seeds_enabled = false;
+            config.p2p.v2_transport = false;
+            config.p2p.blocksonly = blocksonly;
+            let node = start_node(config, RuntimeInputs::default(), false)?;
+            let peer = accept_regtest_peer(&listener, WITNESS_BOUND)?;
+            assert_eq!(
+                peer.remote_version.as_ref().map(|version| version.relay),
+                Some(!blocksonly)
+            );
+            let info = bitcoin_rs_wire::Handler::new(Arc::clone(&node.context))
+                .dispatch("getnetworkinfo", &sonic_rs::json!([]))?;
+            assert_eq!(info["localrelay"], sonic_rs::json!(!blocksonly));
+            drop(peer);
+            node.shutdown_blocking()?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -1893,6 +2049,28 @@ mod tests {
     }
 
     #[test]
+    fn later_rpc_bind_failure_releases_earlier_sockets_and_node_state() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path());
+        let occupied = loopback_listener()?;
+        let first = loopback_listener()?;
+        config.rpc.bind = first.local_addr()?;
+        config.rpc.additional_binds.push(occupied.local_addr()?);
+        drop(first);
+        let result = start_node(config.clone(), RuntimeInputs::default(), false);
+        let Err(RunError::RpcBind { address, source }) = result else {
+            return Err(TestError::ExpectationFailed(
+                "expected a management bind failure",
+            ));
+        };
+        assert_eq!(address, occupied.local_addr()?);
+        assert_eq!(source.kind(), io::ErrorKind::AddrInUse);
+        let _rebound = std::net::TcpListener::bind(config.rpc.bind)?;
+        let _reopened = NodeState::open(config, None)?;
+        Ok(())
+    }
+
+    #[test]
     fn public_bind_failure_rolls_back_management_binding_and_node_state() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
         let mut config = isolated_config(dir.path());
@@ -1917,6 +2095,67 @@ mod tests {
         };
         assert_eq!(source.kind(), std::io::ErrorKind::AddrInUse);
         let _reopened = NodeState::open(config, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_startup_respects_disabled_snapshot_and_logging_controls() -> Result<(), TestError> {
+        use bitcoin_rs_wire::{Handler, RpcError};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(bitcoin_rs_mempool::snapshot::FILE_NAME);
+        let mut config = isolated_config(dir.path());
+        config.persist_mempool = false;
+        let node = start_node(config, RuntimeInputs::default(), false)?;
+        std::fs::write(&path, b"preserve me")?;
+        let rpc = Handler::new(Arc::clone(&node.context));
+        for method in ["savemempool", "importmempool", "logging"] {
+            assert!(matches!(
+                rpc.dispatch(method, &sonic_rs::json!([])),
+                Err(RpcError::MethodDisabled(_))
+            ));
+        }
+        drop(rpc);
+        node.shutdown_blocking()?;
+        assert_eq!(std::fs::read_to_string(path)?, "preserve me");
+        Ok(())
+    }
+
+    #[test]
+    fn live_import_keeps_current_priorities_and_the_saved_snapshot() -> Result<(), TestError> {
+        use bitcoin_rs_consensus::primitives::Txid;
+        use bitcoin_rs_wire::{Handler, RpcError};
+        use sonic_rs::json;
+
+        let dir = tempfile::tempdir()?;
+        let config = isolated_config(dir.path());
+        let txid = Txid(Hash256::from_le_bytes(&[7; 32]));
+        {
+            let node = start_node(config.clone(), RuntimeInputs::default(), false)?;
+            let rpc = Handler::new(Arc::clone(&node.context));
+            let gateway = node.state.mempool_gateway();
+            assert!(matches!(
+                rpc.dispatch("importmempool", &json!([])),
+                Err(RpcError::NotFound(_))
+            ));
+            gateway.prioritise(txid, 25)?;
+            rpc.dispatch("savemempool", &json!([]))?;
+            gateway.prioritise(txid, 10)?;
+            let report = rpc.dispatch("importmempool", &json!([]))?;
+            assert_eq!(report["imported"], json!(0));
+            assert_eq!(gateway.prioritised_transactions()[0].fee_delta, 35);
+            node.state.request_shutdown();
+            for method in ["savemempool", "importmempool"] {
+                assert!(matches!(
+                    rpc.dispatch(method, &json!([])),
+                    Err(RpcError::Misc(_))
+                ));
+            }
+        }
+        let reopened = NodeState::open(config, None)?;
+        let priorities = reopened.mempool_gateway().prioritised_transactions();
+        assert_eq!(priorities[0].txid, txid);
+        assert_eq!(priorities[0].fee_delta, 25);
         Ok(())
     }
 
@@ -1986,7 +2225,6 @@ mod tests {
         assert!(Arc::ptr_eq(&handles.peer_table, &p2p.table()));
         assert!(Arc::ptr_eq(&handles.p2p, &p2p));
         assert_eq!(handles.local_services, p2p.local_services().to_u64());
-        assert_eq!(handles.v2_transport, state.config().p2p.v2_transport);
         Ok(())
     }
 
@@ -3198,6 +3436,7 @@ mod tests {
                 sv2_bind: None,
                 sv2_authority_key: None,
                 allow_non_loopback: false,
+                solo: false,
                 max_connections: 128,
                 max_connections_per_ip: 8,
                 share_difficulty: "1".to_owned(),
@@ -4094,8 +4333,12 @@ mod tests {
         }
     }
 
-    fn send_verifychain(mut socket: TcpStream) -> Result<String, TestError> {
+    fn send_verifychain(socket: TcpStream) -> Result<String, TestError> {
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"verifychain","params":[0,1]}"#;
+        send_authenticated(socket, body)
+    }
+
+    fn send_authenticated(mut socket: TcpStream, body: &str) -> Result<String, TestError> {
         write!(
             socket,
             "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4173,12 +4416,13 @@ mod tests {
             state.config().mining.coinbase_reserve,
         ));
         let mining_control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> = coordinator;
-        let mut bindings = bind_rpc_with_pool(
+        let handles = rpc_context_handles(
             state,
             &mining_control,
             state.block_body_source()?,
             bitcoin_rs_wire::context::PoolHandles::default(),
-        )?;
+        );
+        let mut bindings = bind_rpc(state, handles, state.sync(), None)?;
         assert_eq!(bindings.listeners.len(), 1);
         Ok(bindings.listeners.remove(0).0)
     }
@@ -4195,6 +4439,7 @@ mod tests {
             sv2_bind: None,
             sv2_authority_key: None,
             allow_non_loopback: false,
+            solo: false,
             max_connections: 1,
             max_connections_per_ip: 1,
             share_difficulty: String::from("1"),
@@ -4266,6 +4511,7 @@ mod tests {
             sv2_bind: None,
             sv2_authority_key: None,
             allow_non_loopback: false,
+            solo: false,
             max_connections: 128,
             max_connections_per_ip: 8,
             share_difficulty: "1".to_owned(),

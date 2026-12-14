@@ -257,7 +257,8 @@ impl NodeState {
         let epoch = initialize_data_dir(&config.data_dir, rule_profile)?;
 
         let cache_budget = bitcoin_rs_storage::clamp_dbcache_bytes(config.storage.dbcache_mb);
-        let index_enabled = !derived_index_capabilities(&config).is_empty();
+        let capabilities = derived_index_capabilities(&config);
+        let index_enabled = !capabilities.is_empty() || config.rpc.silent_payments;
         let cache_shares = if !index_enabled {
             bitcoin_rs_storage::split_cache_budget_without_txindex(cache_budget)
         } else {
@@ -313,6 +314,12 @@ impl NodeState {
             Arc::clone(&budget),
             engine_cache.clone(),
         )?;
+        if config.rpc.silent_payments && storage.retention().pruned_below() > 0 {
+            return Err(bitcoin_rs_storage::StorageError::IncompatibleData(
+                "silent payments indexing requires an unpruned data directory".into(),
+            )
+            .into());
+        }
         budget.set_mdbx(storage.kind() == bitcoin_rs_storage::StorageBackend::Mdbx.as_str());
         let undo_store = storage.undo_store();
         let durable_head = storage.durable_head();
@@ -496,25 +503,25 @@ impl NodeState {
             bitcoin_rs_storage::budget::BudgetOwner::StagedImages,
         ));
         chainstate.set_validation_cpu(budget.cpu());
-        let mut derived_index_open_spec = build_derived_index_open_spec(
-            &config,
-            crate::storage_backend::EngineCache {
-                bytes: Some(txindex_cache_bytes),
-                ..engine_cache
-            },
-            epoch,
-            &data_dir_guard,
-            &budget,
-        )?;
-        if let (Some(intercept), Some(spec)) =
-            (intercept_index_open, derived_index_open_spec.as_mut())
-        {
-            spec.open_store = intercept(Arc::clone(&spec.open_store));
-        }
-        let (facts_queue, facts_parts) = if derived_index_open_spec.is_some() {
-            let ledger: Arc<dyn bitcoin_rs_storage::budget::BudgetCharge> = budget.clone();
+        let (facts_queue, derived_index_parts) = if index_enabled {
+            let mut spec = build_derived_index_open_spec(
+                &config,
+                capabilities,
+                super::DerivedIndexStorage {
+                    cache: crate::storage_backend::EngineCache {
+                        bytes: Some(txindex_cache_bytes),
+                        ..engine_cache
+                    },
+                    epoch,
+                    guard: &data_dir_guard,
+                    budget: &budget,
+                },
+            )?;
+            if let Some(intercept) = intercept_index_open {
+                spec.open_store = intercept(Arc::clone(&spec.open_store));
+            }
             let charge = bitcoin_rs_storage::budget::ChargeHandle::new(
-                ledger,
+                budget.clone(),
                 bitcoin_rs_storage::budget::BudgetOwner::FactsQueue,
             );
             let queue = Arc::new(crate::facts_queue::FactsQueue::new(
@@ -525,49 +532,32 @@ impl NodeState {
                 bitcoin_rs_storage::budget::BudgetOwner::FactsQueue,
                 queue.reclaimer(),
             );
-            let rx = queue.receiver();
-            let charge = queue.charge_handle();
-            let gap = queue.gap_handle();
-            (Some(queue), Some((rx, charge, gap)))
+            spec.facts_rx = Some(queue.receiver());
+            spec.facts_charge = Some(queue.charge_handle());
+            spec.facts_gap = Some(queue.gap_handle());
+            spec.cpu = Some(budget.cpu());
+
+            let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+            let runtime = bitcoin_rs_index::runtime::DerivedIndexRuntime::new(wake_tx);
+            let body_source: Arc<dyn BlockBodySource> =
+                Arc::new(StoredBlockBodySource::new(Arc::clone(&block_body_store)));
+            let lifecycle = Arc::new(arc_swap::ArcSwap::from_pointee(
+                bitcoin_rs_index::runtime::DerivedIndexLifecycle::Opening,
+            ));
+            let adapter = Arc::new(bitcoin_rs_index::runtime::DerivedIndexQueryAdapter::new(
+                Arc::clone(&lifecycle),
+            ));
+            let generation = bitcoin_rs_index::runtime::Generation::new(spec.epoch);
+            let spawn = TxIndexSpawn {
+                spec,
+                generation,
+                body_source,
+                wake_rx,
+                recovery_reporter: Arc::clone(&recovery_reporter),
+            };
+            (Some(queue), Some((runtime, spawn, lifecycle, adapter)))
         } else {
             (None, None)
-        };
-        let derived_index_parts = match derived_index_open_spec {
-            Some(mut spec) => {
-                if let Some((rx, charge, gap)) = facts_parts {
-                    spec.facts_rx = Some(rx);
-                    spec.facts_charge = Some(charge);
-                    spec.facts_gap = Some(gap);
-                }
-                spec.cpu = Some(budget.cpu());
-
-                let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
-                let runtime = bitcoin_rs_index::runtime::DerivedIndexRuntime::new(wake_tx);
-                let body_source: Arc<dyn BlockBodySource> =
-                    Arc::new(StoredBlockBodySource::new(Arc::clone(&block_body_store)));
-                let lifecycle: Arc<
-                    arc_swap::ArcSwap<bitcoin_rs_index::runtime::DerivedIndexLifecycle>,
-                > = Arc::new(arc_swap::ArcSwap::from_pointee(
-                    bitcoin_rs_index::runtime::DerivedIndexLifecycle::Opening,
-                ));
-                let adapter = Arc::new(bitcoin_rs_index::runtime::DerivedIndexQueryAdapter::new(
-                    Arc::clone(&lifecycle),
-                ));
-                let generation = bitcoin_rs_index::runtime::Generation::new(spec.epoch);
-                Some((
-                    runtime,
-                    TxIndexSpawn {
-                        spec,
-                        generation,
-                        body_source,
-                        wake_rx,
-                        recovery_reporter: Arc::clone(&recovery_reporter),
-                    },
-                    lifecycle,
-                    adapter,
-                ))
-            }
-            None => None,
         };
         let derived_index_status =
             Arc::new(bitcoin_rs_index::runtime::DerivedIndexCapability::new(
@@ -577,7 +567,7 @@ impl NodeState {
                 derived_index_parts
                     .as_ref()
                     .map(|(runtime, _, _, _)| Arc::clone(runtime)),
-                derived_index_capabilities(&config),
+                capabilities,
             ));
         let outbound_full_relay_slots = if config.p2p.fast_sync {
             FAST_OUTBOUND_PEER_TARGET
@@ -596,6 +586,7 @@ impl NodeState {
                     ..config.p2p.overlay.clone()
                 },
                 listen_addrs: config.p2p.listen.clone(),
+                onion_listener: config.p2p.onion_listener,
                 address_book_path: Some(config.data_dir.join("peers.dat")),
                 asmap_path: config.p2p.asmap.clone(),
                 allow_local_addresses: config.network
@@ -630,6 +621,8 @@ impl NodeState {
                     }
                 },
                 v2_transport: config.p2p.v2_transport,
+                v2_only: config.p2p.v2_only,
+                blocksonly: config.p2p.blocksonly,
                 relay_offers: config.p2p.relay_offers,
                 ..bitcoin_rs_p2p::P2pServiceConfig::default()
             },
@@ -684,7 +677,7 @@ impl NodeState {
             derived_index_parts
                 .as_ref()
                 .map(|(runtime, _, _, _)| Arc::clone(runtime)),
-            facts_queue.clone(),
+            facts_queue,
             Arc::clone(&mining_generation),
             Some(Arc::clone(&mempool_gateway)),
         )

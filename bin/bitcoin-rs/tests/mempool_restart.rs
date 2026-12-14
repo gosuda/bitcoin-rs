@@ -5,7 +5,7 @@ use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::{OutPoint, Sequence, Transaction};
-use bitcoin_rs_e2e::{Kind, ProcessNode, SpawnOptions, helpers};
+use bitcoin_rs_e2e::{Error, Kind, ProcessNode, SpawnOptions, helpers};
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, json};
 
 use crate::support::TestError;
@@ -176,6 +176,74 @@ fn restart_retries_only_uncompleted_local_initial_broadcasts() -> TestResult {
     Ok(())
 }
 
+// API-02, MPL-02
+#[test]
+fn snapshot_rpcs_revalidate_after_restart_without_replaying_local_state() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("node/mempool-snapshot.dat");
+    let saved = dir.path().join("rpc-snapshot.dat");
+    let mut node = ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &options(true), dir)?;
+    let (parent, child) = parent_and_child(&mut node)?;
+    let child_id = child.compute_txid().to_string();
+    node.rpc("prioritisetransaction", &json!([child_id, 0, 2_000]))?;
+    assert_eq!(
+        node.rpc("savemempool", &json!([]))?,
+        json!({"filename": "mempool-snapshot.dat"})
+    );
+    std::fs::rename(&file, &saved)?;
+    node.rpc(
+        "generateblock",
+        &json!(["raw(51)", [serialize_hex(&parent)]]),
+    )?;
+    let dir = node.stop_keep_datadir()?;
+    std::fs::remove_file(&file)?;
+
+    let mut node = ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &options(true), dir)?;
+    for method in ["savemempool", "importmempool"] {
+        assert!(matches!(
+            node.rpc(method, &json!([saved])),
+            Err(Error::Rpc { code: -1, .. })
+        ));
+        assert!(matches!(
+            node.rpc(method, &json!({"filename": saved})),
+            Err(Error::Rpc { code: -8, .. })
+        ));
+    }
+    assert!(matches!(
+        node.rpc("importmempool", &json!([])),
+        Err(Error::Rpc { code: -5, .. })
+    ));
+    assert!(helpers::mempool_txids(&mut node)?.is_empty());
+    std::fs::rename(&saved, &file)?;
+    node.rpc("prioritisetransaction", &json!([child_id, 0, 1_000]))?;
+    let sequence = node.rpc("getrawmempool", &json!([false, true]))?["mempool_sequence"]
+        .as_u64()
+        .ok_or(TestError::Missing("mempool sequence"))?;
+    for (imported, skipped) in [(1, 1), (0, 2)] {
+        assert_eq!(
+            node.rpc("importmempool", &json!([]))?,
+            json!({
+                "candidates": 2,
+                "imported": imported,
+                "skipped": skipped,
+                "limited": 0,
+                "timed_out": false
+            })
+        );
+        assert_eq!(
+            node.rpc("getrawmempool", &json!([false, true]))?["mempool_sequence"],
+            sequence + 1
+        );
+        let entry = node.rpc("getmempoolentry", &json!([child_id]))?;
+        assert_eq!(entry["fees"]["modified"], json!(0.00011));
+        assert_eq!(entry["unbroadcast"], false);
+    }
+    assert_membership(&mut node, &[&child])?;
+    node.stop()?;
+    Ok(())
+}
+
+// API-02
 #[test]
 fn clean_restart_restores_dependencies_priority_lookup_and_mining() -> TestResult {
     let mut node = ProcessNode::spawn_with(Kind::BitcoinRs, &options(true))?;
@@ -199,6 +267,12 @@ fn clean_restart_restores_dependencies_priority_lookup_and_mining() -> TestResul
 
     let before_disabled = std::fs::read(&file)?;
     let mut node = ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &options(false), dir)?;
+    for method in ["importmempool", "savemempool"] {
+        assert!(matches!(
+            node.rpc(method, &json!([])),
+            Err(Error::Rpc { code: -32603, .. })
+        ));
+    }
     assert_eq!(helpers::mempool_txids(&mut node)?, Vec::<String>::new());
     let dir = node.stop_keep_datadir()?;
     assert_eq!(std::fs::read(&file)?, before_disabled);

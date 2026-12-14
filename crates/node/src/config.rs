@@ -42,13 +42,19 @@ pub enum ConfigError {
     InvalidBoolean(String),
     #[error("--pool requires the pool build feature")]
     PoolFeatureRequired,
+    #[error("--pool-solo cannot be combined with --pool, PPLNS ledger or reward settings, or SV2")]
+    PoolSoloConflict,
+    #[error("--pool-solo requires a payment address script")]
+    PoolSoloDestination,
     #[error("--pool-datadir must not be empty")]
     PoolDatadirEmpty,
     #[error("data-dir must not be empty")]
     DataDirEmpty,
     #[error("invalid log level {level:?}")]
     InvalidLogLevel { level: String },
-    #[error("--pool requires an explicit --pool-v1-bind or --pool-sv2-bind")]
+    #[error(
+        "--pool requires --pool-v1-bind or --pool-sv2-bind; --pool-solo requires --pool-v1-bind"
+    )]
     PoolBindMissing,
     #[error("pool listener addresses must differ")]
     PoolBindsEqual,
@@ -94,7 +100,7 @@ pub enum ConfigError {
     },
     #[error("pool share target must match configured difficulty")]
     PoolShareTargetMismatch,
-    #[error("pool sub-options require --pool")]
+    #[error("pool sub-options require --pool or --pool-solo")]
     PoolSuboptionsWithoutPool,
     #[error("--pool requires --pool-reward-script")]
     PoolRewardScriptMissing,
@@ -106,9 +112,11 @@ pub enum ConfigError {
     PoolRewardScriptHex,
     #[error("--pool requires --pool-datadir")]
     PoolDatadirMissing,
-    #[error("--pool requires --pool-share-difficulty")]
+    #[error("--pool and --pool-solo require --pool-share-difficulty")]
     PoolShareDifficultyMissing,
-    #[error("--mining-payout-address must encode the --pool-reward-script scriptPubKey")]
+    #[error(
+        "--mining-payout-address must match the --pool-reward-script or --pool-solo destination"
+    )]
     PoolPayoutScriptMismatch,
     #[error("invalid mining payout address: {parse_error}")]
     PayoutAddressInvalid {
@@ -143,7 +151,7 @@ pub enum ConfigError {
     RpcConnectionLimits,
     #[error("Esplora query limit must be positive")]
     EsploraMaxQueries,
-    #[error("public-bind and rpc-bind must not overlap")]
+    #[error("RPC listener addresses (rpc-bind and public-bind) must not overlap")]
     RpcBindOverlap,
     #[error("public allowed host must not be empty")]
     PublicAllowedHostEmpty,
@@ -171,6 +179,8 @@ pub enum ConfigError {
     AssumeValidHeightNotAnchor { height: u32, network: &'static str },
     #[error("--p2p-stale-tip-prefers-blocks requires --p2p-stale-tip-relay")]
     StaleTipPrefersBlocks,
+    #[error("--v2only requires --v2transport=true")]
+    V2OnlyRequiresTransport,
     #[error(transparent)]
     Zmq(#[from] bitcoin_rs_wire::zmq::ZmqConfigError),
     #[error(transparent)]
@@ -217,7 +227,9 @@ pub enum ConfigError {
     },
     #[error("{flag} requires --txindex")]
     IndexBundleRequiresTxindex { flag: &'static str },
-    #[error("transaction, script and compact-filter indexing are not compatible with -prune")]
+    #[error(
+        "transaction, script, compact-filter and silent-payment indexing are not compatible with -prune"
+    )]
     PruneWithIndexes,
     #[error(
         "prune target {prune_target_mb} MiB exceeds the {max_prune_target_mb} MiB limit that getblockchaininfo can report"
@@ -296,6 +308,7 @@ const DEFAULT_DBCACHE_MB: u64 = 450;
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
+    pub solo: bool,
     pub datadir: PathBuf,
     pub v1_bind: Option<SocketAddr>,
     pub sv2_bind: Option<SocketAddr>,
@@ -334,7 +347,9 @@ impl PoolConfig {
         self.validate_limits_and_payout()?;
         #[cfg(feature = "pool")]
         {
-            self.ledger_config().validate()?;
+            if !self.solo {
+                self.ledger_config().validate()?;
+            }
             match bitcoin_rs_wire::mining::pool::ShareTarget::from_pool_difficulty_decimal(
                 &self.share_difficulty,
             ) {
@@ -351,7 +366,10 @@ impl PoolConfig {
         if !cfg!(feature = "pool") {
             return Err(ConfigError::PoolFeatureRequired);
         }
-        if self.datadir.as_os_str().is_empty() {
+        if self.solo && (self.sv2_bind.is_some() || self.sv2_authority_key.is_some()) {
+            return Err(ConfigError::PoolSoloConflict);
+        }
+        if !self.solo && self.datadir.as_os_str().is_empty() {
             return Err(ConfigError::PoolDatadirEmpty);
         }
         if self.v1_bind.is_none() && self.sv2_bind.is_none() {
@@ -395,6 +413,13 @@ impl PoolConfig {
             && usize::try_from(self.max_connections_per_ip).is_ok())
         {
             return Err(ConfigError::PoolConnectionLimitsBounds);
+        }
+        if self.solo {
+            #[cfg(feature = "pool")]
+            if !bitcoin_rs_wire::mining::pool::is_solo_destination(&self.reward_script) {
+                return Err(ConfigError::PoolSoloDestination);
+            }
+            return Ok(());
         }
         if self.window_work == 0 {
             return Err(ConfigError::PoolWindowWork);
@@ -492,60 +517,69 @@ fn parse_reward_script_hex(reward: &str) -> Result<Vec<u8>, ConfigError> {
         .collect::<Result<Vec<u8>, ConfigError>>()
 }
 
-fn resolve_pool(settings: &UserConfig) -> Result<Option<PoolConfig>, ConfigError> {
-    let pool = &settings.pool;
-    if !pool.enabled.unwrap_or(false) {
-        if pool.datadir.is_some()
+fn resolve_pool(
+    pool: crate::options::PoolOverrides,
+    network: Network,
+) -> Result<Option<PoolConfig>, ConfigError> {
+    let pooled_settings = pool.datadir.is_some()
+        || pool.sv2_bind.is_some()
+        || pool.sv2_authority_key.is_some()
+        || pool.window_work.is_some()
+        || pool.fee_bps.is_some()
+        || pool.reward_script.is_some()
+        || pool.maturity.is_some()
+        || pool.payout_confirmations.is_some()
+        || pool.reorg_watch_depth.is_some()
+        || pool.min_payout_sat.is_some()
+        || pool.max_payout_outputs.is_some();
+    let solo = pool.solo.is_some();
+    let (datadir, reward_script) = if let Some(address) = pool.solo {
+        if pool.enabled.is_some() || pooled_settings {
+            return Err(ConfigError::PoolSoloConflict);
+        }
+        (PathBuf::new(), decode_payout_script(network, &address)?)
+    } else if pool.enabled.unwrap_or(false) {
+        let reward = pool
+            .reward_script
+            .as_deref()
+            .ok_or(ConfigError::PoolRewardScriptMissing)?;
+        let script = parse_reward_script_hex(reward)?;
+        (pool.datadir.ok_or(ConfigError::PoolDatadirMissing)?, script)
+    } else {
+        if pooled_settings
             || pool.v1_bind.is_some()
-            || pool.sv2_bind.is_some()
-            || pool.sv2_authority_key.is_some()
             || pool.allow_non_loopback.is_some()
             || pool.max_connections.is_some()
             || pool.max_connections_per_ip.is_some()
             || pool.share_difficulty.is_some()
-            || pool.window_work.is_some()
-            || pool.fee_bps.is_some()
-            || pool.reward_script.is_some()
-            || pool.maturity.is_some()
-            || pool.payout_confirmations.is_some()
-            || pool.reorg_watch_depth.is_some()
-            || pool.min_payout_sat.is_some()
-            || pool.max_payout_outputs.is_some()
         {
             return Err(ConfigError::PoolSuboptionsWithoutPool);
         }
         return Ok(None);
-    }
-    let reward = pool
-        .reward_script
-        .as_deref()
-        .ok_or(ConfigError::PoolRewardScriptMissing)?;
-    let reward_script = parse_reward_script_hex(reward)?;
+    };
+    let share_difficulty = pool
+        .share_difficulty
+        .ok_or(ConfigError::PoolShareDifficultyMissing)?;
     Ok(Some(PoolConfig {
-        datadir: pool
-            .datadir
-            .clone()
-            .ok_or(ConfigError::PoolDatadirMissing)?,
+        solo,
+        datadir,
         v1_bind: pool.v1_bind,
         sv2_bind: pool.sv2_bind,
-        sv2_authority_key: pool.sv2_authority_key.clone(),
+        sv2_authority_key: pool.sv2_authority_key,
         allow_non_loopback: pool.allow_non_loopback.unwrap_or(false),
         max_connections: pool.max_connections.unwrap_or(128),
         max_connections_per_ip: pool.max_connections_per_ip.unwrap_or(8),
-        share_difficulty: pool
-            .share_difficulty
-            .clone()
-            .ok_or(ConfigError::PoolShareDifficultyMissing)?,
         #[cfg(feature = "pool")]
-        share_target: {
-            let text = pool
-                .share_difficulty
-                .as_deref()
-                .ok_or(ConfigError::PoolShareDifficultyMissing)?;
-            bitcoin_rs_wire::mining::pool::ShareTarget::from_pool_difficulty_decimal(text)
-                .map_err(|difficulty_error| ConfigError::PoolShareDifficulty { difficulty_error })?
+        share_target: bitcoin_rs_wire::mining::pool::ShareTarget::from_pool_difficulty_decimal(
+            &share_difficulty,
+        )
+        .map_err(|difficulty_error| ConfigError::PoolShareDifficulty { difficulty_error })?,
+        share_difficulty,
+        window_work: if solo {
+            0
+        } else {
+            pool.window_work.ok_or(ConfigError::PoolWindowWorkMissing)?
         },
-        window_work: pool.window_work.ok_or(ConfigError::PoolWindowWorkMissing)?,
         fee_bps: pool.fee_bps.unwrap_or(0),
         reward_script,
         maturity: pool.maturity.unwrap_or(100),
@@ -605,12 +639,15 @@ pub struct P2pConfig {
     pub overlay: bitcoin_rs_p2p::overlay::OverlayConfig,
     pub magic: [u8; 4],
     pub listen: Vec<SocketAddr>,
+    pub onion_listener: bool,
     pub dns_seeds_enabled: bool,
     pub asmap: Option<PathBuf>,
     pub noban_subnets: Vec<bitcoin_rs_p2p::IpSubnet>,
     pub connect: Vec<String>,
     pub fast_sync: bool,
+    pub blocksonly: bool,
     pub v2_transport: bool,
+    pub v2_only: bool,
     pub relay_offers: bitcoin_rs_p2p::RelayOffers,
     /// `-uacomment` values, composed into the subversion exactly as Core's
     /// `InitSubversion` does (`crates/primitives` `sub_version`).
@@ -620,6 +657,7 @@ pub struct P2pConfig {
 #[derive(Clone, Debug)]
 pub struct RpcConfig {
     pub bind: SocketAddr,
+    pub additional_binds: Vec<SocketAddr>,
     pub public_bind: Option<SocketAddr>,
     pub max_connections: usize,
     pub public_max_connections: usize,
@@ -633,6 +671,33 @@ pub struct RpcConfig {
     pub allow_bip125_argument: bool,
     pub compressed_transactions: bool,
     pub auth: Auth,
+}
+
+impl RpcConfig {
+    pub fn binds(&self) -> impl Iterator<Item = SocketAddr> + Clone {
+        std::iter::once(self.bind).chain(self.additional_binds.iter().copied())
+    }
+
+    fn validate_binds(&self) -> Result<(), ConfigError> {
+        if self.auth == Auth::GeneratedCookie && self.binds().any(|addr| !addr.ip().is_loopback()) {
+            return Err(ConfigError::RpcNonLoopbackNeedsAuth);
+        }
+        let mut listeners = self.binds().chain(self.public_bind);
+        while let Some(address) = listeners.next() {
+            let ip = address.ip().to_canonical();
+            if address.port() != 0
+                && listeners.clone().any(|other| {
+                    let other_ip = other.ip().to_canonical();
+                    address.port() == other.port()
+                        && ip.is_ipv4() == other_ip.is_ipv4()
+                        && (ip == other_ip || ip.is_unspecified() || other_ip.is_unspecified())
+                })
+            {
+                return Err(ConfigError::RpcBindOverlap);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -831,9 +896,7 @@ impl NodeConfig {
                 return Err(ConfigError::RpcPasswordDefault);
             }
         }
-        if !(self.rpc.bind.ip().is_loopback() || self.rpc.auth != Auth::GeneratedCookie) {
-            return Err(ConfigError::RpcNonLoopbackNeedsAuth);
-        }
+        self.rpc.validate_binds()?;
         if !(self.rpc.max_connections > 0 && self.rpc.public_max_connections > 0) {
             return Err(ConfigError::RpcConnectionLimits);
         }
@@ -855,16 +918,6 @@ impl NodeConfig {
             .any(|origin| origin.trim().is_empty())
         {
             return Err(ConfigError::PublicAllowedOriginEmpty);
-        }
-        if !self.rpc.public_bind.is_none_or(|address| {
-            let management = self.rpc.bind;
-            address.port() == 0
-                || address.port() != management.port()
-                || (address.ip() != management.ip()
-                    && (address.is_ipv4() != management.is_ipv4()
-                        || (!address.ip().is_unspecified() && !management.ip().is_unspecified())))
-        }) {
-            return Err(ConfigError::RpcBindOverlap);
         }
         if !self.storage.backend.is_compiled_in() {
             return Err(ConfigError::StorageBackendUnsupported {
@@ -915,6 +968,7 @@ impl NodeConfig {
         if self.storage.prune_target_mb > 0
             && (self.indexes.txindex
                 || self.indexes.blockfilterindex
+                || self.rpc.silent_payments
                 || self.indexes.script_index != ScriptIndexMode::Disabled)
         {
             return Err(ConfigError::PruneWithIndexes);
@@ -939,6 +993,9 @@ impl NodeConfig {
     }
 
     fn validate_p2p_network(&self) -> Result<(), ConfigError> {
+        if self.p2p.v2_only && !self.p2p.v2_transport {
+            return Err(ConfigError::V2OnlyRequiresTransport);
+        }
         self.validate_overlay()?;
         self.validate_ua_comments()?;
         if self.p2p.magic != self.network.magic() {
@@ -990,6 +1047,9 @@ impl NodeConfig {
         }
         if overlay.i2p_accept && overlay.i2p_sam.is_none() {
             return Err(ConfigError::I2pAcceptRequiresSam);
+        }
+        if self.p2p.onion_listener {
+            bitcoin_rs_p2p::P2pServiceConfig::validate_onion_listener(overlay, &self.p2p.listen)?;
         }
         for target in &self.p2p.connect {
             match classify_endpoint(target) {
@@ -1053,6 +1113,17 @@ fn materialize_p2p(
     profile: &NetworkProfile,
     network: Network,
 ) -> P2pConfig {
+    let mut onion_listener = false;
+    let listen = if let Some(binds) = &settings.listen {
+        let mut listen = Vec::with_capacity(binds.len());
+        for bind in binds {
+            listen.push(bind.address);
+            onion_listener |= bind.onion;
+        }
+        listen
+    } else {
+        vec![profile.listen]
+    };
     P2pConfig {
         overlay: bitcoin_rs_p2p::overlay::OverlayConfig {
             proxy: settings.proxy,
@@ -1072,10 +1143,8 @@ fn materialize_p2p(
                 .unwrap_or_else(|| network.default_p2p_port()),
         },
         magic: settings.magic.unwrap_or(profile.magic),
-        listen: settings
-            .listen
-            .clone()
-            .unwrap_or_else(|| profile.listen.clone()),
+        listen,
+        onion_listener,
         dns_seeds_enabled: settings.dns_seeds.unwrap_or(profile.dns_seeds),
         asmap: settings.asmap.clone(),
         noban_subnets: settings.noban_subnets.clone().unwrap_or_default(),
@@ -1084,7 +1153,9 @@ fn materialize_p2p(
             .clone()
             .unwrap_or_else(|| profile.connect.clone()),
         fast_sync: settings.fast_sync.unwrap_or(false),
+        blocksonly: settings.blocksonly.unwrap_or(false),
         v2_transport: settings.v2_transport.unwrap_or(true),
+        v2_only: settings.v2_only.unwrap_or(false),
         relay_offers: bitcoin_rs_p2p::RelayOffers {
             package_relay: settings.package_relay.unwrap_or(false),
             bip333_aliases: settings.bip333_aliases.unwrap_or(false),
@@ -1100,8 +1171,10 @@ fn materialize_rpc(
     profile: &NetworkProfile,
     auth: Auth,
 ) -> RpcConfig {
+    let mut binds = settings.bind.as_deref().unwrap_or_default().iter().copied();
     RpcConfig {
-        bind: settings.bind.unwrap_or(profile.rpc_bind),
+        bind: binds.next().unwrap_or(profile.rpc_bind),
+        additional_binds: binds.collect(),
         public_bind: settings.public_bind,
         max_connections: settings.max_connections.unwrap_or(128),
         public_max_connections: settings.public_max_connections.unwrap_or(128),
@@ -1189,7 +1262,7 @@ pub fn resolve(layers: &[&UserConfig]) -> Result<NodeConfig, ConfigError> {
     let selection = settings.network.unwrap_or(NetworkSelection::Mainnet);
     let mempool_limits = resolve_mempool_limits(&settings)?;
     let mut config = NodeConfig::materialize(&settings, selection, mempool_limits);
-    config.pool = resolve_pool(&settings)?;
+    config.pool = resolve_pool(settings.pool, config.network)?;
     if let Some(weight) = settings.mining.reserved_weight {
         config.mining.coinbase_reserve = bitcoin_rs_wire::mining::CoinbaseReserve::external(weight);
     }
@@ -1220,7 +1293,7 @@ fn rpc_auth(settings: &UserConfig) -> Auth {
 
 struct NetworkProfile {
     magic: [u8; 4],
-    listen: Vec<SocketAddr>,
+    listen: SocketAddr,
     dns_seeds: bool,
     connect: Vec<String>,
     rpc_bind: SocketAddr,
@@ -1237,7 +1310,7 @@ impl NetworkProfile {
             } else {
                 network.magic()
             },
-            listen: vec![SocketAddr::from(([0, 0, 0, 0], network.default_p2p_port()))],
+            listen: SocketAddr::from(([0, 0, 0, 0], network.default_p2p_port())),
             dns_seeds: !drynet4,
             connect: if drynet4 {
                 vec![DRYNET4_CONNECT.to_owned()]
@@ -1279,7 +1352,7 @@ fn decode_payout_script(network: Network, address: &str) -> Result<Vec<u8>, Conf
             network: network.identity_name(),
             network_error: Box::new(network_error),
         })?;
-    Ok(checked.script_pubkey().as_bytes().to_vec())
+    Ok(checked.script_pubkey().into_bytes())
 }
 
 const DEFAULT_RPC_USER: &str = "bitcoin-rs";
@@ -1540,6 +1613,94 @@ mod tests {
         assert!(super::resolve(&[&layer]).is_ok());
     }
 
+    #[test]
+    fn solo_checks_the_final_network_and_never_accepts_raw_script_hex() {
+        let mut layer = UserConfig::default();
+        layer.pool.solo = Some("1BoatSLRHtKNngkdXEeobR76b53LETtpyT".to_owned());
+        layer.pool.v1_bind = Some(SocketAddr::from(([127, 0, 0, 1], 3333)));
+        layer.pool.share_difficulty = Some("1".to_owned());
+        let regtest = UserConfig {
+            network: Some(NetworkSelection::Regtest),
+            ..UserConfig::default()
+        };
+        assert!(matches!(
+            super::resolve(&[&layer, &regtest]),
+            Err(ConfigError::PayoutAddressNetwork { .. })
+        ));
+        #[cfg(not(feature = "pool"))]
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::PoolFeatureRequired)
+        ));
+        layer.pool.solo = Some("51".to_owned());
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::PayoutAddressInvalid { .. })
+        ));
+    }
+
+    #[cfg(feature = "pool")]
+    #[test]
+    fn solo_uses_only_the_checked_address_and_shared_sv1_policy() -> Result<(), TestError> {
+        let mut layer: UserConfig = toml::from_str(
+            r#"
+pool_solo = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+pool_v1_bind = "127.0.0.1:3333"
+pool_share_difficulty = "1"
+"#,
+        )?;
+        let mut config = super::resolve(&[&layer])?;
+        let pool = config
+            .pool
+            .as_mut()
+            .ok_or(TestError::Missing("solo configuration"))?;
+        assert!(pool.solo);
+        assert_eq!(
+            bitcoin_rs_consensus::primitives::hex::hex_encode(&pool.reward_script),
+            "76a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac"
+        );
+        assert!(pool.datadir.as_os_str().is_empty());
+        pool.sv2_bind = Some(SocketAddr::from(([127, 0, 0, 1], 3334)));
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::PoolSoloConflict)
+        ));
+        let pool = config
+            .pool
+            .as_mut()
+            .ok_or(TestError::Missing("solo configuration"))?;
+        pool.sv2_bind = None;
+        pool.reward_script = vec![0x00, 0x02, 0x01, 0x02];
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::PoolSoloDestination)
+        ));
+        layer.mining.payout_address = Some("1BitcoinEaterAddressDontSendf59kuE".to_owned());
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::PoolPayoutScriptMismatch)
+        ));
+        layer.mining.payout_address = None;
+
+        layer.pool.v1_bind = None;
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::PoolBindMissing)
+        ));
+        layer.pool.v1_bind = Some(SocketAddr::from(([0, 0, 0, 0], 3333)));
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::PoolNonLoopback)
+        ));
+        layer.pool.allow_non_loopback = Some(true);
+        layer.pool.share_difficulty = None;
+        assert!(matches!(
+            super::resolve(&[&layer]),
+            Err(ConfigError::PoolShareDifficultyMissing)
+        ));
+        Ok(())
+    }
+
     #[cfg(not(feature = "pool"))]
     #[test]
     fn pool_requires_compiled_feature() {
@@ -1670,6 +1831,7 @@ mod tests {
             .pool
             .datadir
             .ok_or(TestError::Missing("pool directory"))?;
+        assert!(!pool.solo);
         assert_eq!(pool.datadir, expected_datadir);
         assert_eq!(pool.v1_bind, base.pool.v1_bind);
         assert!(pool.sv2_bind.is_none());
@@ -2044,6 +2206,61 @@ mod tests {
         auth.to_rpc_auth(dir.path())?;
         let second = std::fs::read_to_string(&path)?;
         assert_ne!(first, second, "each startup must rotate the cookie");
+        Ok(())
+    }
+
+    #[test]
+    fn onion_listener_rejects_ambiguous_or_incompatible_overlay_endpoints() -> Result<(), TestError>
+    {
+        let tagged: UserConfig = toml::from_str("p2p_listen = ['127.0.0.1:18448=onion']")?;
+        let p2p = super::resolve(&[&tagged])?.p2p;
+        assert!(p2p.onion_listener);
+        assert_eq!(p2p.listen, [SocketAddr::from(([127, 0, 0, 1], 18448))]);
+        for incompatible in [
+            "p2p_listen = ['127.0.0.1:0=onion']",
+            "p2p_listen = ['0.0.0.0:18448=onion']",
+            "p2p_listen = ['[::]:18448=onion']",
+            "p2p_listen = ['192.0.2.1:18448=onion']",
+            "p2p_listen = ['127.0.0.1:18448=onion', '[::1]:18449=onion']",
+            "onlynet = ['ipv4']",
+            "proxy = '127.0.0.1:18448'\ndns_seeds_enabled = false",
+            "onion_proxy = '127.0.0.1:18448'\ndns_seeds_enabled = false",
+            "i2p_sam = '127.0.0.1:18448'\ndns_seeds_enabled = false",
+            "tor_control = '127.0.0.1:9051'\nonion_proxy = '127.0.0.1:9050'\ndns_seeds_enabled = false",
+        ] {
+            let upper: UserConfig = toml::from_str(incompatible)?;
+            assert!(
+                matches!(
+                    super::resolve(&[&tagged, &upper]),
+                    Err(ConfigError::Overlay(_))
+                ),
+                "{incompatible}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn onion_listener_does_not_supply_an_outbound_route_or_override_dns_policy()
+    -> Result<(), TestError> {
+        let tagged: UserConfig = toml::from_str("p2p_listen = ['127.0.0.1:18448=onion']")?;
+        let only: UserConfig = toml::from_str("onlynet = ['onion']")?;
+        let proxy: UserConfig = toml::from_str("onion_proxy = '127.0.0.1:9050'")?;
+        let no_dns: UserConfig = toml::from_str("dns_seeds_enabled = false")?;
+        assert!(matches!(
+            super::resolve(&[&tagged, &only]),
+            Err(ConfigError::OnlynetOnion)
+        ));
+        assert!(matches!(
+            super::resolve(&[&tagged, &only, &proxy]),
+            Err(ConfigError::PrivacyRequiresDnsOff)
+        ));
+        let routed = super::resolve(&[&tagged, &only, &proxy, &no_dns])?;
+        assert!(routed.p2p.onion_listener);
+        assert_eq!(
+            routed.p2p.overlay.onion_proxy,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
         Ok(())
     }
 
@@ -2466,11 +2683,39 @@ mod tests {
     }
 
     #[test]
+    fn additional_rpc_binds_cannot_bypass_auth_or_collide_with_another_listener()
+    -> Result<(), TestError> {
+        let mut config = NodeConfig::default_for_network(super::Network::Regtest);
+        config.rpc.additional_binds = vec!["[::1]:18443".parse()?, "0.0.0.0:8000".parse()?];
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::RpcNonLoopbackNeedsAuth)
+        ));
+        config.rpc.auth = Auth::basic("operator", "secret");
+        config.validate()?;
+        for address in ["127.0.0.1:18443", "[::]:18443", "127.0.0.1:8000"] {
+            config.rpc.additional_binds.push(address.parse()?);
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::RpcBindOverlap)
+            ));
+            config.rpc.additional_binds.pop();
+            config.rpc.public_bind = Some(address.parse()?);
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::RpcBindOverlap)
+            ));
+            config.rpc.public_bind = None;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rpc_rejects_missing_or_public_credentials() {
         let binding = SocketAddr::from(([0, 0, 0, 0], 8332));
         let exposed = UserConfig {
             rpc: RpcOverrides {
-                bind: Some(binding),
+                bind: Some(vec![binding]),
                 ..RpcOverrides::default()
             },
             ..UserConfig::default()
@@ -2513,7 +2758,7 @@ mod tests {
 
         let explicit_password = UserConfig {
             rpc: RpcOverrides {
-                bind: Some(binding),
+                bind: Some(vec![binding]),
                 password: Some("non-default-secret".to_owned()),
                 ..RpcOverrides::default()
             },
@@ -2527,7 +2772,7 @@ mod tests {
 
         let explicit_cookie = UserConfig {
             rpc: RpcOverrides {
-                bind: Some(binding),
+                bind: Some(vec![binding]),
                 cookie: Some(PathBuf::from("/operator/auth.cookie")),
                 ..RpcOverrides::default()
             },
@@ -3158,6 +3403,22 @@ mod tests {
             matches!(error, ConfigError::AssumeValidHeightWithFullMode { .. }),
             "{error:?}"
         );
+    }
+
+    #[cfg(feature = "silent-payments")]
+    #[test]
+    fn silent_payments_alone_requires_unpruned_history() -> Result<(), TestError> {
+        let mut config = NodeConfig::default_for_network(super::Network::Regtest);
+        config.rpc.silent_payments = true;
+        config.validate()?;
+        for target in [1, MIN_PRUNE_TARGET_MB] {
+            config.storage.prune_target_mb = target;
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::PruneWithIndexes)
+            ));
+        }
+        Ok(())
     }
 
     #[test]

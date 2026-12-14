@@ -8,7 +8,7 @@ The `--config` file is strict. An unknown key is an error. The `--bitcoin-conf` 
 
 Boolean values in `bitcoin.conf` follow Core's `InterpretBool`: an empty value is true, and any other value goes through Core's `LocaleIndependentAtoi`. That parser trims surrounding whitespace, accepts one leading `+` (but answers 0 for `+-`), parses only the numeric prefix of the value, and saturates out-of-range numbers at the 32-bit limits. So `dnsseed=2`, `dnsseed=+1`, `dnsseed=1abc`, and `dnsseed=2147483648` are true, while `dnsseed=0`, `dnsseed=true`, and `dnsseed=--1` are false.
 
-A key of the form `no<key>` negates a key that has a `bitcoin.conf` alias in the tables below, following Core's negation rule. `no<key>=1` (or any value that reads as true) stores the false reading: booleans become false, integer keys become `0`, string keys hold the word `0`, repeatable keys (`uacomment`, `onlynet`) become empty lists, and address, path, and `listen` keys are cleared. `no<key>=0` stores the true reading: booleans become true, integer keys become `1`, string and path keys hold the word `1`, repeatable keys still become empty lists, and an address key then refuses the word `1` as an invalid address, exactly like a literal line. Keys without a `bitcoin.conf` alias keep being ignored, with or without the `no` prefix.
+A key of the form `no<key>` negates a key that has a `bitcoin.conf` alias in the tables below, following Core's negation rule. For `norpcbind`, see the RPC rules below. `no<key>=1` (or any value that reads as true) stores the false reading: booleans become false, integer keys become `0`, string keys hold the word `0`, repeatable keys (`uacomment`, `onlynet`) become empty lists, and address, path, and `listen` keys are cleared. `no<key>=0` stores the true reading: booleans become true, integer keys become `1`, string and path keys hold the word `1`, repeatable keys still become empty lists, and an address key then refuses the word `1` as an invalid address, exactly like a literal line. Keys without a `bitcoin.conf` alias keep being ignored, with or without the `no` prefix.
 
 A line, a key, and a value are trimmed with the space, tab, carriage return, and line feed characters only, as in Core; any other leading or trailing whitespace is part of the key or the value.
 
@@ -42,7 +42,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | --- | --- | --- | --- |
 | `p2p_magic` | `BITCOIN_RS_P2P_MAGIC` | no | network magic |
 | `ua_comments` | no | `uacomment` (repeatable) | empty |
-| `p2p_listen` | `BITCOIN_RS_P2P_LISTEN` | `listen` (`0` and `nolisten` clear the list) | `0.0.0.0:<p2p port>` |
+| `p2p_listen` | `BITCOIN_RS_P2P_LISTEN` | `bind` (repeatable), `listen` | `0.0.0.0:<p2p port>` |
 | `dns_seeds_enabled` | `BITCOIN_RS_DNS_SEEDS_ENABLED` | `dnsseed` | `true`; `false` for `drynet4` |
 | `asmap` | `BITCOIN_RS_ASMAP` | no | unset |
 | `p2p_noban` | `BITCOIN_RS_P2P_NOBAN` | no | empty |
@@ -58,10 +58,18 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `onlynet` | `BITCOIN_RS_ONLYNET` | `onlynet` | empty (all networks) |
 | `fast_sync` | `BITCOIN_RS_FAST_SYNC` | no | `false` |
 | `v2_transport` | `BITCOIN_RS_V2_TRANSPORT` | `v2transport` | `true` |
+| `v2_only` | `BITCOIN_RS_V2_ONLY` | `v2only` | `false` |
+| `blocksonly` | `BITCOIN_RS_BLOCKSONLY` | `blocksonly` | `false` |
 | `p2p_package_relay` | `BITCOIN_RS_P2P_PACKAGE_RELAY` | no | `false` |
 | `p2p_bip333_aliases` | `BITCOIN_RS_P2P_BIP333_ALIASES` | no | `false` |
 | `p2p_stale_tip_relay` | `BITCOIN_RS_P2P_STALE_TIP_RELAY` | no | `false` |
 | `p2p_stale_tip_prefers_blocks` | `BITCOIN_RS_P2P_STALE_TIP_PREFERS_BLOCKS` | no | `false` |
+
+`p2p_listen` takes a TOML array of socket addresses. Use commas in `BITCOIN_RS_P2P_LISTEN` or repeat `bind=` in `bitcoin.conf`. The highest-priority list replaces all earlier entries, including their tags. Do not combine `bind` and `listen=0` in the same section.
+
+For an externally managed onion service, use `p2p_listen = ["127.0.0.1:8334=onion"]` in TOML or `bind=127.0.0.1:8334=onion` in `bitcoin.conf`. The `=onion` tag requires a single loopback listener with a fixed, nonzero port. It cannot share a socket with a proxy or SAM bridge or run with `tor_control`. If `onlynet` restricts the available networks, include `onion`. The tag does not supply an outbound route.
+
+`v2_only = true` requires encrypted BIP324 transport in both directions and disables v1 fallback. The node rejects `v2_only = true` together with `v2_transport = false`. The independent `blocksonly` setting disables high-bandwidth compact-block relay when true.
 
 `p2p_noban`, `connect`, and `onlynet` take TOML arrays of strings, and their environment form accepts a comma-separated list. A blank `BITCOIN_RS_ONLYNET` value is an error; unset it to keep the file value. `ua_comments` takes one comment per array entry or repeated `uacomment=` line and has no environment form.
 
@@ -72,7 +80,7 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `silent_payments` | `BITCOIN_RS_SILENT_PAYMENTS` | no | `false` |
 | `deprecated_rpc` | `BITCOIN_RS_DEPRECATED_RPC` | `deprecatedrpc` | unset |
 | `compressed_transactions` | `BITCOIN_RS_COMPRESSED_TRANSACTIONS` | no | `false` |
-| `rpc_bind` | `BITCOIN_RS_RPC_BIND` | no | `127.0.0.1:<rpc port>` |
+| `rpc_bind` | `BITCOIN_RS_RPC_BIND` | `rpcbind` | `127.0.0.1:<rpc port>` |
 | `public_bind` | `BITCOIN_RS_PUBLIC_BIND` | no | unset |
 | `esplora_enabled` | `BITCOIN_RS_ESPLORA_ENABLED` | no | `true` |
 | `esplora_broadcast_enabled` | `BITCOIN_RS_ESPLORA_BROADCAST_ENABLED` | no | `true` |
@@ -85,6 +93,12 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `rpc_user` | `BITCOIN_RS_RPC_USER` | `rpcuser` | unset |
 | `rpc_password` | `BITCOIN_RS_RPC_PASSWORD` | `rpcpassword` | unset |
 | `rpc_cookie` | `BITCOIN_RS_RPC_COOKIE` | `rpccookiefile` | unset |
+
+`rpc_bind` accepts one socket string or a nonempty array, for example `rpc_bind = ["127.0.0.1:18443", "[::1]:18443"]`. Use a comma-separated list for `BITCOIN_RS_RPC_BIND`. In `bitcoin.conf`, repeat `rpcbind=` once per address. Only `bitcoin.conf` accepts a bare IP and supplies the selected network's default RPC port.
+
+The highest-priority layer that sets the list replaces it in full, in the order given. If the selected network section sets `rpcbind`, its list replaces the global list. `norpcbind=1` clears the list and restores the loopback default unless a later entry supplies an address. `norpcbind=0` is an invalid address.
+
+On a nonzero port, the node rejects duplicate addresses and a wildcard paired with any address in the same IP family. This check includes `public_bind` and treats IPv4-mapped IPv6 addresses as IPv4. Repeating port `0` requests independent ports. If any `rpc_bind` address is not loopback, set `rpc_password` or `rpc_cookie`. Without `public_bind`, every RPC listener also serves enabled REST and Esplora routes without authentication.
 
 `deprecated_rpc` accepts only the value `bip125`. The command-line forms are `--deprecatedrpc=bip125` and `-deprecatedrpc=bip125`; do not use `1` or `true`, which are refused.
 
@@ -118,28 +132,31 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 
 `bip360_p2mr_experiment` enforces the proposed BIP360 P2MR rule from the genesis block. It also enforces post-quantum signature checks in P2MR leaves from a third-party draft. The node refuses it on any network other than regtest, with the `kernel` engine, in a binary built without the `p2mr-pqsig` feature, and on a data directory that was created without it. The `RULE_PROFILE` file records `bip360-p2mr-v0.13.0-pqsig`. BIP360 version 0.13.0 checks leaf scripts even when the tree has only one leaf. With or without this key, the node refuses directories marked `bip360-p2mr` or `bip360-p2mr-pqsig`. Keep those directories unchanged. Start with an empty directory. See [getting started](https://github.com/gosuda/bitcoin-rs/blob/main/docs/getting-started.md#bip360-p2mr-regtest-experiment).
 
-`mining_payout_address` is optional when `pool` is true. When present with `pool` enabled, its scriptPubKey MUST equal `pool_reward_script`; resolution refuses a mismatch. A reward script with no address form runs without this key. Solo generation takes its address in the RPC call.
+`mining_payout_address` is optional when `pool` is true. When present with `pool` enabled, its scriptPubKey MUST equal `pool_reward_script`; resolution refuses a mismatch. A reward script with no address form runs without this key. With `pool_solo`, any `mining_payout_address` must encode the same script as the solo address. RPC generation takes its address in the call.
 
 `block_reserved_weight` reserves weight units for the block header, transaction count, and external coinbase. The CLI flag is `--block-reserved-weight`. Values are clamped to 2,000 through 4,000,000 weight units. Ordinary templates also reserve at least 400 sigop cost for the coinbase. An explicit typed coinbase budget uses its own size and sigop limits.
 
 ### Pool
 
-No pool key has a `bitcoin.conf` alias. Sub-options are refused when `pool` is false.
+No pool key has a `bitcoin.conf` alias. Both modes require the `pool` build feature. To enable the shared PPLNS pool, set `pool = true`. For solo Stratum V1, omit `pool` entirely and set `pool_solo` to an address on the selected network. The full reward goes to this address without a pool ledger.
+
+Solo mode requires `pool_v1_bind` with a nonzero port and `pool_share_difficulty` as a decimal string. It also accepts `pool_allow_non_loopback`, `pool_max_connections`, and `pool_max_connections_per_ip`. All other pool keys, including an explicit `pool = false`, conflict with solo mode even across configuration layers. Without either mode, the node rejects pool sub-options.
 
 | TOML key | Environment | Default |
 | --- | --- | --- |
 | `pool` | `BITCOIN_RS_POOL` | `false` |
-| `pool_datadir` | `BITCOIN_RS_POOL_DATADIR` | required |
-| `pool_v1_bind` | `BITCOIN_RS_POOL_V1_BIND` | unset |
+| `pool_solo` | `BITCOIN_RS_POOL_SOLO` | unset |
+| `pool_datadir` | `BITCOIN_RS_POOL_DATADIR` | required for PPLNS |
+| `pool_v1_bind` | `BITCOIN_RS_POOL_V1_BIND` | required for solo, otherwise unset |
 | `pool_sv2_bind` | `BITCOIN_RS_POOL_SV2_BIND` | unset |
 | `pool_sv2_authority_key` | `BITCOIN_RS_POOL_SV2_AUTHORITY_KEY` | unset |
 | `pool_allow_non_loopback` | `BITCOIN_RS_POOL_ALLOW_NON_LOOPBACK` | `false` |
 | `pool_max_connections` | `BITCOIN_RS_POOL_MAX_CONNECTIONS` | `128` |
 | `pool_max_connections_per_ip` | `BITCOIN_RS_POOL_MAX_CONNECTIONS_PER_IP` | `8` |
 | `pool_share_difficulty` | `BITCOIN_RS_POOL_SHARE_DIFFICULTY` | required |
-| `pool_window_work` | `BITCOIN_RS_POOL_WINDOW_WORK` | required |
+| `pool_window_work` | `BITCOIN_RS_POOL_WINDOW_WORK` | required for PPLNS |
 | `pool_fee_bps` | `BITCOIN_RS_POOL_FEE_BPS` | `0` |
-| `pool_reward_script` | `BITCOIN_RS_POOL_REWARD_SCRIPT` | required |
+| `pool_reward_script` | `BITCOIN_RS_POOL_REWARD_SCRIPT` | required for PPLNS |
 | `pool_maturity` | `BITCOIN_RS_POOL_MATURITY` | `100` |
 | `pool_payout_confirmations` | `BITCOIN_RS_POOL_PAYOUT_CONFIRMATIONS` | `6` |
 | `pool_reorg_watch_depth` | `BITCOIN_RS_POOL_REORG_WATCH_DEPTH` | `1000` |

@@ -1603,7 +1603,7 @@ mod esplora_fee_estimates {
     use bitcoin_rs_wire::Handler;
     use bitcoin_rs_wire::context::Context;
     use bitcoin_rs_wire::esplora::{Surface, route};
-    use sonic_rs::JsonValueTrait as _;
+    use sonic_rs::{JsonValueTrait as _, json};
 
     const VSIZE: u32 = 100;
     const HIGH_FEE_SATS: u64 = 10_000;
@@ -1629,28 +1629,28 @@ mod esplora_fee_estimates {
         }
     }
 
-    fn admit_batch(ctx: &Context, fee_sats: u64, entry_height: u32) -> Vec<Tx> {
-        let pool = ctx.mempool.gateway.pool();
-        let mut guard = pool.write();
-        let mut txs = Vec::new();
-        for index in 0_u64..2 {
-            let tx = spend(1_000 + u64::from(entry_height) * 16 + index);
-            txs.push(tx.clone());
-            if guard
+    fn admit_batch<const N: usize>(
+        ctx: &Context,
+        fees: [u64; N],
+        entry_height: u32,
+    ) -> [Arc<Tx>; N] {
+        let mut guard = ctx.mempool.gateway.pool().write();
+        let mut output = 1_000 + u64::from(entry_height) * 16;
+        fees.map(|fee| {
+            let tx = Arc::new(spend(output));
+            output += 1;
+            guard
                 .insert_entry(MempoolEntry::new(
-                    Arc::new(tx),
+                    Arc::clone(&tx),
                     VSIZE,
-                    fee_sats,
+                    fee,
                     1,
                     entry_height,
                     0,
                 ))
-                .is_err()
-            {
-                panic!("seeded entries must be admissible");
-            }
-        }
-        txs
+                .unwrap_or_else(|error| panic!("seeded entry must be admissible: {error}"));
+            tx
+        })
     }
 
     fn connect_block(ctx: &Context, confirmed: &[&Tx], height: u32) {
@@ -1691,10 +1691,10 @@ mod esplora_fee_estimates {
 
     fn confirmed_history(fee: u64, delay: u32) -> Arc<Context> {
         let ctx = Arc::new(Context::new());
-        admit_batch(&ctx, fee / 2, ENTRY_HEIGHT);
+        admit_batch(&ctx, [fee / 2; 2], ENTRY_HEIGHT);
         connect_block(&ctx, &[], ENTRY_HEIGHT + delay);
-        let txs = admit_batch(&ctx, fee, ENTRY_HEIGHT + delay);
-        let refs: Vec<_> = txs.iter().collect();
+        let txs = admit_batch(&ctx, [fee; 2], ENTRY_HEIGHT + delay);
+        let refs = txs.each_ref().map(Arc::as_ref);
         connect_block(&ctx, &refs, ENTRY_HEIGHT + 2 * delay);
         ctx
     }
@@ -1757,8 +1757,125 @@ mod esplora_fee_estimates {
         }
         assert!(parsed.get("6").is_some_and(|rate| *rate > 1.0));
         for target in ["144", "504", "1008"] {
-            assert_eq!(parsed.get(target), parsed.get("25"));
+            assert!(parsed.get(target).is_some_and(|rate| *rate > 0.0));
         }
+    }
+
+    // API-26
+    #[test]
+    fn fee_estimates_resolve_delays_beyond_twenty_five_blocks() {
+        for delay in [144, 504, 1008] {
+            let ctx = Arc::new(Context::new());
+            let txs = admit_batch(&ctx, [HIGH_FEE_SATS; 2], ENTRY_HEIGHT);
+            let refs = txs.each_ref().map(Arc::as_ref);
+            connect_block(&ctx, &refs, ENTRY_HEIGHT + delay);
+            let parsed = fee_estimates(&ctx);
+            assert_eq!(parsed, rpc_estimates(&ctx));
+            for target in (1..=25).chain([144, 504, 1008]) {
+                let rate = parsed.get(&target.to_string());
+                if target < delay {
+                    assert!(rate.is_none(), "delay {delay}, target {target}: {parsed:?}");
+                } else {
+                    assert!(
+                        rate.is_some_and(|fee| *fee > 0.0),
+                        "delay {delay}: {parsed:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // API-26
+    #[test]
+    fn fee_estimates_apply_mode_and_threshold_to_partial_success()
+    -> Result<(), bitcoin_rs_wire::RpcError> {
+        let ctx = Arc::new(Context::new());
+        let txs = admit_batch(&ctx, [HIGH_FEE_SATS; 10], ENTRY_HEIGHT);
+        let refs = txs.each_ref().map(Arc::as_ref);
+        connect_block(&ctx, &refs[..9], ENTRY_HEIGHT + 2);
+        let handler = Handler::new(Arc::clone(&ctx));
+        let projected = fee_estimates(&ctx);
+        for params in [
+            json!([2]),
+            json!([2, null]),
+            json!([2, "UNSET"]),
+            json!([2, "eCoNoMiCaL"]),
+        ] {
+            let estimate = handler.dispatch("estimatesmartfee", &params)?;
+            let Some(rate) = estimate.get("feerate").and_then(|value| value.as_f64()) else {
+                panic!("nine confirmations in ten must qualify for {params:?}: {estimate:?}");
+            };
+            assert_eq!(projected.get("2"), Some(&(rate * 100_000.0)));
+        }
+        let conservative = handler.dispatch(
+            "estimatesmartfee",
+            &json!({"conf_target": 2, "estimate_mode": "CoNsErVaTiVe"}),
+        )?;
+        assert!(conservative.get("feerate").is_none());
+        assert!(conservative.get("errors").is_some());
+
+        for params in [
+            json!([2]),
+            json!([2, null]),
+            json!([2, 0.95]),
+            json!([2, 1]),
+        ] {
+            let raw = handler.dispatch("estimaterawfee", &params)?;
+            assert!(raw.get("short").is_none(), "{params:?}: {raw:?}");
+            assert!(raw.get("medium").is_none(), "{params:?}: {raw:?}");
+            assert!(
+                raw.get("long").get("feerate").is_some(),
+                "{params:?}: {raw:?}"
+            );
+        }
+        for threshold in [0.0, 0.85] {
+            let raw = handler.dispatch(
+                "estimaterawfee",
+                &json!({"conf_target": 2, "threshold": threshold}),
+            )?;
+            for name in ["short", "medium", "long"] {
+                assert!(raw.get(name).get("feerate").is_some(), "{raw:?}");
+            }
+        }
+        Ok(())
+    }
+
+    // API-26
+    #[test]
+    fn estimaterawfee_uses_independent_horizons_and_omits_unsupported_targets()
+    -> Result<(), bitcoin_rs_wire::RpcError> {
+        let ctx = Arc::new(Context::new());
+        let fees = [10_000, 10_000, 5_000, 5_000, 2_000, 2_000];
+        let txs = admit_batch(&ctx, fees, ENTRY_HEIGHT);
+        let refs = txs.each_ref().map(Arc::as_ref);
+        connect_block(&ctx, &refs[..2], ENTRY_HEIGHT + 1);
+        connect_block(&ctx, &refs[2..4], ENTRY_HEIGHT + 2);
+        connect_block(&ctx, &refs[4..], ENTRY_HEIGHT + 3);
+        let handler = Handler::new(ctx);
+        let raw = handler.dispatch("estimaterawfee", &json!([1]))?;
+        let horizons = [
+            ("short", 1, 0.962_f64),
+            ("medium", 2, 0.9952),
+            ("long", 24, 0.99931),
+        ];
+        let [short, medium, long] = horizons.map(|(name, scale, decay)| {
+            let horizon = raw.get(name);
+            assert_eq!(horizon.get("scale").as_u64(), Some(scale));
+            assert_eq!(horizon.get("decay").as_f64(), Some(decay));
+            horizon
+                .get("feerate")
+                .as_f64()
+                .unwrap_or_else(|| panic!("missing {name} rate: {raw:?}"))
+        });
+        assert!(short > medium && medium > long && long > 0.0, "{raw:?}");
+
+        for target in [12, 13, 48, 49, 1008] {
+            let raw = handler.dispatch("estimaterawfee", &json!([target]))?;
+            for (name, max) in [("short", 12), ("medium", 48), ("long", 1008)] {
+                assert_eq!(raw.get(name).is_some(), target <= max, "{target}: {raw:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3283,6 +3400,28 @@ mod manifest_coverage {
         assert!(matches!(result, Err(RpcError::MethodDisabled(_))));
         #[cfg(not(feature = "silent-payments"))]
         assert!(matches!(result, Err(RpcError::MethodNotFound(_))));
+    }
+
+    #[test]
+    fn snapshot_controls_reject_non_array_args_before_accessing_the_snapshot() {
+        let handler = handler();
+        for method in ["savemempool", "importmempool"] {
+            for params in [
+                json!({"args": "other.dat"}),
+                json!({"args": {"filename": "other.dat"}}),
+                json!({"args": null}),
+                json!({"args": false}),
+                json!({"args": 1}),
+            ] {
+                assert!(
+                    matches!(
+                        handler.dispatch(method, &params),
+                        Err(RpcError::InvalidType(_))
+                    ),
+                    "{method} must not ignore a malformed positional prefix: {params}"
+                );
+            }
+        }
     }
 
     fn shipped(kind: SurfaceKind) -> impl Iterator<Item = &'static Entry> {
@@ -5094,7 +5233,6 @@ mod policy_contract {
                 p2p: state.p2p(),
                 local_services: state.p2p().local_services().to_u64(),
                 user_agent: state.p2p().user_agent().to_owned(),
-                v2_transport: state.config().p2p.v2_transport,
             },
             mining: MiningHandles {
                 mining_control: None,
@@ -19185,7 +19323,6 @@ mod support {
                         p2p: state.p2p(),
                         local_services: state.p2p().local_services().to_u64(),
                         user_agent: state.p2p().user_agent().to_owned(),
-                        v2_transport: state.config().p2p.v2_transport,
                     },
                     mining: bitcoin_rs_wire::context::MiningHandles {
                         mining_control: None,

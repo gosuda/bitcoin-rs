@@ -3,15 +3,72 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use bitcoin::hex::DisplayHex as _;
+use bitcoin_rs_consensus::latch::LatchReader;
 use bitcoin_rs_consensus::primitives::{OutPoint, consensus_bytes};
 use bitcoin_rs_mempool::MempoolEntry;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::context::Context;
+use crate::context::{Context, MempoolSnapshotControl};
 use crate::convert::{i64_saturated, sat_to_btc, signed_sat_to_btc, typed_to_sonic};
 use crate::error::RpcError;
 use crate::handlers::{optional_bool, parse_txid, required_str};
 use corepc_types::v31;
+
+fn snapshot_control<'a>(
+    ctx: &'a Context,
+    params: &Value,
+    cancellation: &LatchReader,
+) -> Result<&'a dyn MempoolSnapshotControl, RpcError> {
+    super::ensure_no_params(params)?;
+    if cancellation.is_triggered() {
+        return Err(snapshot_error(std::io::ErrorKind::Interrupted.into()));
+    }
+    ctx.mempool_snapshot_control
+        .as_deref()
+        .ok_or(RpcError::MethodDisabled("mempool snapshots are disabled"))
+}
+
+fn snapshot_error(error: std::io::Error) -> RpcError {
+    use std::io::ErrorKind;
+
+    let message = match error.kind() {
+        ErrorKind::WouldBlock => "mempool snapshot operation already in progress",
+        ErrorKind::Interrupted => "mempool snapshot operation interrupted",
+        ErrorKind::TimedOut => "mempool snapshot operation timed out",
+        ErrorKind::InvalidData => "invalid mempool snapshot or snapshot limit exceeded",
+        _ => "mempool snapshot operation failed",
+    };
+    RpcError::Misc(message.to_owned())
+}
+
+pub(crate) fn savemempool(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &LatchReader,
+) -> Result<Value, RpcError> {
+    snapshot_control(ctx, params, cancellation)?
+        .save()
+        .map_err(snapshot_error)?;
+    Ok(sonic_rs::json!({"filename": bitcoin_rs_mempool::snapshot::FILE_NAME}))
+}
+
+pub(crate) fn importmempool(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &LatchReader,
+) -> Result<Value, RpcError> {
+    let report = snapshot_control(ctx, params, cancellation)?
+        .import()
+        .map_err(snapshot_error)?
+        .ok_or(RpcError::NotFound("mempool snapshot"))?;
+    Ok(sonic_rs::json!({
+        "candidates": report.candidates,
+        "imported": report.imported,
+        "skipped": report.skipped,
+        "limited": report.limited,
+        "timed_out": report.timed_out,
+    }))
+}
 
 pub(crate) fn getmempoolinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     crate::handlers::ensure_no_params(params)?;
@@ -478,21 +535,108 @@ mod tests {
 
     use super::*;
 
+    // API-02
     #[test]
-    fn getmempoolinfo_emits_one_sat_per_vbyte_default_for_relay_fees() {
-        let ctx = Arc::new(Context::new());
-        let handler = crate::Handler::new(Arc::clone(&ctx));
-        let result = handler
-            .dispatch("getmempoolinfo", &json!([]))
-            .unwrap_or_else(|err| panic!("getmempoolinfo failed: {err}"));
-        let Some(min_relay) = result.get("minrelaytxfee").and_then(JsonValueTrait::as_f64) else {
-            panic!("minrelaytxfee missing: {result:?}");
-        };
+    fn snapshot_rpcs_reject_paths_and_options_before_checking_availability() {
+        let handler = crate::Handler::new(Arc::new(Context::new()));
+        for method in ["savemempool", "importmempool"] {
+            for (params, code) in [
+                (json!(["../other.dat"]), -1),
+                (json!({"args": ["/other.dat"]}), -1),
+                (json!({"filename": "other.dat"}), -8),
+                (json!({"path": "other.dat"}), -8),
+                (json!({"options": {"apply_fee_delta": true}}), -8),
+            ] {
+                let error = handler
+                    .dispatch(method, &params)
+                    .expect_err("invalid arguments");
+                assert_eq!(error.code(), code, "{method} {params}");
+            }
+            for params in [json!(null), json!([]), json!({})] {
+                assert!(matches!(
+                    handler.dispatch(method, &params),
+                    Err(RpcError::MethodDisabled(_))
+                ));
+            }
+        }
+    }
 
-        assert!(
-            (min_relay - 0.00001).abs() < 1e-9,
-            "expected ~0.00001, got {min_relay}"
+    #[test]
+    fn snapshot_rpcs_guard_mutations_and_report_partial_imports() -> Result<(), RpcError> {
+        use bitcoin_rs_mempool::snapshot::ImportReport;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct Snapshots(AtomicBool);
+
+        impl MempoolSnapshotControl for Snapshots {
+            fn save(&self) -> std::io::Result<()> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn import(&self) -> std::io::Result<Option<ImportReport>> {
+                Ok(self.0.load(Ordering::SeqCst).then_some(ImportReport {
+                    candidates: 7,
+                    imported: 2,
+                    skipped: 5,
+                    limited: 1,
+                    timed_out: true,
+                }))
+            }
+        }
+
+        let snapshots = Arc::new(Snapshots::default());
+        let ctx = Context::new().with_mempool_snapshot_control(snapshots);
+        let handler = crate::Handler::new(Arc::new(ctx));
+        handler.configure_blocking_admission(1);
+        for method in ["savemempool", "importmempool"] {
+            assert!(matches!(
+                handler.dispatch(method, &json!([])),
+                Err(RpcError::Misc(_))
+            ));
+        }
+        handler.configure_blocking_admission(2);
+        assert!(matches!(
+            handler.dispatch("importmempool", &json!({})),
+            Err(RpcError::NotFound(_))
+        ));
+        assert_eq!(
+            handler.dispatch("savemempool", &json!(null))?,
+            json!({"filename": "mempool-snapshot.dat"})
         );
+        assert_eq!(
+            handler.dispatch("importmempool", &json!([]))?,
+            json!({
+                "candidates": 7,
+                "imported": 2,
+                "skipped": 5,
+                "limited": 1,
+                "timed_out": true,
+            })
+        );
+        handler.stop();
+        for method in ["savemempool", "importmempool"] {
+            assert!(matches!(
+                handler.dispatch(method, &json!([])),
+                Err(RpcError::Misc(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_failures_never_disclose_operator_paths() {
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            let error = snapshot_error(std::io::Error::new(kind, "/private/node/snapshot"));
+            assert_eq!(error.code(), -1);
+            assert!(!error.to_string().contains("/private/node"));
+        }
     }
 
     #[test]
@@ -596,6 +740,11 @@ mod tests {
     #[test]
     fn getmempoolinfo_policy_fields_project_the_enforced_record() {
         let ctx = Arc::new(Context::new());
+        *ctx.mempool.gateway.pool().write() =
+            bitcoin_rs_mempool::Mempool::new(bitcoin_rs_mempool::MempoolLimits {
+                incremental_relay_fee_sat_per_kvb: 237,
+                ..Default::default()
+            });
         let handler = crate::Handler::new(Arc::clone(&ctx));
         let result = handler
             .dispatch("getmempoolinfo", &json!([]))
@@ -634,7 +783,7 @@ mod tests {
         else {
             panic!("incrementalrelayfee missing: {result:?}");
         };
-        assert!((incremental - 0.00001).abs() < 1e-12);
+        assert!((incremental - 0.00000237).abs() < 1e-12);
         assert_eq!(
             result.get("fullrbf").and_then(JsonValueTrait::as_bool),
             Some(true)

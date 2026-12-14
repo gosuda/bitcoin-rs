@@ -189,6 +189,7 @@ Important defaults:
 | mempool persistence | on |
 | txindex | off |
 | scriptindex | off |
+| Silent Payments index | off |
 | fast sync | off |
 | metrics listener | off |
 | mining payout | unset |
@@ -223,9 +224,15 @@ row and byte safety budgets still apply. This setting requires no reindexing.
 
 `--index-bundle-export <dir>` saves the `--txindex` lookup data to a bundle directory, and `--index-bundle-import <dir>` loads a bundle into a `--txindex` that has not started building. The environment variables are `BITCOIN_RS_INDEX_BUNDLE_EXPORT` and `BITCOIN_RS_INDEX_BUNDLE_IMPORT`, the TOML keys are `index_bundle_export` and `index_bundle_import`, and `bitcoin.conf` cannot set them. Both need `--txindex`, and you cannot use both in one run. Each is a one-shot request that runs when the index opens, so remove the setting after the run. A bundle holds only the lookup data, not script-index or block-filter data. The rules, including how an import is checked, are in the [indexing contract](contracts/indexing.md#idx-11-portable-index-bundle).
 
-The optional `silent-payments` build feature plus `--silent-payments` enables
-the authenticated, experimental `getblocktweaks` RPC. It needs retained certified
-block inputs rather than txindex; see [Silent Payments usage and limits](silent-payments.md).
+To enable the experimental Silent Payments index and authenticated
+`getblocktweaks` RPC, build with `--features silent-payments` and start
+with `--silent-payments`. Use an unpruned data directory. The node rejects
+active pruning and previously pruned stores. No `--txindex` is required.
+The worker backfills rows from genesis using retained blocks and undo.
+Until the index matches the applied tip's
+height and hash, even historical queries return an error. The RPC reads
+one saved row without reading undo or accepting wallet keys. See
+[Silent Payments usage and limits](silent-payments.md).
 
 `--fast-sync` (also `BITCOIN_RS_FAST_SYNC` or `fast_sync` in TOML) relaxes the block-download policy. The node targets 32 full-relay outbound peers instead of 8 (its two block-relay-only slots are unchanged). It fans block requests out as soon as two eligible outbound peers are connected instead of eight. It divides the 256-block download window across the eligible peers with a floor of 8 blocks per peer instead of 16; two peers get 128 each. The 8-block floor is reached at 32 peers. Fast sync raises the shared receive allowance from 64 MiB to 320 MiB and the shared block-image ingress allowance from 384 MiB to 2,176 MiB. The node uses this allowance in addition to the database cache. Consensus validation is unchanged. The mode is opt-in and its throughput has not been measured against the default.
 
