@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
       - name: Lockfile, tests and clippy
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt
           m=tools/stratum-sv2/template-provider/Cargo.toml
@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
       - name: Build image, start and probe
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/|crates/|Cargo\.(toml|lock)$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.dockerignore$)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           docker build -f tools/stratum-sv2/template-provider/Dockerfile -t bitcoin-rs-template-provider:ci .
           cid=$(docker run -d --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)

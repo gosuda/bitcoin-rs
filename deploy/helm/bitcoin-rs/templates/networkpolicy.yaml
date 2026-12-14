@@ -21,15 +21,12 @@ spec:
       ports:
         - port: rpc
     {{- if .Values.metrics.enabled }}
+    {{- with .Values.networkPolicy.metricsFrom }}
     - from:
-        - podSelector:
-            matchLabels:
-              {{- include "bitcoin-rs.rpcClientLabel" . | nindent 14 }}
-        {{- with .Values.networkPolicy.metricsFrom }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
       ports:
         - port: metrics
+    {{- end }}
     {{- end }}
     {{- if .Values.publicApi.enabled }}
     - ports:

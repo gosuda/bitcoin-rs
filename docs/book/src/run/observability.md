@@ -14,7 +14,7 @@ Every line has the same shape: `timestamp`, `level`, `fields`, and `target`. The
 
 `debug` output includes backend detail, for example an `Opening LSM-tree at ...` line with target `lsm_tree::tree`.
 
-Two recurring lines are worth knowing. `sync progress` appears every 60 seconds and reports applied and header heights separately. `bitcoin-rs node booting` prints the fully resolved `NodeConfig`, which is the check described in [Configuration](configuration.md).
+Two recurring lines are worth knowing. `sync progress` appears every 60 seconds and reports applied and header heights separately as `name=value` pairs inside `fields.message`. `bitcoin-rs node booting` prints the fully resolved `NodeConfig`, which is the check described in [Configuration](configuration.md).
 
 Logs go to stderr, not stdout. Redirecting only stdout leaves you with an empty file.
 

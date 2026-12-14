@@ -543,9 +543,7 @@ where
         if let Err(error) = pending.prepare(handles, &mut staged_body) {
             let settled =
                 settle_reorg_without_transition(handles, observer, Err(error), &mut settle);
-            if matches!(settled, Err(ReorgError::MissingBody { .. }))
-                && handles.block_body_store.is_some()
-            {
+            if matches!(settled, Err(ReorgError::MissingBody { .. })) {
                 let tree = handles.block_tree.read();
                 let mut slot = handles.pending_reorg.lock();
                 let retired = if !handles.shutdown_reader().is_triggered()
@@ -1973,6 +1971,89 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn storeless_missing_body_retry_reuses_preflight_prefix() -> TestResult {
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_time = genesis.header.time;
+        let genesis_hash = genesis.block_hash();
+        let applied = mined_regtest_child_at_time(genesis_hash, genesis_time + 100, 1)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        chain.apply_block(&BlockImage::from_local(applied.clone()))?;
+        let mut fork = Vec::new();
+        let mut prev = genesis_hash;
+        for height in 1..=8u32 {
+            let block = mined_regtest_child_at_time(prev, genesis_time + 1 + height, height)?;
+            prev = block.block_hash();
+            fork.push(block);
+        }
+        let refs = fork.iter().collect::<Vec<_>>();
+        apply_headers(&chain, &refs)?;
+        let target_hash = Hash256::from(
+            fork.last()
+                .ok_or(TestError::Missing("fork tip"))?
+                .block_hash(),
+        );
+        let target = chain
+            .block_tree
+            .read()
+            .lookup(target_hash)
+            .ok_or(TestError::Missing("fork tip node"))?;
+        let mut bodies = HashMap::new();
+        bodies.insert(
+            Hash256::from(applied.block_hash()),
+            BlockImage::from_local(applied.clone()),
+        );
+        for block in &fork {
+            bodies.insert(
+                Hash256::from(block.block_hash()),
+                BlockImage::from_local(block.clone()),
+            );
+        }
+        let missing = Hash256::from(fork[5].block_hash());
+        let first = Hash256::from(fork[0].block_hash());
+        let mut observer = NoopObserver;
+        let first_result = switch_to_branch(
+            &chain,
+            target,
+            |hash| {
+                if hash == missing {
+                    None
+                } else {
+                    bodies.get(&hash).cloned()
+                }
+            },
+            &mut observer,
+            |_, outcome| outcome,
+        );
+        assert!(
+            matches!(first_result, Err(ReorgError::MissingBody { hash, .. }) if hash == missing),
+            "the first pass must stop at the missing later body: {first_result:?}"
+        );
+        let retry_result = switch_to_branch(
+            &chain,
+            target,
+            |hash| {
+                if hash == first {
+                    None
+                } else {
+                    bodies.get(&hash).cloned()
+                }
+            },
+            &mut observer,
+            |_, outcome| outcome,
+        );
+        assert!(
+            retry_result.is_ok(),
+            "the retry must reuse the preflight prefix even when its first body left the staged cache: {retry_result:?}"
+        );
+        assert_eq!(
+            chain.applied_tip_snapshot().map(|tip| tip.hash),
+            Some(target_hash)
+        );
+        Ok(())
+    }
+
     #[test]
     fn storeless_branch_beyond_the_retain_window_refuses_before_mutation() -> TestResult {
         let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));

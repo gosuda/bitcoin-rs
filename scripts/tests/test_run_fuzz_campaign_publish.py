@@ -193,6 +193,37 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(self._published_entries(), sorted(digests))
 
+    def test_populated_campaign_corpus_is_preserved_over_starter_seeds(self):
+        starter = REPO_ROOT / "fuzz" / "seeds" / TARGET
+        backup_parent = Path(
+            tempfile.mkdtemp(prefix=".tmp-starter-backup-", dir=REPO_ROOT / "fuzz")
+        )
+        self.addCleanup(shutil.rmtree, backup_parent, True)
+        backup = backup_parent / "starter-backup"
+        if starter.exists() or starter.is_symlink():
+            shutil.move(str(starter), str(backup))
+
+            def _restore_starter():
+                shutil.rmtree(starter, ignore_errors=True)
+                shutil.move(str(backup), str(starter))
+
+            self.addCleanup(_restore_starter)
+        else:
+            self.addCleanup(shutil.rmtree, starter, True)
+        starter.mkdir(parents=True)
+        starter_content = b"starter-seed-must-not-enter"
+        starter_digest = hashlib.sha1(starter_content).hexdigest()
+        (starter / starter_digest).write_bytes(starter_content)
+
+        existing_content = b"existing-campaign-seed"
+        existing_digest = hashlib.sha1(existing_content).hexdigest()
+        self._add_seed(existing_content)
+        completed = self._run_campaign()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(self._published_entries(), [existing_digest])
+        published = self.output / "corpus" / TARGET / existing_digest
+        self.assertEqual(published.read_bytes(), existing_content)
+
 
 if __name__ == "__main__":
     unittest.main()

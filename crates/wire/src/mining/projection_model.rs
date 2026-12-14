@@ -114,6 +114,14 @@ mod tests {
             Err(unavailable())
         }
 
+        fn get_block_template_cancel(
+            &self,
+            _request: BlockTemplateRequest,
+            _cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        ) -> Result<BlockTemplateResult, MiningControlError> {
+            Err(unavailable())
+        }
+
         fn mining_info(&self) -> Result<MiningInfo, MiningControlError> {
             Err(unavailable())
         }
@@ -123,6 +131,13 @@ mod tests {
         }
 
         fn submit_block(
+            &self,
+            _payload: bitcoin_rs_consensus::primitives::BlockImage,
+        ) -> Result<crate::mining::control::BlockValidationResult, MiningControlError> {
+            Err(unavailable())
+        }
+
+        fn submit_pool_block(
             &self,
             _payload: bitcoin_rs_consensus::primitives::BlockImage,
         ) -> Result<crate::mining::control::BlockValidationResult, MiningControlError> {

@@ -9,6 +9,8 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
         target_vendor = "apple",
         target_os = "linux",
         target_os = "android",
+        target_os = "freebsd",
+        target_os = "illumos",
         target_os = "redox",
         windows
     ))]
@@ -28,6 +30,8 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
         target_vendor = "apple",
         target_os = "linux",
         target_os = "android",
+        target_os = "freebsd",
+        target_os = "illumos",
         target_os = "redox",
         windows
     )))]

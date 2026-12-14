@@ -1,6 +1,6 @@
 # REST and Esplora
 
-Turn on REST with `--rest=true`. Esplora-compatible routes are always served on the JSON-RPC listener under `/api` and `/esplora`. REST is off by default; those Esplora routes answer even when it is off.
+Turn on REST with `--rest=true`. Esplora-compatible routes are served on the JSON-RPC listener under `/api` and `/esplora` while `--esplora-enabled` is true. REST is off by default; those Esplora routes answer even when REST is off.
 
 > **Warning**: REST and Esplora are unauthenticated, as in Core. Anyone who can reach the listener can read chain and mempool data and can POST a transaction. Keep the listener on loopback or behind your own access control.
 
@@ -15,7 +15,7 @@ BITCOIN_RS_REST=true bitcoin-rs ...
 
 In TOML set `rest = true`; in `bitcoin.conf` set `rest=1`.
 
-Without `--public-bind`, one listener serves JSON-RPC, REST, and Esplora; the Esplora routes answer only while `--esplora-enabled` stays true. With `--public-bind`, that second listener serves REST and Esplora, and the `--rpc-bind` listener serves management JSON-RPC only. A JSON-RPC request sent to the public listener gets 404. `--esplora-enabled=false` turns off both Esplora namespaces on every listener with 404. `--esplora-broadcast-enabled=false` turns off broadcast `POST /api/tx` and backend `POST /esplora/tx` with 404 while reads keep working. When `--public-allowed-hosts` is set, the listener serving public routes checks `Host` before the toggles: an unknown or missing `Host` gets 403 even when a toggle would answer 404. `--public-allowed-hosts` refuses other `Host` values on the public listener with 403. `--public-allowed-origins` echoes only a matching `Origin` in CORS; an empty list emits `*`.
+Without `--public-bind`, one listener serves JSON-RPC, REST, and Esplora; the Esplora routes answer only while `--esplora-enabled` stays true. With `--public-bind`, that second listener serves REST and Esplora, and the `--rpc-bind` listener serves management JSON-RPC only. A JSON-RPC request sent to the public listener gets 404. `--esplora-enabled=false` turns off both Esplora namespaces on every listener with 404. `--esplora-broadcast-enabled=false` turns off broadcast `POST /api/tx` and backend `POST /esplora/tx` with 404 while reads keep working. When `--public-allowed-hosts` is set, the listener serving public routes checks `Host` before the toggles: an unknown or missing `Host` gets 403 even when a toggle would answer 404. Without `--public-bind`, when `--public-allowed-hosts` is set, this shared listener also applies the same 403 check to JSON-RPC before authentication. With `--public-bind` and `--public-allowed-hosts` set, the public listener refuses other `Host` values with 403. `--public-allowed-origins` echoes only a matching `Origin` in CORS; an empty list emits `*`.
 
 REST disabled means `/rest/*` returns 404. It does not fall through to JSON-RPC:
 

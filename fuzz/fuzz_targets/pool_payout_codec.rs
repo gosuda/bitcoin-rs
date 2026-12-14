@@ -13,6 +13,10 @@ fuzz_target!(|data: &[u8]| {
         };
         let encoded = request.encode().expect("a decoded request must re-encode");
         assert_eq!(
+            encoded, body,
+            "the payout request encoding must be canonical"
+        );
+        assert_eq!(
             PayoutRequest::decode(&encoded).expect("a re-encoded request must decode"),
             request,
             "the payout request codec must round-trip"
@@ -22,6 +26,10 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         let encoded = receipt.encode().expect("a decoded receipt must re-encode");
+        assert_eq!(
+            encoded, body,
+            "the payout receipt encoding must be canonical"
+        );
         assert_eq!(
             PayoutReceipt::decode(&encoded).expect("a re-encoded receipt must decode"),
             receipt,
