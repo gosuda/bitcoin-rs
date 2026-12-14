@@ -168,6 +168,11 @@ release = root / "release"
 
 
 def run_kani() -> None:
+    if sys.argv[-1] == "--version":
+        version = os.environ.get("PROBE_KANI_VERSION", "0.68.0")
+        print(f"Kani Rust Verifier {version} (cargo plugin)")
+        print("CBMC 6.11.0")
+        return
     (root / "started" / Path.cwd().name).touch()
     deadline = time.monotonic() + 20
     while not release.exists():
@@ -273,6 +278,17 @@ class ProofsJobLimitsTest(unittest.TestCase):
             PROOFS_PROBE_WIDTH=str(min(expected, crate_count)),
         )
         return environment
+
+    def test_wrong_kani_refuses_before_any_proof_starts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root, "1", 1, 1)
+            environment["PROBE_KANI_VERSION"] = "0.68.0-rc.1"
+            status, output = run_proofs(root, environment)
+            self.assertNotEqual(status, 0, output)
+            self.assertIn("Expected Kani", output)
+            self.assertFalse(any((root / "probe/started").iterdir()))
+            self.assertFalse((root / "probe/model-arguments").exists())
 
     def test_decimal_limit_reaches_both_schedulers(self) -> None:
         cases = (

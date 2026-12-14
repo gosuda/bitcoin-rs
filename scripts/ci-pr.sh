@@ -285,6 +285,19 @@ proofs_stage() {
     return 2
   fi
 
+  local -a kani_cmd=(cargo kani --tests -Z stubbing)
+  if [[ -n "${PROOFS_KANI_CMD:-}" ]]; then
+    read -r -a kani_cmd <<< "$PROOFS_KANI_CMD"
+  fi
+  if (( num_crates > 0 )); then
+    local actual
+    actual=$("${kani_cmd[@]}" --version) || return 1
+    if [[ "${actual%%$'\n'*}" != 'Kani Rust Verifier 0.68.0 (cargo plugin)' ]]; then
+      printf 'Expected Kani 0.68.0, got: %s\n' "${actual%%$'\n'*}" >&2
+      return 1
+    fi
+  fi
+
   local -a pending_pids=()
   local -A job_labels=()
   local -A job_logs=()
@@ -420,12 +433,9 @@ proofs_stage() {
     echo "==> ${kani_label}"
     (
       set -euo pipefail
-      local -a cmd=(cargo kani --tests -Z stubbing)
-      if [[ -n "${kani_features[$crate]:-}" ]]; then
+      local -a cmd=("${kani_cmd[@]}")
+      if [[ -z "${PROOFS_KANI_CMD:-}" && -n "${kani_features[$crate]:-}" ]]; then
         cmd+=(--features "${kani_features[$crate]}")
-      fi
-      if [[ -n "${PROOFS_KANI_CMD:-}" ]]; then
-        read -r -a cmd <<< "${PROOFS_KANI_CMD}"
       fi
       env -C "${crate}" CARGO_TARGET_DIR="${kani_target_dir}" "${cmd[@]}"
     ) > "$kani_log" 2>&1 &
