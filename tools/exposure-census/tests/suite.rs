@@ -1,14 +1,14 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use bitcoin_rs_consensus::primitives::{
-    Amount, Block, BlockHash, Network, TxOut, consensus_bytes, deserialize,
+    Amount, Block, BlockHash, Network, OutPoint, Tx, TxIn, TxOut, consensus_bytes, deserialize,
     hex::{hex_decode, hex_encode},
 };
 use serde::Deserialize;
-use sonic_rs::{Value, json};
+use sonic_rs::{JsonValueTrait as _, Value, json};
 use tempfile::tempdir;
 use thiserror::Error;
 
@@ -16,6 +16,10 @@ const BASE: &str = "385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dc
 const COMMITMENT: &str = "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a";
 const BLOCKS: &str = include_str!("../../../testdata/storage/fixtures/core-v2/blocks200.json");
 const VECTORS: &str = include_str!("../../../testdata/exposure-census/bip362-v0.8.0.json");
+const P2PK_ARCHIVE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../p2pk-scan/examples/regtest-p2pk.blocks.hex"
+);
 
 #[derive(Debug, Error)]
 enum TestError {
@@ -134,19 +138,52 @@ fn anchored_header_rejects_replaced_transaction_bytes() -> Result<(), TestError>
     Ok(())
 }
 
+fn p2pk_command() -> Command {
+    let mut c = command(
+        "102",
+        "a664ce7bb0891215bd89e99ac227001fb4c27c534420aeb9f3739e5c8324198a",
+    );
+    c.args(["--blocks", P2PK_ARCHIVE]);
+    c
+}
+
+fn p2pk_tip() -> Result<Block, TestError> {
+    let blocks = fs::read_to_string(P2PK_ARCHIVE)?;
+    let tip = blocks
+        .lines()
+        .next_back()
+        .ok_or(TestError::MissingTemplate(102))?;
+    Ok(deserialize(&hex_decode(tip)?)?)
+}
+
+fn pending_package(tip: &Block) -> (Tx, Tx) {
+    let mut parent = tip.txs[1].clone();
+    let funding = parent.inputs[0].previous_output.txid;
+    let spend = |vout| TxIn {
+        previous_output: OutPoint::new(funding, vout),
+        ..TxIn::default()
+    };
+    parent.inputs = [0, 3, 4, 5, 6, 7].into_iter().map(spend).collect();
+    let mut child = tip.txs[2].clone();
+    child.inputs[0].previous_output = OutPoint::new(parent.txid(), 0);
+    child.inputs.push(spend(1));
+    (parent, child)
+}
+
+fn record(tx: &Tx) -> String {
+    format!("{} {}", tx.txid(), hex_encode(&consensus_bytes(tx)))
+}
+
+fn observe(path: &Path, age: &str) -> std::io::Result<Output> {
+    p2pk_command()
+        .args(["--dormant-blocks", age, "--mempool"])
+        .arg(path)
+        .output()
+}
+
 #[test]
 fn same_block_spends_and_invalid_structural_keys_use_live_outputs() -> Result<(), TestError> {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../p2pk-scan/examples/regtest-p2pk.blocks.hex");
-    let result = report(
-        command(
-            "102",
-            "a664ce7bb0891215bd89e99ac227001fb4c27c534420aeb9f3739e5c8324198a",
-        )
-        .arg("--blocks")
-        .arg(path)
-        .output()?,
-    )?;
+    let result = report(p2pk_command().output()?)?;
     assert_eq!(result["total"]["outputs"], 110);
     assert_eq!(
         result["by_level"]["UNDETERMINED"],
@@ -154,6 +191,155 @@ fn same_block_spends_and_invalid_structural_keys_use_live_outputs() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn dormant_p2pk_uses_spend_height_without_changing_the_census() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let path = dir.path().join("mempool");
+    let (parent, child) = pending_package(&p2pk_tip()?);
+    let (parent, child) = (record(&parent), record(&child));
+    let ordered = format!("{parent}\n{child}\n");
+    let reversed = format!("{child}\n{parent}\n");
+    let mut confirmed = report(p2pk_command().output()?)?;
+    assert!(confirmed.get("dormant_p2pk").is_none());
+    for (age, text, tip_count, tip_sats, pending_count, pending_sats) in [
+        (1, "", 1, 7_000, 0, 0),
+        (1, ordered.as_str(), 1, 7_000, 2, 11_000),
+        (1, reversed.as_str(), 1, 7_000, 2, 11_000),
+        (2, reversed.as_str(), 0, 0, 2, 11_000),
+        (3, ordered.as_str(), 0, 0, 0, 0),
+        (u32::MAX, ordered.as_str(), 0, 0, 0, 0),
+    ] {
+        fs::write(&path, text)?;
+        confirmed["dormant_p2pk"] = json!({
+            "min_blocks": age,
+            "tip": {"outputs": tip_count, "sats": tip_sats},
+            "mempool": {"outputs": pending_count, "sats": pending_sats}
+        });
+        assert_eq!(report(observe(&path, &age.to_string())?)?, confirmed);
+    }
+    Ok(())
+}
+
+#[test]
+fn dormant_tip_does_not_accumulate_spends_from_earlier_blocks() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let path = dir.path().join("blocks.hex");
+    let pool = dir.path().join("mempool");
+    fs::write(&pool, "")?;
+    let mut next = p2pk_tip()?;
+    next.header.prev_blockhash = next.block_hash();
+    next.txs.truncate(1);
+    next.txs[0].inputs[0].script_sig = 103_u32.to_le_bytes().to_vec().into();
+    next.header.merkle_root = next.txs[0].txid().0;
+    fs::copy(P2PK_ARCHIVE, &path)?;
+    writeln!(
+        File::options().append(true).open(&path)?,
+        "{}",
+        hex_encode(&consensus_bytes(&next))
+    )?;
+    let result = report(
+        command("103", &next.block_hash().to_string())
+            .arg("--blocks")
+            .arg(path)
+            .args(["--dormant-blocks", "1", "--mempool"])
+            .arg(pool)
+            .output()?,
+    )?;
+    assert_eq!(result["dormant_p2pk"]["tip"], json!({"outputs":0,"sats":0}));
+    Ok(())
+}
+
+#[test]
+fn dormant_p2pk_requires_replay_a_positive_age_and_a_mempool_file() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let path = dir.path().join("mempool");
+    fs::write(&path, "")?;
+    refused(p2pk_command().args(["--dormant-blocks", "1"]).output()?);
+    refused(p2pk_command().arg("--mempool").arg(&path).output()?);
+    for age in ["0", "4294967296"] {
+        refused(observe(&path, age)?);
+    }
+    refused(
+        command("200", BASE)
+            .arg("--snapshot")
+            .arg(core())
+            .args(["--snapshot-format", "core-v2"])
+            .args(["--dormant-blocks", "1", "--mempool"])
+            .arg(path)
+            .output()?,
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_or_conflicting_mempool_spends_never_emit_a_partial_census() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let path = dir.path().join("mempool");
+    let tip = p2pk_tip()?;
+    let (parent, child) = pending_package(&tip);
+    let valid = record(&parent);
+    let mut conflict = parent.clone();
+    conflict.inputs.truncate(1);
+    conflict.outputs.truncate(1);
+    let mut duplicate = conflict.clone();
+    duplicate.inputs.push(duplicate.inputs[0].clone());
+    let mut spent = conflict.clone();
+    spent.inputs[0].previous_output.vout = 2;
+    let mut bad_index = child.clone();
+    bad_index.inputs[0].previous_output.vout = 2;
+    let mut sibling = child.clone();
+    sibling.inputs.truncate(1);
+    for text in [
+        format!("{BASE} {}\n", hex_encode(&consensus_bytes(&parent))),
+        format!("{valid}\n{BASE} zz\n"),
+        format!("{valid}00\n"),
+        format!("{valid} extra\n"),
+        format!("{valid}\n{valid}\n"),
+        format!("{valid}\n{}\n", record(&conflict)),
+        format!("{valid}\n{}\n{}\n", record(&child), record(&sibling)),
+        format!("{}\n{valid}\n", record(&bad_index)),
+        format!("{}\n", record(&duplicate)),
+        format!("{}\n", record(&spent)),
+        format!("{}\n", record(&child)),
+        format!("{}\n", record(&tip.txs[0])),
+    ] {
+        fs::write(&path, text)?;
+        refused(observe(&path, "1")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn mempool_caps_apply_to_distinct_transactions_and_total_text_bytes() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let path = dir.path().join("mempool");
+    let tip = p2pk_tip()?;
+    for padding in [0, 1_600] {
+        let (mut tx, _) = pending_package(&tip);
+        tx.inputs.truncate(1);
+        tx.outputs.truncate(1);
+        tx.inputs[0].script_sig = vec![0; padding].into();
+        let count = 10_000.min(32 * 1024 * 1024 / (record(&tx).len() + 1));
+        let mut file = BufWriter::new(File::create(&path)?);
+        for _ in 0..count {
+            let id = tx.txid();
+            writeln!(file, "{id} {}", hex_encode(&consensus_bytes(&tx)))?;
+            tx.inputs[0].previous_output = OutPoint::new(id, 0);
+        }
+        file.flush()?;
+        let accepted = report(observe(&path, "1")?)?;
+        assert_eq!(
+            accepted["dormant_p2pk"]["mempool"],
+            json!({"outputs":1,"sats":5000})
+        );
+        writeln!(file, "{}", record(&tx))?;
+        file.flush()?;
+        refused(observe(&path, "1")?);
+    }
+    Ok(())
+}
+
 #[test]
 fn reconciles_every_coin_in_the_core_regtest_snapshot() -> Result<(), TestError> {
     let dir = tempdir()?;

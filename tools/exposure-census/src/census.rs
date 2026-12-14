@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
-use bitcoin_rs_consensus::primitives::{BlockHash, BlockImage, Network, OutPoint, hex};
+use bitcoin_rs_consensus::primitives::{Block, BlockHash, BlockImage, Network, OutPoint, hex};
 use bitcoin_rs_consensus::{
     BlockRuleContext, ConsensusError, MAX_BLOCK_SERIALIZED_SIZE, UtxoCoin, check_image_body_binding,
 };
@@ -20,6 +20,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::classify::{Classification, Level, classify_output};
+use crate::dormant::Dormant;
 use crate::evidence::Disclosures;
 
 pub(crate) const SCHEMA_VERSION: &str = "bip362-census.v1";
@@ -55,6 +56,8 @@ pub(crate) enum Error {
     Body(#[from] ConsensusError),
     #[error(transparent)]
     Decode(#[from] bitcoin_rs_consensus::primitives::DecodeError),
+    #[error(transparent)]
+    Hash(#[from] bitcoin_rs_consensus::primitives::HashError),
     #[error(transparent)]
     Hex(#[from] hex::HexError),
     #[error(transparent)]
@@ -207,14 +210,19 @@ impl SpentOutputLookup for Prevouts {
     }
 }
 
-fn replay_block(
+pub(crate) struct Replay<'a, 'db> {
+    pub anchor: Anchor,
+    pub coins: &'a CoinStore,
+    pub writer: &'a mut MatchWriter<'db>,
+    pub dormant: Option<&'a mut Dormant>,
+}
+
+fn read_block(
     text: &str,
-    coins: &CoinStore,
-    writer: &mut MatchWriter<'_>,
     height: u32,
     previous: BlockHash,
     anchor: Anchor,
-) -> Result<BlockHash, Error> {
+) -> Result<BlockImage, Error> {
     let image = BlockImage::from_raw(hex::hex_decode(text)?.into())?;
     let hash = image.block_hash();
     if image.header().prev_blockhash != previous
@@ -236,31 +244,50 @@ fn replay_block(
             segwit_active: anchor.network.is_segwit_active(height),
         },
     )?;
+    Ok(image)
+}
+
+fn replay_block(
+    replay: &mut Replay<'_, '_>,
+    text: &str,
+    height: u32,
+    previous: BlockHash,
+) -> Result<BlockHash, Error> {
+    let image = read_block(text, height, previous, replay.anchor)?;
+    let tip = replay.dormant.take_if(|_| height == replay.anchor.height);
     let block = image.materialize();
     let txids: Vec<_> = image.identities().iter().map(|id| id.txid()).collect();
     let mut earlier = HashSet::new();
     let mut same_block = HashSet::new();
     let mut external = Vec::new();
     for (tx, txid) in block.txs.iter().zip(&txids) {
-        if !tx.is_coinbase() {
-            for input in &tx.inputs {
-                let prev = input.previous_output;
-                if earlier.contains(&prev.txid) {
-                    same_block.insert(prev);
-                } else {
-                    external.push(prev);
-                }
+        let inputs = if tx.is_coinbase() {
+            &[][..]
+        } else {
+            tx.inputs.as_slice()
+        };
+        for input in inputs {
+            let prev = input.previous_output;
+            if !earlier.contains(&prev.txid) {
+                external.push(prev);
+            } else if !same_block.insert(prev) && tip.is_some() {
+                return Err(Error::Input("duplicate same-block spend at tip".into()));
             }
         }
-        earlier.insert(*txid);
+        if !earlier.insert(*txid) && tip.is_some() {
+            return Err(Error::Input("duplicate transaction at tip".into()));
+        }
     }
     let resolved = Prevouts(
-        resolve_coin_entries(coins, &external)?
+        resolve_coin_entries(replay.coins, &external)?
             .into_iter()
             .flatten()
             .map(|c| (c.outpoint, c))
             .collect(),
     );
+    if tip.is_some() && resolved.0.len() != external.len() {
+        return Err(Error::Input("missing or duplicate prevout at tip".into()));
+    }
     let (changes, undo, _) = build_block_changes(
         &BlockChangeInputs {
             block: &image,
@@ -274,36 +301,45 @@ fn replay_block(
         &resolved,
     )?;
     let spent = block_spent_outputs(&block, height, &undo)?;
+    replay
+        .writer
+        .add(&block_disclosures(&block, &spent, height, tip)?)?;
+    populate_block_changes(replay.coins, &changes)?;
+    Ok(image.block_hash())
+}
+
+fn block_disclosures(
+    block: &Block,
+    spent: &[Vec<UtxoCoin>],
+    height: u32,
+    mut tip: Option<&mut Dormant>,
+) -> Result<Disclosures, Error> {
     let mut evidence = Disclosures::default();
-    for (tx, prevouts) in block.txs.iter().zip(&spent) {
+    for (tx, prevouts) in block.txs.iter().zip(spent) {
         for output in &tx.outputs {
             evidence.output(&output.script_pubkey);
         }
         if tx.is_coinbase() {
             evidence.input(&tx.inputs[0], None);
-        } else {
-            for (input, coin) in tx.inputs.iter().zip(prevouts) {
-                let script = coin.txout.script_pubkey.as_bytes();
-                evidence.confirmed_spend(script);
-                evidence.input(input, Some(script));
+            continue;
+        }
+        for (input, coin) in tx.inputs.iter().zip(prevouts) {
+            if let Some(dormant) = &mut tip {
+                dormant.observe_tip(height, coin)?;
             }
+            let script = coin.txout.script_pubkey.as_bytes();
+            evidence.confirmed_spend(script);
+            evidence.input(input, Some(script));
         }
     }
-    writer.add(&evidence)?;
-    populate_block_changes(coins, &changes)?;
-    Ok(hash)
+    Ok(evidence)
 }
 
-pub(crate) fn replay(
-    mut reader: impl BufRead,
-    anchor: Anchor,
-    coins: &CoinStore,
-    writer: &mut MatchWriter<'_>,
-) -> Result<(), Error> {
+pub(crate) fn replay(mut reader: impl BufRead, mut replay: Replay<'_, '_>) -> Result<(), Error> {
     let mut line = String::new();
     let mut previous = BlockHash::default();
     let max_hex = MAX_BLOCK_SERIALIZED_SIZE * 2;
-    for height in 0..=anchor.height {
+    for height in 0..=replay.anchor.height {
         line.clear();
         let read = reader.by_ref().take(max_hex + 2).read_line(&mut line)?;
         let text = line.strip_suffix('\n').unwrap_or(&line);
@@ -317,11 +353,9 @@ pub(crate) fn replay(
             )));
         }
         previous =
-            replay_block(text, coins, writer, height, previous, anchor).map_err(|source| {
-                Error::Block {
-                    height,
-                    source: Box::new(source),
-                }
+            replay_block(&mut replay, text, height, previous).map_err(|source| Error::Block {
+                height,
+                source: Box::new(source),
             })?;
     }
     if !reader.fill_buf()?.is_empty() {
@@ -329,7 +363,7 @@ pub(crate) fn replay(
             "archive continues past the requested anchor".into(),
         ));
     }
-    writer.flush()
+    replay.writer.flush()
 }
 
 pub(crate) fn visit_replayed(

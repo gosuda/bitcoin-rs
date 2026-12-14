@@ -31,6 +31,43 @@ target/debug/exposure-census --network regtest --height 200 \
   --snapshot testdata/storage/fixtures/core-v2/core200.dat --snapshot-format core-v2
 ```
 
+## Observe a local regtest node
+
+Build the census as above. Pipe one line of local regtest RPC authentication
+(`user:password`) to the observer on standard input. Do not put it in arguments.
+For example, with RPC on port 18443 and the line supplied on stdin:
+
+```sh
+python3 tools/exposure-census/observe_regtest.py \
+  --rpc-port 18443 --binary target/debug/exposure-census \
+  --dormant-blocks 144 --burst-outputs 3
+```
+
+Each run writes one Prometheus text sample to stdout. Schedule it outside the
+node. Replace the collector's file only on success. Monitor sample freshness
+separately. A failed read, failed replay, changed tip, or changed mempool
+sequence or membership produces no sample. The observer compares endpoints,
+not an atomic RPC snapshot. It cannot detect a change that restores every
+observed value between reads. It starts from genesis on every run, so the next
+successful sample reflects the active branch after a reorg.
+
+`bitcoin_exposure_at_rest_sats` and `bitcoin_exposure_at_rest_outputs` count
+confirmed `EXPOSED_AT_REST` outputs. `bitcoin_exposure_dormant_p2pk_tip_outputs`
+counts direct P2PK outputs spent in the tip block. The corresponding
+`mempool` gauge counts confirmed outputs spent by pending transactions, at the
+next block height. Each has a `_sats` and a `_burst` gauge. The example counts
+spends at least 144 blocks old and sets each burst gauge to 1 at three or more
+outputs in that source. These are operator choices, not evidence of theft.
+No signal changes transaction admission, mining or consensus.
+
+The driver connects only to loopback. It accepts at most height 100,000,
+256 MiB of block hex lines and 10,000 transactions in 32 MiB of mempool text.
+The default time budget is 120 seconds. For offline replay, pair `--blocks`
+with `--dormant-blocks N --mempool FILE` on the census command. Supply one
+`txid raw-transaction-hex` pair per line in any order, or an empty file.
+Treat these files as sensitive. The optional `dormant_p2pk` report contains
+only aggregate counts and satoshis by source.
+
 ## Supply a chain and a snapshot
 
 - Supply a read-only export from a previously validated active chain. Put one
