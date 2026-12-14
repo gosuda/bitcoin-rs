@@ -53,14 +53,17 @@ Deployment state comes from `softfork_state` (`crates/chain/src/chain/deployment
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `PENDING_BUDGET` | 256 blocks (`policy.rs:21`) | max queued requests |
-| `PENDING_BLOCK_BYTE_ESTIMATE` | 2 MiB (`policy.rs:24`) | conservative size per pending block |
+| `PENDING_BUDGET` | 256 blocks (`policy.rs:21`) | maximum requests in flight |
+| `RECEIVED_BLOCK_BUDGET` | 1,024 blocks (`policy.rs:23`) | pending requests and staged bodies combined |
+| `PENDING_BLOCK_BYTE_ESTIMATE` | 2 MiB (`policy.rs:24`) | size used to set the 512 MiB wire budget |
 | `RECEIVED_BLOCK_TIMEOUT` | 1 minute (`policy.rs:22`) | a staged block older than this is dropped |
 | `MAX_BLOCKS_IN_TRANSIT_PER_PEER` | 16 (`policy.rs:35`) | minimum stripe size for the default per-peer limit |
 | `MIN_PEERS_FOR_FANOUT` | 2 (`policy.rs:36`) | peers needed before requests fan out |
 | `FAST_BLOCKS_IN_TRANSIT_PER_PEER` | 8, fanout at 2 (`policy.rs:40`) | `--fast-sync` profile |
 
-The window limits both the number of blocks and their bytes. When a peer owes the next block, one staged descendant can start stall detection. Before the scheduler has measured the interval between deliveries, staging must also reach half its block-count or retained-byte limit. A competing branch cannot start the timer. The stall timeout adapts to observed delivery speed. If it expires, the scheduler puts the stalling peer on cooldown and can request its blocks from other peers. The separate owner timeout scales with the number of active downloaders up to the greater of 20 minutes and one target block interval.
+When one peer owes the next block, others can keep delivering small blocks. With 1,023 bodies staged and the next block pending, the window is full. The pending request keeps its slot. Large bodies can fill the window sooner: the scheduler counts staged wire bytes and estimates the size of pending blocks from recent deliveries. The stager separately limits wire bytes plus decoded memory. The node caps both budgets at its image ingress allowance.
+
+One staged descendant can start stall detection after the scheduler measures the interval between deliveries. Before that measurement, staging must also reach half the in-flight limit (128 blocks) or half the retained-byte limit. A competing branch cannot start the timer. The stall timeout adapts to observed delivery speed. If it expires, the scheduler puts the stalling peer on cooldown and can request its blocks from other peers. The separate owner timeout scales with the number of active downloaders up to the greater of 20 minutes and one target block interval.
 
 The scheduler runs from one place: `BlockSync::tick` (`crates/node/src/p2p/sync.rs:426`), driven by a 1-second timer and by peer-readiness wakes (see [startup.md](startup.md)). Each tick retires timed-out header syncs, drains inbound headers and blocks, builds the frontier, and sends `getdata` per `frontier.plan()`.
 

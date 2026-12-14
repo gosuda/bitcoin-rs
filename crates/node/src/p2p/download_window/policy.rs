@@ -20,14 +20,14 @@ const NODE_NETWORK_LIMITED_RACE_BUFFER: u32 = 2;
 pub(super) const NETWORK_LIMITED: u64 = 1_u64 << 10;
 pub(crate) const PENDING_BUDGET: usize = 256;
 pub(crate) const RECEIVED_BLOCK_TIMEOUT: Duration = Duration::from_mins(1);
-pub(crate) const RECEIVED_BLOCK_BUDGET: usize = 256;
+pub(crate) const RECEIVED_BLOCK_BUDGET: usize = 1024;
 pub(crate) const PENDING_BLOCK_BYTE_ESTIMATE: usize = 2 * 1024 * 1024;
 const PENDING_BYTE_BUDGET: usize = PENDING_BUDGET * PENDING_BLOCK_BYTE_ESTIMATE;
 const RECEIVED_BLOCK_BYTE_BUDGET: usize = PENDING_BYTE_BUDGET;
 const MAX_SERIALIZED_BLOCK_SIZE: usize = bitcoin_rs_p2p::peer::MAX_BLOCK_SERIALIZED_SIZE_USIZE;
 const _: () = assert!(
-    RECEIVED_BLOCK_BYTE_BUDGET >= RECEIVED_BLOCK_BUDGET / 2 * MAX_SERIALIZED_BLOCK_SIZE,
-    "staged byte budget must admit half the staged count window at max block size"
+    RECEIVED_BLOCK_BYTE_BUDGET >= PENDING_BUDGET / 2 * MAX_SERIALIZED_BLOCK_SIZE,
+    "staged byte budget must admit half the in-flight window at max block size"
 );
 pub(crate) const INBOUND_BLOCK_STAGE_CHUNK: usize =
     at_least_one(RECEIVED_BLOCK_BYTE_BUDGET / PENDING_BLOCK_BYTE_ESTIMATE);
@@ -43,7 +43,7 @@ pub(crate) const BLOCK_STALLING_TIMEOUT: Duration = Duration::from_secs(2);
 const BLOCK_STALLING_TIMEOUT_MAX: Duration = Duration::from_secs(64);
 const STALLER_COOLDOWN: Duration = BLOCK_STALLING_TIMEOUT_MAX;
 
-const _: () = assert!(PENDING_BUDGET == RECEIVED_BLOCK_BUDGET);
+const _: () = assert!(PENDING_BUDGET <= RECEIVED_BLOCK_BUDGET);
 const _: () = assert!(
     MIN_PEERS_FOR_FANOUT * MAX_BLOCKS_IN_TRANSIT_PER_PEER <= PENDING_BUDGET,
     "fan-out at the outbound target must not exceed the download window"
