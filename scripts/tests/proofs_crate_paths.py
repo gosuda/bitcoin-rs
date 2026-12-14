@@ -303,7 +303,9 @@ class ProofsJobLimitsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
             root = Path(temporary)
             environment = self.fixture(root, "1", 1, 1)
-            environment["PROOFS_KANI_CMD"] += " --cbmc-args --object-bits 16"
+            environment["PROOFS_KANI_CMD"] = (
+                f"env -- {environment['PROOFS_KANI_CMD']} --cbmc-args --object-bits 16"
+            )
             status, output = run_proofs(root, environment)
             self.assertEqual(status, 0, output)
             self.assertEqual(

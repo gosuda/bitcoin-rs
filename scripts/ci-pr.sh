@@ -292,9 +292,12 @@ proofs_stage() {
   if (( num_crates > 0 )); then
     local -a version_cmd=()
     local version_token
+    local kani_seen=0
     for version_token in "${kani_cmd[@]}"; do
       case "$version_token" in
-        --cbmc-args|--cbmc-args=*|-- ) break ;;
+        kani|*/kani|cargo-kani|*/cargo-kani) kani_seen=1 ;;
+        --cbmc-args|--cbmc-args=*) break ;;
+        --) if (( kani_seen )); then break; fi ;;
       esac
       version_cmd+=("$version_token")
     done
