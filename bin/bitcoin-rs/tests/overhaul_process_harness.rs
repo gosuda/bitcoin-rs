@@ -592,6 +592,90 @@ fn named_rpc_review_boundaries_are_explicit() {
     node.stop().expect("native stop");
 }
 
+// API-02, API-08
+#[test]
+fn logging_requires_management_auth_and_shares_changes_across_binds() -> Result<(), Error> {
+    use bitcoin_rs_e2e::ValueExt as _;
+    use bitcoin_rs_e2e::node::REQUEST_TIMEOUT;
+    use bitcoin_rs_e2e::rpc::Connection;
+
+    let mut node = ProcessNode::spawn_with(
+        Kind::BitcoinRs,
+        &SpawnOptions {
+            binary: Some(self_binary()),
+            extra_args: &[
+                "--log-level=info",
+                "--rpc-bind=127.0.0.1:0",
+                "--public-bind=127.0.0.1:0",
+            ],
+            ..Default::default()
+        },
+    )?;
+    let pid = node.pid();
+    let (second, public) = node.wait_for("additional RPC listeners", REQUEST_TIMEOUT, |node| {
+        let log = std::fs::read_to_string(node.evidence.join("stderr.log"))?;
+        let mut second = None;
+        let mut public = None;
+        for line in log
+            .lines()
+            .filter(|line| line.contains("rpc listener bound"))
+        {
+            let event: Value = sonic_rs::from_str(line)?;
+            let fields = event.field("fields")?;
+            let addr: SocketAddr = fields.str_field("addr")?.parse().expect("listener address");
+            assert!(addr.ip().is_loopback());
+            match fields.str_field("surface")? {
+                "Management" if addr != node.rpc_addr => second = Some(addr),
+                "Public" => public = Some(addr),
+                _ => {}
+            }
+        }
+        Ok(second.zip(public))
+    })?;
+
+    let initial = node.rpc("logging", &json!([]))?;
+    assert_eq!(initial["net"], json!(false));
+    assert_eq!(initial["rpc"], json!(false));
+    let request =
+        |params: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "logging", "params": params});
+    let enable = request(json!([["net"]]));
+    let body = sonic_rs::to_vec(&enable)?;
+    let credentials = ("parity", "parity");
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    for (addr, auth, status) in [
+        (node.rpc_addr, None, 401),
+        (second, None, 401),
+        (second, Some(("parity", "wrong")), 401),
+        (public, Some(credentials), 404),
+    ] {
+        let response = Connection::new(addr).http("POST", "/", &body, auth, deadline)?;
+        assert_eq!(response.status, status, "{addr}");
+        assert_eq!(node.rpc("logging", &json!([]))?, initial, "{addr}");
+    }
+
+    let enabled = node.rpc_raw(&enable)?;
+    assert_eq!(enabled["result"]["net"], json!(true));
+    assert_eq!(enabled["result"]["rpc"], json!(false));
+    let mut other = Connection::new(second);
+    let observed = other.rpc(&request(json!([])), credentials, deadline)?;
+    assert_eq!(observed["result"], enabled["result"]);
+
+    let error = node
+        .rpc("logging", &json!([["rpc"], ["net", "unknown-category"]]))
+        .expect_err("an unknown exclusion must reject both lists");
+    assert!(matches!(error, Error::Rpc { code: -8, .. }), "{error}");
+    assert_eq!(node.rpc("logging", &json!([]))?, enabled["result"]);
+
+    let exclude = request(json!({"exclude": ["net"]}));
+    let excluded = other.rpc(&exclude, credentials, deadline)?;
+    assert_eq!(excluded["result"], initial);
+    assert_eq!(node.rpc("logging", &json!([]))?, initial);
+    drop(other);
+    node.stop()?;
+    assert_reaped(pid);
+    Ok(())
+}
+
 #[test]
 fn normal_startup_exposes_an_isolated_loopback_p2p_listener() {
     std::thread::scope(|scope| {

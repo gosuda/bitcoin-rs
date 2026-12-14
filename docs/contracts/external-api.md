@@ -4,10 +4,8 @@
 [contracts precedence rule](README.md). The clauses below own each behavior.
 [Verification boundaries](#verification-boundaries) distinguish current coverage from unverified comparisons.
 
-The opt-in BIP352 `getblocktweaks` extension uses the retained-input owner below.
-Its [service documentation](../silent-payments.md) owns the experimental RPC shape,
-admission/publication checks, coverage limits and evidence. Complete scanning and
-wallet interoperability remain unverified.
+The opt-in BIP352 `getblocktweaks` extension reads an index row for one applied block. The index worker uses retained inputs for historical backfill. The RPC does not read block bodies or undo records on demand.
+The [service documentation](../silent-payments.md) specifies the index, RPC results, coverage limits, and evidence. Complete scanning and wallet interoperability remain unverified.
 
 ## Clauses
 
@@ -30,9 +28,11 @@ wallet interoperability remain unverified.
 
 ### `API-02`: JSON-RPC mechanics and the wallet-free surface
 
-- Parameter type and coercion rules follow the pinned Core 31.1 contract.
-- Named and positional forms, declared JSON-RPC 1 and 2 envelopes, notifications, authentication, and error ordering also follow that contract.
-- Object `params` bind per method: `bind_named_params` (`crates/wire/src/handlers.rs`) is the counterpart of Core's `transformNamedArguments` with its per-command arg names (`src/rpc/server.cpp`), reordering a named object into the positional array the handler already parses (null-filled holes, the `args` positional prefix, Core's `-8` for duplicate/unknown names). An *empty* params object is accepted for every method exactly like `[]`/absent, unconditionally in the envelope (`server.rs::handle_single_json`, where Core likewise resolves `{}` to no arguments). Coverage of *non-empty* named objects is per-method and incremental: it exists only where parameter names are declared to the binder — every registry row that carries a parameter list (`getblocktweaks`, `getblockhash`, `getblockheader`, `getblock`, `gettxoutsetinfo`, `scantxoutset`, `gettxout`, `sendrawtransaction`, `testmempoolaccept`, `decoderawtransaction`, `compressrawtransaction`, `decompressrawtransaction`, `createrawtransaction`, `finalizepsbt`, `getrawmempool`, `getmempoolancestors`, `getmempooldescendants`, `estimatesmartfee`, `getdescriptorinfo`, `deriveaddresses`, `disconnectnode`, `setban`, `getnodeaddresses`, `generatetoaddress`, `generateblock`, `dumptxoutset`, `getblockfilter`, `getdeploymentinfo`, the `waitfor*` waits, `decodescript`, and `submitpackage`) plus handler-level declarations (`setnetworkactive`, `addnode`, `submitheader`, `prioritisetransaction`, and the silent-payments extension). A method without a name map keeps rejecting named objects with its local `-32602` shape error — an honest partial deviation, not a silent reordering; callers use positional or named forms as Core documents.
+- Core 31.1 is the reference for parameter types, coercion, named and positional forms, envelopes, notifications, authentication, and error ordering. The registry records deviations and extensions.
+- `handle_single_json` treats omitted `params`, `null`, `{}`, and `[]` as no arguments for every method.
+- `bind_named_params` in `crates/wire/src/handlers.rs` uses names from the registry or the handler. It fills positional gaps with `null` and accepts an `args` array as a positional prefix. Duplicate names, unknown names, and collisions with the prefix return `-8`.
+- For nonempty name lists, the binder ignores a non-array `args` value, as Core does. Methods without a name map can reject nonempty objects with `-32602`.
+- `savemempool` and `importmempool` declare an empty name list (`[]`). They accept `{"args":[]}` as no arguments. A non-array `args` value, including `{"args":null}`, returns `-3` before either operation runs. A nonempty positional array or `args` array returns `-1`. Named paths, filenames, and options return `-8`.
 - The server validates the envelope before dispatch (`crates/wire/src/server.rs::handle_single_json`, mirroring `src/rpc/request.cpp`).
 - A non-null `jsonrpc` field MUST be a string `"1.0"` (accepted legacy) or `"2.0"`.
 - `params` MUST be an array, object, or `null`.
@@ -52,7 +52,7 @@ wallet interoperability remain unverified.
 - An all-notification batch answers 204 with no body.
 - A batch drops a v2 notification member with a refused envelope, matching Core's `IsNotification` gate.
 - The same object sent alone reports its refusal.
-- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-25`, `-26`, and `-32`.
+- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-23`, `-24`, `-25`, `-26`, and `-32`.
 - Excess positional or `args`-prefix arguments return Core `-1` (`RpcError::Misc`), matching Core `RPCHelpMan::IsValidNumArgs` -> `HelpResult` -> `RPC_MISC_ERROR`.
 - `createrawtransaction` consumes only `inputs`, `outputs`, `locktime`, and `replaceable`.
 - The version stays 2.
@@ -77,7 +77,7 @@ wallet interoperability remain unverified.
 - Key reveal, import, create, and use methods return `MethodNotFound`.
 - Key-free `getdescriptorinfo`, `deriveaddresses`, `decodescript`, `scantxoutset`, `combinepsbt`, and `finalizepsbt` remain supported.
 - `scantxoutset` is a bounded cancellable domain query, not wallet access.
-- The getnodeaddresses call combines live peer registry entries and persisted addnode entries deduplicated by socket address. The call returns Core-format address objects.
+- `getnodeaddresses` combines live peers and added nodes. It removes duplicate socket addresses and returns Core-format address objects.
 - Verbose `getrawtransaction` uses the shared `tx_render::transaction_json` projection.
 - Unsigned versions remain preserved across mempool, explicit-block, and txindex lookups.
 - Inactive explicit blocks report zero confirmations and omit times.
@@ -109,6 +109,20 @@ wallet interoperability remain unverified.
 - Both forms take the request latch and poll it. Neither holds a blocking-quota slot (`API-34`).
 - The registry declares `Interruptible`.
 - `gettxout` and `gettxoutproof` answer Core `-32603` when the coin store cannot read or decode a coin row. They never answer `null` for that coin and never fall back to the txindex.
+
+#### Authenticated management methods
+
+These methods use the RPC credentials in `API-08`. The registry marks `getblocktweaks` as an `Extension` and the other methods below as `Deviation`.
+
+- `logging` returns this process's category flags. Optional `include` and `exclude` arrays contain category names. The node validates both lists before changing any flags. An unknown category returns `-8`. Exclusions take precedence. The categories are a subset of Core's, and changes do not survive a restart.
+- `addnode` accepts `node`, `command`, and optional `v2transport`. For `add` and `onetry`, omission or `null` uses node policy. `false` selects v1. `true` tries v2 with v1 fallback unless policy requires v2. A request for disabled v2 or for v1 under a v2-only policy returns `-8`. `remove` checks the same policy but does not dial.
+- `getblockfrompeer` takes `blockhash` and `peer_id`. It requests a missing body on the current header chain ahead of the connected tip from the specified, fully connected witness peer. It cannot fetch side branches or recover pruned blocks. In prune mode it refuses requests above the applied tip. The result `{}` means the peer's outbound queue accepted the request. It does not confirm receipt or validation.
+- `getblocktweaks` takes one `block` height or hash. It requires the `silent-payments` build feature and `--silent-payments`. It refuses requests during initial download or if the index tip differs from the applied tip in height or hash. Before returning the row, it checks the applied tip and recovery state again.
+- `savemempool` and `importmempool` take no arguments. Both use only `<data-dir>/mempool-snapshot.dat`. The caller cannot select a server path. This is a [native snapshot](mempool-policy.md#restart-snapshots), not Core's `mempool.dat`.
+- Each call uses one blocking slot (`API-34`). `MempoolSnapshots` in `crates/node/src/lifecycle/snapshots.rs` permits only one save or import at a time. A concurrent operation returns `-1`. With persistence disabled, both methods return `-32603`.
+- `savemempool` returns only `{"filename":"mempool-snapshot.dat"}`. `importmempool` returns `candidates`, `imported`, `skipped`, `limited`, and `timed_out`. A missing import file returns `-5`. Snapshot I/O errors return `-1` without the server path.
+
+The handlers in `crates/wire/src/handlers/` parse the parameters and format the replies. `logging_rejects_malformed_lists_without_applying_a_valid_prefix`, `addnode_rejects_disallowed_transports_before_mutation`, and `schedules_only_the_named_peer_and_reports_a_failed_send` cover the control requests. `moved_tip_and_recovery_after_index_read_refuse_publication` covers the index read. `snapshot_rpcs_reject_paths_and_options_before_checking_availability` and `snapshot_failures_never_disclose_operator_paths` cover the file boundary.
 
 #### Retained block inputs
 
@@ -617,21 +631,24 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 
 ### `API-26`: `estimatesmartfee` parameters and Esplora fee estimates
 
-- Owners: `estimatesmartfee` in `crates/wire/src/handlers/util.rs`.
-- Esplora owner: `/fee-estimates` in `crates/wire/src/esplora/public.rs`.
-- `conf_target` MUST be in `1..=1008` (Core `MAX_CONFIRM_TARGET`), else `-8` (`Invalid conf_target, must be between 1 and 1008`).
-- `estimate_mode` is optional case-insensitive `UNSET`/`ECONOMICAL`/`CONSERVATIVE` (Core `FeeModeFromString`).
-- Unknown strings return `-8` (`Invalid estimate_mode parameter, ...`).
-- Non-strings return `-3`.
-- Accepted modes are parsed only; the estimator does not split ECONOMICAL/CONSERVATIVE.
-- The estimator horizon is 25 blocks (`MAX_CONF_TARGET = 25`).
-- Larger `conf_target` values are answered with the 25-block rate.
-- Insufficient data omits `fee_rate` and returns `errors: ["Insufficient data or no feerate found"]`.
-- Trailing parameters are refused.
-- Esplora `/fee-estimates` captures targets `1..=25`, `144`, `504`, `1008` from one mempool read view.
-- This capture avoids mixed estimator states; the guard is released before formatting.
-- It uses the same estimator and `sat_to_btc` projection multiplied by `100_000` to sat/vB.
-- Targets without history are omitted.
+`estimatesmartfee` and `estimaterawfee` in `crates/wire/src/handlers/util.rs` read the pool's [fee estimator](mempool-policy.md#fee-estimation-and-history).
+Both RPCs require an integer `conf_target` from 1 through 1008 blocks.
+An out-of-range target returns `-8` (`Invalid conf_target, must be between 1 and 1008`).
+Both RPCs reject more than two arguments.
+
+- `estimatesmartfee` uses the exact target in the shortest horizon that covers it. It returns that target in `blocks`, even without an estimate.
+- `estimate_mode` is case-insensitive. `ECONOMICAL`, `UNSET`, `null`, and an omitted mode require at least 85% success. `CONSERVATIVE` requires at least 95%.
+- An unknown mode returns `-8`. A non-string mode other than `null` returns `-3`.
+- On success, the result includes `feerate` in BTC/kvB and omits `errors`. Otherwise, it omits `feerate` and includes `errors: ["Insufficient data or no feerate found"]`.
+- `estimaterawfee` accepts a numeric `threshold` from 0 through 1 inclusive. An omitted or `null` threshold means 0.95. An out-of-range value returns `-8`. A nonnumeric value other than `null` returns `-3`.
+- Each raw horizon rounds the target up to a multiple of its own `scale`. For example, at target 13, `short` is out of range, `medium` evaluates 14 blocks, and `long` evaluates 24.
+- Each qualifying horizon returns `feerate` in BTC/kvB, `decay`, and `scale`. The RPC omits unsupported horizons and those without a qualifying rate. If none qualify, it returns `{}`.
+- The raw result does not include Core's `pass` and `fail` bucket statistics. Neither RPC promises the same rates as Core.
+
+Esplora `/fee-estimates` in `crates/wire/src/esplora/public.rs` uses the economical estimate for targets `1..=25`, `144`, `504`, and `1008`.
+It reads all targets under one mempool read guard and releases the guard before formatting.
+It multiplies the RPC rate in BTC/kvB by 100,000 to report sat/vB.
+It omits targets without an estimate.
 
 ### `API-27`: `generateblock` txid and raw-tx parse errors
 
@@ -791,7 +808,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Each binding owns its dispatcher latch and quota.
 - Rebinding the same `Context` creates a fresh dispatcher while old requests keep the old latch.
 - Registry execution metadata classifies the three waits, `scantxoutset` `start`, and template `getblocktemplate` with a string `longpollid` as `Blocking`.
-- The rows for `verifychain`, `dumptxoutset`, `gettxoutsetinfo`, `compressrawtransaction`, and `decompressrawtransaction` carry the same class.
+- The rows for `verifychain`, `dumptxoutset`, `gettxoutsetinfo`, `savemempool`, `importmempool`, `compressrawtransaction`, and `decompressrawtransaction` carry the same class.
 - `gettxoutproof` and `decoderawtransaction` take the request latch but stay ordinary: one block body or one body-bounded decode takes no blocking slot and closes no keep-alive.
 - Every `Handler::dispatch` of a classified call (direct, batch, notification) acquires its dispatcher bounded blocking quota.
 - A bound listener permits one fewer classified call than one source may hold.

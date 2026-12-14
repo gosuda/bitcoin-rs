@@ -154,6 +154,34 @@ pub trait PruneService: Send + Sync {
     fn status(&self) -> PruneStatus;
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum LoggingError {
+    #[error("unknown logging category {0}")]
+    UnknownCategory(String),
+    #[error("logging is unavailable")]
+    Unavailable,
+}
+
+pub trait LoggingControl: Send + Sync {
+    /// Validate both lists before changing any flags. Apply exclusions last and
+    /// return all current flags. Two empty lists are a read-only query.
+    fn logging(
+        &self,
+        include: &[&str],
+        exclude: &[&str],
+    ) -> Result<std::collections::BTreeMap<&'static str, bool>, LoggingError>;
+}
+
+/// The node serializes both operations on its fixed snapshot file, bounds
+/// their size and duration, and imports through live mempool admission.
+pub trait MempoolSnapshotControl: Send + Sync {
+    fn save(&self) -> std::io::Result<()>;
+
+    /// A missing file returns `None`. A timeout during admission returns the
+    /// partial report, including transactions already committed.
+    fn import(&self) -> std::io::Result<Option<bitcoin_rs_mempool::snapshot::ImportReport>>;
+}
+
 pub trait ChainControl: Send + Sync {
     /// A relative `path` resolves below the node data directory.
     ///
@@ -274,7 +302,6 @@ pub use bitcoin_rs_index::{
 };
 
 pub struct ContextHandles {
-    pub silent_payments: bool,
     pub allow_bip125_argument: bool,
     pub compressed_transactions: bool,
     pub shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -434,10 +461,6 @@ pub struct NetworkHandles {
     /// The subversion this node advertises (`getnetworkinfo.subversion`).
     pub user_agent: String,
     pub overlay: bitcoin_rs_p2p::overlay::OverlayConfig,
-    /// The node-wide `-v2transport` setting passed once from the node's
-    /// `p2p.v2_transport` config; `addnode` accepts an explicit `v2transport`
-    /// argument only when it equals this value.
-    pub v2_transport: bool,
 }
 
 #[cfg(feature = "pool")]
@@ -459,10 +482,13 @@ pub struct MiningHandles {
 
 pub struct Context {
     #[cfg(feature = "silent-payments")]
-    pub(crate) silent_payments: Option<Mutex<()>>,
+    pub(crate) tweak_index: Option<Arc<dyn DerivedIndexQuery>>,
     pub(crate) allow_bip125_argument: bool,
     pub(crate) compressed_transactions: bool,
     pub(crate) shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) logging_control: Option<Arc<dyn LoggingControl>>,
+    pub(crate) mempool_snapshot_control: Option<Arc<dyn MempoolSnapshotControl>>,
+    pub(crate) block_fetcher: Option<Arc<dyn bitcoin_rs_p2p::dispatch::BlockFetcher>>,
     readiness: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     pub chain: ChainHandles,
     pub mempool: MempoolHandles,
@@ -614,10 +640,8 @@ impl Default for MempoolHandles {
 #[cfg(any(test, feature = "test-seam"))]
 impl Default for NetworkHandles {
     fn default() -> Self {
-        let config = bitcoin_rs_p2p::P2pServiceConfig::default();
-        let v2_transport = config.v2_transport;
         let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
-            config,
+            bitcoin_rs_p2p::P2pServiceConfig::default(),
             LatchReader::fixture_never(),
         ));
         Self {
@@ -626,7 +650,6 @@ impl Default for NetworkHandles {
             local_services: 0x09,
             user_agent: bitcoin_rs_consensus::primitives::USER_AGENT.to_owned(),
             overlay: bitcoin_rs_p2p::overlay::OverlayConfig::default(),
-            v2_transport,
         }
     }
 }
@@ -635,7 +658,6 @@ impl Default for NetworkHandles {
 impl Default for ContextHandles {
     fn default() -> Self {
         Self {
-            silent_payments: false,
             allow_bip125_argument: false,
             compressed_transactions: false,
             shutdown_request: None,
@@ -693,7 +715,6 @@ impl Context {
     #[must_use]
     pub fn from_handles(handles: ContextHandles) -> Self {
         let ContextHandles {
-            silent_payments,
             allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
@@ -706,14 +727,15 @@ impl Context {
             zmq_publisher,
             debug_log_path,
         } = handles;
-        #[cfg(not(feature = "silent-payments"))]
-        let _ = silent_payments;
         Self {
             #[cfg(feature = "silent-payments")]
-            silent_payments: silent_payments.then(|| Mutex::new(())),
+            tweak_index: None,
             allow_bip125_argument,
             compressed_transactions,
             shutdown_request,
+            logging_control: None,
+            mempool_snapshot_control: None,
+            block_fetcher: None,
             readiness: None,
             chain,
             mempool,
@@ -739,6 +761,13 @@ impl Context {
 
     pub(crate) fn server_start(&self) -> Instant {
         *self.server_bound_at.lock().get_or_insert_with(Instant::now)
+    }
+
+    #[cfg(feature = "silent-payments")]
+    #[must_use]
+    pub fn with_tweak_index(mut self, index: Arc<dyn DerivedIndexQuery>) -> Self {
+        self.tweak_index = Some(index);
+        self
     }
 
     #[must_use]
@@ -772,6 +801,30 @@ impl Context {
     #[must_use]
     pub fn with_chain_control(mut self, chain_control: Arc<dyn ChainControl>) -> Self {
         self.chain.chain_control = Some(chain_control);
+        self
+    }
+
+    #[must_use]
+    pub fn with_logging_control(mut self, control: Arc<dyn LoggingControl>) -> Self {
+        self.logging_control = Some(control);
+        self
+    }
+
+    #[must_use]
+    pub fn with_mempool_snapshot_control(
+        mut self,
+        control: Arc<dyn MempoolSnapshotControl>,
+    ) -> Self {
+        self.mempool_snapshot_control = Some(control);
+        self
+    }
+
+    #[must_use]
+    pub fn with_block_fetcher(
+        mut self,
+        fetcher: Arc<dyn bitcoin_rs_p2p::dispatch::BlockFetcher>,
+    ) -> Self {
+        self.block_fetcher = Some(fetcher);
         self
     }
 
@@ -1730,7 +1783,6 @@ mod tests {
                 local_services: 0x09,
                 user_agent: bitcoin_rs_consensus::primitives::USER_AGENT.to_owned(),
                 overlay: bitcoin_rs_p2p::overlay::OverlayConfig::default(),
-                v2_transport: false,
             },
             ..ContextHandles::default()
         });

@@ -6,7 +6,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hex::DisplayHex;
-use bitcoin_rs_consensus::primitives::unix_time_secs;
+use bitcoin_rs_consensus::primitives::{BlockHash, Hash256, unix_time_secs};
+use bitcoin_rs_p2p::dispatch::BlockFetchError;
 use bitcoin_rs_p2p::{BannedSubnet, IpSubnet};
 use sonic_rs::{JsonValueTrait, Value};
 
@@ -18,8 +19,6 @@ use crate::handlers::{
 };
 use corepc_types::v31::{self, ConnectionType, GetNetworkInfoNetwork, TransportProtocolType};
 
-const DEFAULT_RELAY_FEE_BTC_PER_KVB: f64 = 0.00001;
-const DEFAULT_INCREMENTAL_FEE_BTC_PER_KVB: f64 = 0.00001;
 const DEFAULT_BAN_TIME_SECS: u64 = 24 * 60 * 60;
 
 fn parse_setban_target(raw: &str) -> Result<IpSubnet, RpcError> {
@@ -130,6 +129,13 @@ pub(crate) fn getnetworkinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value
     {
         local_services |= bitcoin::p2p::ServiceFlags::COMPACT_FILTERS.to_u64();
     }
+    let (relay_fee, incremental_fee) = {
+        let pool = ctx.mempool.gateway.read();
+        (
+            sat_to_btc(pool.min_relay_fee_sat_per_kvb()),
+            sat_to_btc(pool.policy_snapshot().incremental_relay_fee_sat_per_kvb),
+        )
+    };
     typed_to_sonic(&v31::GetNetworkInfo {
         version: usize::try_from(bitcoin_rs_consensus::primitives::client_version())
             .unwrap_or(usize::MAX),
@@ -141,15 +147,15 @@ pub(crate) fn getnetworkinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value
             .into_iter()
             .map(str::to_owned)
             .collect(),
-        local_relay: true,
+        local_relay: ctx.network.p2p.local_relay(),
         time_offset: isize::try_from(median_time_offset(&peers)).unwrap_or(0),
         connections: total,
         connections_in: inbound,
         connections_out: outbound,
         network_active,
         networks,
-        relay_fee: DEFAULT_RELAY_FEE_BTC_PER_KVB,
-        incremental_fee: DEFAULT_INCREMENTAL_FEE_BTC_PER_KVB,
+        relay_fee,
+        incremental_fee,
         local_addresses: {
             let mut seen: HashSet<bitcoin_rs_p2p::PeerEndpoint> = HashSet::new();
             let mut addresses: Vec<corepc_types::v17::GetNetworkInfoAddress> = states
@@ -507,19 +513,7 @@ pub(crate) fn ping(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcErro
     Ok(Value::new_null())
 }
 
-/// Core `addnode "node" "command" ( "v2transport" )`. This node has no
-/// per-dial transport selection — manual dials follow the node-wide
-/// `v2_transport` setting (v2 attempted with v1 fallback when enabled) —
-/// so an explicit `v2transport` argument is accepted only when it equals
-/// that node-wide setting: equality confirms the dial's transport already
-/// matches the request (a no-op, not a silent ignore). An omitted or null
-/// value follows the setting. A differing value is refused with -8 naming
-/// the conflict rather than ignored (deviation recorded in the registry
-/// row).
 pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    const ADD_NODE_ARGUMENTS: &[&str] = &["node", "command", "v2transport"];
-    let bound = super::bind_named_params(params, ADD_NODE_ARGUMENTS)?;
-    let params = bound.as_ref();
     super::ensure_at_most_params(params, 3)?;
     let node = required_str(params, 0, "node is required")?;
     let command = required_str(params, 1, "command is required")?;
@@ -528,14 +522,21 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
             "command must be one of: add, remove, onetry",
         ));
     }
-    if optional_bool(params, 2, ctx.network.v2_transport)? != ctx.network.v2_transport {
-        return Err(RpcError::InvalidParameter(
-            "v2transport conflicts with this node's -v2transport setting; per-dial transport selection is not supported (see -v2transport)".to_owned(),
-        ));
-    }
+    let v2_transport = params
+        .get(2)
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| super::wrong_type(3, "v2transport", value, "bool"))
+        })
+        .transpose()?;
+    let p2p = &ctx.network.p2p;
+    p2p.validate_dial_transport(v2_transport)
+        .map_err(control_error_to_rpc_error)?;
     if command == "remove" {
         let addr = bitcoin_rs_p2p::PeerEndpoint::from_str(node).ok();
-        if !ctx.network.p2p.remove_node(node, addr) {
+        if !p2p.remove_node(node, addr) {
             return Err(RpcError::ClientNodeNotAdded(
                 "Error: Node has not been added.",
             ));
@@ -543,9 +544,7 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
         return Ok(Value::new_null());
     }
     if command == "add"
-        && ctx
-            .network
-            .p2p
+        && p2p
             .added_nodes()
             .iter()
             .any(|record| record.name.as_str() == node)
@@ -561,9 +560,7 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
         .rsplit_once(':')
         .is_some_and(|(host, _)| host.ends_with(".i2p"))
     {
-        ctx.network
-            .p2p
-            .resolve_peer(node)
+        p2p.resolve_peer(node)
             .map_err(|_| RpcError::InvalidParams("I2P name resolution failed"))?
             .into_iter()
             .next()
@@ -573,30 +570,23 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
             "node must be a valid host:port address",
         ));
     };
-    match command {
-        "add" => {
-            ctx.network
-                .p2p
-                .add_node(addr, node)
-                .map_err(control_error_to_rpc_error)?;
-        }
-        "onetry" => {
-            ctx.network
-                .p2p
-                .add_node_onetry(addr, node)
-                .map_err(control_error_to_rpc_error)?;
-        }
-        _ => {
-            return Err(RpcError::InvalidParams(
-                "command must be one of: add, remove, onetry",
-            ));
-        }
+    if command == "add" {
+        p2p.add_node_with_transport(addr, node, v2_transport)
+    } else {
+        p2p.add_node_onetry_with_transport(addr, node, v2_transport)
     }
+    .map_err(control_error_to_rpc_error)?;
     Ok(Value::new_null())
 }
 
 fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcError {
     match error {
+        bitcoin_rs_p2p::P2pControlError::V2Disabled => RpcError::InvalidParameter(
+            "Error: v2transport requested but not enabled (see -v2transport)".to_owned(),
+        ),
+        bitcoin_rs_p2p::P2pControlError::V2Required => RpcError::InvalidParameter(
+            "Error: v2transport=false conflicts with this node's v2-only policy".to_owned(),
+        ),
         bitcoin_rs_p2p::P2pControlError::NetworkDisabled => {
             RpcError::InvalidParams("destination network disabled")
         }
@@ -660,6 +650,78 @@ pub(crate) fn disconnectnode(ctx: &Arc<Context>, params: &Value) -> Result<Value
     }
 
     Ok(Value::new_null())
+}
+
+fn block_fetch_request(params: &Value) -> Result<(Hash256, i64), RpcError> {
+    let [blockhash, peer_id] = params_array(params)?.as_slice() else {
+        return Err(RpcError::Misc(
+            "getblockfrompeer \"blockhash\" peer_id".to_owned(),
+        ));
+    };
+    if !blockhash.is_str() && !peer_id.is_number() {
+        return Err(RpcError::InvalidType(format!(
+            "Wrong type passed:\n{{\n    \"Position 1 (blockhash)\": \"JSON value of type {} is not of expected type string\",\n    \"Position 2 (peer_id)\": \"JSON value of type {} is not of expected type number\"\n}}",
+            super::json_type_name(blockhash),
+            super::json_type_name(peer_id),
+        )));
+    }
+    let text = blockhash
+        .as_str()
+        .ok_or_else(|| super::wrong_type(1, "blockhash", blockhash, "string"))?;
+    if !peer_id.is_number() {
+        return Err(super::wrong_type(2, "peer_id", peer_id, "number"));
+    }
+    let hash = super::parse_txid(text, "blockhash")?.0;
+    let peer_id = peer_id
+        .as_i64()
+        .ok_or_else(|| RpcError::Misc("JSON integer out of range".to_owned()))?;
+
+    Ok((hash, peer_id))
+}
+
+pub(crate) fn getblockfrompeer(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    let (hash, peer_id) = block_fetch_request(params)?;
+    let fetch_error = |error: BlockFetchError| RpcError::Misc(error.to_string());
+    let active_header_height = {
+        let tree = ctx.chain.block_tree.read();
+        let node = tree
+            .node_by_hash(hash)
+            .ok_or_else(|| fetch_error(BlockFetchError::HeaderMissing))?;
+        if node.status == bitcoin_rs_chain::chain::NodeStatus::Invalid {
+            return Err(fetch_error(BlockFetchError::InvalidHeader));
+        }
+        if tree
+            .active_node_at_height(node.height)
+            .is_none_or(|active| active.hash != hash)
+        {
+            return Err(fetch_error(BlockFetchError::UnsupportedTarget));
+        }
+        node.height
+    };
+    if ctx.chain.prune_status().pruned && active_header_height > ctx.chain.applied_height() {
+        return Err(RpcError::Misc(
+            "In prune mode, only blocks that the node has already synced previously can be fetched from a peer".to_owned(),
+        ));
+    }
+    let unavailable = || RpcError::Internal("block body index unavailable".to_owned());
+    let source = ctx
+        .chain
+        .block_body_source
+        .as_ref()
+        .ok_or_else(unavailable)?;
+    if source
+        .has_block_body(active_header_height, BlockHash(hash))
+        .map_err(|_| unavailable())?
+    {
+        return Err(fetch_error(BlockFetchError::AlreadyDownloaded));
+    }
+    let peer_id = u64::try_from(peer_id).map_err(|_| fetch_error(BlockFetchError::PeerNotFound))?;
+    ctx.block_fetcher
+        .as_ref()
+        .ok_or_else(|| fetch_error(BlockFetchError::SyncUnavailable))?
+        .fetch_block_from_peer(hash, peer_id)
+        .map_err(fetch_error)?;
+    Ok(sonic_rs::json!({}))
 }
 
 pub(crate) fn getconnectioncount(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
@@ -1157,18 +1219,30 @@ mod tests {
     }
 
     #[test]
-    fn getnetworkinfo_emits_relayfee_default_of_one_sat_per_vbyte() {
+    fn getnetworkinfo_projects_the_configured_relay_floor_in_btc_per_kvb() {
         use alloc::sync::Arc;
 
         let ctx = Arc::new(Context::new());
+        *ctx.mempool.gateway.pool().write() =
+            bitcoin_rs_mempool::Mempool::new(bitcoin_rs_mempool::MempoolLimits {
+                min_relay_fee_sat_per_kvb: 351,
+                incremental_relay_fee_sat_per_kvb: 217,
+                ..Default::default()
+            });
         let result = getnetworkinfo(&ctx, &json!(null))
             .unwrap_or_else(|err| panic!("getnetworkinfo failed: {err}"));
         let Some(relayfee) = result.get("relayfee").and_then(JsonValueTrait::as_f64) else {
             panic!("relayfee missing: {result:?}");
         };
         assert!(
-            (relayfee - 0.00001).abs() < 1e-9,
-            "expected ~0.00001, got {relayfee}"
+            (relayfee - 0.00000351).abs() < 1e-12,
+            "expected ~0.00000351, got {relayfee}"
+        );
+        assert_eq!(
+            result
+                .get("incrementalfee")
+                .and_then(JsonValueTrait::as_f64),
+            Some(0.00000217)
         );
     }
 
@@ -1212,19 +1286,236 @@ mod ping_tests {
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
+mod getblockfrompeer_tests {
+    use super::*;
+    use bitcoin_rs_chain::chain::{NodeStatus, regtest_fixture::mined_regtest_header};
+    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_p2p::dispatch::BlockFetcher;
+    use bitcoin_rs_storage::block_body::{BlockBodyReadError, BlockBodySource};
+    use crossbeam_channel::{Receiver, Sender};
+    use sonic_rs::json;
+
+    type Request = (Hash256, u64);
+
+    struct Fetcher(Sender<Request>);
+
+    impl BlockFetcher for Fetcher {
+        fn fetch_block_from_peer(
+            &self,
+            hash: Hash256,
+            peer_id: u64,
+        ) -> Result<(), BlockFetchError> {
+            self.0
+                .try_send((hash, peer_id))
+                .map_err(|_| BlockFetchError::SendFailed)
+        }
+    }
+
+    struct BodyIndex {
+        genesis: BlockHash,
+        target: BlockHash,
+    }
+
+    impl BlockBodySource for BodyIndex {
+        fn block_body(&self, _: u32, _: BlockHash) -> Result<Option<Vec<u8>>, BlockBodyReadError> {
+            panic!("checking availability must not read a full block")
+        }
+
+        fn has_block_body(&self, height: u32, hash: BlockHash) -> Result<bool, BlockBodyReadError> {
+            match height {
+                0 if hash == self.genesis => Ok(true),
+                1 if hash == self.target => Ok(false),
+                _ => Err(BlockBodyReadError::Read("index unavailable".to_owned())),
+            }
+        }
+    }
+
+    fn fixture() -> (Context, BlockHash, Receiver<Request>) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let genesis = Network::Regtest.genesis_block().header;
+        let child = mined_regtest_header(genesis.compute_hash(), 1).expect("mine child");
+        let target = child.compute_hash();
+        let mut ctx = Context::new()
+            .with_block_fetcher(Arc::new(Fetcher(tx)))
+            .with_block_body_source(Arc::new(BodyIndex {
+                genesis: genesis.compute_hash(),
+                target,
+            }));
+        ctx.chain.chain_network = Network::Regtest;
+        {
+            let mut tree = ctx.chain.block_tree.write();
+            let root = tree
+                .insert_node(None, genesis, NodeStatus::Active)
+                .expect("insert genesis");
+            ctx.chain.applied_tip.store(tree.tip());
+            tree.insert_node(Some(root), child, NodeStatus::HeaderValid)
+                .expect("insert child");
+        }
+        (ctx, target, rx)
+    }
+
+    #[test]
+    fn schedules_only_the_named_peer_and_reports_a_failed_send() {
+        let (ctx, target, requests) = fixture();
+        let handler = crate::Handler::new(Arc::new(ctx));
+        let peer_id = i64::MAX;
+        let response = handler
+            .dispatch(
+                "getblockfrompeer",
+                &json!({"peer_id": peer_id, "blockhash": target.to_string()}),
+            )
+            .expect("schedule header-only block");
+        assert_eq!(response, json!({}));
+        assert_eq!(requests.try_recv(), Ok((target.0, peer_id.unsigned_abs())));
+        drop(requests);
+        assert!(matches!(
+            handler.dispatch("getblockfrompeer", &json!([target.to_string(), 0])),
+            Err(RpcError::Misc(message)) if message == "Peer not fully connected"
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_arguments_before_scheduling() {
+        let (ctx, target, requests) = fixture();
+        let handler = crate::Handler::new(Arc::new(ctx));
+        let hash = target.to_string();
+        for (params, code) in [
+            (json!([hash]), -1),
+            (json!([hash, 1, 2]), -1),
+            (json!([1234, 0]), -3),
+            (json!([hash, "0"]), -3),
+            (json!([null, null]), -3),
+            (json!(["1234", 0]), -8),
+            (json!(["g".repeat(64), 0]), -8),
+            (json!([hash, 1.5]), -1),
+            (json!([hash, u64::MAX]), -1),
+            (json!({"blockhash": hash, "peerid": 0}), -8),
+        ] {
+            let error = handler
+                .dispatch("getblockfrompeer", &params)
+                .expect_err("bad arguments");
+            assert_eq!(error.code(), code, "{params:?}");
+        }
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn checks_header_and_disk_before_peer_existence() {
+        let (ctx, target, requests) = fixture();
+        let ctx = Arc::new(ctx);
+        for (hash, expected) in [
+            (Hash256::default(), "Block header missing"),
+            (
+                Network::Regtest.genesis_block_hash(),
+                "Block already downloaded",
+            ),
+            (target.0, "Peer does not exist"),
+        ] {
+            assert!(matches!(
+                getblockfrompeer(&ctx, &json!([hash.to_string(), -1])),
+                Err(RpcError::Misc(message)) if message == expected
+            ));
+        }
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn refuses_side_headers_and_does_not_treat_index_failure_as_absence() {
+        let (ctx, target, requests) = fixture();
+        let ctx = Arc::new(ctx);
+        let genesis = Network::Regtest.genesis_block().block_hash();
+        let side = mined_regtest_header(genesis, 2).expect("mine sibling");
+        let next = mined_regtest_header(target, 2).expect("mine grandchild");
+        {
+            let mut tree = ctx.chain.block_tree.write();
+            let root = tree.lookup(genesis.0).expect("genesis");
+            tree.insert_node(Some(root), side, NodeStatus::HeaderValid)
+                .expect("insert sibling");
+            let child = tree.lookup(target.0).expect("child");
+            tree.insert_node(Some(child), next, NodeStatus::HeaderValid)
+                .expect("insert grandchild");
+        }
+        assert!(matches!(
+            getblockfrompeer(&ctx, &json!([side.compute_hash().to_string(), 1])),
+            Err(RpcError::Misc(_))
+        ));
+        assert!(matches!(
+            getblockfrompeer(&ctx, &json!([next.compute_hash().to_string(), 1])),
+            Err(RpcError::Internal(_))
+        ));
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn unavailable_storage_or_sync_never_acknowledges_a_request() {
+        let (mut ctx, target, requests) = fixture();
+        let params = json!([target.to_string(), 0]);
+        ctx.chain.block_body_source = None;
+        assert!(matches!(
+            getblockfrompeer(&Arc::new(ctx), &params),
+            Err(RpcError::Internal(_))
+        ));
+        assert!(requests.is_empty());
+
+        let (mut ctx, _, _) = fixture();
+        ctx.block_fetcher = None;
+        assert!(matches!(
+            getblockfrompeer(&Arc::new(ctx), &params),
+            Err(RpcError::Misc(message)) if message == "Block sync unavailable"
+        ));
+    }
+
+    #[test]
+    fn prune_mode_refuses_a_header_above_the_applied_tip() {
+        use crate::context::{PruneResult, PruneService, PruneServiceError, PruneStatus};
+
+        struct Pruned;
+
+        impl PruneService for Pruned {
+            fn prune_to_height(&self, _: u32) -> Result<PruneResult, PruneServiceError> {
+                panic!("getblockfrompeer must not prune")
+            }
+
+            fn status(&self) -> PruneStatus {
+                PruneStatus {
+                    pruned: true,
+                    ..PruneStatus::default()
+                }
+            }
+        }
+
+        let (mut ctx, target, requests) = fixture();
+        ctx.chain.prune_service = Some(Arc::new(Pruned));
+        assert!(matches!(
+            getblockfrompeer(&Arc::new(ctx), &json!([target.to_string(), 0])),
+            Err(RpcError::Misc(message)) if message.starts_with("In prune mode,")
+        ));
+        assert!(requests.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
 mod addnode_validation_tests {
     use super::*;
     use alloc::sync::Arc;
     use sonic_rs::json;
     use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
-    /// A context whose network handles carry the given node-wide
-    /// `-v2transport` setting, as the node crate passes it from
-    /// `p2p.v2_transport` into `NetworkHandles`.
-    fn context_with_v2_transport(v2_transport: bool) -> Arc<Context> {
-        let mut handles = crate::context::ContextHandles::default();
-        handles.network.v2_transport = v2_transport;
-        Arc::new(Context::from_handles(handles))
+    fn context_with_v2_transport(v2_transport: bool, v2_only: bool) -> Arc<Context> {
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                v2_transport,
+                v2_only,
+                outbound_queue_limit: 1,
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let mut ctx = Context::new();
+        ctx.network.peer_table = p2p.table();
+        ctx.network.p2p = p2p;
+        Arc::new(ctx)
     }
 
     #[test]
@@ -1249,80 +1540,84 @@ mod addnode_validation_tests {
         assert!(result.is_null());
     }
 
-    /// Core accepts the optional `v2transport` argument in every form
-    /// (`src/rpc/net.cpp`); this node has no per-dial selection, so the value
-    /// is validated against the node-wide setting: an omitted or null argument
-    /// follows the setting, and an equal explicit value is a no-op confirmation.
     #[test]
-    fn addnode_accepts_an_absent_or_null_v2transport() {
-        for v2_transport in [false, true] {
-            let ctx = context_with_v2_transport(v2_transport);
+    fn addnode_queues_allowed_transport_choices_without_pinning_onetry() {
+        for (enabled, only) in [(false, false), (true, false), (true, true)] {
             for params in [
                 json!(["127.0.0.1:8333", "onetry"]),
                 json!(["127.0.0.1:8333", "onetry", null]),
                 json!({"node": "127.0.0.1:8333", "command": "onetry"}),
                 json!({"node": "127.0.0.1:8333", "command": "onetry", "v2transport": null}),
+                json!({"args": ["127.0.0.1:8333", "onetry"], "v2transport": enabled}),
+                json!(["127.0.0.1:8333", "onetry", only]),
             ] {
-                addnode(&ctx, &params)
-                    .unwrap_or_else(|err| panic!("v2_transport={v2_transport} {params}: {err}"));
+                let ctx = context_with_v2_transport(enabled, only);
+                let handler = crate::Handler::new(Arc::clone(&ctx));
+                let result = handler.dispatch("addnode", &params).expect("allowed dial");
+                assert!(result.is_null());
+                assert!(ctx.network.p2p.added_nodes().is_empty());
+                assert!(matches!(
+                    handler.dispatch("addnode", &json!(["127.0.0.2:8333", "onetry"])),
+                    Err(RpcError::Internal(_))
+                ));
             }
         }
     }
 
-    /// An explicit `v2transport` equal to the node-wide setting is accepted:
-    /// the dial's transport already matches the request, so the argument is a
-    /// no-op confirmation. Covers `true` on a v2-enabled node and `false` on a
-    /// v2-disabled node, in the named and positional forms the framework sends.
     #[test]
-    fn addnode_accepts_a_v2transport_equal_to_the_node_wide_setting() {
-        let cases = [
-            (
-                true,
-                json!({"args": ["127.0.0.1:8333", "onetry"], "v2transport": true}),
-            ),
-            (true, json!(["127.0.0.1:8333", "onetry", true])),
-            (
-                false,
-                json!({"args": ["127.0.0.1:8333", "onetry"], "v2transport": false}),
-            ),
-            (false, json!(["127.0.0.1:8333", "onetry", false])),
-        ];
-        for (v2_transport, params) in cases {
-            let ctx = context_with_v2_transport(v2_transport);
-            addnode(&ctx, &params)
-                .unwrap_or_else(|err| panic!("v2_transport={v2_transport} {params}: {err}"));
-        }
+    fn addnode_allows_a_manual_v1_pin_when_v2_is_enabled() {
+        let ctx = context_with_v2_transport(true, false);
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let node = "127.0.0.1:8333";
+        let result = handler
+            .dispatch(
+                "addnode",
+                &json!({"node": node, "command": "add", "v2transport": false}),
+            )
+            .expect("add with a v1 override");
+        assert!(result.is_null());
+        assert_eq!(ctx.network.p2p.added_nodes()[0].name, node);
+        handler
+            .dispatch("addnode", &json!([node, "remove", true]))
+            .expect("remove by identity, not dial transport");
+        assert!(ctx.network.p2p.added_nodes().is_empty());
     }
 
-    /// A `v2transport` differing from the node-wide setting is refused with
-    /// Core's `-8` refusal shape, never silently ignored — per-dial selection
-    /// is not plumbed. `true` on a v2-disabled node is Core's own refusal case.
     #[test]
-    fn addnode_refuses_a_v2transport_differing_from_the_node_wide_setting() {
-        const CONFLICT: &str = "v2transport conflicts with this node's -v2transport setting; per-dial transport selection is not supported (see -v2transport)";
-        let cases = [
-            (
-                false,
-                json!({"node": "127.0.0.1:8333", "command": "onetry", "v2transport": true}),
-            ),
-            (false, json!(["127.0.0.1:8333", "onetry", true])),
-            (
-                true,
-                json!({"node": "127.0.0.1:8333", "command": "add", "v2transport": false}),
-            ),
-            (true, json!(["127.0.0.1:8333", "add", false])),
-        ];
-        for (v2_transport, params) in cases {
-            let ctx = context_with_v2_transport(v2_transport);
-            let error = addnode(&ctx, &params)
-                .err()
-                .unwrap_or_else(|| panic!("v2_transport={v2_transport} {params} must be refused"));
-            assert_eq!(
-                error.code(),
-                RpcError::CORE_INVALID_PARAMETER,
-                "{params}: {error}"
-            );
-            assert_eq!(error.to_string(), CONFLICT, "{params}: {error}");
+    fn addnode_rejects_disallowed_transports_before_mutation() {
+        let disabled = context_with_v2_transport(false, false);
+        assert!(matches!(
+            addnode(&disabled, &json!(["127.0.0.1:8333", "add", true])),
+            Err(RpcError::InvalidParameter(message))
+                if message == "Error: v2transport requested but not enabled (see -v2transport)"
+        ));
+        for (enabled, requested) in [(false, true), (true, false)] {
+            let ctx = context_with_v2_transport(enabled, enabled);
+            let handler = crate::Handler::new(Arc::clone(&ctx));
+            let node = "127.0.0.1:8333";
+            for params in [
+                json!({"node": node, "command": "onetry", "v2transport": requested}),
+                json!([node, "add", requested]),
+            ] {
+                let error = handler.dispatch("addnode", &params).expect_err("conflict");
+                assert_eq!(error.code(), RpcError::CORE_INVALID_PARAMETER);
+            }
+            assert!(ctx.network.p2p.added_nodes().is_empty());
+            handler
+                .dispatch("addnode", &json!([node, "onetry"]))
+                .expect("rejected requests did not consume queue capacity");
+            handler
+                .dispatch("addnode", &json!([node, "add"]))
+                .expect("pin with default transport");
+            assert!(matches!(
+                handler.dispatch("addnode", &json!([node, "remove", requested])),
+                Err(RpcError::InvalidParameter(_))
+            ));
+            assert!(matches!(
+                handler.dispatch("addnode", &json!([node, "remove", "false"])),
+                Err(RpcError::InvalidType(_))
+            ));
+            assert_eq!(ctx.network.p2p.added_nodes()[0].name, node);
         }
     }
 
@@ -1996,43 +2291,25 @@ mod admin_rpc_tests {
         ));
     }
 
-    /// Core accepts named params on addnode (`RPCHelpMan` "node", "command",
-    /// "v2transport"; `src/rpc/net.cpp`); this binding follows that order.
-    /// The framework's `v2transport` forms (`connect_nodes(
-    /// peer_advertises_v2=...)` sending all three as kwargs and
-    /// `feature_proxy.py` sending a positional pair plus `v2transport=`)
-    /// are validated against the node-wide setting separately, in
-    /// `addnode_validation_tests.rs`.
     #[test]
     fn addnode_binds_named_arguments_in_cores_order() {
-        let ctx = Arc::new(Context::new());
-        let add = || {
-            addnode(&ctx, &json!(["127.0.0.1:8333", "add"]))
-                .unwrap_or_else(|err| panic!("addnode add failed: {err}"))
-        };
-        add();
-        let named = addnode(
-            &ctx,
-            &json!({"node": "127.0.0.1:8333", "command": "remove"}),
-        )
-        .unwrap_or_else(|err| panic!("named addnode failed: {err}"));
-        add();
-        let positional = addnode(&ctx, &json!(["127.0.0.1:8333", "remove"]))
-            .unwrap_or_else(|err| panic!("positional addnode failed: {err}"));
-        assert_eq!(named, positional);
-
-        add();
-        let prefixed = addnode(
-            &ctx,
-            &json!({"args": ["127.0.0.1:8333"], "command": "remove"}),
-        )
-        .unwrap_or_else(|err| panic!("args-prefixed addnode failed: {err}"));
-        assert_eq!(prefixed, named);
-
+        let handler = crate::Handler::new(Arc::new(Context::new()));
+        let node = "127.0.0.1:8333";
+        for params in [
+            json!({"node": node, "command": "remove"}),
+            json!([node, "remove"]),
+            json!({"args": [node], "command": "remove"}),
+        ] {
+            handler
+                .dispatch("addnode", &json!([node, "add"]))
+                .expect("add node");
+            let result = handler.dispatch("addnode", &params).expect("remove node");
+            assert!(result.is_null());
+        }
         assert!(matches!(
-            addnode(
-                &ctx,
-                &json!({"node": "127.0.0.1:8333", "command": "remove", "bogus": true})
+            handler.dispatch(
+                "addnode",
+                &json!({"node": node, "command": "remove", "bogus": true})
             ),
             Err(RpcError::InvalidParameter(_))
         ));

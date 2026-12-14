@@ -1,9 +1,8 @@
-use std::io::IsTerminal as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
-
 use crate::config::{NodeConfig, RuntimeInputs};
+
+mod logging;
 
 pub(crate) fn loopback_connect_addr(local_addr: SocketAddr) -> SocketAddr {
     match local_addr {
@@ -179,9 +178,6 @@ pub enum RunError {
     #[cfg(feature = "pool")]
     #[error("SV2 connection idle timed out")]
     PoolSv2IdleTimeout,
-    #[cfg(feature = "pool")]
-    #[error("SV2 buffered input length is missing")]
-    PoolSv2BufferedInputMissing,
     #[cfg(feature = "pool-sv2")]
     #[error(transparent)]
     PoolSv2Protocol(#[from] bitcoin_rs_wire::mining::pool::stratum::sv2::Error),
@@ -259,29 +255,6 @@ impl From<bitcoin_rs_chain::CheckpointError> for RunError {
 
 const DEFAULT_FILTER: &str = "info,rocksdb=warn";
 
-fn install_tracing(level: &str) {
-    let filter_directive = build_filter_directive(level);
-    let filter =
-        EnvFilter::try_new(&filter_directive).unwrap_or_else(|_error| EnvFilter::new("info"));
-
-    let subscriber = tracing_subscriber::registry().with(filter);
-    if std::io::stderr().is_terminal() {
-        let subscriber = subscriber.with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_target(true),
-        );
-        let _already_installed = subscriber.try_init();
-    } else {
-        let subscriber = subscriber.with(
-            tracing_subscriber::fmt::layer()
-                .json()
-                .with_writer(std::io::stderr),
-        );
-        let _already_installed = subscriber.try_init();
-    }
-}
-
 fn build_filter_directive(level: &str) -> String {
     if level.is_empty() || level == "info" {
         DEFAULT_FILTER.to_owned()
@@ -300,8 +273,8 @@ fn wait_for_shutdown(shutdown: &bitcoin_rs_consensus::latch::LatchReader) {
 
 pub fn run(config: NodeConfig, runtime: RuntimeInputs) -> Result<(), RunError> {
     crate::config::validate_log_level(&config.observability.log_level)?;
-    install_tracing(&config.observability.log_level);
-    let node = crate::lifecycle::start_node(config, runtime, true)?;
+    let logging = logging::install(build_filter_directive(&config.observability.log_level));
+    let node = crate::lifecycle::start_node_with_logging(config, runtime, true, logging)?;
     let shutdown_reader = node.state.shutdown_reader();
     wait_for_shutdown(&shutdown_reader);
     node.shutdown_blocking().map_err(RunError::Node)
@@ -311,6 +284,7 @@ pub fn run(config: NodeConfig, runtime: RuntimeInputs) -> Result<(), RunError> {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tracing_subscriber::EnvFilter;
 
     #[test]
     fn explicit_directive_is_respected_as_is() {

@@ -40,7 +40,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | --- | --- | --- | --- |
 | `--uacomment` | text | empty | Adds a comment to the advertised subversion as `/bitcoin-rs:<version>(<comment>; ...)/`; unsafe characters or a composed subversion over 256 bytes fail startup. |
 | `--p2p-magic` | 8 hex digits | network magic | Overrides the wire magic; allowed only on mainnet with `--connect` and DNS seeds off. |
-| `--p2p-listen` | `addr[,addr]` | `0.0.0.0:<p2p port>` | Sets inbound P2P listen addresses. |
+| `--p2p-listen` | `IP:PORT[=onion]` | `0.0.0.0:<p2p port>` | Sets inbound P2P sockets. Repeat the flag or separate ordinary addresses with commas. |
 | `--dns-seeds-enabled` | `true` or `false` | `true` | Resolves DNS seeds; `drynet4` starts false. |
 | `--asmap` | path | unset | Loads an AS map for address bucketing. |
 | `--p2p-noban` | subnet[,subnet] | empty | Exempts subnets from banning. |
@@ -55,23 +55,29 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--overlay-port` | port | network P2P port | Advertises the shared Bitcoin service port. |
 | `--onlynet` | `ipv4,ipv6,onion,i2p` | empty (all) | Restricts outbound peers to the named networks. |
 | `--fast-sync` | `[bool]` | `false` | Enables the fast-sync path. |
-| `--v2transport` | `[bool]` | `true` | Negotiates BIP324 v2 transport; `--v2transport=false` keeps v1. |
+| `--v2transport` | `[bool]` | `true` | Negotiates BIP324 v2 transport; `--v2transport=false` keeps v1. Alias: `--v2-transport`. |
+| `--v2only` | `[bool]` | `false` | Requires encrypted BIP324 transport for inbound and outbound peers, with no v1 fallback. Incompatible with `--v2transport=false`. |
+| `--blocksonly` | `[bool]` | `false` | Disables high-bandwidth compact-block relay. The node announces blocks with headers or inventory instead. |
 | `--p2p-package-relay` | `[bool]` | `false` | Offers package relay. |
 | `--p2p-bip333-aliases` | `[bool]` | `false` | Enables experimental BIP333 message aliases on encrypted v2 connections only. |
 | `--p2p-stale-tip-relay` | `[bool]` | `false` | Offers stale-tip relay. |
 | `--p2p-stale-tip-prefers-blocks` | `[bool]` | `false` | Prefers block announcements for stale tips; requires stale-tip relay. |
 
+For a Tor onion service that you manage separately, use `--p2p-listen=127.0.0.1:8334=onion` or the Core spelling `-bind=127.0.0.1:8334=onion`. Forward the service to that socket. The node treats connections on it as inbound onion connections. It does not start Tor or change outbound routing.
+
+Use one loopback socket with a nonzero port. Do not combine it with another P2P listener, `--tor-control`, or a proxy or SAM bridge on the same socket. If you set `--onlynet`, include `onion`. The existing outbound proxy and DNS restrictions still apply.
+
 ## RPC, public listener, and features
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--rpc-bind` | socket address | `127.0.0.1:<rpc port>` | Binds the management JSON-RPC listener. |
-| `--public-bind` | socket address | unset | Splits REST and Esplora onto a second listener. |
+| `--rpc-bind` | socket address (repeatable) | `127.0.0.1:<rpc port>` | Serves authenticated JSON-RPC, `GET /healthz`, and `GET /readyz` on each address. |
+| `--public-bind` | socket address | unset | Moves enabled REST and Esplora routes off all RPC sockets onto one separate listener. |
 | `--esplora-enabled` | `[bool]` | `true` | Serves Esplora `/api` and `/esplora` routes. `false` answers 404. |
 | `--esplora-broadcast-enabled` | `[bool]` | `true` | Serves Esplora broadcast `POST /api/tx`. `false` answers 404. |
-| `--public-allowed-hosts` | list | empty | Allows only these `Host` values on the public listener. Empty allows all. |
+| `--public-allowed-hosts` | list | empty | Allows only these `Host` values on shared and public listeners. Empty allows all. |
 | `--public-allowed-origins` | list | empty | Echoes only these `Origin` values in CORS. Empty emits `*`. |
-| `--rpc-max-connections` | count | `128` | Caps management listener connections. |
+| `--rpc-max-connections` | count | `128` | Caps connections on each RPC listener separately. |
 | `--public-max-connections` | count | `128` | Caps public listener connections. |
 | `--esplora-max-queries` | count | `2` | Caps concurrent expensive Esplora reads. |
 | `--rest` | `true` or `false` | `false` | Enables unauthenticated `/rest/*` routes. |
@@ -81,6 +87,10 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--silent-payments` | `[bool]` | `false` | Enables the experimental BIP352 `getblocktweaks` extension when compiled. |
 | `--deprecatedrpc` | `bip125` | unset | Enables the deprecated `replaceable` argument of `createrawtransaction`; also accepts `-deprecatedrpc=bip125`. |
 | `--compressed-transactions` | `[bool]` | `false` | Enables the BIP337 compress and decompress RPCs. |
+
+Repeat `--rpc-bind` or separate addresses with commas. For example, `--rpc-bind 127.0.0.1:18443 --rpc-bind '[::1]:18443'` listens on both loopback addresses. The list replaces the default and any file or environment list. Duplicate sockets and same-family wildcard overlaps on a fixed port prevent startup. Each `:0` requests a separate port.
+
+If any RPC address is outside loopback, supply `--rpc-password` or `--rpc-cookie`. All RPC listeners use the same credentials. Without `--public-bind`, every RPC address also exposes the enabled REST and Esplora routes without authentication.
 
 ## Indexes
 
@@ -108,25 +118,30 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--mining-payout-address` | address | unset | Optional with `--pool`; when present its scriptPubKey MUST equal `--pool-reward-script`, and startup refuses a mismatch. A reward script with no address form runs without this option. Generated blocks take their address from the call. |
+| `--mining-payout-address` | address | unset | Optional with `--pool`; when present its scriptPubKey MUST equal `--pool-reward-script`, and startup refuses a mismatch. A reward script with no address form runs without this option. With `--pool-solo`, it must encode the same script as the solo address. RPC generation takes its address from the call. |
 | `--block-reserved-weight` | weight units | `8000` | Reserves template weight for the header, transaction count, and external coinbase. Clamped to 2,000 through 4,000,000 WU. |
 
 ## Native pool
 
+Both modes require a build with the `pool` feature. For solo mining, supply `--pool-solo`, `--pool-v1-bind` with a nonzero port, and `--pool-share-difficulty`.
+
+The only other pool options allowed in solo mode are `--pool-allow-non-loopback`, `--pool-max-connections`, and `--pool-max-connections-per-ip`. Omit `--pool` entirely, including `--pool=false`. Stratum V2 and PPLNS settings prevent solo startup even when they come from a file or the environment.
+
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--pool` | `[bool]` | `false` | Enables the native pool; needs a `pool` build. |
-| `--pool-datadir` | path | unset | Dedicated ledger directory; required when the pool is on. |
-| `--pool-v1-bind` | socket address | unset | Stratum V1 mining listener. |
+| `--pool` | `[bool]` | `false` | Enables the shared PPLNS pool. |
+| `--pool-solo` | address | unset | Starts standalone Stratum V1 without a ledger. The full block subsidy and fees go to this address on the selected network. |
+| `--pool-datadir` | path | required for PPLNS | Sets the dedicated ledger directory. |
+| `--pool-v1-bind` | socket address | required for solo, otherwise unset | Sets the Stratum V1 mining listener. |
 | `--pool-sv2-bind` | socket address | unset | Stratum V2 mining listener; pairs with the authority key. |
 | `--pool-sv2-authority-key` | path | unset | BIP340 authority keypair for SV2 Noise. |
 | `--pool-allow-non-loopback` | `[bool]` | `false` | Permits a non-loopback mining bind. |
 | `--pool-max-connections` | count | `128` | Caps live SV1 plus SV2 connections. |
 | `--pool-max-connections-per-ip` | count | `8` | Caps live connections per IP. |
-| `--pool-share-difficulty` | decimal string | required | Fixes share difficulty exactly. |
-| `--pool-window-work` | work units | required | Sets the PPLNS window in accepted-share work. |
+| `--pool-share-difficulty` | decimal string | required | Sets the share difficulty. Stratum V1 uses it as the starting difficulty. |
+| `--pool-window-work` | work units | required for PPLNS | Sets the PPLNS window in accepted-share work. |
 | `--pool-fee-bps` | basis points | `0` | Takes a pool fee of at most 10,000 basis points. |
-| `--pool-reward-script` | scriptPubKey hex | required | Sets the only coinbase script the ledger credits. |
+| `--pool-reward-script` | scriptPubKey hex | required for PPLNS | Sets the only coinbase script the ledger credits. |
 | `--pool-maturity` | count | `100` | Sets the coinbase maturity threshold, at least 100. |
 | `--pool-payout-confirmations` | count | `6` | Sets the confirmation depth for a payout batch. |
 | `--pool-reorg-watch-depth` | count | `1000` | Sets the reorg watch horizon. |
