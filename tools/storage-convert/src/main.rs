@@ -40,6 +40,20 @@ fn main() -> ExitCode {
     let args = CliArgs::parse();
 
     let outcome = match &args.command {
+        #[cfg(any(test, feature = "ibd-research"))]
+        Some(Command::SwiftsyncIbd(request)) => {
+            return match request.run() {
+                Ok(report) => snapshot_outcome(
+                    sonic_rs::to_string_pretty(&report)
+                        .map_err(snapshot::BootstrapError::ReportEncode),
+                ),
+                Err(swiftsync::ibd::Error::Input(error)) => snapshot_outcome(Err(*error)),
+                Err(error) => {
+                    let _ = writeln!(io::stderr().lock(), "bitcoin-rs-storage-convert: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(Command::RebuildIndex { datadir, budget_mb }) => {
             let budget_bytes =
                 usize::try_from(budget_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);

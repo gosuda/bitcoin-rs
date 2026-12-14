@@ -56,6 +56,7 @@ struct Context<'a> {
 
 struct Tally {
     residuals: Vec<Aggregate>,
+    fold: Option<Box<CoinStats>>,
     stats: CoinStats,
     transactions: u64,
     inputs: u64,
@@ -67,9 +68,10 @@ struct Tally {
 }
 
 impl Tally {
-    fn new(chunks: usize) -> Self {
+    fn new<const IBD: bool>(chunks: usize) -> Self {
         Self {
             residuals: vec![Aggregate::ZERO; chunks],
+            fold: IBD.then(|| Box::new(CoinStats::new())),
             stats: CoinStats::new(),
             transactions: 0,
             inputs: 0,
@@ -84,6 +86,9 @@ impl Tally {
     fn merge(mut self, other: Self) -> Self {
         for (mine, theirs) in self.residuals.iter_mut().zip(other.residuals) {
             mine.merge(theirs);
+        }
+        if let (Some(left), Some(right)) = (&mut self.fold, other.fold) {
+            left.muhash.combine(&right.muhash);
         }
         self.stats.muhash.combine(&other.stats.muhash);
         self.stats.total_amount = self
@@ -125,7 +130,7 @@ pub(crate) fn validate(
     salt: Salt,
     network: Network,
 ) -> Result<Validated, BootstrapError> {
-    validate_at_bip34_height(
+    validate_at_bip34_height::<false>(
         chain,
         artifacts,
         salt,
@@ -134,16 +139,33 @@ pub(crate) fn validate(
     )
 }
 
+#[cfg(any(test, feature = "ibd-research"))]
+pub(super) fn fold_for_ibd(
+    chain: &ChainView<'_>,
+    artifacts: &Artifacts,
+    salt: Salt,
+    network: Network,
+) -> Result<CoinStats, BootstrapError> {
+    let validated = validate_at_bip34_height::<true>(
+        chain,
+        artifacts,
+        salt,
+        network,
+        network.bip34_activation_height(),
+    )?;
+    Ok(validated.stats)
+}
+
 #[cfg(test)]
 pub(super) fn validate_pre_bip34_regtest(
     chain: &ChainView<'_>,
     artifacts: &Artifacts,
     salt: Salt,
 ) -> Result<Validated, BootstrapError> {
-    validate_at_bip34_height(chain, artifacts, salt, Network::Regtest, 500)
+    validate_at_bip34_height::<false>(chain, artifacts, salt, Network::Regtest, 500)
 }
 
-fn validate_at_bip34_height(
+fn validate_at_bip34_height<const IBD: bool>(
     chain: &ChainView<'_>,
     artifacts: &Artifacts,
     salt: Salt,
@@ -182,13 +204,21 @@ fn validate_at_bip34_height(
             .unwrap_or(usize::MAX)
         })
         .try_fold(
-            || Tally::new(chunks),
+            || Tally::new::<IBD>(chunks),
             |mut tally, height| {
                 check_block(&context, height, &mut tally)?;
                 Ok::<Tally, BootstrapError>(tally)
             },
         )
-        .try_reduce(|| Tally::new(chunks), |left, right| Ok(left.merge(right)))?;
+        .try_reduce(
+            || Tally::new::<IBD>(chunks),
+            |left, right| Ok(left.merge(right)),
+        )?;
+    if let Some(fold) = tally.fold
+        && fold.muhash.finalize() != CoinStats::new().muhash.finalize()
+    {
+        return Err(BootstrapError::FoldMismatch);
+    }
     let mut total = Aggregate::ZERO;
     for residual in &tally.residuals {
         total.merge(*residual);
@@ -396,8 +426,14 @@ fn check_block(
         });
     }
     let undo = artifact.block_undo(local)?;
-    let input_outpoints = block_input_outpoints(&block);
-    let block_inputs = input_outpoints.len();
+    let (input_outpoints, block_inputs) = if tally.fold.is_some() {
+        let count = block.txs.iter().skip(1).map(|tx| tx.inputs.len()).sum();
+        (Vec::new(), count)
+    } else {
+        let outpoints = block_input_outpoints(&block);
+        let count = outpoints.len();
+        (outpoints, count)
+    };
     let undo_length = BootstrapError::UndoLength {
         height: block_number,
         carried: undo.spent.len(),
@@ -411,6 +447,15 @@ fn check_block(
         .saturating_add(u64::try_from(block.txs.len()).unwrap_or(u64::MAX));
     tally.outputs = tally.outputs.saturating_add(u64::from(output_count));
     if height == 0 {
+        if tally.fold.is_some() {
+            if !undo.overwritten.is_empty()
+                || (0..u64::from(output_count))
+                    .any(|index| artifact.is_unspent(first_output + index))
+            {
+                return Err(BootstrapError::FoldMismatch);
+            }
+            return Ok(());
+        }
         let batch = UndoBatch::from_parts(Vec::new(), Vec::new());
         let record = encode_undo_record(&batch, hash, &input_outpoints).map_err(|source| {
             BootstrapError::UndoEncode {
@@ -423,7 +468,7 @@ fn check_block(
     }
     let residual = &mut tally.residuals[context.artifacts.chunk_index(height)];
     let mut spent = undo.spent.iter();
-    let mut restores = Vec::with_capacity(block_inputs);
+    let mut restores = Vec::with_capacity(input_outpoints.len());
     let mut output_index = first_output;
     let mut fees = 0_u64;
     let mut coinbase_value = 0_u64;
@@ -442,7 +487,9 @@ fn check_block(
             let outpoint = input.previous_output;
             residual.subtract(&context.salt.element(&outpoint, coin));
             tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
-            if coin.height < block_number {
+            if let Some(fold) = &mut tally.fold {
+                fold.remove_utxo(&outpoint, &coin.txout, coin.height, coin.coinbase);
+            } else if coin.height < block_number {
                 restores.push(UtxoAdd::new(
                     outpoint,
                     coin.txout.clone(),
@@ -497,6 +544,9 @@ fn check_block(
                 tally
                     .stats
                     .insert_utxo(&outpoint, txout, block_number, coinbase);
+                if tally.fold.is_some() {
+                    continue;
+                }
                 tally.coins.push((
                     *txid,
                     OwnedUtxoOut::new(
@@ -508,6 +558,9 @@ fn check_block(
                     ),
                 ));
             } else {
+                if let Some(fold) = &mut tally.fold {
+                    fold.insert_utxo(&outpoint, txout, block_number, coinbase);
+                }
                 let coin = HintCoin {
                     height: block_number,
                     coinbase,
@@ -539,8 +592,14 @@ fn check_block(
                 height: block_number,
             });
         }
+        if let Some(fold) = &mut tally.fold {
+            fold.remove_utxo(outpoint, &coin.txout, coin.height, coin.coinbase);
+        }
         residual.subtract(&context.salt.element(outpoint, coin));
         tally.aggregate_removed = tally.aggregate_removed.saturating_add(1);
+    }
+    if tally.fold.is_some() {
+        return Ok(());
     }
     let record = encode_undo_record(
         &UndoBatch::from_parts(restores, Vec::new()),

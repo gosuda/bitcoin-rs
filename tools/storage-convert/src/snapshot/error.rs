@@ -224,6 +224,10 @@ pub(crate) enum BootstrapError {
         "SwiftSync aggregate is not zero after {added} additions and {removed} removals; every chunk matches the trusted manifest, so a refetch cannot fix it"
     )]
     AggregateUnbalanced { added: u64, removed: u64 },
+    #[error(
+        "SwiftSync created coins minus spends, overwrites and hinted live coins did not fold to the MuHash identity"
+    )]
+    FoldMismatch,
     #[error("block {height} carries {carried} undo coins but has {resolved} inputs")]
     UndoLength {
         height: u32,
@@ -326,6 +330,7 @@ impl BootstrapError {
             Self::DuplicateTxid { .. } => "duplicate_txid",
             Self::UnspentBeyondChunk { .. } => "unspent_beyond_chunk",
             Self::AggregateUnbalanced { .. } => "aggregate_unbalanced",
+            Self::FoldMismatch => "fold_mismatch",
             Self::UndoLength { .. } => "undo_length",
             Self::UnknownPrevout { .. } => "unknown_prevout",
         }
