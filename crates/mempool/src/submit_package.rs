@@ -264,23 +264,19 @@ impl MempoolGateway {
         )
     }
 
-    pub(crate) fn submit_package_with_times(
+    pub(crate) fn submit_snapshot_cluster(
         &self,
-        txs: &[Tx],
-        origin: LocalOrigin,
-        max_rate: Option<u64>,
+        txs: &[Arc<Tx>],
         time: impl Fn(&Tx) -> u64,
         chain: &dyn AdmissionChain,
     ) -> Result<MutationResult, SubmitError> {
-        crate::package::check_structure(txs)?;
-        let shared: Vec<Arc<Tx>> = txs.iter().map(|tx| Arc::new(tx.clone())).collect();
-        self.submit_package_atomic(
-            &shared,
-            AdmissionOrigin::from(origin),
-            max_rate,
-            time,
-            chain,
-        )
+        let limits = self.read().limits;
+        crate::package::check_structure_with_limits(
+            txs,
+            usize::try_from(limits.cluster_count).unwrap_or(usize::MAX),
+            limits.cluster_size_vbytes.saturating_mul(4),
+        )?;
+        self.submit_package_atomic(txs, AdmissionOrigin::Snapshot, None, time, chain)
     }
 
     pub fn submit_peer_package(

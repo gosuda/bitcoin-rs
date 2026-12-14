@@ -103,9 +103,13 @@ The deviation notes in that registry carry the rationale.
 - Surviving relatives and newly joined clusters participate in the comparison.
 - Existing entries and their dependency links are the graph authority.
 - The pool keeps each cluster's exact linearization current on every insert, removal, and fee-delta change.
+- For a cluster of N members, at most N − 1 maximum-flow calculations split the cluster into ordered chunks.
+- Each split separates a nonempty prefix from the remaining members. Equal-rate members use dependency order.
 - One index orders all chunks by feerate, then equal-feerate prefix weight, then greatest member txid.
 - Mining and eviction walk that maintained order instead of re-solving.
 - Replacement keeps its own projection and re-solves affected diagrams before and after.
+- If admission exceeds capacity, the projection also reads the lowest indexed chunks of unaffected clusters. It stops when these chunks cover the excess.
+- Eviction counts both sides of each dependency link when it removes the child. This includes links to parents that stay in the pool.
 - Work per mutation is bounded by the cluster limits.
 - A from-scratch re-solve of the whole pool is the test oracle, not a runtime path.
 - Mining treats every derived fee chunk as indivisible.
@@ -251,7 +255,7 @@ Recovered Chainstate and the fee overlay are quiescent during this startup phase
 - Current confirmation does not let a later family revisit an earlier decision.
 - Expired and positively confirmed members remain graph connectors.
 - They are excluded from new membership.
-- A complete family of at most 25 saved members is considered as a unit.
+- Restore considers each complete family up to the configured cluster count (64 by default) as a unit.
 - Its nonempty subsets are submitted through the existing atomic gateway package operation in descending transaction count.
 - Deterministic parent-first ordering is used inside each subset.
 - Failed attempts change no live membership, operator priorities, or public mutation sequence.
@@ -271,10 +275,10 @@ Recovered Chainstate and the fee overlay are quiescent during this startup phase
 - For eight or fewer members, all 255 or fewer nonempty subsets fit this attempt budget.
 - Time or changing admission fences can still stop the search.
 - Larger families may find a maximal subset before the attempt budget runs out, but are not guaranteed to do so.
-- Discovering a 26th family member stops collection without admitting a truncated family.
+- If the next member exceeds the cluster count limit, collection stops without admitting a truncated family.
 - This bound counts saved connectors as well as new-membership candidates.
 - These search limits are independent of the file-byte budget and timeout settings.
-- Search exhaustion, unavailable admission facts, an unstable fence, or a family over 25 leaves that search uncommitted.
+- Search exhaustion, unavailable admission facts, an unstable fence, or a family above the cluster count limit leaves that search uncommitted.
 - Any of those events increments the `limited` candidate count.
 - There is no fallback that commits a parent before higher-cardinality alternatives have been rejected.
 
@@ -346,7 +350,7 @@ Interrupted staging files are never loaded.
 Restore runs within the configured cooperative deadline.
 Restore reports missing, restored, partially restored, or rejected status.
 It does not retry indefinitely.
-Selected multi-generational CPFP subsets are committed atomically in topological order within standard package limits (`MAX_PACKAGE_COUNT`).
+Restore commits each selected multi-generational CPFP subset atomically in topological order. The cluster count and cluster weight limits apply. The 25-member package limit still applies to ordinary package submission and preview.
 Each candidate record persists precomputed BIP16/BIP141 `sigop_cost` in format version 2, validated upfront against standardness limits before script execution.
 Successfully re-admitted entries survive budget exhaustion.
 The next clean shutdown snapshots the then-current pool.

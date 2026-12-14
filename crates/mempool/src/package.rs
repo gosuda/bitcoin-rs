@@ -3,14 +3,21 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::{
     Mempool,
-    pool::ProjectionScope,
     standardness::{
         AcceptanceRejectReason, MAX_PACKAGE_COUNT, MAX_PACKAGE_WEIGHT, TxAcceptanceFact,
     },
 };
 
 pub(crate) fn check_structure(txs: &[Tx]) -> Result<(), AcceptanceRejectReason> {
-    if txs.is_empty() || txs.len() > MAX_PACKAGE_COUNT {
+    check_structure_with_limits(txs, MAX_PACKAGE_COUNT, MAX_PACKAGE_WEIGHT)
+}
+
+pub(crate) fn check_structure_with_limits<T: core::borrow::Borrow<Tx>>(
+    txs: &[T],
+    max_count: usize,
+    max_weight: u64,
+) -> Result<(), AcceptanceRejectReason> {
+    if txs.is_empty() || txs.len() > max_count {
         return Err(AcceptanceRejectReason::PackageCount);
     }
     if txs.len() == 1 {
@@ -18,15 +25,15 @@ pub(crate) fn check_structure(txs: &[Tx]) -> Result<(), AcceptanceRejectReason> 
     }
     let weight = txs
         .iter()
-        .try_fold(0_u64, |sum, tx| sum.checked_add(tx.weight()));
-    if weight.is_none_or(|weight| weight > MAX_PACKAGE_WEIGHT) {
+        .try_fold(0_u64, |sum, tx| sum.checked_add(tx.borrow().weight()));
+    if weight.is_none_or(|weight| weight > max_weight) {
         return Err(AcceptanceRejectReason::PackageTooLarge);
     }
-    let mut later: HashSet<_> = txs.iter().map(Tx::txid).collect();
+    let mut later: HashSet<_> = txs.iter().map(|tx| tx.borrow().txid()).collect();
     if later.len() != txs.len() {
         return Err(AcceptanceRejectReason::PackageDuplicates);
     }
-    for tx in txs {
+    for tx in txs.iter().map(core::borrow::Borrow::borrow) {
         if tx
             .inputs
             .iter()
@@ -37,7 +44,7 @@ pub(crate) fn check_structure(txs: &[Tx]) -> Result<(), AcceptanceRejectReason> 
         later.remove(&tx.txid());
     }
     let mut spent = HashSet::new();
-    for tx in txs {
+    for tx in txs.iter().map(core::borrow::Borrow::borrow) {
         if tx.inputs.is_empty() || tx.inputs.iter().any(|i| spent.contains(&i.previous_output)) {
             return Err(AcceptanceRejectReason::PackageConflict);
         }
@@ -140,9 +147,7 @@ pub(crate) fn capture_package_checks(
     entries: &[crate::MempoolEntry],
 ) -> PackageChecks {
     PackageChecks {
-        graph: pool
-            .projected_graphs(entries, &[], ProjectionScope::ComponentOnly)
-            .map(|(_, after)| after),
+        graph: pool.projected_graphs(entries, &[]).map(|(_, after)| after),
         limits: pool.limits,
         truc: pool.check_package_truc(txs, &entries.iter().map(|e| e.vsize).collect::<Vec<_>>()),
         dust_child: missing_ephemeral_spends(
