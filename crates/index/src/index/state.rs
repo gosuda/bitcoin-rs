@@ -71,6 +71,13 @@ pub struct IndexWriteFence {
     pub(super) watermarks: IndexWatermarks,
 }
 
+impl IndexWriteFence {
+    pub(super) fn committed(mut self) -> Self {
+        self.revision = Some(self.revision.unwrap_or(0).saturating_add(1));
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexWriteFenceState {
     Absent,
