@@ -23,12 +23,6 @@ impl PolicyStamp {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProjectionScope {
-    ComponentOnly,
-    AllEntries,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GraphNode {
     pub(crate) id: Option<EntryId>,
@@ -36,7 +30,6 @@ pub(crate) struct GraphNode {
     pub(crate) value: FeeWeight,
     pub(crate) vsize: u32,
     pub(crate) memory: u64,
-    pub(crate) affected: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -46,35 +39,6 @@ pub(crate) struct PolicyGraph {
 }
 
 impl PolicyGraph {
-    pub(crate) fn removal_order(&self, priority: &[EntryId]) -> Result<Vec<EntryId>, RbfError> {
-        let positions: HashMap<_, _> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| node.id.map(|id| (id, index)))
-            .collect();
-        let members = priority
-            .iter()
-            .map(|id| {
-                positions
-                    .get(id)
-                    .copied()
-                    .ok_or(RbfError::InconsistentGraph)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        fee_diagram::topological(&self.parents, &members)?
-            .into_iter()
-            .map(|index| self.nodes[index].id.ok_or(RbfError::InconsistentGraph))
-            .collect()
-    }
-
-    pub(crate) fn affected_diagram(&self, chunks: &[fee_diagram::Chunk]) -> Vec<FeeWeight> {
-        chunks
-            .iter()
-            .filter(|chunk| chunk.members.iter().any(|&i| self.nodes[i].affected))
-            .map(|chunk| chunk.total)
-            .collect()
-    }
     pub(crate) fn check_limits(&self, limits: MempoolLimits) -> Result<(), RbfError> {
         for members in fee_diagram::components(&self.parents)? {
             let count = u32::try_from(members.len()).map_err(|_| PolicyError::ClusterCountLimit)?;
@@ -87,9 +51,54 @@ impl PolicyGraph {
         Ok(())
     }
 
-    pub(crate) fn chunks(&self) -> Result<Vec<fee_diagram::Chunk>, RbfError> {
-        let fees: Vec<_> = self.nodes.iter().map(|node| node.value).collect();
-        Ok(fee_diagram::ordered_chunks(&fees, &self.parents)?)
+    pub(crate) fn chunks(
+        &self,
+    ) -> Result<Vec<(crate::chunk_index::ChunkKey, fee_diagram::Chunk)>, RbfError> {
+        use crate::chunk_index::{ChunkKey, PrefixRun};
+
+        let mut chunks = Vec::new();
+        for mut members in fee_diagram::components(&self.parents)? {
+            members.sort_unstable_by_key(|&i| self.nodes[i].txid);
+            let fees: Vec<_> = members.iter().map(|&i| self.nodes[i].value).collect();
+            let parents = members
+                .iter()
+                .map(|&i| {
+                    self.parents[i]
+                        .iter()
+                        .map(|&parent| {
+                            members
+                                .binary_search_by_key(&self.nodes[parent].txid, |&i| {
+                                    self.nodes[i].txid
+                                })
+                                .map_err(|_| RbfError::InconsistentGraph)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut run = PrefixRun::default();
+            for mut chunk in fee_diagram::linearize(&fees, &parents)? {
+                for i in &mut chunk.members {
+                    *i = members[*i];
+                }
+                let max_txid = chunk
+                    .members
+                    .iter()
+                    .map(|&i| self.nodes[i].txid)
+                    .max()
+                    .ok_or(RbfError::InconsistentGraph)?;
+                let key = ChunkKey {
+                    modified_fee: chunk.total.fee,
+                    charged_weight: u64::from(chunk.total.weight),
+                    prefix_weight: run.extend(chunk.total),
+                    max_txid,
+                    component: 0,
+                    ordinal: 0,
+                };
+                chunks.push((key, chunk));
+            }
+        }
+        chunks.sort_unstable_by_key(|(key, _)| *key);
+        Ok(chunks)
     }
 }
 
@@ -132,7 +141,6 @@ impl Mempool {
         &self,
         candidates: &[MempoolEntry],
         evicted: &[EntryId],
-        scope: ProjectionScope,
     ) -> Result<(PolicyGraph, PolicyGraph), RbfError> {
         let excluded: HashSet<_> = evicted.iter().copied().collect();
         let parents: Vec<_> = candidates
@@ -146,27 +154,12 @@ impl Mempool {
             .iter()
             .flat_map(|entry| self.in_pool_children(entry.txid))
             .collect();
-        let mut affected = Vec::new();
+        let mut members = Vec::new();
         let mut seen = VisitSet::new();
         for &seed in evicted.iter().chain(&parents).chain(&children) {
-            self.collect_component_members(seed, &mut seen, &mut affected);
-        }
-        let affected: HashSet<_> = affected.into_iter().collect();
-        let mut members = Vec::new();
-        if scope == ProjectionScope::AllEntries {
-            members.extend(
-                self.entries
-                    .iter()
-                    .map(|(index, _)| {
-                        EntryId::try_from(index).map_err(|_| RbfError::ArithmeticOverflow)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-        } else {
-            members.extend(affected.iter().copied());
+            self.collect_component_members(seed, &mut seen, &mut members);
         }
         members.sort_unstable();
-        members.dedup();
         let positions: HashMap<_, _> = members
             .iter()
             .enumerate()
@@ -181,7 +174,6 @@ impl Mempool {
                 txid: entry.txid,
                 vsize: entry.vsize,
                 memory: self.entry_memory(id).ok_or(RbfError::InconsistentGraph)?,
-                affected: affected.contains(&id),
                 value: FeeWeight {
                     fee,
                     weight: policy_weight(entry.weight, entry.vsize, entry.sigop_cost)?,
@@ -278,7 +270,6 @@ impl Mempool {
                 memory: self
                     .admission_memory(candidate)
                     .saturating_sub(link_memory_usage(edges, 1)),
-                affected: true,
                 value: FeeWeight {
                     fee: self.modified_fee_for(candidate.txid, candidate.fee)?,
                     weight: policy_weight(candidate.weight, candidate.vsize, candidate.sigop_cost)?,

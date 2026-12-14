@@ -297,6 +297,28 @@ mod chunk_order_tests {
         Ok(())
     }
 
+    // POL-05
+    #[test]
+    fn cluster_lookup_tracks_membership_and_chunk_order() {
+        let mut pool = order_pool();
+        let parent = insert_ordered(&mut pool, 1, &[], 1, 8_000);
+        let child = insert_ordered(&mut pool, 2, &[(parent, 0)], 1, 1_000);
+        let other = insert_ordered(&mut pool, 3, &[], 1, 4_000);
+        for member in [parent, child] {
+            let chunks = pool.cluster_chunks(&member).expect("live cluster");
+            assert_eq!(chunks.len(), 2);
+            assert!(
+                chunks
+                    .flat_map(|chunk| chunk.txids)
+                    .copied()
+                    .eq([parent, child])
+            );
+        }
+        assert_eq!(pool.cluster_chunks(&other).expect("singleton").len(), 1);
+        pool.remove_by_txid_into(&parent, RemovalReason::BlockInclusion, &mut Vec::new());
+        assert!(pool.cluster_chunks(&parent).is_none());
+    }
+
     #[test]
     fn distinct_output_indices_link_by_vout() {
         let mut pool = order_pool();
@@ -1929,7 +1951,6 @@ mod model_tests {
         }
     }
 }
-pub(crate) use fee_policy::ProjectionScope;
 pub(crate) mod package;
 
 #[derive(
@@ -3226,6 +3247,14 @@ impl Mempool {
 
     pub fn chunks_by_feerate(&self) -> impl DoubleEndedIterator<Item = crate::ChunkView<'_>> + '_ {
         self.derived.chunks.chunks_descending(self)
+    }
+
+    pub fn cluster_chunks(
+        &self,
+        txid: &Txid,
+    ) -> Option<impl ExactSizeIterator<Item = crate::ChunkView<'_>> + '_> {
+        let component = self.component_id(self.entry_id_by_txid(txid)?)?;
+        self.derived.chunks.cluster_chunks(self, component)
     }
 
     pub(crate) fn chunk_index(&self) -> &ChunkIndex {
@@ -8245,7 +8274,7 @@ mod graph_tests {
         });
 
         let (before, after) = pool
-            .projected_graphs(&[], &[first_id, second_id], ProjectionScope::AllEntries)
+            .projected_graphs(&[], &[first_id, second_id])
             .expect("projection");
         let root_before = before
             .nodes

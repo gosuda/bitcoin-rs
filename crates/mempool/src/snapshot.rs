@@ -9,7 +9,7 @@ use bitcoin_rs_consensus::primitives::{
 use hashbrown::HashMap;
 use sha2::{Digest, Sha256};
 
-use crate::{AdmissionChain, LocalOrigin, MempoolGateway, MutationResult};
+use crate::{AdmissionChain, MempoolGateway, MutationResult};
 
 const FILE_NAME: &str = "mempool-snapshot.dat";
 const MAGIC: &[u8; 8] = b"BRSMPOOL";
@@ -500,6 +500,7 @@ fn build_restore_graph(
 fn collect_saved_family(
     root: Txid,
     graph: &RestoreGraph,
+    max_members: usize,
     deadline: Instant,
 ) -> io::Result<hashbrown::HashSet<Txid>> {
     let mut members = hashbrown::HashSet::new();
@@ -510,7 +511,7 @@ fn collect_saved_family(
         for neighbor in graph.neighbors.get(&id).into_iter().flatten() {
             check_deadline(deadline)?;
             if members.insert(*neighbor) {
-                if members.len() > crate::standardness::MAX_PACKAGE_COUNT {
+                if members.len() > max_members {
                     return Ok(members);
                 }
                 pending.push(*neighbor);
@@ -545,15 +546,9 @@ fn restore_family(
             *package_attempts += 1;
             let package: Vec<_> = subset
                 .iter()
-                .map(|&index| family[index].tx.as_ref().clone())
+                .map(|&index| Arc::clone(&family[index].tx))
                 .collect();
-            match gateway.submit_package_with_times(
-                &package,
-                LocalOrigin::Snapshot,
-                None,
-                |tx| times[&tx.txid()],
-                chain,
-            ) {
+            match gateway.submit_snapshot_cluster(&package, |tx| times[&tx.txid()], chain) {
                 Ok(result) => return Ok(FamilyRestore::Accepted(result)),
                 Err(crate::SubmitError::RetryExhausted) => return Ok(FamilyRestore::Limited),
                 Err(crate::SubmitError::Policy(_) | crate::SubmitError::Consensus) => {}
@@ -620,6 +615,7 @@ fn restore_candidates(
             return Ok(report);
         }
     };
+    let max_members = usize::try_from(gateway.read().limits.cluster_count).unwrap_or(usize::MAX);
     let mut processed = hashbrown::HashSet::new();
     for index in order {
         if check_deadline(deadline).is_err() {
@@ -630,7 +626,7 @@ fn restore_candidates(
         if processed.contains(&row.txid) {
             continue;
         }
-        let Ok(family) = collect_saved_family(row.txid, &graph, deadline) else {
+        let Ok(family) = collect_saved_family(row.txid, &graph, max_members, deadline) else {
             report.timed_out = true;
             break;
         };
@@ -640,7 +636,7 @@ fn restore_candidates(
                 processed.insert(id) && eligible(positions[&id]) && !graph.confirmed.contains(&id)
             })
             .count();
-        if family.len() > crate::standardness::MAX_PACKAGE_COUNT {
+        if family.len() > max_members {
             report.limited += newly_processed;
             continue;
         }
@@ -683,7 +679,9 @@ fn restore_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AdmissionOrigin, ChainAdmissionSnapshot, Mempool, MempoolLimits, PrevoutMeta};
+    use crate::{
+        AdmissionOrigin, ChainAdmissionSnapshot, LocalOrigin, Mempool, MempoolLimits, PrevoutMeta,
+    };
     use bitcoin_rs_consensus::ValidationEngine;
     use bitcoin_rs_consensus::primitives::{
         Amount, LockTime, OutPoint, Script, Sequence, TxIn, TxOut, Witness,
@@ -854,16 +852,10 @@ mod tests {
                                         .filter(|(index, _)| {
                                             !((state == 3 || state == 4) && *index == 0)
                                         })
-                                        .map(|(_, row)| row.tx.as_ref().clone())
+                                        .map(|(_, row)| Arc::clone(&row.tx))
                                         .collect();
                                     if control
-                                        .submit_package_with_times(
-                                            &package,
-                                            LocalOrigin::Rpc,
-                                            None,
-                                            |_| NOW,
-                                            &chain,
-                                        )
+                                        .submit_snapshot_cluster(&package, |_| NOW, &chain)
                                         .is_ok()
                                     {
                                         let admitted = membership(&control, &ids);
@@ -917,7 +909,14 @@ mod tests {
 
         #[test]
         fn search_limits_do_not_commit_a_parent_before_subset_search_finishes() -> TestResult {
-            for (count, nonfinal_children) in [(8, true), (9, true), (25, false), (26, false)] {
+            for (count, nonfinal_children) in [
+                (8, true),
+                (9, true),
+                (25, false),
+                (26, false),
+                (64, false),
+                (65, false),
+            ] {
                 let funding = OutPoint::new(Txid(Hash256::from_le_bytes(&[32; 32])), 0);
                 let chain = Coins {
                     outputs: vec![(funding, output(100_000))],
@@ -927,7 +926,7 @@ mod tests {
                 let mut point = funding;
                 let mut rows = Vec::new();
                 for index in 0..count {
-                    let mut tx = spend(point, 95_000);
+                    let mut tx = spend(point, 90_000);
                     if index != 0 && nonfinal_children {
                         tx.lock_time = LockTime::from_consensus(150);
                         tx.inputs[0].sequence = Sequence::ZERO;
@@ -956,10 +955,10 @@ mod tests {
                     assert_eq!((report.restored, report.limited), (1, 0));
                     assert!(report.package_attempts <= 255);
                     assert_eq!(seen.0.lock().len(), 1);
-                } else if count == 25 {
+                } else if matches!(count, 25 | 26 | 64) {
                     assert_eq!(
                         (report.restored, report.limited, report.package_attempts),
-                        (25, 0, 1)
+                        (count, 0, 1)
                     );
                     assert_eq!(seen.0.lock().len(), 1);
                 } else {
@@ -1056,16 +1055,10 @@ mod tests {
                         .iter()
                         .enumerate()
                         .filter(|(index, _)| mask & (1 << index) != 0)
-                        .map(|(_, row)| row.tx.as_ref().clone())
+                        .map(|(_, row)| Arc::clone(&row.tx))
                         .collect();
                     if control
-                        .submit_package_with_times(
-                            &package,
-                            LocalOrigin::Rpc,
-                            None,
-                            |_| NOW,
-                            &chain,
-                        )
+                        .submit_snapshot_cluster(&package, |_| NOW, &chain)
                         .is_ok()
                     {
                         let admitted = membership(&control, &ids);
@@ -1231,6 +1224,77 @@ mod tests {
             cause.to_string(),
             "the publication error adds post-rename context around the sync cause"
         );
+        Ok(())
+    }
+
+    // MPL-02, POL-05
+    #[test]
+    fn restart_restores_complete_clusters_up_to_the_live_count_limit() -> TestResult {
+        for count in [26_u32, 64] {
+            let dir = tempfile::tempdir()?;
+            let (chain, parent, _) = family();
+            let source = gateway(MempoolLimits::default(), None);
+            let mut point = parent.inputs[0].previous_output;
+            let mut ids = Vec::new();
+            for n in 1..=count {
+                let tx = spend(point, 100_000 - u64::from(n) * 1_000);
+                admit(&source, &tx, &chain)?;
+                ids.push(tx.txid());
+                point = OutPoint::new(tx.txid(), 0);
+            }
+            save(
+                dir.path(),
+                &source,
+                Network::Regtest,
+                DEFAULT_MAX_BYTES,
+                deadline(),
+            )?;
+            for limit in [count - 1, count] {
+                let seen = Arc::new(Seen::default());
+                let target = gateway(
+                    MempoolLimits {
+                        cluster_count: limit,
+                        ..Default::default()
+                    },
+                    Some(Arc::clone(&seen)),
+                );
+                let report = restore(
+                    dir.path(),
+                    &target,
+                    Network::Regtest,
+                    &chain,
+                    NOW,
+                    DEFAULT_MAX_BYTES,
+                    deadline(),
+                )?
+                .ok_or("missing snapshot")?;
+                let batches = seen.0.lock();
+                if limit < count {
+                    assert_eq!((report.limited, report.package_attempts), (ids.len(), 0));
+                    assert!(target.read().is_empty() && batches.is_empty());
+                    continue;
+                }
+                assert_eq!(
+                    (report.restored, report.limited, report.package_attempts),
+                    (ids.len(), 0, 1)
+                );
+                assert_eq!(batches.len(), 1);
+                assert!(
+                    batches[0]
+                        .result
+                        .changes
+                        .iter()
+                        .map(|change| Txid(change.txid))
+                        .eq(ids.iter().copied())
+                );
+                let pool = target.read();
+                for id in &ids {
+                    let entry = pool.entry_by_txid(id).ok_or("missing cluster member")?;
+                    assert_eq!(entry.time, NOW - 10);
+                    assert!(entry.unbroadcast);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2467,8 +2531,8 @@ mod tests {
     }
 
     #[test]
-    fn family_collection_stops_at_the_package_count_boundary() -> TestResult {
-        let limit = crate::standardness::MAX_PACKAGE_COUNT;
+    fn family_collection_stops_at_the_configured_cluster_boundary() -> TestResult {
+        let limit = 41;
         for count in [limit, limit + 1, limit * 4] {
             let rows = saved_ancestor_chain(count);
             let mut graph = RestoreGraph {
@@ -2487,7 +2551,7 @@ mod tests {
                     .or_default()
                     .push(pair[0].txid);
             }
-            let family = collect_saved_family(rows[0].txid, &graph, deadline())?;
+            let family = collect_saved_family(rows[0].txid, &graph, limit, deadline())?;
             assert_eq!(family.len(), count.min(limit + 1));
             assert_eq!(family.len() <= limit, count == limit);
         }
