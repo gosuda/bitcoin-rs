@@ -49,6 +49,7 @@ impl PeerSession {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeerAnnouncementState {
     pub last_announced_block: Option<Hash256>,
+    pub last_tip_inventory: Option<Hash256>,
     pub compact_high_bandwidth: Option<bool>,
     pub compact_version: Option<u64>,
     pub useful_block_sequence: u64,
@@ -646,6 +647,17 @@ impl PeerTable {
         true
     }
 
+    pub fn note_tip_inventory(&self, source: PeerSource, hash: Hash256) {
+        let mut entries = self.entries.write();
+        let Some(entry) = entries
+            .get_mut(&PeerRemote::from(source))
+            .filter(|entry| entry.lease.is_current(source) && !entry.lease.is_cancelled())
+        else {
+            return;
+        };
+        entry.announcement.last_tip_inventory = Some(hash);
+    }
+
     pub fn note_announced_block(&self, source: PeerSource, hash: Hash256) -> bool {
         let mut entries = self.entries.write();
         let Some(entry) = entries
@@ -654,6 +666,7 @@ impl PeerTable {
         else {
             return false;
         };
+        entry.announcement.last_tip_inventory = None;
         entry.announcement.last_announced_block = Some(hash);
         true
     }

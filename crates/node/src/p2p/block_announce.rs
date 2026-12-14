@@ -196,6 +196,11 @@ impl BlockAnnouncer {
 
     pub fn on_peer_ready(&self) {
         self.reconcile_high_bandwidth_peers();
+        let mut state = self.state.lock();
+        if state.last_processed_tip.is_some() {
+            state.announcement_retry = true;
+            state.announcement_epoch += 1;
+        }
     }
 
     pub fn on_peer_disconnected(&self, source: PeerSource) {
@@ -557,6 +562,9 @@ impl BlockAnnouncer {
     ) -> Option<PlannedAnnouncement> {
         let addr = session.endpoint;
         let (source, peer_state, known_position) = self.peer_anchor(session);
+        if peer_state.last_tip_inventory == Some(tip_hash) {
+            return None;
+        }
 
         if known_position.is_some_and(|(_, height)| height >= tip.height) {
             let stale_relay = self
@@ -678,6 +686,8 @@ impl BlockAnnouncer {
             if announcement.confirms_tip {
                 self.peers
                     .note_announced_block(announcement.source, tip_hash);
+            } else {
+                self.peers.note_tip_inventory(announcement.source, tip_hash);
             }
             sent.push((announcement.source.endpoint, announcement.message));
         }
@@ -685,12 +695,12 @@ impl BlockAnnouncer {
             .iter()
             .any(|source| !self.peers.is_current(*source));
         let mut state = self.state.lock();
-        let peer_lost_in_window = state.announcement_epoch != send_epoch;
+        let sessions_changed = state.announcement_epoch != send_epoch;
         state.announcement_retry = refused_by_node_budget
             || (attempted && sent.is_empty())
             || no_ready_peers
             || lost_delivery
-            || peer_lost_in_window;
+            || sessions_changed;
         sent
     }
 
@@ -1731,6 +1741,33 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert!(matches!(sent[0].1, Message::Headers(_)));
         assert!(rx.try_recv().is_ok());
+    }
+
+    // P2P-02, SYNC-06
+    #[test]
+    fn newly_ready_peer_receives_existing_tip_without_repeating_inventory() {
+        let chain = Arc::new(MockAnnounceChain::new(3));
+        chain.set_committed_height(1);
+        let table = Arc::new(PeerTable::new());
+        let announcer = BlockAnnouncer::new(
+            Arc::clone(&table),
+            Arc::clone(&chain) as Arc<dyn ChainQuery>,
+            BlockAnnounceConfig::default(),
+        );
+        let first = test_addr(1013);
+        let (_lease, rx) = setup_peer(&table, &announcer, first, false);
+        announcer.process_tip();
+        assert!(matches!(rx.try_recv(), Ok(Message::Inv(_))));
+        let (_next, next_rx) = setup_peer(&table, &announcer, test_addr(1014), false);
+        announcer.process_tip_retry();
+        assert!(matches!(next_rx.try_recv(), Ok(Message::Inv(_))));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(announcer.peer_known_block(first), None);
+        assert!(announcer.process_tip_retry().is_empty());
+        chain.set_committed_height(2);
+        announcer.process_tip();
+        assert!(matches!(rx.try_recv(), Ok(Message::Inv(_))));
+        assert!(matches!(next_rx.try_recv(), Ok(Message::Inv(_))));
     }
 
     #[test]
