@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str::FromStr as _;
+use std::sync::LazyLock;
 
 use miniscript::DefiniteDescriptorKey;
 use miniscript::Descriptor as MiniscriptDescriptor;
@@ -49,6 +50,53 @@ pub(crate) fn decodescript(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
         script.as_bytes(),
         ctx.chain.chain_network,
     ))
+}
+
+pub(crate) fn help(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    static COMMANDS: LazyLock<String> = LazyLock::new(|| {
+        let mut names: Vec<_> = super::live_registry().collect();
+        names.sort_unstable();
+        names.join("\n")
+    });
+
+    let command = match params_array(params)?.as_slice() {
+        [] => "",
+        [value] if value.is_null() => "",
+        [value] => value
+            .as_str()
+            .ok_or_else(|| super::wrong_type(1, "command", value, "string"))?,
+        _ => return Err(RpcError::Misc("help ( \"command\" )".to_owned())),
+    };
+    if command.is_empty() {
+        return Ok(Value::from_static_str(&COMMANDS));
+    }
+    Ok(Value::from(sonic_rs::FastStr::from(command_help(command))))
+}
+
+fn command_help(command: &str) -> String {
+    let Some(row) = crate::registry::REGISTRY
+        .iter()
+        .find(|row| row.handler.is_some() && row.entry.name == command)
+    else {
+        return format!("help: unknown command: {command}");
+    };
+    let mut text = format!(
+        "{command}\nCompatibility: {} (since bitcoin-rs {})",
+        row.entry.status.label(),
+        row.entry.since
+    );
+    if let Some(names) = row.arg_names {
+        text.push_str("\nNamed arguments:");
+        for name in names {
+            text.push(' ');
+            text.push_str(name);
+        }
+    }
+    if !row.entry.notes.is_empty() {
+        text.push('\n');
+        text.push_str(row.entry.notes);
+    }
+    text
 }
 
 pub(crate) fn uptime(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
@@ -245,6 +293,55 @@ fn ensure_raw_fee_threshold(params: &Value) -> Result<(), RpcError> {
         return Ok(());
     }
     Err(RpcError::InvalidParameter("Invalid threshold".to_owned()))
+}
+
+pub(crate) fn verifymessage(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    if params_array(params)?.len() != 3 {
+        return Err(RpcError::Misc(
+            "verifymessage \"address\" \"signature\" \"message\"".to_owned(),
+        ));
+    }
+    let address = required_str(params, 0, "address")?;
+    let signature = required_str(params, 1, "signature")?;
+    let message = required_str(params, 2, "message")?;
+
+    let network = convert::bitcoin_network(ctx.chain.chain_network);
+    let trimmed = address.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let destination = bitcoin::Address::from_str(trimmed)
+        .and_then(|address| address.require_network(network))
+        .map_err(|_| RpcError::InvalidAddressOrKey("Invalid address".to_owned()))?;
+    if trimmed.len() != address.len() && destination.witness_program().is_some() {
+        return Err(RpcError::InvalidAddressOrKey("Invalid address".to_owned()));
+    }
+    let key_hash = destination
+        .pubkey_hash()
+        .ok_or_else(|| RpcError::InvalidType("Address does not refer to key".to_owned()))?;
+    let verified = verify_compact_message(key_hash, signature, message)?;
+    typed_to_sonic(&v31::VerifyMessage(verified))
+}
+
+fn verify_compact_message(
+    key_hash: bitcoin::PubkeyHash,
+    signature: &str,
+    message: &str,
+) -> Result<bool, RpcError> {
+    use bitcoin::secp256k1::{Secp256k1, VerifyOnly};
+    use bitcoin::sign_message::{MessageSignature, signed_msg_hash};
+
+    static SECP: LazyLock<Secp256k1<VerifyOnly>> = LazyLock::new(Secp256k1::verification_only);
+
+    if signature.is_empty() {
+        return Ok(false);
+    }
+    let mut bytes = crate::base64::decode(signature)
+        .map_err(|()| RpcError::InvalidType("Malformed base64 encoding".to_owned()))?;
+    let Ok(compact) = <&mut [u8; 65]>::try_from(bytes.as_mut_slice()) else {
+        return Ok(false);
+    };
+    compact[0] = 27 + (compact[0].wrapping_sub(27) & 7);
+    Ok(MessageSignature::from_slice(compact)
+        .and_then(|sig| sig.recover_pubkey(&SECP, signed_msg_hash(message)))
+        .is_ok_and(|key| key.pubkey_hash() == key_hash))
 }
 
 pub(crate) fn validateaddress(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
