@@ -21,6 +21,7 @@ pub struct IndexWriter<S: KvStore> {
     pub(super) indexer: Indexer<S>,
     pub(super) generation: u64,
     pub(super) tail: Option<TailWriterState>,
+    pub(super) tail_fence: Option<IndexWriteFence>,
     pub(super) seal_scratch: Option<std::path::PathBuf>,
 }
 
@@ -57,6 +58,7 @@ impl<S: KvStore> IndexWriter<S> {
             indexer,
             generation,
             tail: None,
+            tail_fence: None,
             seal_scratch: None,
         })
     }
@@ -655,6 +657,9 @@ impl<S: KvStore> IndexWriter<S> {
             .ok_or(IndexError::NonContiguousPrepared {
                 watermark: fence.watermarks.tx_lookup,
             })?;
+        if self.tail_fence != Some(fence) {
+            self.tail = None;
+        }
         let mut pending: VecDeque<PreparedBlock> = batch.into_blocks().into();
         let mut fence = fence;
         let mut last = None;
@@ -678,70 +683,98 @@ impl<S: KvStore> IndexWriter<S> {
         cursor: ConsumerCursorUpdate<'_>,
     ) -> Result<Option<IndexWatermark>, IndexError> {
         if capabilities.without(IndexCapability::ScriptLive).is_empty() {
-            let run: Vec<PreparedBlock> = pending.drain(..).collect();
-            if run.is_empty() {
-                return Ok(None);
-            }
-            let watermark = self.forward_run(*fence, capabilities, run, cursor)?;
-            *fence = self.fenced_watermarks()?.0;
-            return Ok(Some(watermark));
+            let run = pending.drain(..).collect();
+            return self.forward_run(fence, capabilities, run, cursor).map(Some);
         }
         let current = fence.watermarks.selected(capabilities)?;
         let state = self.tail_for(current)?;
         let take = Self::admitted_prefix(&state, pending);
         if take > 0 {
-            let run: Vec<PreparedBlock> = pending.drain(..take).collect();
+            let run = pending.drain(..take).collect();
             let run_cursor = if pending.is_empty() {
                 cursor
             } else {
                 ConsumerCursorUpdate::Keep
             };
             self.tail = Some(state);
-            let watermark = self.forward_run(*fence, capabilities, run, run_cursor)?;
-            *fence = self.fenced_watermarks()?.0;
-            return Ok(Some(watermark));
+            return self
+                .forward_run(fence, capabilities, run, run_cursor)
+                .map(Some);
         }
-        let Some(head_bytes) = pending
-            .front()
-            .map(|head| crate::segment::tail::block_tail_bytes_bound(&head.committed))
-        else {
+        ensure_fence_live(self.indexer.store.as_ref(), self.generation, fence)?;
+        let Some(head) = pending.front() else {
             return Ok(None);
         };
+        let head_bytes = crate::segment::tail::block_tail_bytes_bound(&head.committed);
         if head_bytes > u64::try_from(crate::segment::format::TAIL_MAX_BYTES).unwrap_or(u64::MAX) {
-            let Some(block) = pending.pop_front() else {
-                return Ok(None);
-            };
             if let Some(newest) = state.window.back().map(|block| block.height) {
-                self.seal_through(&state, newest, capabilities)?;
+                self.seal_fenced(state, newest, capabilities, fence)?;
+            } else {
+                self.tail = Some(state);
             }
+            let run = pending.drain(..1).collect();
             let run_cursor = if pending.is_empty() {
                 cursor
             } else {
                 ConsumerCursorUpdate::Keep
             };
-            let watermark = self.commit_oversized(*fence, capabilities, block, run_cursor)?;
-            *fence = self.fenced_watermarks()?.0;
+            let watermark = self.forward_run(fence, capabilities, run, run_cursor)?;
+            if let Some(alone) = self.tail.take() {
+                self.seal_fenced(alone, watermark.height, capabilities, fence)?;
+            }
+            self.coalesce_seals(fence, capabilities)?;
             return Ok(Some(watermark));
         }
         let cut = state
             .cut_before_append(head_bytes)
             .ok_or(IndexError::NonContiguousPrepared { watermark: current })?;
-        self.seal_through(&state, cut, capabilities)?;
+        self.seal_fenced(state, cut, capabilities, fence)?;
+        self.coalesce_seals(fence, capabilities)?;
         Ok(None)
     }
 
-    fn commit_oversized(
+    fn coalesce_seals(
         &mut self,
-        fence: IndexWriteFence,
+        fence: &mut IndexWriteFence,
         capabilities: IndexCapabilities,
-        block: PreparedBlock,
-        cursor: ConsumerCursorUpdate<'_>,
-    ) -> Result<IndexWatermark, IndexError> {
-        let watermark = self.forward_run(fence, capabilities, vec![block], cursor)?;
-        if let Some(alone) = self.tail.take() {
-            self.seal_through(&alone, watermark.height, capabilities)?;
+    ) -> Result<(), IndexError> {
+        use crate::segment::{coalesce, import::clear_unpublished_segment_rows};
+
+        let other_owners = capabilities
+            .leftover(fence.watermarks)
+            .without(IndexCapability::ScriptLive);
+        if !other_owners.is_empty() {
+            return Ok(());
         }
-        Ok(watermark)
+        let Some(mut state) = self.tail.take() else {
+            return Ok(());
+        };
+        let store = self.indexer.store.as_ref();
+        let scratch = self
+            .seal_scratch
+            .as_deref()
+            .ok_or(IndexError::SealScratchUnset)?;
+        let staged = coalesce::stage(store, &state, capabilities, scratch);
+        let replacement = match staged {
+            Ok(result) => result,
+            Err(error) => {
+                clear_unpublished_segment_rows(store)?;
+                return Err(error);
+            }
+        };
+        if let Some(replacement) = replacement {
+            if let Err(error) = commit_ordinary(store, self.generation, fence, replacement.batch) {
+                clear_unpublished_segment_rows(store)?;
+                return Err(error);
+            }
+            state.sealed.truncate(replacement.kept);
+            state.sealed.push(replacement.sealed);
+            state.next_gen_id += 1;
+            *fence = fence.committed();
+            self.tail_fence = Some(*fence);
+        }
+        self.tail = Some(state);
+        Ok(())
     }
 
     fn admitted_prefix(state: &TailWriterState, pending: &VecDeque<PreparedBlock>) -> usize {
@@ -762,7 +795,7 @@ impl<S: KvStore> IndexWriter<S> {
 
     fn forward_run(
         &mut self,
-        fence: IndexWriteFence,
+        fence: &mut IndexWriteFence,
         capabilities: IndexCapabilities,
         run: Vec<PreparedBlock>,
         cursor: ConsumerCursorUpdate<'_>,
@@ -813,10 +846,16 @@ impl<S: KvStore> IndexWriter<S> {
         commit_ordinary(
             self.indexer.store.as_ref(),
             self.generation,
-            &fence,
+            fence,
             store_batch,
         )?;
         record_family_byte_histograms(&batch_family_bytes);
+        let mut published = fence.committed();
+        for capability in capabilities.iter() {
+            published.watermarks.set(capability, Some(final_watermark));
+        }
+        *fence = published;
+        self.tail_fence = Some(published);
         if let Some(tail) = next_tail {
             self.tail = Some(tail);
         }
@@ -956,7 +995,11 @@ impl<S: KvStore> IndexWriter<S> {
             self.generation,
             &fence,
             store_batch,
-        )
+        )?;
+        if self.tail_fence == Some(fence) {
+            self.tail_fence = Some(fence.committed());
+        }
+        Ok(())
     }
 }
 

@@ -30,6 +30,7 @@ struct BlockBounds {
 thread_local! {
     static SCALED_BLOCK_BOUNDS: core::cell::Cell<Option<BlockBounds>> =
         const { core::cell::Cell::new(None) };
+    pub(crate) static DICT_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 fn block_bounds() -> BlockBounds {
@@ -897,30 +898,47 @@ pub(crate) struct PrefixCut {
     pub(crate) prefix_stats: hashbrown::HashMap<u32, ScriptStats>,
     pub(crate) dict_deletes: Vec<[u8; 32]>,
     pub(crate) gen0_stats: Vec<(u32, Option<ScriptStats>)>,
-    pub(crate) log_keys: Vec<Vec<u8>>,
     pub(crate) tail_first: Option<u32>,
     pub(crate) tail_at: Option<(u32, [u8; 32])>,
 }
 
-/// Plans the cut of every tail height at or below `cut` (PRJ-05). The planner
-/// reads only the logs and generation-0 rows, so a re-run after a crash
-/// before the cut batch lands plans the same cut.
-pub(crate) fn plan_prefix_cut(
+fn read_cut_logs(
     snapshot: &dyn KvSnapshot,
     cut: u32,
-) -> Result<PrefixCut, IndexError> {
-    let mut logs: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut tip_height = None;
+    state: Option<&TailWriterState>,
+    logs: &mut Vec<(u32, Vec<u8>)>,
+) -> Result<Option<u32>, IndexError> {
+    if let Some(state) = state {
+        for block in state.window.iter().take_while(|block| block.height <= cut) {
+            let height = block.height;
+            let value = snapshot
+                .get(ColumnFamily::IdxMeta, &log_key(height))?
+                .ok_or(IndexError::CorruptTailLog { height })?;
+            logs.push((height, value));
+        }
+        return Ok(state.window.back().map(|block| block.height));
+    }
+    let mut tip = None;
     for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
         let (key, value) = item?;
         let Some(height) = log_height(&key) else {
             continue;
         };
-        tip_height = Some(height);
+        tip = Some(height);
         if height <= cut {
             logs.push((height, value));
         }
     }
+    Ok(tip)
+}
+
+pub(crate) fn plan_prefix_cut(
+    snapshot: &dyn KvSnapshot,
+    cut: u32,
+    state: Option<&TailWriterState>,
+) -> Result<PrefixCut, IndexError> {
+    let mut logs = Vec::new();
+    let tip_height = read_cut_logs(snapshot, cut, state, &mut logs)?;
     let first = logs
         .first()
         .map(|(height, _)| *height)
@@ -973,7 +991,16 @@ pub(crate) fn plan_prefix_cut(
         .ok_or(IndexError::CorruptTailLog { height: cut })?;
 
     let mut script_hashes: hashbrown::HashMap<u32, [u8; 32]> = hashbrown::HashMap::new();
-    if !prefix_stats.is_empty() {
+    if let Some(state) = state.filter(|_| !prefix_stats.is_empty()) {
+        script_hashes.extend(
+            state
+                .script_id_map
+                .iter()
+                .filter_map(|(&hash, &id)| prefix_stats.contains_key(&id).then_some((id, hash))),
+        );
+    } else if !prefix_stats.is_empty() {
+        #[cfg(test)]
+        DICT_SCANS.with(|count| count.set(count.get() + 1));
         for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &0u64.to_be_bytes())? {
             let (key, value) = item?;
             if let (Some((_, hash)), Some(id)) = (
@@ -1010,8 +1037,6 @@ pub(crate) fn plan_prefix_cut(
     } else {
         Some((tip, log_hash_for(snapshot, tip)?))
     };
-    let log_keys = logs.iter().map(|(height, _)| log_key(*height)).collect();
-
     Ok(PrefixCut {
         first,
         cut,
@@ -1022,7 +1047,6 @@ pub(crate) fn plan_prefix_cut(
         prefix_stats,
         dict_deletes,
         gen0_stats,
-        log_keys,
         tail_first,
         tail_at,
     })
@@ -1031,6 +1055,19 @@ pub(crate) fn plan_prefix_cut(
 /// Removes the cut rows, deltas, dictionary entries, and logs from generation
 /// zero, in the caller's batch.
 pub(crate) fn cut_generation_zero(batch: &mut BufferedWriteBatch, plan: &PrefixCut) {
+    let mut end = log_key(plan.cut);
+    end.push(0);
+    batch.delete_range(ColumnFamily::IdxMeta, &log_key(plan.first), &end);
+    if plan.tail_first.is_none() {
+        for family in super::SEALED_FAMILIES {
+            batch.delete_range(
+                family,
+                &format::gen_prefix_start(0),
+                &format::gen_prefix_end(0),
+            );
+        }
+        return;
+    }
     for (family, key, _) in &plan.rows {
         batch.delete(family.column_family(), key);
     }
@@ -1051,8 +1088,109 @@ pub(crate) fn cut_generation_zero(batch: &mut BufferedWriteBatch, plan: &PrefixC
             None => batch.delete(ColumnFamily::ScriptStats, &key),
         }
     }
-    for key in &plan.log_keys {
-        batch.delete(ColumnFamily::IdxMeta, key);
+}
+
+pub(super) fn republish_retained(
+    snapshot: &dyn KvSnapshot,
+    state: &TailWriterState,
+    batch: &mut BufferedWriteBatch,
+) -> Result<(), IndexError> {
+    if state.window.is_empty() {
+        return Ok(());
+    }
+    for family in super::SEALED_FAMILIES {
+        batch.delete_range(
+            family,
+            &format::gen_prefix_start(0),
+            &format::gen_prefix_end(0),
+        );
+    }
+    for block in &state.window {
+        let height = block.height;
+        let log = snapshot
+            .get(ColumnFamily::IdxMeta, &log_key(height))?
+            .ok_or(IndexError::CorruptTailLog { height })?;
+        let ops = log
+            .get(LOG_HEADER_LEN..)
+            .and_then(parse_log)
+            .ok_or(IndexError::CorruptTailLog { height })?;
+        for op in ops {
+            let LogOp::Row { family, key } = op else {
+                continue;
+            };
+            if family == Family::ScriptDict {
+                continue;
+            }
+            let cf = family.column_family();
+            let value = snapshot
+                .get(cf, &key)?
+                .ok_or(IndexError::CorruptTailLog { height })?;
+            batch.put_value(cf, &key, value.into());
+        }
+    }
+    for (hash, &id) in &state.script_id_map {
+        batch.put(
+            ColumnFamily::ScriptDict,
+            &format::encode_script_dict_key(0, hash),
+            &format::encode_script_dict_value(id),
+        );
+        if let Some(stats) = state.script_stats.get(&id) {
+            batch.put(
+                ColumnFamily::ScriptStats,
+                &format::encode_script_stats_key(0, id),
+                &format::encode_script_stats_value(stats),
+            );
+        }
+    }
+    Ok(())
+}
+
+impl TailWriterState {
+    pub(super) fn apply_cut(&mut self, plan: &PrefixCut, sealed: SealedGen) {
+        self.at = plan.tail_at;
+        self.sealed.push(sealed);
+        self.next_gen_id = sealed.gen_id.saturating_add(1);
+        if plan.tail_first.is_none() {
+            self.window.clear();
+            self.txid_to_ordinal.clear();
+            self.script_id_map.clear();
+            self.script_stats.clear();
+            self.posting_slots.clear();
+            self.next_script_id = 0;
+            return;
+        }
+        while self
+            .window
+            .front()
+            .is_some_and(|block| block.height <= plan.cut)
+        {
+            self.window.pop_front();
+        }
+        for (family, key, value) in &plan.rows {
+            if *family == Family::TxDir
+                && let Some(ordinal) = format::decode_tx_ordinal_key(key)
+                && let Some(row) = format::decode_tx_ordinal_value(value)
+                && self.txid_to_ordinal.get(&row.txid) == Some(&ordinal)
+            {
+                self.txid_to_ordinal.remove(&row.txid);
+            }
+        }
+        for hash in &plan.dict_deletes {
+            self.script_id_map.remove(hash);
+        }
+        for &(id, remaining) in &plan.gen0_stats {
+            if let Some(stats) = remaining {
+                self.script_stats.insert(id, stats);
+            } else {
+                self.script_stats.remove(&id);
+                self.posting_slots.remove(&id);
+            }
+        }
+        self.next_script_id = self
+            .script_id_map
+            .values()
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
     }
 }
 
@@ -1062,13 +1200,31 @@ const TAIL_SEALED: [IndexCapability; 3] = [
     IndexCapability::CompactFilters,
 ];
 
+fn newest_sealed_for(
+    snapshot: &dyn KvSnapshot,
+    capability: IndexCapability,
+) -> Result<Option<SealedGen>, IndexError> {
+    let prefix = super::sealed_gen_prefix(capability);
+    let Some((key, value)) = snapshot.last_prefix(ColumnFamily::IdxMeta, &prefix)? else {
+        return Ok(None);
+    };
+    let record = key
+        .get(prefix.len()..)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .and_then(|id| super::decode_sealed_gen(u64::from_be_bytes(id), &value));
+    match record {
+        Some(_) => Ok(record),
+        None => Ok(sealed_generations(snapshot, capability)?.pop()),
+    }
+}
+
 fn newest_tail_sealed(snapshot: &dyn KvSnapshot) -> Result<Option<SealedGen>, IndexError> {
     let mut newest: Option<SealedGen> = None;
     for capability in TAIL_SEALED {
-        if let Some(sealed) = sealed_generations(snapshot, capability)?.last() {
-            if newest.is_none_or(|current| sealed.gen_id > current.gen_id) {
-                newest = Some(*sealed);
-            }
+        if let Some(sealed) = newest_sealed_for(snapshot, capability)?
+            && newest.is_none_or(|current| sealed.gen_id > current.gen_id)
+        {
+            newest = Some(sealed);
         }
     }
     Ok(newest)
@@ -1111,8 +1267,23 @@ pub(crate) fn validate_latest_log(snapshot: &dyn KvSnapshot) -> Result<(), Index
 /// Rebuilds the tail state from generation-0 rows, the undo logs, and the
 /// sealed descriptors.
 pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
-    let sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
+    let mut sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
+    let mut history = sealed_generations(snapshot, IndexCapability::ScriptHistory)?;
+    let next_ordinal = sealed
+        .iter()
+        .chain(&history)
+        .map(|record| record.next_ordinal)
+        .max()
+        .unwrap_or(0);
+    if sealed.is_empty() {
+        sealed = std::mem::take(&mut history);
+        if sealed.is_empty() {
+            sealed = sealed_generations(snapshot, IndexCapability::CompactFilters)?;
+        }
+    }
+    drop(history);
     let mut state = TailWriterState {
+        next_ordinal,
         next_gen_id: next_gen_id(snapshot)?,
         sealed,
         ..TailWriterState::default()
@@ -1157,6 +1328,8 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
         state.next_ordinal = state.next_ordinal.max(ordinal.saturating_add(1));
     }
     let gen0 = 0u64.to_be_bytes();
+    #[cfg(test)]
+    DICT_SCANS.with(|count| count.set(count.get() + 1));
     for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &gen0)? {
         let (key, value) = item?;
         if let (Some((_, hash)), Some(id)) = (
@@ -1194,12 +1367,6 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
                 state.at = Some((last, newest.coverage.last_hash));
             }
         }
-    }
-    for generation in &state.sealed {
-        state.next_ordinal = state.next_ordinal.max(generation.next_ordinal);
-    }
-    for generation in sealed_generations(snapshot, IndexCapability::ScriptHistory)? {
-        state.next_ordinal = state.next_ordinal.max(generation.next_ordinal);
     }
     state.prev_filter_header = filter_chain_head(snapshot)?;
     Ok(state)
@@ -1246,32 +1413,35 @@ fn log_hash_for(snapshot: &dyn KvSnapshot, height: u32) -> Result<[u8; 32], Inde
 }
 
 fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], IndexError> {
-    let gen_zero = format::encode_filter_key(0, 0);
-    let mut head = None;
-    for item in snapshot.iter_prefix(ColumnFamily::Filters, &gen_zero[..8])? {
-        let (_, value) = item?;
-        if let Some((_, _, header, _)) = format::decode_filter_value(&value) {
-            head = Some(header);
-        }
-    }
-    if let Some(header) = head {
+    if let Some((_, value)) = snapshot.last_prefix(ColumnFamily::Filters, &0u64.to_be_bytes())?
+        && let Some((_, _, header, _)) = format::decode_filter_value(&value)
+    {
         return Ok(header);
     }
-    let mut sealed: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
-    for capability in TAIL_SEALED {
-        for record in sealed_generations(snapshot, capability)? {
-            sealed.insert(record.gen_id, record.coverage.last_height);
+    let capability = IndexCapability::CompactFilters;
+    let Some(newest) = newest_sealed_for(snapshot, capability)? else {
+        return Ok([0; 32]);
+    };
+    let header = |sealed: SealedGen| -> Result<Option<[u8; 32]>, IndexError> {
+        Ok(snapshot
+            .last_prefix(ColumnFamily::Filters, &sealed.gen_id.to_be_bytes())?
+            .as_ref()
+            .and_then(|(_, value)| format::decode_filter_value(value))
+            .map(|(_, _, header, _)| header))
+    };
+    if let Some(head) = header(newest)? {
+        return Ok(head);
+    }
+    for record in sealed_generations(snapshot, capability)?
+        .into_iter()
+        .rev()
+        .skip(1)
+    {
+        if let Some(head) = header(record)? {
+            return Ok(head);
         }
     }
-    for (gen_id, height) in sealed.iter().rev() {
-        let key = format::encode_filter_key(*gen_id, *height);
-        if let Some(value) = snapshot.get(ColumnFamily::Filters, &key)? {
-            return Ok(
-                format::decode_filter_value(&value).map_or([0u8; 32], |(_, _, header, _)| header)
-            );
-        }
-    }
-    Ok([0u8; 32])
+    Ok([0; 32])
 }
 
 /// Writes the `gen/<cap>` descriptor of every capability in `capabilities`

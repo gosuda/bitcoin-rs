@@ -688,7 +688,7 @@ mod tail_gate_tests {
             Err(crate::IndexError::CorruptTailLog { height: 0 })
         ));
         let snapshot = store.snapshot()?;
-        let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0);
+        let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0, None);
         let Err(crate::IndexError::CorruptTailLog { height }) = result else {
             return Err("plan must refuse".into());
         };

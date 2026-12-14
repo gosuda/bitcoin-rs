@@ -1,4 +1,5 @@
 pub mod bulk_builder;
+pub(crate) mod coalesce;
 pub mod format;
 pub mod import;
 mod read;
@@ -2385,7 +2386,7 @@ pub fn arm_retire_fault(fault: Option<RetireFault>) {
     RETIRE_FAULT.with(|cell| cell.set(value));
 }
 
-fn seal_fault(stage: SealFault) -> Result<(), crate::IndexError> {
+pub(crate) fn seal_fault(stage: SealFault) -> Result<(), crate::IndexError> {
     if SEAL_FAULT.with(core::cell::Cell::get) == stage.code() {
         return Err(crate::IndexError::InjectedFault { stage: "seal" });
     }
@@ -2687,8 +2688,18 @@ pub fn seal_tail_generation<S: bitcoin_rs_storage::KvStore>(
     capabilities: IndexCapabilities,
     scratch: &std::path::Path,
 ) -> Result<(), crate::IndexError> {
-    let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-    let plan = tail::plan_prefix_cut(snapshot.as_ref(), cut)?;
+    let snapshot = store.snapshot()?;
+    let plan = tail::plan_prefix_cut(snapshot.as_ref(), cut, None)?;
+    let capabilities = seal_owners(snapshot.as_ref(), &plan, capabilities)?;
+    drop(snapshot);
+    ingest_cut(store, gen_id, plan, capabilities, scratch)
+}
+
+fn seal_owners(
+    snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+    plan: &tail::PrefixCut,
+    capabilities: IndexCapabilities,
+) -> Result<IndexCapabilities, crate::IndexError> {
     let mut capabilities = capabilities;
     for capability in IndexCapability::ALL {
         if capability == IndexCapability::ScriptLive
@@ -2716,7 +2727,16 @@ pub fn seal_tail_generation<S: bitcoin_rs_storage::KvStore>(
             capabilities = capabilities.insert(capability);
         }
     }
-    drop(snapshot);
+    Ok(capabilities)
+}
+
+fn ingest_cut<S: bitcoin_rs_storage::KvStore>(
+    store: &S,
+    gen_id: u64,
+    plan: tail::PrefixCut,
+    capabilities: IndexCapabilities,
+    scratch: &std::path::Path,
+) -> Result<(), crate::IndexError> {
     let coverage = Coverage::new(plan.first, plan.cut, plan.cut_hash);
     let mut rows = sealed_rows(&plan, gen_id);
     for list in [
@@ -2792,22 +2812,21 @@ pub fn seal_tail_generation<S: bitcoin_rs_storage::KvStore>(
     Ok(())
 }
 
-fn commit_cut<S: bitcoin_rs_storage::KvStore>(
-    store: &S,
+fn stage_cut(
+    batch: &mut bitcoin_rs_storage::BufferedWriteBatch,
     plan: &tail::PrefixCut,
     gen_id: u64,
     coverage: Coverage,
     capabilities: IndexCapabilities,
-) -> Result<(), crate::IndexError> {
+) -> SealedGen {
     let sealed = SealedGen {
         gen_id,
         coverage,
         next_ordinal: plan.next_ordinal,
     };
-    let mut batch = store.new_batch();
-    tail::cut_generation_zero(&mut batch, plan);
+    tail::cut_generation_zero(batch, plan);
     put_sealed_records(
-        &mut batch,
+        batch,
         &sealed,
         capabilities,
         tail::TailBounds {
@@ -2816,9 +2835,53 @@ fn commit_cut<S: bitcoin_rs_storage::KvStore>(
             at: plan.tail_at,
         },
     );
-    store
-        .write_durable(batch)
-        .map_err(crate::IndexError::Storage)
+    sealed
+}
+
+fn commit_cut<S: bitcoin_rs_storage::KvStore>(
+    store: &S,
+    plan: &tail::PrefixCut,
+    gen_id: u64,
+    coverage: Coverage,
+    capabilities: IndexCapabilities,
+) -> Result<(), crate::IndexError> {
+    let mut batch = store.new_batch();
+    stage_cut(&mut batch, plan, gen_id, coverage, capabilities);
+    store.write_durable(batch)?;
+    Ok(())
+}
+
+pub(crate) fn stage_warm_seal(
+    snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+    batch: &mut bitcoin_rs_storage::BufferedWriteBatch,
+    state: &mut tail::TailWriterState,
+    cut: u32,
+    capabilities: IndexCapabilities,
+) -> Result<(), crate::IndexError> {
+    use bitcoin_rs_storage::ColumnFamily;
+
+    let gen_id = state.next_gen_id;
+    let plan = tail::plan_prefix_cut(snapshot, cut, Some(state))?;
+    let owners = seal_owners(snapshot, &plan, capabilities)?;
+    let coverage = Coverage::new(plan.first, plan.cut, plan.cut_hash);
+    let rows = sealed_rows(&plan, gen_id);
+    seal_fault(SealFault::AfterStaging)?;
+    for (family, records) in [
+        (ColumnFamily::TxDir, rows.tx_dir),
+        (ColumnFamily::SpendDir, rows.spend_dir),
+        (ColumnFamily::Filters, rows.filters),
+        (ColumnFamily::ScriptDict, rows.dict),
+        (ColumnFamily::ScriptPost, rows.post),
+        (ColumnFamily::ScriptStats, rows.stats),
+    ] {
+        for (key, value) in records {
+            batch.put_value(family, &key, value.into());
+        }
+    }
+    seal_fault(SealFault::AfterIngest)?;
+    let sealed = stage_cut(batch, &plan, gen_id, coverage, owners);
+    state.apply_cut(&plan, sealed);
+    Ok(())
 }
 
 fn put_sealed_records(
@@ -2994,7 +3057,7 @@ pub fn recover_segments<S: bitcoin_rs_storage::KvStore>(
         drop(snapshot);
         if !landed {
             let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-            let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height)?;
+            let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
             drop(snapshot);
             commit_cut(store, &plan, gen_id, coverage, capabilities)?;
         }
