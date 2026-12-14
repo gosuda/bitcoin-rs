@@ -1230,7 +1230,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn new_tmpfs_database_disables_file_preallocation() -> Result<(), Box<dyn std::error::Error>> {
+    fn new_tmpfs_database_disables_file_preallocation() -> Result<(), StorageError> {
         let root = Path::new("/dev/shm");
         if !rustix::fs::statfs(root).is_ok_and(|fs| fs.f_type == 0x0102_1994) {
             return Ok(());
@@ -1248,7 +1248,9 @@ mod tests {
             assert!(options.contains("allow_fallocate=false"));
             return Ok(());
         }
-        Err("missing RocksDB options file".into())
+        Err(StorageError::InvalidOperation(
+            "missing RocksDB options file",
+        ))
     }
 
     #[test]
