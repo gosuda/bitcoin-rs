@@ -79,6 +79,52 @@ mod block_forward_tests {
     }
 
     #[test]
+    fn on_demand_body_reaches_chainstate_through_a_saturated_unsolicited_lane() -> TestResult {
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use bitcoin_rs_p2p::dispatch::BlockFetcher;
+
+        let peers = Arc::new(bitcoin_rs_p2p::PeerTable::new());
+        let addr = test_addr(9784, 0)?;
+        let outbound = connect_peer(&peers, synthetic_peer(addr, 1));
+        let lease = peers.lease(addr).ok_or("missing selected peer")?;
+        let (mut tree, mut blocks) = mined_chain(1, 0)?;
+        let block = blocks.pop().ok_or("missing mined body")?;
+        let hash = Hash256::from(block.block_hash());
+        let applied_tip = Arc::new(ArcSwapOption::empty());
+        let chain = fixture_endpoint(
+            tree.tip_handle(),
+            Arc::clone(&applied_tip),
+            Arc::new(RwLock::new(tree)),
+        );
+        let (headers_tx, headers_rx) =
+            crossbeam_channel::bounded(MAX_UNSOLICITED_BLOCK_FORWARDS + 1);
+        let (blocks_tx, blocks_rx) = crossbeam_channel::bounded(MAX_UNSOLICITED_BLOCK_FORWARDS + 1);
+        let sync = Arc::new(BlockSync::new(
+            Arc::new(chain),
+            Arc::clone(&peers),
+            headers_rx,
+            blocks_rx,
+            crate::p2p::sync::syncing_ibd_latch(),
+        ));
+        sync.chain.bootstrap_genesis();
+        let mut shared = test_shared(peers, headers_tx, blocks_tx);
+        shared.block_sync = Some(sync.clone());
+        assert_eq!(sync.fetch_block_from_peer(hash, lease.node_id()), Ok(()));
+        assert!(matches!(
+            outbound.try_recv()?,
+            bitcoin_rs_p2p::Message::GetData(_)
+        ));
+        for _ in 0..MAX_UNSOLICITED_BLOCK_FORWARDS {
+            shared.send_block(&lease, addr, BlockImage::from_local(genesis_body()), None);
+        }
+        shared.send_block(&lease, addr, BlockImage::from_local(block), None);
+        sync.tick();
+        assert_eq!(applied_tip.load_full().map(|tip| tip.hash), Some(hash));
+        assert!(!sync.owns_body_fetch(lease.source(addr.endpoint()), hash));
+        Ok(())
+    }
+
+    #[test]
     fn unsolicited_block_flood_is_bounded_per_source() -> TestResult {
         let peers = Arc::new(bitcoin_rs_p2p::PeerTable::new());
         let MinedSyncFixture {
@@ -2567,12 +2613,17 @@ mod loopback_serving_tests {
 
     impl Node {
         fn start(chain: ActiveChainQuery) -> Fallible<Self> {
+            Self::start_with_blocksonly(chain, false)
+        }
+
+        fn start_with_blocksonly(chain: ActiveChainQuery, blocksonly: bool) -> Fallible<Self> {
             let table = Arc::new(PeerTable::new());
             let mut shared = test_shared(
                 Arc::clone(&table),
                 crossbeam_channel::unbounded().0,
                 crossbeam_channel::unbounded().0,
             );
+            shared.blocksonly = blocksonly;
             shared.chain_query = Some(Arc::new(chain));
             let aggregate = Arc::clone(&shared.shared_outbound);
             let listener = bind_listener(
@@ -2755,6 +2806,36 @@ mod loopback_serving_tests {
                 .ok_or(TestError::Missing("the session published no metadata"))?
                 .counters,
         ))
+    }
+
+    // P2P-01
+    #[test]
+    fn blocksonly_excludes_an_inbound_peer_from_tx_gossip_but_serves_blocks() -> TestResult {
+        use crate::p2p::{NodeTxPolicy, PeerRelaySink, RelaySink as _};
+
+        let genesis = child_block(BlockHash::default(), 0, vec![coinbase(0, 1)])?;
+        let tip = child_block(genesis.block_hash(), 1, vec![coinbase(1, 1)])?;
+        let blocks = [genesis, tip];
+        let item = Inventory::WitnessBlock(wire_block_hash(blocks[1].block_hash()));
+        let tx = payment(7);
+        for blocksonly in [false, true] {
+            let chain = chain_over(&blocks, recent_slot())?;
+            let node = Node::start_with_blocksonly(chain, blocksonly)?;
+            let mut client = Client::connect(&node)?;
+            let policy = NodeTxPolicy::with_table(Arc::clone(&node.table));
+            let sink = PeerRelaySink::new(Arc::new(policy));
+            let outcome = sink.announce_inv(tx.txid(), tx.wtxid(), None, 1);
+            assert_eq!(outcome.attempted, usize::from(!blocksonly));
+
+            let frames = client.request(vec![item])?;
+            let [(Message::Block(block), _)] = frames.as_slice() else {
+                return Err(TestError::Missing("the requested block"));
+            };
+            assert_eq!(block.materialize(), blocks[1]);
+            drop(client);
+            node.finish()?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -208,6 +208,7 @@ pub struct Peer<S> {
     pub state: PeerState,
     pub magic: Magic,
     pub local_nonce: Option<u64>,
+    pub(crate) local_transaction_relay: bool,
     pub remote_version: Option<VersionMessage>,
     pub(crate) inbound_handshake_nonces:
         Option<std::sync::Arc<crate::peer_table::OutboundHandshakeNonces>>,
@@ -253,6 +254,7 @@ impl<S> Peer<S> {
             state: PeerState::Disconnected,
             magic,
             local_nonce: None,
+            local_transaction_relay: true,
             remote_version: None,
             inbound_handshake_nonces: None,
             version_received_time: None,
@@ -295,8 +297,15 @@ impl<S> Peer<S> {
         self.send.take()
     }
 
+    pub(crate) const fn disable_transaction_relay(&mut self) {
+        self.local_transaction_relay = false;
+        self.package_relay.withdraw_offer();
+    }
+
     pub fn offer_package_relay(&mut self, versions: u64) {
-        self.package_relay.offer(versions);
+        if self.local_transaction_relay {
+            self.package_relay.offer(versions);
+        }
     }
 
     pub fn offer_bip333_aliases(&mut self) {
