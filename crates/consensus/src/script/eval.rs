@@ -565,7 +565,7 @@ fn dispatch<'a>(
             let top = altstack.pop().map_err(|_| ScriptError::Invalid {
                 code: ScriptErrCode::InvalidAltstackOperation,
             })?;
-            push_bytes(stack, &item_bytes(&top));
+            stack.push(top);
         }
         OP_2DROP => {
             stack.pop().map_err(|_| invalid_stack())?;
@@ -1266,6 +1266,76 @@ mod consensus_tests {
             script_pubkey: Script::from_bytes(prevout.script_pubkey.to_bytes()),
         };
         (native, native_prevout)
+    }
+
+    // SCR-02
+    #[test]
+    fn push_and_dup_borrow_the_script_payload_across_altstack_moves() {
+        use crate::script::opcode::{OP_DUP, OP_FROMALTSTACK, OP_TOALTSTACK};
+
+        let tx = Tx::default();
+        let cache = crate::primitives::SighashCache::new(&tx);
+        let checker = TxSignatureChecker::new(&tx, 0, Amount::ZERO, &[], &cache, None);
+        for size in [32, 33, 73, 76, 520] {
+            let mut script = super::push_data(&vec![0x42; size]);
+            let payload = (script.len() - size)..script.len();
+            script.extend_from_slice(&[OP_DUP, OP_TOALTSTACK, OP_FROMALTSTACK]);
+            let mut stack = Stack::new();
+            super::eval_script(
+                &mut stack,
+                &script,
+                VerifyFlags::STANDARD,
+                &checker,
+                SigVersion::Base,
+                &mut None,
+                None,
+                super::PqLeaf::Disabled,
+            )
+            .expect("valid minimal push and stack operations");
+
+            assert_eq!(stack.len(), 2);
+            for depth in 0..2 {
+                let item = stack.peek_at(depth).expect("original and duplicate");
+                let bytes = super::item_bytes(item);
+                assert!(std::ptr::eq(bytes.as_ref(), &script[payload.clone()]));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_witness_checks_stack_size_before_truth() {
+        for (script, expected) in [
+            (vec![0x01, 0x11], Ok(true)),
+            (
+                vec![0x01, 0x80],
+                Err(ScriptError::Invalid {
+                    code: ScriptErrCode::EvalFalse,
+                }),
+            ),
+            (
+                vec![0x51, 0x01, 0x80],
+                Err(ScriptError::Invalid {
+                    code: ScriptErrCode::CleanStack,
+                }),
+            ),
+        ] {
+            let leaf = ScriptBuf::from_bytes(script);
+            let redeem = leaf.to_p2wsh();
+            let prevout = BitcoinTxOut {
+                value: BitcoinAmount::from_sat(100_000),
+                script_pubkey: redeem.to_p2sh(),
+            };
+            let mut tx = template();
+            tx.input[0].script_sig = ScriptBuf::from_bytes(super::push_data(redeem.as_bytes()));
+            tx.input[0].witness.push(leaf.as_bytes());
+            let (native, native_prevout) = native_spend(&tx, &prevout);
+            let rows = [(native.inputs[0].previous_output, native_prevout)];
+            let prepared = PreparedTransaction::new(&native, &rows).expect("ordered prevout");
+            assert_eq!(
+                prepared.verify_input(0, VerifyFlags::STANDARD, None),
+                expected
+            );
+        }
     }
 
     #[test]
