@@ -44,9 +44,7 @@ Honest assumptions:
   exact comparison of identity bytes; collision resistance is an external property.
 - Filesystem Atomicity: Rename of `CURRENT_SCHEMA.tmp` to `CURRENT_SCHEMA` is atomic
   in filesystem metadata.
-- Implemented Epoch 3 Design: Models implemented live Epoch 3 lifecycle requirements under RCV-09.
-  Live node implementation uses `CURRENT_SCHEMA_VERSION = 3`. The model is
-  an independent design model, not an implementation refinement proof.
+- Historical scope: This independent model describes Epoch 3 under RCV-09. It does not prove refinement of the current node implementation.
 - Failure and Visibility Model: Pre-rename I/O errors abort without marker publication.
   Post-rename directory sync failures leave a visible marker in state, not a proven
   durable marker, and withhold a success receipt.

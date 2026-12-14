@@ -8,10 +8,7 @@ Anchors: Tony Hoare, Edsger W. Dijkstra
 Target Design Notice:
 This module models the Epoch 4 datadir schema lifecycle and the
 converter step `3 -> 4`, after the stateful Phase 3 implementation.
-The live node implementation
-(`crates/storage/src/checkpoint/fs.rs`) sets
-`CURRENT_SCHEMA_VERSION = 4`. This is an independent design model and
-must not be reported as an implementation refinement proof.
+This independent model describes retired Epoch 4. It does not prove refinement of the current node implementation.
 
 Epoch 4 target facts modeled here:
 1. Node admission refuses every marker epoch other than 4 and names
