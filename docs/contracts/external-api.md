@@ -725,7 +725,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Positional `[path, type]` and named `{ "path": path, "type": "latest" }` are accepted.
 - The registry marks it `Deviation`: only `"latest"` is served.
 - Rollback snapshots and `options` with `rollback` or `in_memory` are refused.
-- The encode holds chain-transition plus stable-view exclusion for its whole duration so block commits wait.
+- Block commits wait only for snapshot capture. They can proceed during encoding.
 - Cancellation and output rules below apply.
 - `type` is required and MUST be `"latest"` (Core 31.1).
 - Missing, null, empty, or any other string returns `-8`.
@@ -733,15 +733,14 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Relative `path` resolves below the datadir and its final component MUST be UTF-8.
 - Nothing is ever replaced: any existing destination (including named pipes) is refused with `-8`.
 - The export is one coherent view.
-- It takes chain-transition exclusion then the stable UTXO view.
-- It reads tip plus chain transaction count holding both, and holds both until the last coin is encoded.
-- On acquiring exclusion, it logs the hold (measured to release of both guards) for every outcome.
+- Under chain-transition exclusion, the export pins a committed coin snapshot and reads the applied tip, chain transaction count, and coin count.
+- It releases exclusion and logs the hold time before the first encoder write. The encoder streams rows from the pinned snapshot in Core order.
 - The writer accumulates `txoutset_hash` in the same pass (no second hashing or read-back).
 - At most one export runs at a time; a second is refused with `-32603`.
 - No producer-side base-vs-anchor check exists; the importing node supplies trust.
 - The request latch or node shutdown stops the export.
 - The latch is polled before temp-file creation, before first encoder write and every 5,000 coins, and before publication.
-- Exclusion-wait and single-shard sort are unpolled.
+- The wait for chain-transition exclusion does not poll the latch.
 - An interrupted export answers `-1` and publishes nothing.
 - The call takes one bounded blocking-quota slot (`API-34`), and a full quota answers `-1`.
 - Output is a sibling temporary file (`<name>.<pid>.incomplete`) created with `create_new`.
