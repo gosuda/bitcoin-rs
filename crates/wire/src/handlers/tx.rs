@@ -27,6 +27,7 @@ use crate::handlers::{
 use bitcoin_rs_index::block_log::BlockRecord;
 use corepc_types::v31;
 
+pub(crate) mod psbt;
 pub(crate) mod submit_package;
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, RpcError> {
@@ -794,17 +795,16 @@ pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result
         }
     };
 
-    let default_sequence: u32 = if replaceable {
-        0xFFFF_FFFD
-    } else if locktime != 0 {
-        0xFFFF_FFFE
-    } else {
-        0xFFFF_FFFF
-    };
-
-    let tx_inputs = parse_create_tx_inputs(inputs, default_sequence)?;
+    let tx_inputs = parse_create_tx_inputs(inputs, create_tx_sequence(replaceable, locktime))?;
     let network = convert::bitcoin_network(ctx.chain.chain_network);
-    let tx_outputs = parse_create_tx_outputs(outputs, network)?;
+    let tx_outputs = outputs
+        .iter()
+        .map(|(key, value)| parse_create_tx_output(key, value, network))
+        .collect::<Result<_, _>>()
+        .map_err(|error| match error {
+            RpcError::InvalidAddressOrKey(_) => RpcError::InvalidParams("invalid Bitcoin address"),
+            error => error,
+        })?;
     let tx = Tx {
         version: 2,
         lock_time: LockTime::from_consensus(locktime),
@@ -814,6 +814,16 @@ pub(crate) fn createrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result
     typed_to_sonic(&v31::CreateRawTransaction(
         consensus_bytes(&tx).to_lower_hex_string(),
     ))
+}
+
+fn create_tx_sequence(replaceable: bool, locktime: u32) -> u32 {
+    if replaceable {
+        0xFFFF_FFFD
+    } else if locktime != 0 {
+        0xFFFF_FFFE
+    } else {
+        0xFFFF_FFFF
+    }
 }
 
 fn parse_create_tx_inputs(inputs: &[Value], default_sequence: u32) -> Result<Vec<TxIn>, RpcError> {
@@ -858,36 +868,32 @@ fn parse_create_tx_inputs(inputs: &[Value], default_sequence: u32) -> Result<Vec
     Ok(tx_inputs)
 }
 
-fn parse_create_tx_outputs(
-    outputs: &sonic_rs::Object,
+fn parse_create_tx_output(
+    key: &str,
+    value: &Value,
     network: bitcoin::Network,
-) -> Result<Vec<TxOut>, RpcError> {
-    let mut tx_outputs = Vec::with_capacity(outputs.len());
-    for (key, value) in outputs {
-        if key == "data" {
-            let data_hex = value.as_str().ok_or_else(|| {
-                RpcError::InvalidType("data output must be a hex string".to_owned())
-            })?;
-            let data = hex_decode(data_hex)?;
-            let mut script = vec![opcode::OP_RETURN];
-            script.extend_from_slice(&push_data(&data));
-            tx_outputs.push(TxOut {
-                value: Amount::ZERO,
-                script_pubkey: Script::from_bytes(script),
-            });
-            continue;
-        }
-
-        let address = bitcoin::Address::from_str(key)
-            .map_err(|_| RpcError::InvalidParams("invalid Bitcoin address"))?
-            .require_network(network)
-            .map_err(|_| RpcError::InvalidParams("invalid Bitcoin address"))?;
-        tx_outputs.push(TxOut {
-            value: Amount::from_sat(parse_btc_amount(value)?),
-            script_pubkey: Script::from_bytes(address.script_pubkey().as_bytes().to_vec()),
+) -> Result<TxOut, RpcError> {
+    if key == "data" {
+        let data_hex = value
+            .as_str()
+            .ok_or_else(|| RpcError::InvalidType("data output must be a hex string".to_owned()))?;
+        let data = hex_decode(data_hex)?;
+        let mut script = vec![opcode::OP_RETURN];
+        script.extend_from_slice(&push_data(&data));
+        return Ok(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: Script::from_bytes(script),
         });
     }
-    Ok(tx_outputs)
+
+    let address = bitcoin::Address::from_str(key)
+        .map_err(|_| RpcError::InvalidAddressOrKey("Invalid Bitcoin address".into()))?
+        .require_network(network)
+        .map_err(|_| RpcError::InvalidAddressOrKey("Invalid Bitcoin address".into()))?;
+    Ok(TxOut {
+        value: Amount::from_sat(parse_btc_amount(value)?),
+        script_pubkey: Script::from_bytes(address.script_pubkey().into_bytes()),
+    })
 }
 
 fn decode_tx(raw: &str, message: impl FnOnce() -> String) -> Result<Tx, RpcError> {
@@ -1244,7 +1250,7 @@ mod tests {
     use bitcoin::hex::DisplayHex as _;
     use bitcoin_rs_index::block_log::BlockRecord;
 
-    fn fixture_genesis() -> Block {
+    pub(super) fn fixture_genesis() -> Block {
         use bitcoin_rs_consensus::primitives::{
             Amount, CompactTarget, LockTime, Script, Sequence, Witness,
         };
@@ -3943,7 +3949,7 @@ mod finalizepsbt_tests {
         assert!(result.get("psbt").and_then(Value::as_str).is_some());
     }
 
-    fn signed_p2wpkh_psbts() -> (String, String) {
+    pub(super) fn signed_p2wpkh_psbts() -> (String, String) {
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let secret = bitcoin::secp256k1::SecretKey::from_slice(&[7_u8; 32])
             .unwrap_or_else(|err| panic!("secret key: {err}"));
