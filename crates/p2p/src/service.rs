@@ -783,13 +783,16 @@ impl P2pService {
                 let mut handles = Vec::new();
                 let mut pinned = pinned::PinnedPeers::default();
                 let mut next_extra_peer_check = Instant::now() + EXTRA_PEER_CHECK_INTERVAL;
-                let mut next_feeler = Instant::now() + feeler_delay(bitcoin::secp256k1::rand::thread_rng().next_u64());
+                let mut next_feeler = Instant::now()
+                    + feeler_delay(bitcoin::secp256k1::rand::thread_rng().next_u64());
                 while !shutdown.is_triggered()
                     && !shared.session_cancel.is_triggered()
                     && !process_shutdown.is_triggered()
                 {
                     let now = Instant::now();
-                    for endpoint in reap_finished_outbound_connections(&mut active, &mut handles, &address_book) {
+                    for endpoint in
+                        reap_finished_outbound_connections(&mut active, &mut handles, &address_book)
+                    {
                         pinned.finished(endpoint, now);
                     }
                     if now >= next_extra_peer_check {
@@ -814,13 +817,36 @@ impl P2pService {
                         .block_sync
                         .as_ref()
                         .is_some_and(|sync| sync.allow_extra_full_relay_dial());
+                    let waits_for_slot =
+                        |dial: &OutboundDial, active: &HashMap<PeerEndpoint, ActiveOutbound>| {
+                            if dial.manual {
+                                let addr = crate::addrman::canonical(dial.addr);
+                                return active.contains_key(&addr)
+                                    && peer_table.lease(addr).is_none();
+                            }
+                            !dial_has_capacity(
+                                dial,
+                                active,
+                                active_limit,
+                                block_relay_slots,
+                                extra_dial,
+                            )
+                        };
                     for _ in 0..parked.len() {
-                        let Some(dial) = parked.pop_front() else { break; };
-                        if !dial_has_capacity(&dial, &active, active_limit, block_relay_slots, extra_dial) {
+                        let Some(dial) = parked.pop_front() else {
+                            break;
+                        };
+                        if waits_for_slot(&dial, &active) {
                             parked.push_back(dial);
                             continue;
                         }
                         let manual = manual_nodes.read();
+                        if dial.manual
+                            && (is_manual_endpoint(&manual, dial.addr)
+                                || is_manual_endpoint(&fixed_destinations.read(), dial.addr))
+                        {
+                            continue;
+                        }
                         if !dial.manual && is_manual_endpoint(&manual, dial.addr) {
                             defer_rejected_dial(&dial, &address_book, &active);
                             continue;
@@ -837,17 +863,35 @@ impl P2pService {
                         );
                     }
                     if allow_feelers && now >= next_feeler {
-                        next_feeler = now + feeler_delay(bitcoin::secp256k1::rand::thread_rng().next_u64());
+                        next_feeler =
+                            now + feeler_delay(bitcoin::secp256k1::rand::thread_rng().next_u64());
                         let manual = manual_nodes.read();
-                        spawn_feeler(&shared, &address_book, &manual, &mut active, &mut handles, max_peer_connections);
+                        spawn_feeler(
+                            &shared,
+                            &address_book,
+                            &manual,
+                            &mut active,
+                            &mut handles,
+                            max_peer_connections,
+                        );
                     }
                     {
                         let manual = manual_nodes.read();
                         let fixed = fixed_destinations.read();
                         for dial in pinned.due(&manual, &fixed, &active, &peer_table, now) {
-                            spawn_outbound_dial(&dial, &shared, &mut active, &mut handles,
-                                full_relay_slots, block_relay_slots, extra_dial, max_peer_connections);
-                            if !active.contains_key(&dial.addr) { pinned.finished(dial.addr, now); }
+                            spawn_outbound_dial(
+                                &dial,
+                                &shared,
+                                &mut active,
+                                &mut handles,
+                                full_relay_slots,
+                                block_relay_slots,
+                                extra_dial,
+                                max_peer_connections,
+                            );
+                            if !active.contains_key(&dial.addr) {
+                                pinned.finished(dial.addr, now);
+                            }
                         }
                     }
                     let next_dial = {
@@ -866,20 +910,23 @@ impl P2pService {
                     let Some(dial) = next_dial else {
                         break;
                     };
-                    if !dial.manual
-                        && !dial_has_capacity(&dial, &active, active_limit, block_relay_slots, extra_dial)
-                    {
-                        if !park_automatic_dial(&mut parked, dial, &address_book, &active) {
+                    if waits_for_slot(&dial, &active) {
+                        if !park_dial(&mut parked, dial, &address_book, &active) {
                             tracing::warn!(
                                 peer_addr = %dial.addr,
-                                "p2p outbound request shed: parked automatic queue full; address claim released"
+                                "p2p outbound request shed: parked dial queue full"
                             );
                         }
                         continue;
                     }
                     let manual = manual_nodes.read();
                     let fixed = fixed_destinations.read();
-                    if dial.manual && (is_manual_endpoint(&manual, dial.addr) || is_manual_endpoint(&fixed, dial.addr)) { continue; }
+                    if dial.manual
+                        && (is_manual_endpoint(&manual, dial.addr)
+                            || is_manual_endpoint(&fixed, dial.addr))
+                    {
+                        continue;
+                    }
                     if !dial.manual && is_manual_endpoint(&manual, dial.addr) {
                         defer_rejected_dial(&dial, &address_book, &active);
                         continue;
@@ -1898,12 +1945,22 @@ struct AddressMaintenance {
     routes: crate::RouteTable,
 }
 
-fn park_automatic_dial(
+fn park_dial(
     parked: &mut VecDeque<OutboundDial>,
     dial: OutboundDial,
     book: &crate::addrman::AddressBook,
     active: &HashMap<PeerEndpoint, ActiveOutbound>,
 ) -> bool {
+    if dial.manual {
+        let addr = crate::addrman::canonical(dial.addr);
+        if parked
+            .iter()
+            .any(|queued| queued.manual && crate::addrman::canonical(queued.addr) == addr)
+        {
+            return true;
+        }
+    }
+
     if parked.len() >= MAX_PARKED_DIALS {
         defer_rejected_dial(&dial, book, active);
         return false;
@@ -3297,7 +3354,7 @@ mod tests {
         book.queued(address);
         assert_eq!(book.select(&[], &[], 10_000, u64::MAX, |_| true), None);
         let mut parked = VecDeque::from(vec![OutboundDial::auto(address); MAX_PARKED_DIALS]);
-        assert!(!park_automatic_dial(
+        assert!(!park_dial(
             &mut parked,
             OutboundDial::auto(address),
             &book,
@@ -4513,7 +4570,7 @@ mod tests {
                 "manual-policy rejection preserves active owner"
             );
             let mut parked = VecDeque::from(vec![duplicate; MAX_PARKED_DIALS]);
-            assert!(!park_automatic_dial(&mut parked, duplicate, &book, &active));
+            assert!(!park_dial(&mut parked, duplicate, &book, &active));
             assert!(book.is_pending(address), "overflow preserves active owner");
             assert_eq!(book.is_feeler(address), feeler);
             let worker_book = Arc::clone(&book);
@@ -4699,12 +4756,7 @@ mod tests {
             queue_address_candidates(&maintenance, now, SystemTime::now(), 0);
             let candidate = queue.try_recv().expect("eligible candidate is queued");
             let mut parked = VecDeque::new();
-            assert!(park_automatic_dial(
-                &mut parked,
-                candidate,
-                &book,
-                &HashMap::new()
-            ));
+            assert!(park_dial(&mut parked, candidate, &book, &HashMap::new()));
             if tip_changes {
                 tip.time.store(
                     u32::try_from(now - 144 * 600).expect("older tip"),
