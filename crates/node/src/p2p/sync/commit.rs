@@ -145,7 +145,10 @@ impl BlockSync {
             }
         };
         if failed == 0
-            && let Some(reason) = self.epoch_close_reason()
+            && let Some(reason) = self.epoch_close_reason().or_else(|| {
+                let last = open.blocks.last()?;
+                (last.hash == self.chain.chain_tip()?.hash).then_some("header frontier")
+            })
         {
             self.close_open_epoch(&mut open, reason);
         }

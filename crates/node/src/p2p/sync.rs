@@ -6663,6 +6663,7 @@ mod tests {
     mod settlement_faults {
         use super::*;
 
+        // SYNC-03
         #[test]
         fn an_idle_epoch_retries_after_a_nonfatal_close_refusal() -> TestResult {
             let (mut tree, blocks) = mined_chain(2, 0)?;
@@ -6696,14 +6697,14 @@ mod tests {
                 stage_body(&sync, block);
             }
             assert_eq!(sync.apply_buffered_blocks(None), (blocks.len(), 0));
-            sync.close_idle_epoch(Instant::now() + super::super::EPOCH_IDLE_CLOSE);
             let refused_at = Instant::now();
             assert!(
                 !chain
                     .refuse_next_close
                     .load(std::sync::atomic::Ordering::Acquire),
-                "the first idle close must reach the scripted refusal"
+                "reaching the header frontier must attempt to commit before the idle tick"
             );
+            sync.close_idle_epoch(refused_at);
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
             assert_eq!(
                 sync.open_epoch
@@ -6771,10 +6772,11 @@ mod tests {
             Ok(())
         }
 
-        // RCV-02
+        // RCV-02, SYNC-03
         #[test]
         fn one_apply_pass_hands_every_ready_block_to_one_epoch() -> TestResult {
-            let (mut tree, blocks) = mined_chain(1030, 0)?;
+            let (mut tree, mut blocks) = mined_chain(1031, 0)?;
+            let frontier = blocks.pop().ok_or("missing frontier block")?;
             let chain_tip = tree.tip_handle();
             let block_tree = Arc::new(RwLock::new(tree));
             let applied_tip = Arc::new(ArcSwapOption::empty());
@@ -6810,8 +6812,13 @@ mod tests {
             assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(1030));
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
             assert_eq!(sync.open_epoch.lock().blocks.len(), blocks.len());
-            sync.close_epoch_now("test");
-            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1030));
+            stage_body(&sync, &frontier);
+            assert_eq!(sync.apply_buffered_blocks(None), (1, 0));
+            assert_eq!(
+                applied_tip.load_full().map(|tip| tip.hash),
+                Some(Hash256::from(frontier.block_hash()))
+            );
+            assert!(sync.open_epoch.lock().blocks.is_empty());
             Ok(())
         }
 
