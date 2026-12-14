@@ -20,17 +20,36 @@ use convert::run_conversion;
 use rebuild::run_rebuild_index;
 
 fn snapshot_outcome(outcome: Result<String, snapshot::BootstrapError>) -> ExitCode {
+    write_outcome(outcome, snapshot::BootstrapError::kind, io::stdout().lock())
+}
+
+#[cfg(any(test, feature = "ibd-research"))]
+fn ibd_outcome(
+    outcome: Result<swiftsync::ibd::Report, swiftsync::ibd::Error>,
+    output: impl Write,
+) -> ExitCode {
+    let outcome = outcome.and_then(|report| {
+        sonic_rs::to_string_pretty(&report)
+            .map_err(snapshot::BootstrapError::ReportEncode)
+            .map_err(Into::into)
+    });
+    write_outcome(outcome, swiftsync::ibd::Error::kind, output)
+}
+
+fn write_outcome<E: std::fmt::Display>(
+    outcome: Result<String, E>,
+    kind: fn(&E) -> &'static str,
+    mut output: impl Write,
+) -> ExitCode {
     let (line, code) = match outcome {
         Ok(json) => (json, ExitCode::SUCCESS),
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "bitcoin-rs-storage-convert: {error}");
-            let refusal = sonic_rs::json!({"error": error.kind(), "message": error.to_string()});
+            let refusal = sonic_rs::json!({"error": kind(&error), "message": error.to_string()});
             (refusal.to_string(), ExitCode::FAILURE)
         }
     };
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    match writeln!(handle, "{line}").and_then(|()| handle.flush()) {
+    match writeln!(output, "{line}").and_then(|()| output.flush()) {
         Ok(()) => code,
         Err(_) => ExitCode::FAILURE,
     }
@@ -40,6 +59,10 @@ fn main() -> ExitCode {
     let args = CliArgs::parse();
 
     let outcome = match &args.command {
+        #[cfg(any(test, feature = "ibd-research"))]
+        Some(Command::SwiftsyncIbd(request)) => {
+            return ibd_outcome(request.run(), io::stdout().lock());
+        }
         Some(Command::RebuildIndex { datadir, budget_mb }) => {
             let budget_bytes =
                 usize::try_from(budget_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);

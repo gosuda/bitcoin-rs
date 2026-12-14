@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ const HEADER_LEN: usize = 80;
 /// Core-framed block files: Core `blk*.dat` files written without
 /// obfuscation, or one concatenated block archive.
 pub(crate) struct BlockFiles {
-    files: Vec<Vec<u8>>,
+    files: Vec<Bytes>,
     frames: HashMap<[u8; 32], (usize, Range<usize>)>,
 }
 
@@ -23,7 +24,7 @@ impl BlockFiles {
         for (index, path) in paths.iter().enumerate() {
             let bytes = std::fs::read(path).map_err(BootstrapError::io(path))?;
             index_frames(&bytes, index, path, network, &mut frames)?;
-            files.push(bytes);
+            files.push(Bytes::from(bytes));
         }
         Ok(Self { files, frames })
     }
@@ -31,16 +32,40 @@ impl BlockFiles {
     /// The bodies from genesis to `tip`, by height, linked through their
     /// previous-block hashes.
     pub(crate) fn chain(&self, tip: [u8; 32], blocks: u32) -> Result<Vec<&[u8]>, BootstrapError> {
-        let mut chain = Vec::with_capacity(usize::try_from(blocks).unwrap_or(0));
+        self.collect_chain(tip, blocks, |file, range, _| Ok(&file[range]))
+    }
+
+    #[cfg(any(test, feature = "ibd-research"))]
+    pub(super) fn images(
+        &self,
+        tip: [u8; 32],
+        blocks: u32,
+    ) -> Result<Vec<bitcoin_rs_consensus::primitives::BlockImage>, BootstrapError> {
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        self.collect_chain(tip, blocks, |file, range, height| {
+            BlockImage::from_raw(file.slice(range))
+                .map_err(|source| BootstrapError::BlockDecode { height, source })
+        })
+    }
+
+    fn collect_chain<'a, T>(
+        &'a self,
+        tip: [u8; 32],
+        blocks: u32,
+        mut read: impl FnMut(&'a Bytes, Range<usize>, u32) -> Result<T, BootstrapError>,
+    ) -> Result<Vec<T>, BootstrapError> {
+        let mut chain =
+            Vec::with_capacity(usize::try_from(blocks).unwrap_or(0).min(self.frames.len()));
         let mut next = tip;
         for height in (0..blocks).rev() {
-            let body = self
+            let (index, range) = self
                 .frames
                 .get(&next)
-                .and_then(|(file, range)| self.files.get(*file)?.get(range.clone()))
                 .ok_or(BootstrapError::BlockMissing { height })?;
+            let file = &self.files[*index];
+            let body = &file[range.clone()];
             next.copy_from_slice(&body[4..36]);
-            chain.push(body);
+            chain.push(read(file, range.clone(), height)?);
         }
         chain.reverse();
         Ok(chain)

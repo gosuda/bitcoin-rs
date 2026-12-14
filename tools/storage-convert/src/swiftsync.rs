@@ -1,6 +1,8 @@
 mod aggregate;
 mod artifact;
 mod blocks;
+#[cfg(any(test, feature = "ibd-research"))]
+pub(crate) mod ibd;
 mod produce;
 mod validate;
 
@@ -100,7 +102,8 @@ pub(crate) fn run_swiftsync_import(
     supported(request.network)?;
     let mut phases = Phases::default();
     let clock = Instant::now();
-    let (manifest, digest, trust) = verify_manifest(request)?;
+    let (manifest, digest, trust) =
+        verify_manifest(request.network, request.manifest, request.trust)?;
     let mut inputs = vec![request.chunks.to_path_buf()];
     inputs.extend(request.blocks.iter().cloned());
     check_destination(request.to, &inputs)?;
@@ -113,11 +116,7 @@ pub(crate) fn run_swiftsync_import(
     let files = BlockFiles::read(request.blocks, request.network)?;
     let (chain, tip_work) =
         chain_view(files.chain(*tip.as_byte_array(), blocks)?, request.network)?;
-    if trust == TrustSource::Operator && tip_work < request.network.minimum_chain_work() {
-        return Err(BootstrapError::BelowMinimumChainWork {
-            chainwork: crate::snapshot::hex(&tip_work),
-        });
-    }
+    check_work(request.network, tip_work, trust)?;
     phases.record("blocks_and_headers", clock);
 
     let clock = Instant::now();
@@ -172,32 +171,46 @@ const fn supported(network: Network) -> Result<(), BootstrapError> {
     }
 }
 
+fn check_work(
+    network: Network,
+    tip_work: [u8; 32],
+    trust: TrustSource,
+) -> Result<(), BootstrapError> {
+    if trust == TrustSource::Operator && tip_work < network.minimum_chain_work() {
+        return Err(BootstrapError::BelowMinimumChainWork {
+            chainwork: crate::snapshot::hex(&tip_work),
+        });
+    }
+    Ok(())
+}
+
 fn verify_manifest(
-    request: &ImportRequest<'_>,
+    network: Network,
+    path: &Path,
+    trust: Option<[u8; 32]>,
 ) -> Result<(Manifest, [u8; 32], TrustSource), BootstrapError> {
-    let metadata = std::fs::symlink_metadata(request.manifest)
-        .map_err(BootstrapError::io(request.manifest))?;
+    let metadata = std::fs::symlink_metadata(path).map_err(BootstrapError::io(path))?;
     if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
         return Err(BootstrapError::ManifestTooLarge {
             max: MAX_MANIFEST_BYTES,
         });
     }
-    let bytes = std::fs::read(request.manifest).map_err(BootstrapError::io(request.manifest))?;
+    let bytes = std::fs::read(path).map_err(BootstrapError::io(path))?;
     let digest = artifact::digest(&bytes);
-    let manifest = Manifest::decode(&bytes, request.manifest)?;
-    if manifest.network_magic != request.network.magic() {
+    let manifest = Manifest::decode(&bytes, path)?;
+    if manifest.network_magic != network.magic() {
         return Err(BootstrapError::NetworkMismatch {
-            expected: request.network.identity_name().to_owned(),
+            expected: network.identity_name().to_owned(),
             actual: crate::snapshot::hex(&manifest.network_magic),
         });
     }
     let pin = compiled_pin(
         SWIFTSYNC_MANIFEST_PINS,
-        request.network,
+        network,
         manifest.blocks.saturating_sub(1),
         manifest.tip.as_byte_array(),
     );
-    let trust = trust_root(&digest, request.trust.as_ref(), pin.as_ref())?;
+    let trust = trust_root(&digest, trust.as_ref(), pin.as_ref())?;
     Ok((manifest, digest, trust))
 }
 
@@ -621,24 +634,17 @@ mod tests {
         let produced =
             produce::produce(&refs(&bodies), Network::Mainnet, 1, &out).expect("artifacts produce");
         let manifest = out.join(artifact::MANIFEST_FILE);
-        let request = |trust| ImportRequest {
-            network: Network::Mainnet,
-            manifest: &manifest,
-            chunks: &out,
-            blocks: &[],
-            to: directory.path(),
-            trust,
-        };
+        let verify = |trust| verify_manifest(Network::Mainnet, &manifest, trust);
         assert!(matches!(
-            verify_manifest(&request(None)),
+            verify(None),
             Err(BootstrapError::UntrustedManifest { .. })
         ));
         assert!(matches!(
-            verify_manifest(&request(Some([0; 32]))),
+            verify(Some([0; 32])),
             Err(BootstrapError::ManifestDigestMismatch { .. })
         ));
         assert!(matches!(
-            verify_manifest(&request(Some(produced.manifest))),
+            verify(Some(produced.manifest)),
             Ok((_, _, TrustSource::Operator))
         ));
     }
@@ -903,6 +909,172 @@ mod tests {
     fn regtest_fixture() -> &'static regtest::Fixture {
         static FIXTURE: std::sync::OnceLock<regtest::Fixture> = std::sync::OnceLock::new();
         FIXTURE.get_or_init(regtest::build)
+    }
+
+    fn ibd_images(blocks: &[bitcoin::Block]) -> Vec<consensus::BlockImage> {
+        blocks
+            .iter()
+            .map(|block| {
+                consensus::BlockImage::from_raw(Bytes::from(bitcoin::consensus::encode::serialize(
+                    block,
+                )))
+                .expect("Core fixture decodes")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ibd_hint_fold_and_full_windows_reach_the_same_core_utxo_commitment() {
+        use std::io::Write as _;
+
+        use clap::Parser as _;
+
+        use crate::cli::{CliArgs, Command};
+
+        let (directory, bodies, out) = regtest_artifacts(200);
+        let blocks = directory.path().join("blocks.dat");
+        let mut archive = std::io::BufWriter::new(std::fs::File::create(&blocks).expect("archive"));
+        for body in bodies.into_iter().rev() {
+            let size = u32::try_from(body.len()).expect("block size");
+            archive.write_all(&Network::Regtest.magic()).expect("magic");
+            archive.write_all(&size.to_le_bytes()).expect("size");
+            archive.write_all(&body).expect("block");
+        }
+        archive.flush().expect("archive writes");
+        let pin = crate::snapshot::hex(&reseal(&out));
+        let verdicts = core_verdicts();
+        let height = verdicts.tip.0.to_string();
+        for expected in [ibd::Route::Hinted, ibd::Route::Full] {
+            let mut args = vec![
+                "storage-convert",
+                "swiftsync-ibd",
+                "--network",
+                "regtest",
+                "--blocks",
+                blocks.to_str().expect("archive path"),
+                "--tip",
+                &verdicts.tip.1,
+                "--height",
+                &height,
+            ];
+            if expected == ibd::Route::Hinted {
+                args.extend([
+                    "--hints",
+                    out.to_str().expect("hints path"),
+                    "--trust-manifest-sha256",
+                    &pin,
+                ]);
+            }
+            let parsed = CliArgs::try_parse_from(args).expect("replay arguments");
+            let Some(Command::SwiftsyncIbd(request)) = parsed.command else {
+                panic!("expected replay");
+            };
+            let report = request.run().expect("valid chain");
+            assert_eq!(report.route, expected);
+            assert_eq!((report.height, report.tip), verdicts.tip);
+            assert_eq!(
+                (report.coins, report.total_amount, report.muhash),
+                verdicts.utxo
+            );
+        }
+    }
+
+    fn assert_ibd_refusal(error: ibd::Error, kind: &str) {
+        use sonic_rs::JsonValueTrait as _;
+
+        let message = error.to_string();
+        let mut stdout = Vec::new();
+        let code = crate::ibd_outcome(Err(error), &mut stdout);
+        assert_eq!(code, std::process::ExitCode::FAILURE);
+        let output = std::str::from_utf8(&stdout).expect("UTF-8 refusal");
+        assert_eq!(output.lines().count(), 1);
+        let refusal: sonic_rs::Value = sonic_rs::from_str(output).expect("JSON refusal");
+        assert_eq!(refusal["error"].as_str(), Some(kind));
+        assert_eq!(refusal["message"].as_str(), Some(message.as_str()));
+    }
+
+    #[test]
+    fn ibd_requires_an_unbroken_chain_from_the_selected_genesis() {
+        let mut images = ibd_images(&regtest_fixture().blocks[..=3]);
+        let genesis = ibd::replay(Network::Regtest, &images[..1], None).expect("genesis only");
+        assert_eq!(
+            (genesis.height, genesis.coins, genesis.total_amount),
+            (0, 0, 0)
+        );
+        let unsupported = ibd::replay(Network::Signet, &images, None).expect_err("signet");
+        assert_ibd_refusal(unsupported, "unsupported_network");
+        images.swap(1, 2);
+        for gap in [&images[..0], &images[2..3], &images[..]] {
+            let error = ibd::replay(Network::Regtest, gap, None).expect_err("broken ancestry");
+            assert!(matches!(error, ibd::Error::Ancestry));
+            assert_ibd_refusal(error, "ibd_ancestry");
+        }
+    }
+
+    #[test]
+    fn ibd_restarts_full_validation_for_incomplete_untrusted_or_false_hints() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let out = directory.path().join("hints");
+        let blocks = &regtest_fixture().blocks[..=103];
+        let images = ibd_images(blocks);
+        let produced =
+            produce::produce(&refs(&regtest_bodies(blocks)), Network::Regtest, 100, &out)
+                .expect("produce cross-chunk spends");
+        let replay =
+            |pin| ibd::replay(Network::Regtest, &images, Some((&out, pin))).expect("fallback");
+        let check = |report: ibd::Report, reason| {
+            assert_eq!(report.route, ibd::Route::Fallback(reason));
+            assert_eq!(report.height, 103);
+            assert_eq!(report.tip, blocks[103].block_hash().to_string());
+            assert_eq!(report.coins, produced.stats.utxo_count);
+            assert_eq!(report.total_amount, produced.stats.total_amount);
+            assert_eq!(
+                report.muhash,
+                produced.stats.muhash.finalize_hash().to_string_be()
+            );
+        };
+        check(replay(None), "untrusted_manifest");
+        let first = out.join(artifact::chunk_file(0));
+        flip_hint(&first, 1);
+        check(replay(Some(produced.manifest)), "swiftsync_chunks");
+        check(replay(Some(reseal(&out))), "fold_mismatch");
+        flip_hint(&first, 1);
+        flip_hint(&first, 0);
+        check(replay(Some(reseal(&out))), "genesis_hints");
+        flip_hint(&first, 0);
+        flip_hint(&first, 4);
+        let pin = reseal(&out);
+        check(replay(Some(pin)), "fold_mismatch");
+        std::fs::remove_file(&first).expect("remove a chunk");
+        check(replay(Some(pin)), "swiftsync_chunks");
+    }
+
+    #[test]
+    fn ibd_hints_cannot_select_a_different_ancestry_or_excuse_a_bad_script() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let out = directory.path().join("hints");
+        let (_, invalid) = variant_chain("p2sh-redeem-false");
+        let produced = produce::produce(
+            &refs(&regtest_bodies(&invalid)),
+            Network::Regtest,
+            100,
+            &out,
+        )
+        .expect("export does not adjudicate scripts");
+        let hints = Some((out.as_path(), Some(produced.manifest)));
+        let valid = ibd_images(&regtest_fixture().blocks[..invalid.len()]);
+        let report = ibd::replay(Network::Regtest, &valid, hints).expect("valid branch");
+        assert_eq!(report.route, ibd::Route::Fallback("anchor_mismatch"));
+        assert_eq!(
+            report.tip,
+            valid.last().expect("tip").block_hash().0.to_string_be()
+        );
+        let images = ibd_images(&invalid);
+        for source in [hints, None] {
+            let error = ibd::replay(Network::Regtest, &images, source).expect_err("bad script");
+            assert!(matches!(error, ibd::Error::Apply { height: 350, .. }));
+            assert_ibd_refusal(error, "ibd_apply");
+        }
     }
 
     #[test]

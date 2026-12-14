@@ -36,6 +36,11 @@ pub(crate) struct CliArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
+    #[cfg(any(test, feature = "ibd-research"))]
+    #[command(
+        about = "Research only: replay Core-framed IBD blocks in memory, optionally using SwiftSync hints"
+    )]
+    SwiftsyncIbd(crate::swiftsync::ibd::Request),
     /// Rebuild the derived-index projection from the retained block archive
     /// and its undo rows, then publish one sealed generation.
     RebuildIndex {

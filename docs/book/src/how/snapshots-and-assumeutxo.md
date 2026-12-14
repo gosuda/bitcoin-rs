@@ -114,3 +114,23 @@ Limits:
 - The tool does not read obfuscated Bitcoin Core block files.
 
 The clauses are `RCV-20` and `RCV-21`.
+
+## Compare a SwiftSync replay with full validation
+
+Build `bitcoin-rs-storage-convert` with `--features ibd-research`. The `swiftsync-ibd` command replays blocks in memory without creating a node data directory. It does not compare the two results for you.
+
+For the mainnet release at height 150,000, run:
+
+```sh
+bitcoin-rs-storage-convert swiftsync-ibd --network mainnet \
+  --blocks /srv/archive/blocks.dat --height 150000 \
+  --tip 0000000000000a3290f20e75860d505ce0e948a1d1d846bec7e39015d242884b --hints /srv/swiftsync
+```
+
+For a release without a built-in digest, add `--trust-manifest-sha256` with a value from a channel you trust.
+
+Check `route` in the JSON report. If it is `"hinted"`, the hints passed and the tool skipped full replay. If it is `{"fallback":"genesis_hints"}`, for example, the tool rejected the hints at height 0 and reported the full replay instead. A fallback is not a hinted result.
+
+To compare, run the same command without `--hints` or `--trust-manifest-sha256`. Check that `route` is `"full"` and that `height` and `tip` match the hinted run. Compare `coins`, `total_amount` (satoshis) and `muhash` in the two reports.
+
+If replay fails, the command exits with a nonzero status and writes one JSON line with `error` and `message` to standard output.

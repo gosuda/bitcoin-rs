@@ -12,6 +12,7 @@ description = "Offline datadir storage migration and format conversion tool"
 workspace = true
 [features]
 default = []
+ibd-research = ["dep:tempfile"]
 surrealkv = ["bitcoin-rs-storage/surrealkv"]
 mdbx = ["bitcoin-rs-storage/mdbx"]
 
@@ -37,6 +38,7 @@ serde = { workspace = true }
 sha2 = { workspace = true }
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
