@@ -127,6 +127,15 @@ pub struct RocksDbStore {
     guard: Option<crate::StoreGuard>,
 }
 
+#[cfg(target_os = "linux")]
+fn tmpfs_probe_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => path,
+    }
+}
+
 impl RocksDbStore {
     #[must_use]
     pub fn guarded_by(self, guard: crate::StoreGuard) -> Self {
@@ -179,11 +188,10 @@ impl RocksDbStore {
         #[cfg(target_os = "linux")]
         {
             const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
-            let filesystem =
-                rustix::fs::statfs(path).or_else(|error| match (error, path.parent()) {
-                    (rustix::io::Errno::NOENT, Some(parent)) => rustix::fs::statfs(parent),
-                    _ => Err(error),
-                });
+            let filesystem = rustix::fs::statfs(path).or_else(|error| match error {
+                rustix::io::Errno::NOENT => rustix::fs::statfs(tmpfs_probe_parent(path)),
+                _ => Err(error),
+            });
             if filesystem.is_ok_and(|fs| fs.f_type == TMPFS_MAGIC) {
                 db_options.set_allow_fallocate(false);
             }
@@ -1061,6 +1069,8 @@ mod tests {
 
     use super::RocksDbStore;
     use crate::{ColumnFamily, KvStore, StorageError};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
 
     const ROWS: u32 = 4096;
     const VALUE_LEN: u16 = 1024;
@@ -1216,5 +1226,43 @@ mod tests {
 
         assert_eq!(table_property(&store, "# data blocks")?, Some(1));
         assert_filter_below_one_byte_for_each_key(&store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_tmpfs_database_disables_file_preallocation() -> Result<(), Box<dyn std::error::Error>> {
+        let root = Path::new("/dev/shm");
+        if !rustix::fs::statfs(root).is_ok_and(|fs| fs.f_type == 0x0102_1994) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir_in(root)?;
+        let path = dir.path().join("chainstate");
+        drop(RocksDbStore::open(&path)?);
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().starts_with(b"OPTIONS-") {
+                continue;
+            }
+            let options = std::fs::read_to_string(entry.path())?;
+            assert!(options.contains("allow_fallocate=false"));
+            return Ok(());
+        }
+        Err("missing RocksDB options file".into())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bare_relative_path_probes_current_directory_for_tmpfs() {
+        assert_eq!(
+            super::tmpfs_probe_parent(Path::new("chainstate")),
+            Path::new(".")
+        );
+        assert_eq!(
+            super::tmpfs_probe_parent(Path::new("nested/db")),
+            Path::new("nested")
+        );
+        assert_eq!(super::tmpfs_probe_parent(Path::new("/db")), Path::new("/"));
+        assert!(rustix::fs::statfs(super::tmpfs_probe_parent(Path::new("chainstate"))).is_ok());
     }
 }
