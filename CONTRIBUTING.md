@@ -330,7 +330,7 @@ lifecycle decisions; contributors can follow this lightweight path:
    dedicated `research/<topic>` branch cut from a recorded `dev` commit rather
    than merging them into `dev`. Keep competing proposals in separate topic
    branches, sync `dev` into `research/<topic>` by controlled merge or rebase,
-   and target topic PRs at `research/<topic>` (CI rejects direct `research/*`
+   and target topic PRs at `research/<topic>` (the lint job fails for direct `research/*`
    PRs against `dev` or `main`). Read-only analytics and justified
    non-consensus extensions may target `dev` behind small, reversible,
    default-off PRs with zero consensus impact. State which existing crate and
@@ -343,15 +343,13 @@ lifecycle decisions; contributors can follow this lightweight path:
    [BIP adoption policy](docs/policies/bip-adoption.md#8-branch-release-and-promotion-isolation)
    (`Shipped` external-consumer evidence, sync safety, and measured resource
    costs). Record negative results in the tracking issue and retire obsolete
-   research branches (`archive/research/<topic>` tag, then delete branch).
+   research branches (`archive/research/<topic>` tag when worth preserving, then delete branch).
 
 This workflow is intentionally lightweight: there is no separate BIP registry,
-governance committee, scorecard, mandatory proposal template, or custom CI gate.
+governance committee, scorecard, mandatory proposal template, or prototype validation gate.
 See [`docs/policies/bip-adoption.md`](docs/policies/bip-adoption.md) for detailed
 lifecycle criteria and [docs/bip-support.md](docs/bip-support.md) for the
-current coverage map.
-
-## Commit and PR conventions
+current coverage map.## Commit and PR conventions
 
 - Commit style: capitalized imperative subject line under 72 characters (for example, `Own Bitcoin protocol primitives natively`).
 - Commit body: explain what changed and why. Include relevant issue numbers in footers (`Closes #N` or `Fixes #N`).

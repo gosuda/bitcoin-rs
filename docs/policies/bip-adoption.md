@@ -61,7 +61,7 @@ Research isolation is a branch, build, runtime, and release boundary, not a feat
 - Keep competing proposals in separate `research/<topic>` branches. Do not create a permanent omnibus research branch.
 - Sync production fixes from `dev` into `research/<topic>` by controlled merge or rebase. Record the production baseline SHA and draft specification revision with each experiment.
 - Do not merge a `research/<topic>` branch wholesale into `dev` or `main`. The CI `lint` job rejects pull requests whose head matches `research/*` and whose base is `dev` or `main`.
-- Return shared bug fixes or performance improvements from research through focused production pull requests that pass all production gates (`ci-gate`, `deep-gate`) with their own regression evidence.
+- Return shared bug fixes or performance improvements from research through focused production pull requests with their own regression evidence. Pull requests must pass `ci-gate`. The resulting merge groups must pass `deep-gate`.
 
 ### Isolation boundaries by research class
 | Research class | Required boundary |
@@ -75,5 +75,5 @@ Research isolation is a branch, build, runtime, and release boundary, not a feat
 - Production release workflows (`.github/workflows/image.yml`, `chart.yml`, `book.yml`) publish only from `main` and `v*` tags. Research branches MUST NOT publish or overwrite production tags, images, charts, or package coordinates.
 - Tag research snapshots under `research/<topic>/v<semver>` and record commit, baseline, draft revision, and profile metadata.
 - Branch isolation complements runtime isolation and never replaces it: experimental consensus profiles remain immutable per run, refused on mainnet, and fail closed on incompatible `RULE_PROFILE` data directories.
-- Promotion into `dev` requires explicit focused pull requests meeting the Section 4 `Shipped` criteria. Unactivated consensus rules MUST NOT run on Bitcoin mainnet.
+- Promotion of a protocol capability into `dev` requires explicit focused pull requests meeting the Section 4 `Shipped` criteria. Unactivated consensus rules MUST NOT run on Bitcoin mainnet.
 - Record negative or superseded research outcomes in the tracking issue, tag the final commit as `archive/research/<topic>` when worth preserving, and delete the active branch.
