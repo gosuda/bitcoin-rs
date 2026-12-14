@@ -5759,6 +5759,81 @@ mod query_tests {
         Ok(())
     }
 
+    // IDX-03, QRY-03
+    #[test]
+    fn filter_reads_above_the_filter_watermark_retry_while_covered_filters_serve()
+    -> Result<(), crate::portable::TestError> {
+        use crate::CompactFilterQuery;
+
+        let genesis = Network::Regtest.genesis_block();
+        let child = regtest_fixture::mined_regtest_child_at(genesis.block_hash(), 1)
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        let genesis_hash = Hash256::from(genesis.block_hash());
+        let child_hash = Hash256::from(child.block_hash());
+        let stored = crate::BasicFilter {
+            filter: vec![0x5a],
+            hash: [0x11; 32],
+            header: [0x22; 32],
+        };
+        let key = crate::segment::format::encode_filter_key(0, 0);
+        let engine = QueryFixture::new(FixtureConfig {
+            block: genesis,
+            retain_body: false,
+            scans: vec![scan_response(
+                ColumnFamily::Filters,
+                key,
+                vec![(
+                    key.to_vec(),
+                    crate::segment::format::encode_filter_value(
+                        genesis_hash.as_byte_array(),
+                        &stored.hash,
+                        &stored.header,
+                        &stored.filter,
+                    ),
+                )],
+                true,
+            )],
+            watermark: Some(IndexWatermark {
+                height: 0,
+                hash: genesis_hash.to_le_bytes(),
+            }),
+            extra_blocks: vec![child],
+        })?
+        .engine;
+        let pending = TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+            IndexCapability::CompactFilters,
+        ));
+
+        assert_eq!(
+            engine.block_filter(child_hash),
+            Err(pending.clone()),
+            "an active block above the filter watermark is pending, not missing"
+        );
+        assert_eq!(engine.block_filter(genesis_hash)?, Some(stored));
+        assert_eq!(
+            engine.block_filter(Hash256::from_le_bytes(&[0x77; 32]))?,
+            None
+        );
+
+        let mut emitted = Vec::new();
+        let pending_range = engine.for_each_filter(0, child_hash, 1, &mut |hash, _| {
+            emitted.push(hash);
+            true
+        });
+        assert_eq!(pending_range, Err(pending));
+        assert!(
+            emitted.is_empty(),
+            "a range ending above the filter watermark must not stream its covered prefix"
+        );
+        let covered_range = engine.for_each_filter(0, genesis_hash, 1, &mut |hash, _| {
+            emitted.push(hash);
+            true
+        })?;
+        assert_eq!(covered_range, Some([0; 32]));
+        assert_eq!(emitted, vec![genesis_hash]);
+        Ok(())
+    }
+
     // PRJ-11
     #[test]
     fn script_live_takes_no_transition_lock() -> Result<(), crate::portable::TestError> {

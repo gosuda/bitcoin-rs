@@ -1235,7 +1235,9 @@ pub(crate) fn gettxoutsetinfo(
 
 fn block_filter_index_message(error: TxQueryError) -> String {
     match error {
-        TxQueryError::Retry(_) | TxQueryError::ExpiredView => {
+        TxQueryError::Retry(_)
+        | TxQueryError::ExpiredView
+        | TxQueryError::Unavailable(TxUnavailableCause::CapabilityUnpublished(_)) => {
             "Block filter index is still catching up; retry later".to_owned()
         }
         TxQueryError::Unavailable(cause) => format!("Block filter index unavailable: {cause}"),
@@ -1243,7 +1245,11 @@ fn block_filter_index_message(error: TxQueryError) -> String {
     }
 }
 
-pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+pub(crate) fn getblockfilter(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &bitcoin_rs_consensus::latch::LatchReader,
+) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, 2)?;
     let hash =
         parse_hash(required_str(params, 0, "block hash is required")?).map_err(
@@ -1269,7 +1275,33 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
         .compact_filters
         .as_ref()
         .ok_or_else(|| RpcError::Misc("Index is not enabled for filtertype basic".into()))?;
-    let filter = index.block_filter(hash).map_err(|error| RpcError::Misc(block_filter_index_message(error)))?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
+    let mut result = index.block_filter(hash);
+    for delay in [10, 20, 40, 80, 160] {
+        if !matches!(
+            result,
+            Err(
+                TxQueryError::Retry(bitcoin_rs_index::RetryReason::PendingCapabilityCoverage(_))
+                    | TxQueryError::Unavailable(TxUnavailableCause::CapabilityUnpublished(_))
+            )
+        ) {
+            break;
+        }
+        crossbeam_channel::select! {
+            recv(cancellation.closed()) -> _ => return Err(RpcError::Misc(
+                "Block filter query interrupted".to_owned(),
+            )),
+            default(std::time::Duration::from_millis(delay)) => {}
+        }
+        result = index.block_filter(hash);
+    }
+    let filter = result
+        .map_err(|error| RpcError::Misc(block_filter_index_message(error)))?
+        .ok_or_else(|| {
+            RpcError::Misc(
+                "Filter not found. This could be because the block was not connected to the active chain."
+                    .into(),
+            )
+        })?;
     Ok(json!({
         "filter": filter.filter.to_lower_hex_string(),
         "header": Hash256::from_le_bytes(&filter.header).to_string_be(),

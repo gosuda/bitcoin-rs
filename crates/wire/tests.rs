@@ -1844,7 +1844,7 @@ mod handler_smoke {
     #[test]
     fn compact_filter_rpc_exposes_only_enabled_ready_data() -> Result<(), TestError> {
         use bitcoin_rs_index::{BasicFilter, CompactFilterQuery, DerivedIndexInfo, TxQueryError};
-        struct Filters(AtomicBool);
+        struct Filters(AtomicBool, AtomicBool);
         impl CompactFilterQuery for Filters {
             fn block_filter(&self, _: Hash256) -> Result<Option<BasicFilter>, TxQueryError> {
                 if !self.0.load(Ordering::Acquire) {
@@ -1853,6 +1853,13 @@ mod handler_smoke {
                             expected_revision: 0,
                             current_revision: 1,
                         },
+                    ));
+                }
+                if !self.1.swap(true, Ordering::AcqRel) {
+                    return Err(TxQueryError::Unavailable(
+                        bitcoin_rs_index::TxUnavailableCause::CapabilityUnpublished(
+                            bitcoin_rs_index::IndexCapability::CompactFilters,
+                        ),
                     ));
                 }
                 let mut header = [0; 32];
@@ -1910,7 +1917,7 @@ mod handler_smoke {
                 }
             }
         }
-        let index = Arc::new(Filters(AtomicBool::new(false)));
+        let index = Arc::new(Filters(AtomicBool::new(false), AtomicBool::new(false)));
         let context = Arc::get_mut(&mut fixture.ctx).ok_or("fixture context still shared")?;
         context.indexes.derived_index = None;
         context.indexes.compact_filters = Some(index.clone());

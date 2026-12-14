@@ -688,6 +688,7 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - A filter watermark is never anchored above missing history.
 - The operator MUST restore complete history before enabling filters.
 - `getblockfilter` serves only basic filters on the applied active chain.
+- If publication or coverage is pending, the RPC retries after 10, 20, 40, 80, and 160 ms. Each attempt takes a new view. No view or chain lock spans a wait. Node shutdown interrupts the wait.
 - Unlike Core, disconnected filters are not retained for stale-block RPC lookups.
 - A disabled index returns RPC -1, a malformed hash returns -8, and an unknown block or filter type returns -5, while catch-up/reconciliation returns RPC -1 with a retry reason.
 - The query engine captures immutable block identities and one index snapshot without acquiring chain-transition authority.

@@ -1,6 +1,6 @@
 use super::{
-    DerivedIndexInfo, DerivedIndexQueryEngine, Hash256, IndexCapabilities, TxIndexSnapshot,
-    TxQueryError, TxUnavailableCause,
+    DerivedIndexInfo, DerivedIndexQueryEngine, Hash256, IndexCapabilities, IndexCapability,
+    RetryReason, ServingView, TxIndexSnapshot, TxQueryError, TxUnavailableCause,
 };
 use crate::{BasicFilter, CompactFilterQuery};
 
@@ -16,6 +16,7 @@ impl CompactFilterQuery for DerivedIndexQueryEngine {
                 else {
                     return Ok(None);
                 };
+                require_filter_coverage(view, height)?;
                 let filter = read_filter(snapshot, height, hash)?;
                 Ok(Some(filter))
             },
@@ -50,6 +51,7 @@ impl CompactFilterQuery for DerivedIndexQueryEngine {
                     if (step == 1 && count > 2000) || count > 100_000 {
                         return Ok(None);
                     }
+                    require_filter_coverage(view, end)?;
                     let hash_at = |height| {
                         Self::hash_at_height(&tree, view.tip_id, height).ok_or_else(|| {
                             TxQueryError::Unavailable(TxUnavailableCause::BlockBodyMissing {
@@ -119,4 +121,16 @@ fn read_filter(
         .compact_filter(height, &hash.to_le_bytes())
         .map_err(|error| TxQueryError::Storage(error.to_string().into()))?
         .ok_or_else(|| TxQueryError::Unavailable(TxUnavailableCause::FilterDataMissing))
+}
+
+fn require_filter_coverage(view: &ServingView, height: u32) -> Result<(), TxQueryError> {
+    if view
+        .coverage_for(IndexCapability::CompactFilters)
+        .is_some_and(|coverage| height <= coverage.last_height)
+    {
+        return Ok(());
+    }
+    Err(TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+        IndexCapability::CompactFilters,
+    )))
 }
