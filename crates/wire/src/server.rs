@@ -1333,8 +1333,13 @@ fn read_headers(reader: &mut impl BufRead, mut header_bytes: usize) -> io::Resul
                 origin = Some(value.to_owned());
             }
         } else if name.eq_ignore_ascii_case("connection") {
-            keep_alive =
-                Some(keep_alive.unwrap_or(true) && value.eq_ignore_ascii_case("keep-alive"));
+            for token in value.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    keep_alive = Some(false);
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive.get_or_insert(true);
+                }
+            }
         }
     }
 }
@@ -2602,14 +2607,17 @@ mod tests {
             let mut stream = rpc.connect()?;
             for (version, extra, expected) in [
                 ("1.1", "", "keep-alive"),
+                ("1.1", "Connection: TE\r\n", "keep-alive"),
+                ("1.1", "Connection: keep-alive, foo\r\n", "keep-alive"),
                 (
                     "1.1",
-                    "Connection: close\r\nConnection: keep-alive\r\n",
+                    "Connection: TE, CLOSE\r\nConnection: keep-alive\r\n",
                     "close",
                 ),
+                ("1.0", "Connection: TE, Keep-Alive\r\n", "keep-alive"),
                 ("1.0", "", "close"),
             ] {
-                if version == "1.0" {
+                if version == "1.0" && !extra.is_empty() {
                     stream = rpc.connect()?;
                 }
                 write!(
