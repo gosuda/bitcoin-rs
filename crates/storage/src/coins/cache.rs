@@ -182,6 +182,22 @@ impl ShardLock {
     fn lock(&self) -> parking_lot::MutexGuard<'_, ShardState> {
         self.state.lock()
     }
+
+    fn vacant(
+        &self,
+        admission: &Admission<'_>,
+        expected_epoch: u64,
+    ) -> Option<parking_lot::MutexGuard<'_, ShardState>> {
+        let mut shard = self.lock();
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        if let Some(position) = shard.position(admission.key, admission.hash) {
+            shard.entries[position].referenced = true;
+            return None;
+        }
+        Some(shard)
+    }
 }
 
 /// Conservative bound for hashbrown 0.17 `HashTable<usize>` reservations.
@@ -283,20 +299,18 @@ impl CoinCache {
 
     pub fn fill_after_read_guarded(&self, key: &CoinKey, value: Bytes, expected_epoch: u64) {
         let shard_lock = &self.shards[usize::from(key.shard())];
-        let hash = self.hasher.hash_one(key.0);
-        {
-            let mut shard = shard_lock.lock();
-            if shard_lock.epoch.load(Ordering::Acquire) != expected_epoch {
-                return;
-            }
-            if let Some(position) = shard.position(key, hash) {
-                shard.entries[position].referenced = true;
-                return;
-            }
+        let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
+        let admission = Admission {
+            key,
+            hash: self.hasher.hash_one(key.0),
+            value,
+        };
+        let vacant = || shard_lock.vacant(&admission, expected_epoch);
+        if vacant().is_none() {
+            return;
         }
-        let value_bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        if self.charge_with_eviction(shard_lock, value_bytes) {
-            self.insert_charged(shard_lock, Admission { key, hash, value }, expected_epoch);
+        if self.charge_with_eviction(bytes, vacant) {
+            self.insert_charged(shard_lock, admission, expected_epoch);
         }
     }
 
@@ -307,16 +321,10 @@ impl CoinCache {
         expected_epoch: u64,
     ) {
         let bytes = u64::try_from(admission.value.len()).unwrap_or(u64::MAX);
-        let mut shard = shard_lock.lock();
-        let (inserted, evicted) = if shard_lock.epoch.load(Ordering::Acquire) != expected_epoch {
-            (false, 0)
-        } else if let Some(position) = shard.position(admission.key, admission.hash) {
-            shard.entries[position].referenced = true;
-            (false, 0)
-        } else {
-            self.admit_locked(&mut shard, 0, admission)
+        let (inserted, evicted) = match shard_lock.vacant(&admission, expected_epoch) {
+            Some(mut shard) => self.admit_locked(&mut shard, 0, admission),
+            None => (false, 0),
         };
-        drop(shard);
         self.release_delta(evicted);
         if !inserted {
             self.release_delta(bytes);
@@ -373,7 +381,11 @@ impl CoinCache {
         bytes.saturating_sub(self.charge.as_ref().map_or(0, |handle| handle.available()))
     }
 
-    fn charge_with_eviction(&self, shard_lock: &ShardLock, bytes: u64) -> bool {
+    fn charge_with_eviction<'a>(
+        &self,
+        bytes: u64,
+        lock_for_eviction: impl FnOnce() -> Option<parking_lot::MutexGuard<'a, ShardState>>,
+    ) -> bool {
         if bytes > self.budget_bytes {
             return false;
         }
@@ -382,7 +394,9 @@ impl CoinCache {
         }
         let needed = self.shortfall(bytes);
         let freed = {
-            let mut shard = shard_lock.lock();
+            let Some(mut shard) = lock_for_eviction() else {
+                return false;
+            };
             let freed = shard.evict_bytes(needed, &self.hasher);
             self.refund(freed);
             freed
@@ -394,7 +408,7 @@ impl CoinCache {
     pub fn note_bytes(&self, shard_index: u8, bytes: usize) {
         let charge = u64::try_from(bytes).unwrap_or(u64::MAX);
         let shard_lock = &self.shards[usize::from(shard_index)];
-        if !self.charge_with_eviction(shard_lock, charge) {
+        if !self.charge_with_eviction(charge, || Some(shard_lock.lock())) {
             return;
         }
         let (admitted, freed) = self.note_locked(shard_lock, charge);
@@ -930,6 +944,7 @@ mod tests {
     #[derive(Default)]
     struct CappedLedger {
         outstanding: Mutex<u64>,
+        on_reserve: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         on_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -937,6 +952,10 @@ mod tests {
 
     impl BudgetCharge for CappedLedger {
         fn reserve_bytes(&self, _owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+            let on_reserve = self.on_reserve.lock().take();
+            if let Some(publish) = on_reserve {
+                publish();
+            }
             let mut outstanding = self.outstanding.lock();
             let next = outstanding.saturating_add(bytes);
             if next > LEDGER_CAP {
@@ -1006,6 +1025,34 @@ mod tests {
         assert!(cache.lookup(&k1).is_none());
         assert!(cache.lookup(&k2).is_some());
         assert!(cache.lookup(&k3).is_some());
+    }
+
+    #[test]
+    fn superseded_reads_do_not_evict_residents_to_retry_a_charge() {
+        let publications: [fn(&CoinCache); 3] = [
+            |cache| cache.install(&key(1, 1), Some(value(60_000))),
+            |cache| cache.install(&key(1, 4), Some(value(60_000))),
+            |cache| cache.fill_after_read(&key(1, 1), value(60_000)),
+        ];
+        for publish in publications {
+            let (cache, ledger) = equal_cap_cache();
+            let cache = Arc::new(cache);
+            let retained = [key(1, 2), key(1, 3)];
+            for key in retained {
+                cache.fill_after_read(&key, value(100_000));
+            }
+            let writer = Arc::clone(&cache);
+            *ledger.on_reserve.lock() = Some(Box::new(move || publish(&writer)));
+            cache.fill_after_read(&key(1, 1), value(100_000));
+
+            for key in retained {
+                assert!(cache.lookup(&key).is_some());
+            }
+            assert_eq!(ledger_outstanding(&ledger), 260_000);
+            assert_eq!(cache.resident_bytes(), 260_000 + backing_of(&cache, 1));
+            cache.clear();
+            assert_eq!(ledger_outstanding(&ledger), 0);
+        }
     }
 
     #[test]
