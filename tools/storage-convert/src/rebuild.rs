@@ -766,6 +766,51 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails()
+    -> Result<(), ConvertError> {
+        use bitcoin_rs_storage::RocksDbStore;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let datadir = root.path();
+        fs::write(
+            datadir.join("CURRENT_SCHEMA"),
+            format!("{CURRENT_SCHEMA_VERSION}\n"),
+        )?;
+        let namespace = datadir.join("txindex");
+        let store = RocksDbStore::open(&namespace)?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Funding, b"key", b"old");
+        store.write_durable(batch)?;
+        drop(store);
+
+        let scratch = datadir.join("txindex_rebuild_scratch");
+        fs::write(&scratch, b"occupied")?;
+        let result = run_rebuild_index(datadir, 1 << 20);
+        assert!(
+            matches!(&result, Err(ConvertError::Io(cause)) if cause.kind() == io::ErrorKind::AlreadyExists),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&scratch)?, b"occupied");
+        let store = RocksDbStore::open(&namespace)?;
+        assert_eq!(
+            store.get(ColumnFamily::Funding, b"key")?.as_deref(),
+            Some(b"old".as_slice())
+        );
+        drop(store);
+
+        fs::remove_file(scratch)?;
+        let report = run_rebuild_index(datadir, 1 << 20)?;
+        assert!(
+            report
+                .families
+                .iter()
+                .any(|row| row.family == "funding" && row.rows_removed == 1)
+        );
+        Ok(())
+    }
+
     // IDX-05
     #[test]
     fn pending_startup_reset_refuses_offline_rebuild_without_mutation() -> Result<(), ConvertError>
