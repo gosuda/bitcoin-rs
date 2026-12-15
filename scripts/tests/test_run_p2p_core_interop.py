@@ -96,19 +96,31 @@ class RunP2pCoreInteropTest(unittest.TestCase):
             datadir = self.interrupt_startup(Path(temporary))
             self.assertFalse(datadir.parent.exists())
 
+    def test_interrupt_waits_for_the_writer_behind_a_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launcher = root / "run.sh"
+            launcher.write_text('#!/bin/sh\nset -eu\n"$@"\nexit 0\n', encoding="utf-8")
+            datadir = self.interrupt_startup(root, launcher=("sh", str(launcher)))
+            self.assertFalse(datadir.parent.exists())
+
     def test_interrupt_leaves_kept_workdir_flushed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             datadir = self.interrupt_startup(root, "--workdir", str(root / "run"))
             self.assertTrue((datadir / "flushed").is_file())
 
-    def interrupt_startup(self, root: Path, *args: str) -> Path:
+    def interrupt_startup(
+        self, root: Path, *args: str, launcher: tuple[str, ...] = ()
+    ) -> Path:
         stub = root / "flushing-core.py"
         stub.write_text(FLUSHING_CORE, encoding="utf-8")
         parent, child = socket.socketpair()
         with parent, child, parent.makefile("rb") as events:
             parent.settimeout(2)
-            command = f"{sys.executable} {stub} {child.fileno()}"
+            command = " ".join(
+                (*launcher, sys.executable, str(stub), str(child.fileno()))
+            )
             run = subprocess.Popen(
                 ["bash", str(SCRIPT), "--bitcoind-command", command, *args],
                 pass_fds=(child.fileno(),),
