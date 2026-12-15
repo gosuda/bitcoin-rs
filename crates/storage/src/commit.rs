@@ -6,7 +6,7 @@ use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
 
-use crate::block_body::indexed_position_matches;
+use crate::block_body::indexed_position_bounded;
 use crate::block_file::{BlockFilePosition, stage_block_file_max_height};
 use crate::coins::{CoinStore, WindowDelta};
 use crate::durable_head::{
@@ -392,12 +392,11 @@ impl CommitAuthority {
         let unique_heights = prefix.body_rows.is_sorted_by(|a, b| a.0 < b.0);
         for &(height, hash, position) in &prefix.body_rows {
             let key = block_body_key(height, hash);
-            let value = position.encode();
-            if unique_heights && indexed_position_matches(&*self.store, &key, height, position)? {
-                locators.push((key, value));
-            } else {
-                batch.put(BLOCK_DATA_CF, &key, &value);
+            let prior = indexed_position_bounded(&*self.store, &key, height)?;
+            if !unique_heights || prior != Some(position) {
+                batch.put(BLOCK_DATA_CF, &key, &position.encode());
             }
+            locators.push((key, prior.map(BlockFilePosition::encode)));
             file_heights
                 .entry(position.file_no)
                 .and_modify(|maximum| *maximum = (*maximum).max(height))
@@ -419,25 +418,11 @@ impl CommitAuthority {
         );
         let mut conditions = SmallVec::<[_; 3]>::with_capacity(1 + locators.len() + maxima.len());
         conditions.push(fence.as_condition());
-        for (key, expected) in &locators {
-            conditions.push(WriteCondition::Equals {
-                cf: BLOCK_DATA_CF,
-                key,
-                expected,
-            });
+        for (key, prior) in &locators {
+            conditions.push(block_data_condition(key, prior.as_ref()));
         }
         for (key, prior) in &maxima {
-            conditions.push(match prior {
-                Some(expected) => WriteCondition::Equals {
-                    cf: BLOCK_DATA_CF,
-                    key,
-                    expected,
-                },
-                None => WriteCondition::Absent {
-                    cf: BLOCK_DATA_CF,
-                    key,
-                },
-            });
+            conditions.push(block_data_condition(key, prior.as_ref()));
         }
         match self.store.write_durable_if(&conditions, batch) {
             Ok(true) => Ok(()),
@@ -674,6 +659,23 @@ impl CommitAuthority {
             .map_or(Ok(ScriptAttestation::Unattested), |row| {
                 ScriptAttestation::from_row(&row, head)
             })
+    }
+}
+
+fn block_data_condition<'a, const N: usize>(
+    key: &'a [u8],
+    prior: Option<&'a [u8; N]>,
+) -> WriteCondition<'a> {
+    match prior {
+        Some(expected) => WriteCondition::Equals {
+            cf: BLOCK_DATA_CF,
+            key,
+            expected,
+        },
+        None => WriteCondition::Absent {
+            cf: BLOCK_DATA_CF,
+            key,
+        },
     }
 }
 
