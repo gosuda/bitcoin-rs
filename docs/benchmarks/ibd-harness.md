@@ -81,6 +81,8 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run \
   --output target/benchmarks/baseline.json
 ```
 
+Use `--harness-bin` to measure a prebuilt `sync_pipeline` executable. Build it in a Git checkout. The source revision, branch, tracked changes, compiler, profile family and optimization level describe the build, not the directory that starts the run. The runner checks the executable's SHA-256 against every workload. If the harness does not report its build identity, rebuild it before using `run`.
+
 ### Run full `bitcoin-rs` binary (offline replay + real TCP P2P loopback with `/metrics` scrape)
 
 ```bash
@@ -117,7 +119,7 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --markdown-out target/benchmarks/compare.md
 ```
 
-Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. Matched binary comparisons also require each report's build source revision, but the revisions do not have to match. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
+Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. Each report must identify its own build. The two revisions and executable digests can differ. To inspect older harness reports that lack build metadata, use `--allow-unmatched` for a diagnostic comparison only. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
 
 ### Prepare and verify Core-framed corpora
 

@@ -890,26 +890,9 @@ fn mount_fstype_for_tempdir() -> String {
     temp_dir_mount().map_or_else(|_| "unknown".into(), |mount| mount.fstype)
 }
 
-fn source_commit() -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
-}
-
-fn rustc_version() -> Option<String> {
-    std::process::Command::new("rustc")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
+const SOURCE_COMMIT: &str = env!("IBD_BUILD_SOURCE_COMMIT");
+const RUSTC_VERSION: &str = env!("IBD_RUSTC_VERSION");
+const BUILD_PROFILE: &str = env!("IBD_BUILD_PROFILE");
 
 fn compiled_features() -> String {
     EvidenceIdentity::node_features().join(",")
@@ -2328,6 +2311,7 @@ fn run_window_attribution(
     arm: WindowArm,
     scenario: WindowScenario,
     args: &HarnessArgs,
+    revision: &sonic_rs::Value,
 ) -> sonic_rs::Value {
     let profile = if scenario.spend_heavy {
         CorpusProfile::SpendHeavy
@@ -2339,8 +2323,6 @@ fn run_window_attribution(
     } else {
         0
     };
-    let compiler_version = rustc_version()
-        .unwrap_or_else(|| panic!("cannot identify rustc for the window-attribution ledger"));
     let corpus = build_synthetic_corpus(profile, seed_blocks, scenario.body_blocks);
     let mut unit_args = args.clone();
     unit_args.warmup = args.warmup.max(1);
@@ -2364,13 +2346,7 @@ fn run_window_attribution(
     }
 
     let identity = last_identity.unwrap();
-    let commit = source_commit();
     let features = compiled_features();
-    let build_profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
     let cell = format!("window_attribution.{}.{}", scenario.id, arm.label());
     let out_dir = args
         .output
@@ -2403,7 +2379,7 @@ fn run_window_attribution(
                 Sample {
                     path: "cell.wall".into(),
                     owner: "node".into(),
-                    source_commit: commit.clone(),
+                    source_commit: SOURCE_COMMIT.into(),
                     features: features.clone(),
                     allocator: "system".into(),
                     validation_mode: u.validation_mode.clone(),
@@ -2414,8 +2390,8 @@ fn run_window_attribution(
                     stop_hash: corpus.stop_hash.clone(),
                     seed_blocks: u32::try_from(corpus.seed_blocks.len()).unwrap(),
                     dbcache_mb: u.dbcache_mb,
-                    rustc_version: compiler_version.clone(),
-                    profile: build_profile.into(),
+                    rustc_version: RUSTC_VERSION.into(),
+                    profile: BUILD_PROFILE.into(),
                     os: std::env::consts::OS.into(),
                     mount_fstype: u.mount_fstype.clone(),
                     indexes_enabled: u.indexes_enabled,
@@ -2448,6 +2424,8 @@ fn run_window_attribution(
     let record_path = record_dir.join(format!("{}.{}.{ts}.json", arm.label(), scenario.id));
     let doc = json!({
         "schema": WINDOW_ATTRIBUTION_SCHEMA,
+        "revision": revision,
+        "toolchain": toolchain_identity(),
         "claim_scope": "diagnostic: deterministic regtest replay; mechanism and measurement surface only, not mainnet speed",
         "arm": arm.label(),
         "scenario": scenario.id,
@@ -2472,13 +2450,14 @@ fn run_window_attribution(
 
 fn toolchain_identity() -> sonic_rs::Value {
     json!({
-        "rustc_version": rustc_version().unwrap_or_else(|| "unknown".into()),
+        "rustc_version": RUSTC_VERSION,
         "edition": "2024",
-        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "profile": BUILD_PROFILE,
+        "opt_level": env!("IBD_BUILD_OPT_LEVEL"),
         "features": compiled_features(),
         "allocator": "system",
         "engine": std::env::var("BITCOIN_RS_VALIDATION_ENGINE").unwrap_or_else(|_| "native".into()),
-        "source_commit": source_commit(),
+        "source_commit": SOURCE_COMMIT,
         "os": std::env::consts::OS,
         "os_release": std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()
@@ -2490,6 +2469,16 @@ fn toolchain_identity() -> sonic_rs::Value {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let args = parse_cli(&raw_args);
+    let Ok(dirty) = env!("IBD_BUILD_SOURCE_DIRTY").parse::<bool>() else {
+        eprintln!("ibd-bench: missing build revision; rebuild sync_pipeline in a Git checkout");
+        std::process::exit(2);
+    };
+    let revision = json!({
+        "source": "binary-build",
+        "commit": SOURCE_COMMIT,
+        "branch": env!("IBD_BUILD_SOURCE_BRANCH"),
+        "dirty": dirty,
+    });
 
     let _ = tracing::subscriber::set_global_default(TransitionHeldSubscriber);
     let _ = metrics::set_global_recorder(&GlobalMetricsRecorder);
@@ -2518,7 +2507,7 @@ fn main() {
     }
 
     if let (Some(arm), Some(scenario)) = (args.window_arm, args.window_scenario) {
-        let _ = run_window_attribution(arm, scenario, &args);
+        let _ = run_window_attribution(arm, scenario, &args, &revision);
         return;
     }
 
@@ -2559,7 +2548,7 @@ fn main() {
             let arm = WindowArm::parse(&args.arm)
                 .unwrap_or_else(|| panic!("invalid window attribution arm {:?}", args.arm));
             for scenario in WINDOW_SCENARIOS {
-                workloads.push(run_window_attribution(arm, scenario, &args));
+                workloads.push(run_window_attribution(arm, scenario, &args, &revision));
             }
             Some(args.peers.max(1))
         }
@@ -2575,6 +2564,7 @@ fn main() {
     });
     let report = json!({
         "schema": HARNESS_SCHEMA,
+        "revision": revision,
         "arm": args.arm,
         "mode": args.mode.label(),
         "delivery": args.delivery.label(),

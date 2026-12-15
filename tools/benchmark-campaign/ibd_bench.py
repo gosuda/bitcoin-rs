@@ -488,21 +488,82 @@ def parse_prometheus_text(text: str) -> dict[str, float]:
     return out
 
 
-def _git_revision(repo_root: Path) -> dict[str, Any]:
-    def _run(args: list[str]) -> str:
-        res = subprocess.run(
-            ["git", *args],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return res.stdout.strip() if res.returncode == 0 else "unknown"
+class BinarySourceRevision(TypedDict):
+    source: Literal["binary-build"]
+    commit: str
+    dirty: bool
 
-    sha = _run(["rev-parse", "HEAD"])
-    branch = _run(["rev-parse", "--abbrev-ref", "HEAD"])
-    dirty = bool(_run(["status", "--porcelain"]))
-    return {"commit": sha, "branch": branch, "dirty": dirty}
+
+def _binary_source_revision(value: object) -> BinarySourceRevision | None:
+    if not isinstance(value, dict) or value.get("source") != "binary-build":
+        return None
+    commit = value.get("commit")
+    dirty = value.get("dirty")
+    if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        return None
+    if not isinstance(dirty, bool):
+        return None
+    return {"source": "binary-build", "commit": commit, "dirty": dirty}
+
+
+class _HarnessSourceRevision(BinarySourceRevision):
+    branch: str
+
+
+def _harness_source_revision(value: object) -> _HarnessSourceRevision:
+    revision = _binary_source_revision(value)
+    branch = value.get("branch") if isinstance(value, dict) else None
+    if (
+        revision is None
+        or not isinstance(branch, str)
+        or branch == "unknown"
+        or not re.fullmatch(r"[^\s\x00]+", branch)
+    ):
+        raise ContractError("missing or invalid harness build source revision or branch")
+    return {**revision, "branch": branch}
+
+
+def _harness_build_identity(report: object) -> tuple[_HarnessSourceRevision, str]:
+    if (
+        not isinstance(report, dict)
+        or report.get("schema") != HARNESS_SCHEMA
+        or "harness_result" in report
+    ):
+        raise ContractError("invalid harness result schema")
+    revision = _harness_source_revision(report.get("revision"))
+    toolchain = report.get("toolchain")
+    if not isinstance(toolchain, dict) or toolchain.get("source_commit") != revision["commit"]:
+        raise ContractError("harness toolchain.source_commit does not match the build revision")
+    if toolchain.get("profile") not in ("debug", "release"):
+        raise ContractError("missing or invalid harness toolchain.profile")
+    if toolchain.get("opt_level") not in ("0", "1", "2", "3", "s", "z"):
+        raise ContractError("missing or invalid harness toolchain.opt_level")
+    rustc = toolchain.get("rustc_version")
+    if not isinstance(rustc, str) or not re.fullmatch(
+        r"rustc [0-9]+\.[0-9]+\.[0-9]+(?:[-+ ].+)?", rustc
+    ):
+        raise ContractError("missing or invalid harness toolchain.rustc_version")
+
+    workloads = report.get("workloads")
+    if not isinstance(workloads, list):
+        raise ContractError("invalid harness workloads")
+    binary_sha256 = None
+    for workload in workloads:
+        identity = workload.get("identity") if isinstance(workload, dict) else None
+        digest = identity.get("binary_sha256") if isinstance(identity, dict) else None
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ContractError("missing or invalid harness workload identity.binary_sha256")
+        window = workload.get("schema") == "bitcoin-rs-window-attribution-v1"
+        if (window or "revision" in workload) and _harness_source_revision(workload.get("revision")) != revision:
+            raise ContractError("workload revision does not match harness revision")
+        if (window or "toolchain" in workload) and workload.get("toolchain") != toolchain:
+            raise ContractError("workload toolchain does not match harness toolchain")
+        if binary_sha256 is not None and digest != binary_sha256:
+            raise ContractError("harness workloads disagree on identity.binary_sha256")
+        binary_sha256 = digest
+    if binary_sha256 is None:
+        raise ContractError("report contains no workloads")
+    return revision, binary_sha256
 
 
 def _repo_root() -> Path:
@@ -597,8 +658,8 @@ def _run_harness_command(args: argparse.Namespace) -> int:
 
     try:
         cmd: list[str]
-        if args.harness_bin:
-            harness_bin = Path(args.harness_bin).resolve()
+        harness_bin = Path(args.harness_bin).resolve() if args.harness_bin else None
+        if harness_bin is not None:
             binary_sha256 = hash_regular_file(harness_bin)
             cmd = [str(harness_bin)]
         else:
@@ -659,14 +720,22 @@ def _run_harness_command(args: argparse.Namespace) -> int:
         if returncode != 0:
             return returncode
 
-        harness_doc = json.loads(raw_out.read_text(encoding="utf-8"))
+        if harness_bin is not None and hash_regular_file(harness_bin) != binary_sha256:
+            raise ContractError("harness binary changed during the campaign")
+        try:
+            harness_doc = json.loads(raw_out.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ContractError("cannot read harness result") from error
     finally:
         raw_out.unlink(missing_ok=True)
 
+    revision, measured_sha256 = _harness_build_identity(harness_doc)
+    if binary_sha256 is not None and measured_sha256 != binary_sha256:
+        raise ContractError("harness identity does not match binary SHA-256")
     campaign_doc: dict[str, Any] = {
         "schema": CAMPAIGN_SCHEMA,
-        "revision": _git_revision(root),
-        "harness_binary_sha256": binary_sha256,
+        "revision": revision,
+        "harness_binary_sha256": measured_sha256,
         "harness_result": harness_doc,
     }
     campaign_doc["result_sha256"] = canonical_sha256(campaign_doc)
@@ -1108,24 +1177,6 @@ def _require_genesis_corpus_work(corpus: ArchiveCorpus, floor_hex: object) -> No
         )
 
 
-class BinarySourceRevision(TypedDict):
-    source: Literal["binary-build"]
-    commit: str
-    dirty: bool
-
-
-def _binary_source_revision(value: object) -> BinarySourceRevision | None:
-    if not isinstance(value, dict) or value.get("source") != "binary-build":
-        return None
-    commit = value.get("commit")
-    dirty = value.get("dirty")
-    if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
-        return None
-    if not isinstance(dirty, bool):
-        return None
-    return {"source": "binary-build", "commit": commit, "dirty": dirty}
-
-
 def _probe_binary_identity(
     cmd: list[str], binary_sha256: str
 ) -> tuple[dict[str, Any], dict[str, Any], BinarySourceRevision, object]:
@@ -1434,16 +1485,11 @@ def _run_binary_command(args: argparse.Namespace) -> int:
 
 def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     schema = doc.get("schema")
-    revision = doc.get("revision")
-    if schema == CAMPAIGN_SCHEMA and "harness_result" in doc:
-        inner = doc["harness_result"]
-    elif schema == CAMPAIGN_SCHEMA:
-        inner = doc
-        revision = _binary_source_revision(revision)
-    elif schema == HARNESS_SCHEMA:
-        inner = doc
-    else:
+    if schema not in (CAMPAIGN_SCHEMA, HARNESS_SCHEMA):
         raise ContractError(f"unsupported benchmark result schema: {schema!r}")
+    inner = doc.get("harness_result", doc) if schema == CAMPAIGN_SCHEMA else doc
+    if not isinstance(inner, dict) or not isinstance(inner.get("workloads"), list):
+        raise ContractError("report contains no workloads")
 
     toolchain = inner.get("toolchain") if isinstance(inner.get("toolchain"), dict) else {}
     top_corpus = inner.get("corpus") if isinstance(inner.get("corpus"), dict) else {}
@@ -1454,12 +1500,12 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
         "peers": inner.get("peers"),
         "toolchain": toolchain,
         "mount": inner.get("mount") if isinstance(inner.get("mount"), dict) else {},
-        "revision": revision,
+        "revision": None,
         "top_corpus": top_corpus,
     }
     by_mode: dict[str, dict[str, Any]] = {}
-    for w in inner.get("workloads", []):
-        mode = w.get("mode")
+    for w in inner["workloads"]:
+        mode = w.get("mode") if isinstance(w, dict) else None
         if isinstance(mode, str):
             if mode in by_mode:
                 raise ContractError(f"duplicate workload mode: {mode!r}")
@@ -1505,20 +1551,28 @@ def compare_reports(
         ("baseline", baseline_doc, base_meta),
         ("candidate", candidate_doc, cand_meta),
     ):
-        if (
-            doc.get("schema") == CAMPAIGN_SCHEMA
-            and "harness_result" not in doc
-            and meta["revision"] is None
-        ):
-            _record_mismatch(f"missing {arm} campaign source revision")
+        wrapped = doc["schema"] == CAMPAIGN_SCHEMA
+        if wrapped and "harness_result" not in doc and "harness_binary_sha256" not in doc:
+            meta["revision"] = _binary_source_revision(doc.get("revision"))
+            if meta["revision"] is None:
+                _record_mismatch(f"missing {arm} campaign source revision")
+            continue
+        try:
+            revision, digest = _harness_build_identity(doc.get("harness_result") if wrapped else doc)
+            if wrapped:
+                if _harness_source_revision(doc.get("revision")) != revision:
+                    raise ContractError("campaign revision does not match harness revision")
+                if doc.get("harness_binary_sha256") != digest:
+                    raise ContractError("campaign harness_binary_sha256 does not match harness workloads")
+            meta["revision"] = revision
+        except ContractError as error:
+            _record_mismatch(f"{arm}: {error}")
     for key in ("backend", "dbcache_mb", "delivery", "peers"):
         _match(key, base_meta.get(key), cand_meta.get(key))
 
-    for key in ("profile", "rustc_version", "features", "allocator", "os", "os_release", "arch"):
+    for key in ("profile", "opt_level", "rustc_version", "features", "allocator", "os", "os_release", "arch"):
         _match(f"toolchain.{key}", base_meta["toolchain"].get(key),
                cand_meta["toolchain"].get(key), required=True)
-    _match("toolchain.opt_level", base_meta["toolchain"].get("opt_level"),
-           cand_meta["toolchain"].get("opt_level"))
     for key in ("fstype", "device", "mount_point", "options"):
         _match(f"mount.{key}", base_meta["mount"].get(key),
                cand_meta["mount"].get(key), required=True)

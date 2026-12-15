@@ -125,16 +125,20 @@ def _sample_report(
     blocks_per_sec: float = 320.0,
     rss_bytes: int = 64 * 1024 * 1024,
 ) -> dict[str, object]:
+    revision = {"source": "binary-build", "commit": "ab" * 20, "branch": "dev", "dirty": False}
     return {
         "schema": CAMPAIGN_SCHEMA,
-        "revision": {"commit": "abc123", "branch": "dev", "dirty": False},
+        "revision": revision.copy(),
+        "harness_binary_sha256": "78" * 32,
         "harness_result": {
             "schema": "ibd-harness-result-v1",
+            "revision": revision,
             "backend": backend,
             "dbcache_mb": dbcache_mb,
             "delivery": "in-order",
             "peers": 4,
             "toolchain": {
+                "source_commit": revision["commit"], "opt_level": "3",
                 "profile": "release", "features": "test-seam", "allocator": "system",
                 "rustc_version": "rustc 1.99.0", "os": "linux", "os_release": "6.8", "arch": "x86_64",
             },
@@ -143,6 +147,7 @@ def _sample_report(
                 {
                     "mode": "local-indexed",
                     "identity": {
+                        "binary_sha256": "78" * 32,
                         "config_sha256": "12" * 32, "hardware": "CPU x8", "durability": "atomic-batch",
                     },
                     "corpus": {
@@ -398,6 +403,58 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                         )
                     )
 
+    def test_comparison_rejects_a_runner_revision_or_digest_in_place_of_the_harness(self) -> None:
+        for field in ("revision", "harness_binary_sha256"):
+            candidate = _sample_report()
+            if field == "revision":
+                candidate[field] = {
+                    "source": "binary-build", "commit": "de" * 20, "branch": "runner", "dirty": False,
+                }
+            else:
+                candidate[field] = "ef" * 32
+            with self.subTest(field=field):
+                with self.assertRaises(ContractError):
+                    compare_reports(_sample_report(), candidate)
+                result, text = compare_reports(_sample_report(), candidate, allow_unmatched=True)
+                self.assertTrue(result["diagnostic_unmatched"])
+                self.assertIn("WARNING: diagnostic unmatched comparison", text)
+
+    def test_raw_and_wrapped_reports_require_a_coherent_producing_build(self) -> None:
+        for fault in ("missing revision", "wrong source", "wrong executable", "missing compiler"):
+            report = _sample_report()
+            raw = report["harness_result"]
+            assert isinstance(raw, dict)
+            if fault == "missing revision":
+                del raw["revision"]
+            elif fault == "wrong source":
+                raw["toolchain"]["source_commit"] = "cd" * 20
+            elif fault == "wrong executable":
+                raw["workloads"][0]["identity"]["binary_sha256"] = "not a digest"
+            else:
+                del raw["toolchain"]["rustc_version"]
+            for candidate in (raw, report):
+                with self.subTest(fault=fault, schema=candidate["schema"]):
+                    with self.assertRaises(ContractError):
+                        compare_reports(_sample_report(), candidate)
+                    result, _ = compare_reports(_sample_report(), candidate, allow_unmatched=True)
+                    self.assertTrue(result["diagnostic_unmatched"])
+
+    def test_compare_accepts_different_builds_of_the_same_workload(self) -> None:
+        base = _sample_report()
+        candidate = _sample_report()
+        raw = candidate["harness_result"]
+        assert isinstance(raw, dict)
+        raw["revision"].update(commit="de" * 20, branch="HEAD", dirty=True)
+        raw["toolchain"]["source_commit"] = raw["revision"]["commit"]
+        raw["workloads"][0]["identity"]["binary_sha256"] = "ef" * 32
+        candidate["revision"] = raw["revision"].copy()
+        candidate["harness_binary_sha256"] = "ef" * 32
+        for document in (raw, candidate):
+            result, _ = compare_reports(base, document)
+            self.assertFalse(result["diagnostic_unmatched"])
+            self.assertEqual(result["candidate"]["revision"]["commit"], "de" * 20)
+            self.assertEqual(result["baseline"]["revision"]["commit"], "ab" * 20)
+
     def test_duplicate_workload_is_rejected_even_for_diagnostic_comparison(self) -> None:
         candidate = _sample_report()
         workloads = candidate["harness_result"]["workloads"]
@@ -571,10 +628,6 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                     "ibd_bench._probe_binary_identity",
                     side_effect=[(expected_identity, toolchain, revision, "00" * 32) for revision in revisions],
                 ) as probe,
-                patch(
-                    "ibd_bench._git_revision",
-                    return_value={"commit": "ab" * 20, "branch": "runner", "dirty": False},
-                ),
                 patch("ibd_bench._run_binary_p2p_arm", side_effect=p2p_arm),
             ):
                 for arm in ("control", "candidate"):
@@ -624,6 +677,12 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         })
         result, _ = compare_reports(*reports)
         self.assertFalse(result["diagnostic_unmatched"])
+        no_level = {**reports[0], "toolchain": reports[0]["toolchain"].copy()}
+        del no_level["toolchain"]["opt_level"]
+        with self.assertRaisesRegex(ContractError, "toolchain.opt_level"):
+            compare_reports(no_level, no_level)
+        diagnostic, _ = compare_reports(no_level, no_level, allow_unmatched=True)
+        self.assertTrue(diagnostic["diagnostic_unmatched"])
         legacy_report = {
             **reports[0],
             "revision": {"commit": "ab" * 20, "branch": "runner", "dirty": False},
@@ -1164,6 +1223,73 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             with self.assertRaises(subprocess.TimeoutExpired):
                 _run_cli([str(stub)], timeout=5)
             self.assertLess(time.monotonic() - started, 30.0)
+
+    def test_prebuilt_run_attributes_the_executable_and_refuses_mixed_builds(self) -> None:
+        from hashlib import sha256
+
+        skip_unless_tempdir_publishable(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = root / "prebuilt"
+            harness.write_text(
+                f"#!{sys.executable}\n"
+                "import hashlib, json, sys\n"
+                "from pathlib import Path\n"
+                "path = Path(__file__)\n"
+                "doc = json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))\n"
+                "digest = hashlib.sha256(path.read_bytes()).hexdigest()\n"
+                "doc['workloads'][0]['identity']['binary_sha256'] = digest\n"
+                "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+                "out.write_text(json.dumps(doc), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            harness.chmod(0o700)
+            raw = _sample_report()["harness_result"]
+            assert isinstance(raw, dict)
+            for case in ("original", "different executable", "missing revision", "window", "window drift"):
+                with self.subTest(case=case):
+                    payload = raw.copy()
+                    if case == "different executable":
+                        workload = raw["workloads"][0]
+                        other = {**workload["identity"], "binary_sha256": "fe" * 32}
+                        second = {**workload, "mode": "local-no-index", "identity": other}
+                        payload["workloads"] = [workload, second]
+                    elif case == "missing revision":
+                        del payload["revision"]
+                    elif case in ("window", "window drift"):
+                        window = {
+                            "schema": "bitcoin-rs-window-attribution-v1",
+                            "identity": raw["workloads"][0]["identity"],
+                            "revision": raw["revision"],
+                            "toolchain": raw["toolchain"].copy(),
+                        }
+                        if case == "window drift":
+                            window["toolchain"]["opt_level"] = "0"
+                        payload["workloads"] = [window]
+                    harness.with_suffix(".json").write_text(json.dumps(payload), encoding="utf-8")
+                    output = root / f"{case}.json"
+                    result = _run_cli(
+                        [
+                            str(HERE / "ibd_bench.py"),
+                            "run",
+                            "--harness-bin",
+                            str(harness),
+                            "--output",
+                            str(output),
+                        ],
+                        timeout=5,
+                    )
+                    if case not in ("original", "window"):
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertFalse(output.exists())
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    campaign = json.loads(output.read_text(encoding="utf-8"))
+                    self.assertEqual(campaign["revision"], raw["revision"])
+                    self.assertEqual(
+                        campaign["harness_binary_sha256"],
+                        sha256(harness.read_bytes()).hexdigest(),
+                    )
 
     def test_run_command_times_out_a_hung_harness_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
