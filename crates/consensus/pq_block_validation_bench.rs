@@ -53,8 +53,12 @@ enum BenchError {
     },
     #[error("a count does not fit in u32")]
     Count(#[source] std::num::TryFromIntError),
+    #[cfg(target_os = "linux")]
     #[error("/proc/self/status has no readable {0} line")]
     ProcStatus(&'static str),
+    #[cfg(target_os = "macos")]
+    #[error("cannot read peak memory use with getrusage")]
+    ResourceUsage(#[source] std::io::Error),
     #[error("the measurement process failed: {0}")]
     Child(std::process::ExitStatus),
     #[error(
@@ -361,7 +365,11 @@ fn block_of(tx: Tx) -> Block {
     block
 }
 
-fn verify_block(block: &Block, prevouts: &[TxOut]) -> Result<Duration, BenchError> {
+fn verify_block(
+    block: &Block,
+    prevouts: &[TxOut],
+    forged: Option<(Scheme, usize)>,
+) -> Result<Duration, BenchError> {
     let parsed = BlockParse::parse(&consensus_bytes(block), ValidationEngine::Native)
         .map_err(BenchError::Consensus)?;
     let (source, facts) = parsed
@@ -371,7 +379,7 @@ fn verify_block(block: &Block, prevouts: &[TxOut]) -> Result<Duration, BenchErro
     view.set_resolved(vec![prevouts.iter().cloned().map(Some).collect()]);
     let mut timings = ScriptStageTimings::default();
     let started = Instant::now();
-    verify_block_input_scripts(
+    let result = verify_block_input_scripts(
         &mut view,
         0,
         0,
@@ -379,9 +387,24 @@ fn verify_block(block: &Block, prevouts: &[TxOut]) -> Result<Duration, BenchErro
         &mut timings,
         &source,
         BlockScriptCache::Uncached,
-    )
-    .map_err(BenchError::Consensus)?;
-    Ok(started.elapsed())
+    );
+    let elapsed = started.elapsed();
+    if let Some((scheme, index)) = forged {
+        let expected = ScriptError::Invalid {
+            code: scheme.forged_signature_code(),
+        };
+        if !matches!(result, Err(ConsensusError::Script { input_index, reason, .. })
+            if input_index == index && reason == expected.to_string())
+        {
+            return Err(BenchError::Unexpected {
+                scheme,
+                expected: "fail with a signature error at the input whose signature bit changed",
+            });
+        }
+    } else {
+        result.map_err(BenchError::Consensus)?;
+    }
+    Ok(elapsed)
 }
 
 fn median(mut samples: Vec<Duration>) -> Duration {
@@ -398,6 +421,7 @@ fn count(value: usize) -> Result<u32, BenchError> {
     u32::try_from(value).map_err(BenchError::Count)
 }
 
+#[cfg(target_os = "linux")]
 fn status_kib(field: &'static str) -> Result<u64, BenchError> {
     let path = Path::new("/proc/self/status");
     let status = std::fs::read_to_string(path).map_err(|source| BenchError::Io {
@@ -411,12 +435,26 @@ fn status_kib(field: &'static str) -> Result<u64, BenchError> {
         .ok_or(BenchError::ProcStatus(field))
 }
 
+#[cfg(target_os = "linux")]
 fn reset_peak_rss() -> Result<(), BenchError> {
     let path = Path::new("/proc/self/clear_refs");
     std::fs::write(path, "5").map_err(|source| BenchError::Io {
         path: path.to_owned(),
         source,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn peak_rss_kib() -> Result<i64, BenchError> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: The pointer is writable and getrusage initializes the structure on success.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return Err(BenchError::ResourceUsage(std::io::Error::last_os_error()));
+        }
+        usage.assume_init()
+    };
+    Ok(usage.ru_maxrss / 1024)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
@@ -439,21 +477,33 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     let block: Block = deserialize(&read(Path::new(block_path))?).map_err(BenchError::Decode)?;
     let holder: Tx = deserialize(&read(Path::new(prevouts_path))?).map_err(BenchError::Decode)?;
     rayon::broadcast(|_| ());
+    #[cfg(target_os = "linux")]
     let interval = if std::env::var_os("PQ_BENCH_PROCESS_RSS").is_some() {
         "since process start, including setup"
     } else {
         reset_peak_rss()?;
         "while parsing and validating"
     };
+    #[cfg(target_os = "linux")]
     let start_rss = status_kib("VmRSS")?;
     let mut samples = Vec::with_capacity(rounds.get());
     for _ in 0..rounds.get() {
-        samples.push(verify_block(&block, &holder.outputs)?);
+        samples.push(verify_block(&block, &holder.outputs, None)?);
     }
-    let peak_rss = status_kib("VmHWM")?;
+    #[cfg(target_os = "linux")]
+    {
+        let peak_rss = status_kib("VmHWM")?;
+        println!(
+            "  memory: peak RSS {peak_rss} KiB {interval}, RSS {start_rss} KiB after loading the serialized block and prevouts"
+        );
+    }
+    #[cfg(target_os = "macos")]
     println!(
-        "  memory: peak RSS {peak_rss} KiB {interval}, RSS {start_rss} KiB after loading the serialized block and prevouts"
+        "  memory: peak RSS {} KiB since process start, including setup",
+        peak_rss_kib()?
     );
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    println!("  memory: peak RSS unavailable on this platform");
     let fastest = samples.iter().min().copied().unwrap_or_default();
     let slowest = samples.iter().max().copied().unwrap_or_default();
     println!(
@@ -494,11 +544,7 @@ fn run(
         weight(&built.tx),
     );
     let block = block_of(built.tx);
-    verify_block(&block, &built.prevouts)?;
-    let expected = ScriptError::Invalid {
-        code: scheme.forged_signature_code(),
-    }
-    .to_string();
+    verify_block(&block, &built.prevouts, None)?;
     for (position, index, signature) in [("first", 0, layout[0] - 1), ("last", layout.len() - 1, 0)]
     {
         let mut forged = block.clone();
@@ -508,25 +554,14 @@ fn run(
         input.witness = Witness::from_stack(stack);
         let mut samples = Vec::with_capacity(rounds.get());
         for _ in 0..rounds.get() {
-            let start = Instant::now();
-            let result = verify_block(&forged, &built.prevouts);
-            let elapsed = start.elapsed();
-            match result {
-                Err(BenchError::Consensus(ConsensusError::Script {
-                    input_index,
-                    reason,
-                    ..
-                })) if input_index == index && reason == expected => samples.push(elapsed),
-                _ => {
-                    return Err(BenchError::Unexpected {
-                        scheme,
-                        expected: "fail with a signature error at the input whose signature bit changed",
-                    });
-                }
-            }
+            samples.push(verify_block(
+                &forged,
+                &built.prevouts,
+                Some((scheme, index)),
+            )?);
         }
         println!(
-            "  invalid {position} check, including parsing: median {} us over {rounds} runs",
+            "  invalid {position} check, script validation only: median {} us over {rounds} runs",
             median(samples).as_micros()
         );
     }

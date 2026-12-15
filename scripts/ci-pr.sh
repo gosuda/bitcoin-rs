@@ -152,6 +152,10 @@ test_crates_consensus_chain() {
     cargo_test -p bitcoin-rs-consensus
   profile "test: bitcoin-rs-consensus (p2mr-pqsig)" \
     cargo_test -p bitcoin-rs-consensus --features p2mr-pqsig -- p2mr script::pq
+  profile "test: P2MR benchmark acceptance and rejection" \
+    env PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=4 \
+    cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
+      --bench pq_block_validation --profile test -- rounds=1 max-inputs=2 max-checks=4
   # The offline CLI uses the checked-in Core snapshot, not a running daemon.
   profile "test: bitcoin-rs-snapshot" \
     cargo_test -p bitcoin-rs-snapshot
