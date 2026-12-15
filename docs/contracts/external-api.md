@@ -469,7 +469,6 @@ The handlers in `crates/wire/src/handlers/` parse the parameters and format the 
 Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_weight` and `ordinary_templates_reserve_external_coinbase_sigops` in `crates/wire/src/mining/template.rs` check both sides of the exact reserve limits.
 `mining::tests::templates_reject_missing_inputs_without_mutating_chainstate` in `crates/node/src/mining.rs` checks ordinary and budgeted refusal against full coin rows, CoinStats, pool entries, priorities, and revisions.
 `validation_generation_change_retries_before_propagating_rejection` in `crates/node/src/mining/coordinator.rs` checks that obsolete validation cannot publish a candidate.
-`snapshot::tests::mining_resumes_after_snapshot_replaces_a_settled_tip` in `crates/node/src/snapshot.rs` checks template availability after snapshot activation.
 
 ### `API-12`: Mainnet template operational gates
 
@@ -697,7 +696,6 @@ It omits targets without an estimate.
 Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainstate` in `crates/node/src/mining.rs` checks fresh generation refusal without chain or pool changes.
 `fresh_mempool_validation_preserves_verdict_across_pool_revisions` in `crates/node/src/mining/coordinator.rs` checks that both revision changes preserve validation successes and failures.
 `generate_accepts_pool_churn_but_retries_commit_changes` and `ordered_generation_bounds_stale_parent_retries_before_solving` check the retry conditions and the eight-attempt bound.
-`snapshot::tests::mining_resumes_after_snapshot_replaces_a_settled_tip` in `crates/node/src/snapshot.rs` checks generation and submission after snapshot activation.
 `mining::template::tests::solving_consumes_one_attempt_per_hash_and_preserves_exhaustion` in `crates/wire/src/mining/template.rs` checks first-attempt success, zero budget, exhaustion, and nonce wrap.
 `generateblock_validity_wraps_bip22_reason` and `generateblock_validity_keeps_shutdown_operational` in `crates/node/src/mining.rs` retain the ordered error distinction.
 
