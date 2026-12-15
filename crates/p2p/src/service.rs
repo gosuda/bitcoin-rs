@@ -1272,7 +1272,6 @@ impl P2pService {
         name: &str,
         v2_transport: Option<bool>,
     ) -> Result<(), P2pControlError> {
-        self.validate_dial_transport(v2_transport)?;
         {
             let added = self.added_nodes.read();
             if added.iter().any(|node| node.shares_identity(addr, name)) {
@@ -1305,7 +1304,6 @@ impl P2pService {
         _name: &str,
         v2_transport: Option<bool>,
     ) -> Result<(), P2pControlError> {
-        self.validate_dial_transport(v2_transport)?;
         let dial = self.manual_dial(addr, v2_transport)?;
         if !self.network_active() {
             return Ok(());
@@ -1323,6 +1321,7 @@ impl P2pService {
         addr: PeerEndpoint,
         v2_transport: Option<bool>,
     ) -> Result<OutboundDial, P2pControlError> {
+        self.validate_dial_transport(v2_transport)?;
         if !self.overlay.config.allows(addr.address().network()) {
             return Err(P2pControlError::NetworkDisabled);
         }
@@ -1953,10 +1952,11 @@ fn park_dial(
 ) -> bool {
     if dial.manual {
         let addr = crate::addrman::canonical(dial.addr);
-        if parked
-            .iter()
-            .any(|queued| queued.manual && crate::addrman::canonical(queued.addr) == addr)
-        {
+        if parked.iter().any(|queued| {
+            queued.manual
+                && queued.v2_transport == dial.v2_transport
+                && crate::addrman::canonical(queued.addr) == addr
+        }) {
             return true;
         }
     }
@@ -3118,6 +3118,35 @@ mod tests {
 
     // P2P-11
     #[test]
+    fn added_node_identity_outranks_conflicting_transport() {
+        let endpoint = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        let other = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8334));
+        let mapped = "[::ffff:127.0.0.1]:8333".parse().expect("mapped");
+        for v2_only in [false, true] {
+            let service = P2pService::new(
+                P2pServiceConfig {
+                    v2_transport: v2_only,
+                    v2_only,
+                    ..P2pServiceConfig::default()
+                },
+                bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+            );
+            service.add_node(endpoint, "peer").expect("initial pin");
+            for (addr, name) in [(other, "peer"), (mapped, "alias")] {
+                assert_eq!(
+                    service.add_node_with_transport(addr, name, Some(!v2_only)),
+                    Err(P2pControlError::AlreadyAdded)
+                );
+            }
+            assert_eq!(service.added_nodes().len(), 1);
+            let queue = service.outbound_rx.lock();
+            assert_eq!(queue.try_recv(), Ok(OutboundDial::pinned(endpoint)));
+            assert!(queue.is_empty());
+        }
+    }
+
+    // P2P-11
+    #[test]
     fn add_node_transport_is_scoped_to_each_request_and_survives_a_full_queue() {
         let service = P2pService::new(
             P2pServiceConfig {
@@ -3344,6 +3373,29 @@ mod tests {
         assert_eq!(service.added_nodes().as_slice()[0].name, "127.0.0.1:8333");
         assert!(service.remove_node("[::ffff:127.0.0.1]:8333", Some(mapped)));
         assert!(service.added_nodes().is_empty());
+    }
+
+    // P2P-11
+    #[test]
+    fn parked_manual_dials_coalesce_only_matching_transport_choices() {
+        let endpoint = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        let mapped = "[::ffff:127.0.0.1]:8333".parse().expect("mapped");
+        let book = crate::addrman::AddressBook::open(None, [1; 4], true, None);
+        let active = HashMap::new();
+        let mut parked = VecDeque::new();
+        let requests = [Some(false), Some(true), None].map(|v2_transport| OutboundDial {
+            v2_transport,
+            ..OutboundDial::pinned(endpoint)
+        });
+        for dial in requests {
+            assert!(park_dial(&mut parked, dial, &book, &active));
+            let alias = OutboundDial {
+                addr: mapped,
+                ..dial
+            };
+            assert!(park_dial(&mut parked, alias, &book, &active));
+        }
+        assert_eq!(parked, requests);
     }
 
     #[test]
