@@ -1,8 +1,3 @@
-//! Kani harnesses for the schema epoch 9 lifecycle.
-//!
-//! These check admission and publication properties of the standalone model,
-//! not a refinement of the storage implementation or its coin codec.
-
 use super::{
     Action, HEIGHT_MAX, MarkerClassification, Mode, ModelInputs, NUM_CELLS, NUM_CELLS_U8,
     NUM_HEIGHTS, Outcome, Phase, State, safety, step,
