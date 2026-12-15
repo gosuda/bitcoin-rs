@@ -883,8 +883,15 @@ fn rebuild_index_refuses_a_body_not_bound_to_its_header() -> TestResult {
     write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
     write_block_records(&datadir, &refs)?;
 
-    let output = rebuild(&datadir)?;
+    let output = run_converter(&[
+        "rebuild-index",
+        "--datadir",
+        datadir.to_string_lossy().as_ref(),
+        "--budget-mb",
+        "0",
+    ])?;
     assert!(!output.status.success());
+    assert!(!datadir.join("txindex_rebuild_scratch").try_exists()?);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("invalid transaction commitment"),
@@ -1488,6 +1495,23 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
         ));
     };
     assert_eq!(value.as_slice(), &[0x01, 0x02]);
+    Ok(())
+}
+
+#[test]
+fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = seeded_datadir(root.path())?;
+    let scratch = datadir.join("txindex_rebuild_scratch");
+    fs::write(&scratch, b"occupied")?;
+    let output = rebuild(&datadir)?;
+    assert!(!output.status.success());
+    assert_eq!(fs::read(scratch)?, b"occupied");
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert_eq!(
+        store.get(ColumnFamily::Funding, &[0xAA; 10])?.as_deref(),
+        Some([0x01_u8, 0x02].as_slice())
+    );
     Ok(())
 }
 

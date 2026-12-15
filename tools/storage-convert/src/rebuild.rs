@@ -220,12 +220,6 @@ pub(crate) fn run_rebuild_index(
     };
     let archive = scan_archive(&datadir.join("blocks"))?;
     let canonical = canonical_chain(&archive, head, floor)?;
-    for hash in &canonical {
-        let _block = committed_block(chainstate_store.as_deref(), &archive, hash)?;
-    }
-    let reset = bitcoin_rs_index::reset_offline(store.as_ref())
-        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
-    clear_generations(store.as_ref())?;
     let gen_id = 1u64;
 
     let scratch_dir = datadir.join("txindex_rebuild_scratch");
@@ -253,6 +247,9 @@ pub(crate) fn run_rebuild_index(
         stream.push_block(&block)?;
         blocks = blocks.saturating_add(1);
     }
+    let reset = bitcoin_rs_index::reset_offline(store.as_ref())
+        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+    clear_generations(store.as_ref())?;
     let coverage = if blocks == 0 {
         Coverage::new(0, 0, [0u8; 32])
     } else {
