@@ -387,6 +387,33 @@ mod tests {
 
     // POOL-05
     #[test]
+    fn jobless_poll_defers_automatic_retarget_and_grace_until_the_next_job() {
+        let policy = DifficultyPolicy::new("8", "1", "32").expect("policy");
+        let mut session = VarDiff::new(&policy, 3);
+        let [old, new] = [1, 2].map(JobId::new);
+        let [issued, easier] =
+            [8, 4].map(|d| ShareTarget::from_pool_difficulty(d).expect("target"));
+        let start = Instant::now();
+        let boundary = start + Duration::from_secs(60);
+        let next = boundary + GRACE + Duration::from_secs(1);
+        let expires = next + GRACE;
+        let last_in_grace = expires.checked_sub(Duration::from_nanos(1)).expect("grace");
+
+        let first = session.poll(&policy, start, GRACE, Some(old));
+        assert_eq!(first.map(Difficulty::target), Some(issued));
+        assert!(session.poll(&policy, boundary, GRACE, None).is_none());
+        assert_eq!(session.target(old, boundary), Some(issued));
+
+        let change = session.poll(&policy, next, GRACE, Some(new));
+        assert_eq!(change.map(Difficulty::target), Some(easier));
+        assert_eq!(session.target(old, next), Some(easier));
+        assert_eq!(session.target(old, last_in_grace), Some(easier));
+        assert_eq!(session.target(old, expires), Some(issued));
+        assert_eq!(session.target(new, expires), Some(easier));
+    }
+
+    // POOL-05
+    #[test]
     fn lower_difficulty_grants_grace_to_all_in_flight_jobs_without_repricing_them() {
         let policy = DifficultyPolicy::new("8", "1", "32").expect("policy");
         let mut session = VarDiff::new(&policy, 3);
