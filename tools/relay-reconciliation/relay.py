@@ -47,14 +47,39 @@ def inventory_bytes(count: int) -> int:
 
 
 def _mul(a: int, b: int) -> int:
+    """Multiply four bits at a time, then reduce modulo x^32 + x^7 + x^3 + x^2 + 1.
+
+    The product has degree at most 62. Folding x^32 into the low terms
+    reduces the maximum degree to 37, then to 31.
+    """
+    x2, x4, x8 = a << 1, a << 2, a << 3
+    x3, x12 = a ^ x2, x4 ^ x8
+    multiples = (
+        0,
+        a,
+        x2,
+        x3,
+        x4,
+        x4 ^ a,
+        x4 ^ x2,
+        x4 ^ x3,
+        x8,
+        x8 ^ a,
+        x8 ^ x2,
+        x8 ^ x3,
+        x12,
+        x12 ^ a,
+        x12 ^ x2,
+        x12 ^ x3,
+    )
     product = 0
-    while b:
-        if b & 1:
-            product ^= a
-        b >>= 1
-        a <<= 1
-        if a >> 32:
-            a ^= 0x10000008D
+    for shift in range(0, 32, 4):
+        product ^= multiples[(b >> shift) & 15] << shift
+    for _ in range(2):
+        high = product >> 32
+        product = (
+            (product & 0xFFFFFFFF) ^ high ^ (high << 2) ^ (high << 3) ^ (high << 7)
+        )
     return product
 
 
@@ -73,10 +98,24 @@ def syndromes(short_ids: Iterable[int]) -> tuple[int, ...]:
 
 
 def _inverse(pivot: int) -> int:
-    inverse = 1
-    for _ in range(31):
-        inverse = _mul(_mul(inverse, inverse), pivot)
-    return _mul(inverse, inverse)
+    """Keep u = x * pivot and v = y * pivot modulo the field polynomial.
+
+    Each step cancels the leading term of the higher-degree remainder.
+    The sum of the degrees starts at 63 or less and decreases at each step.
+    """
+    if not 0 < pivot < 1 << 32:
+        raise ValueError("expected a nonzero field element")
+    u, v = pivot, 0x10000008D
+    x, y = 1, 0
+    while u != 1:
+        shift = u.bit_length() - v.bit_length()
+        if shift < 0:
+            u, v = v, u
+            x, y = y, x
+            shift = -shift
+        u ^= v << shift
+        x ^= y << shift
+    return x
 
 
 def _berlekamp_massey(odd: tuple[int, ...]) -> tuple[int, ...] | None:
