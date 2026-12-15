@@ -9710,9 +9710,16 @@ mod recovery_tests {
                 .block_tweaks(at(&tip), at(&replacement), true)
                 .is_err()
         );
+        let orphan = at(&f.tip(f.a[0]));
+        let canonical = at(&f.tip(f.b[0]));
+        assert!(matches!(
+            reader.block_tweaks(orphan, at(&replacement), true),
+            Err(crate::TweakIndexError::NotReady { expected, actual })
+                if expected == orphan && actual == Some(canonical)
+        ));
         assert_eq!(
             reader
-                .block_tweaks(at(&f.tip(f.b[0])), at(&replacement), true)
+                .block_tweaks(canonical, at(&replacement), true)
                 .expect("new branch row")
                 .hash
                 .0,
