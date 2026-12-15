@@ -5,7 +5,7 @@ The node builds mining candidates in process. Both Stratum modes are off by defa
 - **Solo SV1** (`--pool-solo ADDRESS`): the coinbase pays one address that you choose. Worker names do not select a payee.
 - **PPLNS** (`--pool`): a ledger allocates rewards by accepted work. An external signer funds and signs payouts. This mode supports SV1 and SV2.
 
-The additive `PoolLedger` storage family and local integration are approved. This approval does not authorize a production deployment or an existing-data cutover. Backend verification MUST use disposable stores, including old-schema fixtures. Existing operator databases MUST remain untouched by this work. See the [pool contract](contracts/pool.md) for the financial and lifecycle requirements.
+Production deployment and existing-data cutover are not authorized. Backend verification MUST use disposable stores, including old-schema fixtures. Existing operator databases MUST remain untouched. See the [pool contract](contracts/pool.md) for the financial and lifecycle requirements.
 
 ## Prerequisites
 
@@ -35,7 +35,7 @@ Do not combine `--pool-solo` with `--pool` or any [PPLNS-only option](#pplns-onl
 
 For PPLNS, choose the reward destination with the external signer. Supply its exact scriptPubKey in hexadecimal with `--pool-reward-script`. If you also supply `--mining-payout-address`, its script must match. A reward script with no address form needs no address option. The ledger recognizes only observed coinbase outputs that match this script. Operators MUST NOT copy a test script or someone else's address into a funded configuration.
 
-The PPLNS signer controls payout funding and signing. The node has no wallet custody. Payout confirmation requires transaction-index observations (`--txindex`). Confirmed conflicting-spend observation requires the script index (`--scriptindex=full`). The node checks index hints against canonical block bodies. Retain the required bodies. An unavailable or incomplete index does not prove that a payout cannot confirm.
+The PPLNS signer controls payout funding and signing. The node has no wallet custody. Payout confirmation requires transaction-index observations (`--txindex`). Confirmed conflicting-spend observation requires the script index (`--scriptindex=full`). The node checks index hints against canonical block bodies. Retain the required bodies.
 
 The [option declarations](../crates/node/src/options.rs) use flat TOML keys. For environment variables, prefix the uppercase key with `BITCOIN_RS_`, for example `BITCOIN_RS_POOL_SOLO`. There are no pool-specific `bitcoin.conf` aliases. See [configuration resolution](../crates/node/src/config.rs).
 
@@ -132,4 +132,4 @@ Queue limits do not bound total process memory. A queue-pressure rejection is no
 Once the node accepts a found block, the current job is retired at once. New and different shares on the old job are refused as stale (SV1 error 21, SV2 `stale-share`). Resending the exact accepted share reports a duplicate (SV1 error 22, SV2 `duplicate-share`) without extra credit. The node treats `inconclusive-not-best-prevblk` as a nonfatal stale share. In PPLNS mode, it records the block before it replies. Other node rejections are never answered as stale. The [pool contract](contracts/pool.md) states the authoritative rule.
 ## Evidence and operational limits
 
-Protocol implementation tests do not establish interoperability with a particular miner or proxy. No external miner interoperability is claimed. The [pool contract](contracts/pool.md) owns supported roles, refusal behavior, and evidence limitations; current execution results belong to CI or the PR. Keep existing operator databases unchanged; deployment or existing-data cutover requires separate approval.
+Protocol implementation tests establish no interoperability with a particular miner or proxy, and none is claimed. The [pool contract](contracts/pool.md) owns supported roles, refusal behavior, and evidence limitations; current execution results belong to CI or the PR. Keep existing operator databases unchanged; deployment or existing-data cutover requires separate approval.

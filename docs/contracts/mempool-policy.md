@@ -273,9 +273,8 @@ The save path rechecks the file and does not overwrite rejected history.
 `mempool::snapshot` owns the optional `mempool-snapshot.dat` artifact.
 The artifact is a set of admission candidates and operator fee deltas.
 It is never a second membership or Chainstate authority.
-Its independent version, genesis identity, and checksum do not change `CURRENT_SCHEMA`.
-Its configurable file-byte bound (64 MiB by default) does not change `CURRENT_SCHEMA`.
-Its 400,000-byte transaction bound does not change `CURRENT_SCHEMA`.
+The snapshot version, genesis identity, checksum, and size limits are independent of `CURRENT_SCHEMA`.
+The default file limit is 64 MiB and is configurable. A transaction cannot exceed 400,000 bytes.
 Record counts are bounded by file bytes and format u32 count fields.
 There is no separate 100,000-record cap.
 Format version 2 also stores each member's pending initial-broadcast flag.
@@ -295,7 +294,7 @@ Recovered Chainstate and the fee overlay are quiescent during this startup phase
 - Expired and positively confirmed members remain graph connectors.
 - They are excluded from new membership.
 - Restore considers each complete family up to the configured cluster count (64 by default) as a unit.
-- Its nonempty subsets are submitted through the existing atomic gateway package operation in descending transaction count.
+- The gateway tries nonempty subsets atomically in descending transaction count, using the cluster count and weight limits rather than the ordinary 25-member package limit.
 - Deterministic parent-first ordering is used inside each subset.
 - Failed attempts change no live membership, operator priorities, or public mutation sequence.
 - The first successful subset is committed once.
@@ -386,14 +385,13 @@ A synced staging file is renamed before syncing the directory where supported.
 Incompatible or corrupt ordinary live files are moved intact into a unique `mempool-snapshot-rejected-*` directory before publishing a fresh snapshot.
 Unreadable files, directories, and symlinks are not replaced.
 Interrupted staging files are never loaded.
-Restore runs within the configured cooperative deadline.
+Startup aborts and failed clean checkpoints do not save.
+
 Restore reports missing, restored, partially restored, or rejected status.
 It does not retry indefinitely.
 Restore commits each selected multi-generational CPFP subset atomically in topological order. The cluster count and cluster weight limits apply. The 25-member package limit still applies to ordinary package submission and preview.
 Each candidate record persists precomputed BIP16/BIP141 `sigop_cost` in format version 2, validated upfront against standardness limits before script execution.
 Successfully re-admitted entries survive budget exhaustion.
-The next clean shutdown snapshots the then-current pool.
-Startup aborts and failed clean checkpoints do not save.
 
 Setting `persist_mempool=false` disables startup restore, shutdown save, and both snapshot RPCs. It leaves the snapshot file untouched. There is no periodic writer.
 

@@ -1,6 +1,6 @@
 # Command-line flags
 
-Every flag accepted by `bitcoin-rs` appears in one of the tables below, with the value it takes, its default, and one sentence on what it changes. Defaults are the values the binary materializes when a flag is absent; network-dependent defaults name the network.
+The tables below list command-line flags accepted by `bitcoin-rs`, with the value each takes, its default, and a short purpose note. Defaults are the values the binary materializes when a flag is absent; network-dependent defaults name the network.
 
 Boolean flags come in two forms. Some require an explicit true or false value. Others may be bare, which means `true`, or take `true` or `false`.
 
@@ -9,7 +9,7 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
 | `--config` | TOML path | unset | Reads a strict TOML layer first; unknown keys are refused. |
-| `--bitcoin-conf` | path | unset | Reads Core-style `key=value` lines after the TOML layer; the network section is selected by `--network`. |
+| `--bitcoin-conf` | path | unset | Reads Core-style `key=value` lines after the TOML layer; the network section is selected by the network resolved from the TOML, environment, and CLI layers. |
 | `--corpus` | path | unset | Replays a Core-framed corpus archive offline; requires `--manifest` and `--state`. |
 | `--manifest` | path | unset | Pins the corpus archive and stop height. |
 | `--state` | directory | unset | Holds certification state for the offline import. |
@@ -25,6 +25,10 @@ Boolean flags come in two forms. Some require an explicit true or false value. O
 | `--persist-mempool` | `true` or `false` | `true` | Saves the pool on clean shutdown and restores it at startup. |
 | `--mempool-snapshot-max-mb` | MiB | `64` | Caps the snapshot file and restore work. |
 | `--mempool-snapshot-restore-timeout-secs` | seconds | `max(60, max-mb)` | Deadline for restoring and revalidating the snapshot. |
+
+Set `--minrelaytxfee`, `--incrementalrelayfee`, and `--dustrelayfee` in BTC/kvB. If you omit the minimum relay fee, the node uses the higher of its default and the incremental relay fee.
+
+`--maxmempool` limits memory in decimal MB. `--limitclustercount` caps transactions per cluster and `--limitclustersize` caps cluster size in kvB. `--datacarrier` controls data outputs and `--datacarriersize` limits their total script bytes. `--permitbaremultisig` controls bare multisig outputs.
 
 ## Storage
 
@@ -109,7 +113,7 @@ If any RPC address is outside loopback, supply `--rpc-password` or `--rpc-cookie
 | --- | --- | --- | --- |
 | `--log-level` | level | `info` | Sets the log filter from a level or comma-separated `target=level` pairs. A bare target name is rejected; append `=trace` to trace one target. |
 | `--metrics-bind` | socket address | unset | Exposes the metrics listener. |
-| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. Only the network anchor height is accepted; any other nonzero height fails startup, and any explicit height fails with --validation-mode full. Omit the option in full mode; it resolves to `0`. |
+| `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Allows script checks to be skipped at or below the trusted anchor on its chain. Only the network anchor height is accepted; any other nonzero height fails startup, and any explicit height fails with --validation-mode full. Omit the option in full mode; it resolves to `0`. |
 | `--validation-mode` | `full`, `assume-valid` | `assume-valid` | Chooses full or assume-valid validation. |
 | `--validation-engine` | `native`, `kernel` | `native` | Selects the engine; `kernel` needs a build with the `kernel` feature, and the default binary is kernel-free. |
 | `--bip360-p2mr-experiment` | bare, `true`, or `false` | `false` | Enforces the proposed BIP360 P2MR rule and draft post-quantum signature checks on regtest only; needs the native engine, a build with the `p2mr-pqsig` feature, and a new data directory. |
@@ -154,4 +158,4 @@ One configuration surface has no CLI flag:
 
 - `notifications` is a TOML table holding ZeroMQ endpoints. See [ZeroMQ notifications](../use/zmq.md).
 
-The TOML and environment forms of every key are in [Configuration keys](config-keys.md). A script that extracts every flag name from `bitcoin-rs --help` and compares it with the tables above reports zero missing and zero extra flags.
+See [Configuration keys](config-keys.md) for file and environment settings. For the flags available in your build, run `bitcoin-rs --help`.

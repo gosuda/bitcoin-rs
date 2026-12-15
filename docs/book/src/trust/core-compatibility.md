@@ -26,8 +26,6 @@ The default validation engine is the native Rust interpreter. The optional `kern
 
 Three in-tree tests exercise the kernel path. `kernel_vector_parity` checks the kernel against Core script vectors, excluding `BADTX` rows that fail before script verification. `kernel_block_parity` compares kernel and native accept/reject on six mainnet fixtures: legacy P2PK, P2PKH, P2SH, SegWit v0, Taproot key path, and Taproot script path. `kernel_boundary_parity` compares native and kernel on synthetic consensus limits such as a 10,000-byte script, 201 operations, a 520-byte push, a 1,000-deep stack, and Taproot control-block shapes.
 
-The block and boundary tests compare kernel and native verdicts on those fixtures and limits. The vector test checks the kernel against Core vectors. They do not prove parity over all inputs.
-
 ### The two decoder divergences we report
 
 Two disagreements with `rust-bitcoin`'s transaction decoder are known. The differential fuzz target allows exactly these two and panics on every other disagreement. Neither verdict changes.
@@ -68,7 +66,7 @@ BIP324 v2 transport is on by default in the node. `--v2transport=false` keeps ev
 
 ## Mempool policy
 
-The mempool policy records these rules under `POL-01` to `POL-07` in [`docs/policies/mempool-policy.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md). Replacement does not depend on BIP125 signaling. Both bitcoin-rs and Core 31.1 default to 100 sat/kvB for the minimum and incremental relay fees. The node measures capacity as dynamic memory usage, not virtual size. The mempool keeps cluster order exact at each mutation instead of Core's bounded linearization. The node claims no default or throughput equivalence from these choices.
+The mempool policy contract records these rules under `POL-01` to `POL-07` in `docs/contracts/mempool-policy.md`, and [`docs/policies/mempool-policy.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md) maps those rules to evidence. Replacement does not depend on BIP125 signaling. Both bitcoin-rs and Core 31.1 default to 100 sat/kvB for the minimum and incremental relay fees. The node measures capacity as dynamic memory usage, not virtual size. The mempool keeps cluster order exact at each mutation instead of Core's bounded linearization. The node claims no default or throughput equivalence from these choices.
 
 ## Where we differ
 
@@ -83,6 +81,6 @@ Each row is a verified difference with a named owner. The linked owners remain t
 | `getblocks` and `mempool` | Ignored | Core answers with an `inv` ([policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md)) |
 | BIP330 `sendtxrcncl` | Ignore a 12-byte offer with nonzero version during negotiation. Reject a malformed offer. | With reconciliation off, Core ignores the offer without parsing it ([policy §7](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md)) |
 | Block download window | Up to 256 requests in flight and 1,024 pending and staged bodies combined, subject to byte limits. Striping starts at 2 eligible peers. | Core runs 1,024 ahead, with 16 per peer ([policy §7](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md)) |
-| Default validation engine | Native Rust interpreter; `kernel` is optional | Core runs its C++ engine ([VALID-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/validation-default.md)) |
+| Default validation engine | Native Rust interpreter; `kernel` is optional | Core runs its C++ engine ([VAL-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/validation-default.md)) |
 
 Owner: [`docs/contracts/core-differential.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/core-differential.md). Next: [BIP support](bip-support.md) explains the capability matrix, and [Verification](verification.md) explains how to run each lane.

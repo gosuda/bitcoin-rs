@@ -16,13 +16,13 @@ The [service documentation](../silent-payments.md) specifies the index, RPC resu
 - A JSON-RPC method answers only when a non-`Unimplemented` row carries its name.
 - No second route inventory exists.
 - Each `Entry` carries `name`, `kind` (`Rpc`, `Rest`, `Zmq`), `status`, `feature`, `core_version`, `notes`, and `since`.
-- Each `Entry` also carries required capabilities, error behavior, consistency class, resource budget, and evidence scenario.
+- The contract also requires each `Entry` to carry required capabilities, error behavior, consistency class, resource budget, and evidence scenario. The current `Entry` lacks these five fields. Its `Row` in `crates/wire/src/registry.rs` adds only an optional dispatch handler, execution class, and optional argument names.
 - `Status` is `Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, or `Unimplemented`.
 - `[reference].differential_harness` in `crates/wire/core-compat.toml` gates `Supported`.
 - Compatibility class, runtime readiness, and observed proof stay separate facts.
 - Unsupported Core surfaces stay `Unimplemented` and answer `RpcError::MethodNotFound` (`-32601`).
 - No wallet-only RPC is a disguised successful no-op.
-- The build generates `docs/rpc-reference.md` from the registry. Maintainers MUST NOT edit that file by hand.
+- The ignored `manifest_coverage::regenerate_reference` test generates `docs/rpc-reference.md` from the registry. Maintainers MUST NOT edit that file by hand.
 - `crates/wire/tests.rs` enforces set equality between registry and live dispatch in both directions.
 - The test regenerates the reference (`REGEN_RPC_REFERENCE=1 cargo test -p bitcoin-rs-wire --test suite manifest_coverage::regenerate_reference -- --ignored`).
 

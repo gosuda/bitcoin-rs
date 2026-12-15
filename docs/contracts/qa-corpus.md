@@ -1,7 +1,6 @@
 # QA corpus contract (pointer)
 
 [fuzz/CORPUS_PROVENANCE.md](../../fuzz/CORPUS_PROVENANCE.md) owns fuzz seed provenance.
-That document is the owner.
 It records the upstream corpus, the pinned commit, the license, the per-target mapping, and the refresh rule.
 This page places the document under the [contracts precedence rule](README.md).
 This page states the end-state evidence roles.
@@ -31,7 +30,7 @@ This page states the end-state evidence roles.
 - This parameter is the input-size bound shared by QA import and scheduled corpus evolution.
 - The provenance document publishes the current value and MUST NOT own a second copy.
 - Maintainers MUST update provenance rows in the same commit as any corpus re-import via `scripts/import-qa-assets.sh` or `scripts/import-reference-corpora.sh`.
-- Proof: The campaign-publish regression covers starter-set fallback when the companion corpus lacks a seed for the target and preservation of an existing campaign file. `fuzz/CORPUS_PROVENANCE.md` records each starter set and its transformation in the mapping table. `scripts/run-fuzz-campaign.sh` copies the starter set only when the campaign corpus holds no file for the target.
+- Proof: The campaign-publish regression covers starter-set fallback when the companion corpus lacks a seed for the target and preservation of an existing campaign file.
 
 ### `QAC-04`: Published seed-file permissions
 
@@ -109,5 +108,4 @@ A fixture/schema check does not certify a measured campaign or a missing externa
 
 ## Vocabulary
 
-Terms used above are defined in [`../../CONCEPTS.md`](../../CONCEPTS.md):
-native protocol primitives, native Rust interpreter.
+Shared project vocabulary is defined in [`../../CONCEPTS.md`](../../CONCEPTS.md).

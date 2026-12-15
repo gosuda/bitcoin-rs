@@ -88,7 +88,7 @@ Consumption without a bitcoin-rs-specific layer provides stronger evidence than 
 - That evidence covers only the black-box outcomes that the evidence column names.
 - The matrix tracks surfaces independently across five categories.
 - Category one is Network: P2P v1, BIP324/v2, transaction and block relay, compact blocks and filters, and peer lifecycle.
-- Category two is Application APIs: JSON-RPC, REST, and ZMQ.
+- Category two is Application APIs: JSON-RPC, REST, ZMQ, the Esplora-compatible HTTP API, and the BIP352 public scan codec, tweak index, and `getblocktweaks` RPC extension.
 - Category three is Mining: GBT, block submission and proposal, the experimental regtest Stratum V2 adapter in [../../tools/stratum-sv2/README.md](../../tools/stratum-sv2/README.md), and future mining IPC.
 - Category four is Observability: Core-compatible USDT, bpftrace/BCC, and bitcoin-dev-tools.
 - Category five is Process and component interfaces: optional Core IPC as a narrowly scoped adapter.

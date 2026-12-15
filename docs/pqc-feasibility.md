@@ -729,8 +729,10 @@ and signing in external processes.
    other hardware.
 7. Not applicable. The experiment adds no legacy restriction.
 8. Not applicable. The experiment has no circuit breaker.
-The next implementation milestone is the isolated commitment and verifier
-experiment. Legacy sunsets and any hard fork require their own decisions.
+
+The commitment and verifier experiment runs on regtest.
+It does not activate new rules on public networks.
+Legacy sunsets and any hard fork require separate decisions.
 
 [baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
 [bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89

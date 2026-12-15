@@ -82,7 +82,7 @@ apalache-mc check --config=docs/models/<Owner>/<Machine>.cfg --temporal=Conditio
 General rules:
 - `--check-only` verifies the tool and module identities and the registered checker column without evaluating properties.
 - `target/apalache/summary.json` records the bound and return codes of every lane.
-- The solver run belongs to the operator-invoked `model-check-manual` workflow and to the `proofs` stage.
+- The model-checker run belongs to the operator-invoked `model-check-manual` workflow and to the `proofs` stage.
 - Normal Cargo suites do not run the external checker.
 
 `env -C docs/lean lake build` builds every Lean module except `docs/lean/Extracted/`.
@@ -115,7 +115,6 @@ The chainstate admission model step implements the state machine verified in `do
 | EpochCommit/Commit | 6e15b0e665761d4944b06ca27f87717ade49ff6f712022fb1bca7318a70bf57c | d9f59cdfb81075d2c0b73a92c7c5f452506e6f29f6a7e21c7002f6a400270242 | MaxHeight=4 | 128 | The registered MaxHeight=4 run timed out, so evidence for this model identity is unavailable. A separate MaxHeight=1 TLC run passed TypeOK, Safety, and ConditionalProgress: 670 distinct states, empty queue, depth 14, native exit 0. With public-read admission removed at MaxHeight=1, Safety failed after WriteBatch advanced the durable head before publication, native exit 12. The smaller run does not prove MaxHeight=4. Committed reads use the clean cache or engine and match the durable head. Successful public coin reads require an open phase with no pending blocks and match the published head. Unavailable means no successful observation, not an absent coin. The model folds reservation acquisition into Connect and publication, settlement, and release into Publish. WriteBatch and Crash model atomic head and coin updates only; they do not prove all RCV-03 obligations. Design model only. Random traces compare `CoinStore` with the reference model. They do not prove phase ordering, public admission, or full refinement | 14 | 14 | tlc |
 
 These outcomes use the pinned Apalache JAR. The NodeBudget model adds the receive-partition constants StagedBudget and ReceiveCeiling. CommittedFactsHandoff removes MaxVerified with the retired historical verification position. Other registered constants are unchanged. The full runs used a 3500 s limit per invocation and a 4096 MiB JVM heap. Each completed TLC graph had an empty queue. An Apalache timeout has evidence code 14.
-The Commit witness uses `Next /\ CycleAction` to select successive successful commits. Its source, initial state, constants, and invariants are unchanged. A violation on this subset is a counterexample to the original model; a passing subset would not prove the original model.
 
 On the superseded EpochCommit model, TLC with the pinned Apalache JAR reached 1599553 distinct states at depth 18. The queue was empty on Java 27.0.1.1 and 25.0.5.1. Neither runtime matches the pinned Java 25.0.5+8. The runs and their negative controls are not evidence.
 

@@ -14,7 +14,7 @@ Per [ecosystem-compatibility](contracts/ecosystem-compatibility.md) (`ECO-02`, `
 | [Fuzzing & corpus](#7-daily-fuzz-targets-and-qa-assets-corpus-provenance) | Implemented / tested |
 | [Crash recovery & reorgs](#8-chainstate-crash-recovery-and-reorg-evidence) | Implemented / tested |
 | [Ecosystem compatibility](#9-external-ecosystem-compatibility-matrix) | Per-surface evidence |
-| [USDT observability](#10-usdt--bpftrace-observability-validation) | ABI tested; live tracing planned |
+| [USDT observability](#10-usdt--bpftrace-observability-validation) | ABI tested; live bpftrace runs recorded |
 | [Core functional suite](#11-core-functional-suite-against-the-node-binary) | Measured baseline: 8 pass / 5 skip / 33 fail of 46 selected |
 | [Divergence monitor](#12-out-of-process-divergence-monitor-against-live-core) | Implemented / tested |
 ## 1. Live Bitcoin Core P2P and chain-identity differential
@@ -33,7 +33,7 @@ BITCOIN_RS_NODE="$PWD/target/release/bitcoin-rs" BITCOIN_RS_REFERENCE_BITCOIND="
 ```
 Artifacts: `acceptance-*.json` under the test process evidence directory.
 ## 3. Bitcoin Core script and transaction vectors
-Tier: in-tree reference vector evidence. Owners: `crates/consensus/tests.rs` (`script_tests.json`, `tx_valid.json`, `tx_invalid.json` script-verification columns). Its runnable rows are pinned as executed/skipped/mismatch. Its tx columns check script verification only, and `BADTX` non-script rows are skipped. The second owner is `crates/consensus/tests.rs`: vector loading/deserialization, script flag parsing, and legacy sighash, with no accept/reject comparison against expected validity.
+Tier: in-tree reference vector evidence. Owners: `crates/consensus/tests.rs` (`script_tests.json`, `tx_valid.json`, `tx_invalid.json` script-verification columns). Its runnable rows are pinned as executed/skipped/mismatch. Its tx columns check script verification only, and `BADTX` non-script rows are skipped. The same file also covers vector loading/deserialization, script flag parsing, and legacy sighash, with no accept/reject comparison against expected validity.
 ```sh
 cargo test --locked -p bitcoin-rs-consensus --test suite core_vectors:: && cargo test --locked -p bitcoin-rs-consensus --test suite vectors::
 ```
@@ -44,7 +44,7 @@ cargo test --locked -p bitcoin-rs-consensus --test suite shared_sighash:: && car
 cargo test --locked -p bitcoin-rs-consensus --test suite primitives_differential:: && cargo test --locked -p bitcoin-rs-consensus --test suite primitives_bip_vectors::
 ```
 ## 5. libbitcoinkernel oracle and scoped native parity
-Tier: in-tree oracle and differential evidence. Related: [validation-default](contracts/validation-default.md) (`VAL-02` proof boundaries). Owners: `crates/consensus/tests.rs` (Core vectors via `verify_tx_scripts`; `BADTX` excluded; kernel-vs-vector oracle, not native-vs-kernel over the full corpus). Second owner: `crates/consensus/tests.rs` (kernel vs native accept/reject on six mainnet fixtures `legacy_p2pk/p2pkh`, `p2sh_spend`, `segwit_v0_spend`, `taproot_keypath/scriptpath_spend`, all `interpreter_parity: true`, plus Taproot script-path non-vacuity; provenance `testdata/consensus/vectors/scripts/README.md`). Third owner: `crates/consensus/tests.rs` (native vs kernel on synthetic consensus-limit boundaries: 10000-byte script, 201 ops, 520-byte push, 1000-deep stack, 20-key multisig, taproot control-block size and annex shapes, nonstandard-but-valid NOP1, OP_CODESEPARATOR). Prerequisites: `libboost-dev`, `cmake`, C++ toolchain.
+Tier: in-tree oracle and differential evidence. Related: [validation-default](contracts/validation-default.md) (`VAL-02` proof boundaries). Owners: `crates/consensus/tests.rs` (Core vectors via `verify_tx_scripts`; `BADTX` excluded; kernel-vs-vector oracle, not native-vs-kernel over the full corpus). The same file also covers kernel vs native accept/reject on six mainnet fixtures (`legacy_p2pk/p2pkh`, `p2sh_spend`, `segwit_v0_spend`, `taproot_keypath/scriptpath_spend`, all `interpreter_parity: true`, plus Taproot script-path non-vacuity; provenance `testdata/consensus/vectors/scripts/README.md`). It also covers native vs kernel on synthetic consensus-limit boundaries (10000-byte script, 201 ops, 520-byte push, 1000-deep stack, 20-key multisig, taproot control-block size and annex shapes, nonstandard-but-valid NOP1, OP_CODESEPARATOR). Prerequisites: `libboost-dev`, `cmake`, C++ toolchain.
 ```sh
 cargo test --locked -p bitcoin-rs-consensus --features kernel --test suite -- kernel_block_parity:: kernel_boundary_parity:: kernel_vector_parity:: --nocapture
 ```
@@ -86,7 +86,7 @@ cat docs/api/ecosystem-compat.toml
 timeout --signal=TERM --kill-after=30 900 bash scripts/verify-lightning-interop.sh --target cln --bitcoin-rs-bin <path-to-built-bitcoin-rs> --bitcoind-bin <path-to-bitcoin-core-31.1> --cln-bin <extract-dir>/usr/bin/lightningd --cln-release-archive <dir>/clightning-v26.06.9-Ubuntu-26.04-amd64.tar.xz --cln-library-path <dir>/libpq-probe/root/usr/lib/x86_64-linux-gnu
 ```
 ## 10. USDT / bpftrace observability validation
-Tier: in-tree probe ABI inspection; live tracing planned. Docs: [tracing](tracing.md). Owners: `crates/consensus/probes.d`, `crates/consensus/sdt_notes_tests.rs`, `docs/tracing/smoke.bt` (from Core `contrib/tracing`). Verifies static USDT probe notes (`net`, `validation`, `mempool`) match Core probe ABI; live `bpftrace`/BCC tracing remains planned.
+Tier: in-tree probe ABI inspection; live bpftrace runs recorded. Docs: [tracing](tracing.md). Owners: `crates/consensus/probes.d`, `crates/consensus/sdt_notes_tests.rs`, `docs/tracing/smoke.bt` (from Core `contrib/tracing`). Verifies static USDT probe notes (`net`, `validation`, `mempool`) match Core probe ABI; live `bpftrace` runs are recorded in that document's Smoke test section with `net:*` and `validation:block_connected` fired and no mempool event delivery claimed, while BCC tracing remains planned.
 ```sh
 # Verify enabled probe SDT notes in the test binary (or set SDT_ELF=$PWD/target/release/bitcoin-rs):
 cargo test --locked -p bitcoin-rs-consensus --features usdt --test sdt_notes

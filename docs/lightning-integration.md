@@ -205,8 +205,6 @@ supply chain services:
 | Tip and filter observation | Driven strictly within internal `SpvClient` and `ChainPoller` polling loops. External listeners cannot attach to the node native chain feed. | Closed |
 
 #### 4. Rust type identity and dependency qualification
-In Rust, type identity is nominal and bound to the specific crate instance and source: types
-defined across distinct crate sources, git revisions, or disparate builds cannot be unified.
 
 | Target | Declared `lightning` dependency | Resolved version | Compatibility with `tools/ldk` |
 | :--- | :--- | :--- | :--- |

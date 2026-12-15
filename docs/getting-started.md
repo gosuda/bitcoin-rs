@@ -251,13 +251,13 @@ For the tip hash only, use `getbestblockhash` with the same empty parameter list
 
 ## Capability state
 
-Index-backed queries expose the owner's capability state rather than treating unavailable data as empty. [contracts/indexing.md](contracts/indexing.md) owns the state vocabulary, readiness conditions, and exact query gating.
+Check which index a route uses before interpreting a miss. `/rest/tx` searches the mempool first. With `--txindex=false`, a miss returns HTTP 404 even for a confirmed transaction. That response does not prove absence from the chain. [contracts/indexing.md](contracts/indexing.md) defines index states, readiness, and query rules.
 
 ## Public consumers
 
 ### Esplora
 
-Public Esplora routes live under `/api`. Script/address routes require the applicable script-index capability. `/esplora` is the versioned backend superset; `/api/v1` belongs to the external mempool application, not this node.
+Public Esplora routes live under `/api`. Script/address routes require the applicable script-index capability. `/esplora` is the backend superset; `/api/v1` belongs to the external mempool application, not this node.
 
 Example regtest startup:
 
@@ -358,7 +358,7 @@ Startup replay distinguishes cold revalidation from recovery after an accepted c
 
 ## Validation engine
 
-`--validation-engine` (also `BITCOIN_RS_VALIDATION_ENGINE` or `validation_engine` in TOML) selects which script-verification engine validation runs on. The node resolves the setting once at startup and passes it to every script-verification seam. `--validation-mode` above is a separate policy and is unchanged. Layers run in the documented precedence: defaults, then config file, then environment, then CLI. An operator override at any of them wins over the layer below.
+`--validation-engine` (also `BITCOIN_RS_VALIDATION_ENGINE` or `validation_engine` in TOML) selects which script-verification engine validation runs on. The node resolves the setting once at startup and passes it to every script-verification seam. `--validation-mode` above is a separate policy and is unchanged.
 
 - `native` (default): the native Rust interpreter. It is compiled in every build.
 - `kernel`: Bitcoin Core's C++ engine (`libbitcoinkernel`). Requires a build with `--features kernel` (plus `cmake` and `libboost-dev`). The feature compiles kernel support in; the setting selects it.

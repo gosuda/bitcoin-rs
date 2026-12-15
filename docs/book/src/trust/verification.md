@@ -31,7 +31,7 @@ The full run is long. Use the narrowest cargo package for a local change.
 
 ## Fuzzing
 
-The repository has 23 libFuzzer targets under [`fuzz/fuzz_targets`](https://github.com/gosuda/bitcoin-rs/blob/main/fuzz/fuzz_targets). They cover P2P wire framing, BIP324 transport, block and transaction validation, script execution, snapshot and storage decoding, RPC and REST parsing, header sync, and reorg state. One target is a cross-implementation differential: `tx_differential` compares the native transaction decoder with `rust-bitcoin`. `script_differential` re-runs the native interpreter and checks determinism, flag monotonicity, and commitment-mismatch rejection.
+The repository has 31 libFuzzer targets registered in `fuzz/Cargo.toml`, with sources under [`fuzz/fuzz_targets`](https://github.com/gosuda/bitcoin-rs/blob/main/fuzz/fuzz_targets). They cover P2P wire framing, BIP324 transport, block and transaction validation, script execution, snapshot and storage decoding, RPC and REST parsing, header sync, and reorg state. One target is a cross-implementation differential: `tx_differential` compares the native transaction decoder with `rust-bitcoin`. `script_differential` re-runs the native interpreter and checks determinism, flag monotonicity, and commitment-mismatch rejection.
 
 Run one target from the repository root:
 
@@ -79,17 +79,17 @@ These tools prove bounded properties and named theorems. They do not prove that 
 
 ## TLA+ models
 
-Eight TLA+ modules model chain admission, datadir schema, index startup, peer leases, and mining projections: `ChainAdmission/Commit`, `ChainAdmission/Frontier`, `DatadirSchema/Marker`, `IndexOpen/Open`, `PeerLeases/Lease`, `PeerLeases/Session`, `ProjectionMining/Mining`, and `ProjectionMining/Projection`.
+The registered TLA+ modules are the rows of the per-module checker table in the formal verification contract. `scripts/check_models.py` parses that table and requires it to match the `.tla` files under `docs/models/`.
 
 ```
 python3 scripts/check_models.py
 ```
 
-The default, `--checker configured`, selects the checker registered for each module. All eight modules currently select TLC. It explores the complete finite state graph and checks `TypeOK`, `Safety`, and `ConditionalProgress` without a depth limit. Results record `k = null` and the state count. Use `--checker apalache` for separate bounded safety and temporal checks. Apalache starts at K = 128 or the module's floor, whichever is larger. It can halve a higher starting bound after resource exhaustion, but cannot go below the floor. All current floors are 128, so default runs cannot halve their bound. `--check-only` checks tool and model identities, not properties.
+The default, `--checker configured`, selects the checker registered for each module in the contract table. The TLC path explores the complete finite state graph and checks `TypeOK`, `Safety`, and `ConditionalProgress` without a depth limit. Results record `k = null` and the state count. Use `--checker apalache` for separate bounded safety and temporal checks. Apalache starts at K = 128 or the module's floor, whichever is larger. It can halve a higher starting bound after resource exhaustion, but cannot go below the floor. All current floors are 128, so default runs cannot halve their bound. `--check-only` checks tool and model identities, not properties.
 
 Read the evidence codes, not only the exit status. A counterexample is code 13. Code 14 means timeout, out-of-memory, or incomplete output. Code 16 means no run at or above the module's K floor. Codes 14 and 16 are unavailable evidence, not passes.
 
-The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. It records seven complete TLC checks. `ChainAdmission/Commit` remains blocked by an incomplete exhaustive run and a separate `TypeOK` counterexample. The full Apalache run also remains incomplete. A TLC result is not an Apalache result.
+The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. Its per-module table records complete TLC passes for 15 of the 17 registered modules, including `ChainAdmission/Commit` (275,788 distinct states), and timeouts with no verdict (evidence code 14) for `NodeBudget/NodeBudget` and the registered `EpochCommit/Commit` identity. The full Apalache run also remains incomplete. A TLC result is not an Apalache result.
 
 The default timeout is 3,600 seconds per solver invocation. This resource limit does not establish safety or progress.
 
@@ -119,9 +119,9 @@ That test reads the evidence document produced by `scripts/run-p2p-core-interop.
 cargo run --locked -p contract-index -- --check
 ```
 
-The check exits 0 in this checkout. The generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. `./scripts/ci-pr.sh contracts` runs the same check and also verifies the contract list in `docs/contracts/README.md`.
+The generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. `./scripts/ci-pr.sh contracts` runs the same check and also verifies the contract list in `docs/contracts/README.md`.
 
-A gap clause has no tagged artifact. It is not a waiver and not a pass. Closing one means adding the artifact and its tag, then regenerating the index in the same change-set. The count moves only when the tree moves.
+A gap clause has no tagged proof artifact. An owner tag alone is not proof. Add the proof and its tag, then regenerate the index in the same change.
 
 ## What no layer proves
 

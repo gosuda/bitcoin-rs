@@ -4,11 +4,11 @@ Each setting has a TOML key. Most also have an uppercase `BITCOIN_RS_*` environm
 
 ## File rules
 
-The `--config` file is strict. An unknown key is an error. The `--bitcoin-conf` file follows the Bitcoin Core file rules: keys without a mapping below are ignored, a line whose key starts with `-` is a parse error (`options in configuration file must be specified without leading -`), and the first `#` starts a comment. `rpcpassword` is the exception: a `#` in that line is refused as ambiguous because the parser cannot tell a comment from part of the password.
+The `--config` file is strict. An unknown key is an error. The `--bitcoin-conf` file follows the Bitcoin Core file rules: keys without a supported mapping are ignored, a line whose key starts with `-` is a parse error (`options in configuration file must be specified without leading -`), and the first `#` starts a comment. `rpcpassword` is the exception: a `#` in that line is refused as ambiguous because the parser cannot tell a comment from part of the password.
 
 Boolean values in `bitcoin.conf` follow Core's `InterpretBool`: an empty value is true, and any other value goes through Core's `LocaleIndependentAtoi`. That parser trims surrounding whitespace, accepts one leading `+` (but answers 0 for `+-`), parses only the numeric prefix of the value, and saturates out-of-range numbers at the 32-bit limits. So `dnsseed=2`, `dnsseed=+1`, `dnsseed=1abc`, and `dnsseed=2147483648` are true, while `dnsseed=0`, `dnsseed=true`, and `dnsseed=--1` are false.
 
-A key of the form `no<key>` negates a key that has a `bitcoin.conf` alias in the tables below, following Core's negation rule. For `norpcbind`, see the RPC rules below. `no<key>=1` (or any value that reads as true) stores the false reading: booleans become false, integer keys become `0`, string keys hold the word `0`, repeatable keys (`uacomment`, `onlynet`) become empty lists, and address, path, and `listen` keys are cleared. `no<key>=0` stores the true reading: booleans become true, integer keys become `1`, string and path keys hold the word `1`, repeatable keys still become empty lists, and an address key then refuses the word `1` as an invalid address, exactly like a literal line. Keys without a `bitcoin.conf` alias keep being ignored, with or without the `no` prefix.
+`no<key>` negates a supported `bitcoin.conf` key. The fee keys `minrelaytxfee`, `incrementalrelayfee`, and `dustrelayfee` reject negation. For `norpcbind`, see the RPC rules below. `no<key>=1` (or any value that reads as true) stores the false reading: booleans become false, integer keys become `0`, string keys hold the word `0`, repeatable keys (`uacomment`, `onlynet`) become empty lists, and address, path, and `listen` keys are cleared. `no<key>=0` stores the true reading: booleans become true, integer keys become `1`, string and path keys hold the word `1`, repeatable keys still become empty lists, and an address key then refuses the word `1` as an invalid address, exactly like a literal line. Keys without a `bitcoin.conf` alias keep being ignored, with or without the `no` prefix.
 
 A line, a key, and a value are trimmed with the space, tab, carriage return, and line feed characters only, as in Core; any other leading or trailing whitespace is part of the key or the value.
 
@@ -32,6 +32,8 @@ Environment booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `of
 | `storage_backend` | `BITCOIN_RS_STORAGE_BACKEND` | no | `rocksdb` |
 | `dbcache_mb` | `BITCOIN_RS_DBCACHE_MB` | `dbcache` | `450` |
 | `prune_target_mb` | `BITCOIN_RS_PRUNE_TARGET_MB` | `prune` | `0` |
+
+Mempool policy uses the same keys in TOML and `bitcoin.conf`: `minrelaytxfee`, `incrementalrelayfee`, `dustrelayfee`, `maxmempool`, `datacarrier`, `datacarriersize`, `permitbaremultisig`, `limitclustercount`, and `limitclustersize`. In TOML, quote the three fee rates in BTC/kvB. Use booleans for `datacarrier` and `permitbaremultisig` and integers for the other limits. For an environment variable, prefix the uppercase key with `BITCOIN_RS_`, as in `BITCOIN_RS_MINRELAYTXFEE`.
 
 `storage_backend` selects the underlying key-value engine. It accepts `rocksdb` (the default, always compiled), `surrealkv`, and `mdbx`. Build the binary with dependency-qualified Cargo feature `bitcoin-rs-node/surrealkv` or `bitcoin-rs-node/mdbx` to enable the corresponding optional engine; the binary does not expose bare `surrealkv` or `mdbx` forwarding features.
 

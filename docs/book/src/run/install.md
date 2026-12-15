@@ -60,7 +60,7 @@ Run a bitcoin-rs node
 
 The usage line that follows names the program as it was invoked (argv[0]). The rest of the output is the full flag list.
 
-Help output is the authoritative flag list for the binary in front of you. The [command-line reference](../reference/cli.md) mirrors it for this book's commit.
+Help output is the authoritative flag list for the binary in front of you. The [command-line reference](../reference/cli.md) explains the options and their defaults.
 
 ## Docker
 

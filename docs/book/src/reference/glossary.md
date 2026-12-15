@@ -6,7 +6,7 @@ The project's shared vocabulary is [`CONCEPTS.md`](https://github.com/gosuda/bit
 
 **Apply frontier.** The greatest height up to which every block has been validated and committed to the UTXO set in one unbroken run. One missing block at the frontier stalls all apply progress, which is how a slow peer freezes sync.
 
-**assumevalid.** Skipping script-signature verification for blocks at or below a trusted height while still performing every other consensus check. Mainnet defaults to the hash-pinned anchor; other networks default to height 0, and `--assume-valid-height 0` requests full verification.
+**assumevalid.** Skipping script-signature verification for blocks at or below a trusted height while still performing every other consensus check. Mainnet defaults to the hash-pinned anchor; other networks default to height 0. `--assume-valid-height 0` disables script skipping for incoming blocks. It does not select `--validation-mode full` or revalidate stored blocks.
 
 **BIP324 decoy packet.** A version-2 transport frame marked as a decoy, or a message-less frame of an empty or undefined type. It returns control to the session one packet at a time and does not count as receive activity, so a decoy-only peer expires on receive silence at 20 minutes.
 
@@ -30,7 +30,7 @@ The project's shared vocabulary is [`CONCEPTS.md`](https://github.com/gosuda/bit
 
 **Hash-pinned assume-valid anchor.** The mainnet checkpoint at height 938343 with block hash `00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac`. Script verification is skipped at or below it only after the active header chain is shown to contain that exact hash; sub-anchor and diverged chains verify fully.
 
-**Initial block download (IBD).** The one-time bulk process of downloading and fully validating the chain from the start point to the network's current best tip. It is the download-bound sync regime.
+**Initial block download (IBD).** The initial download and validation of the chain up to the network tip. With the mainnet default, the node can skip script checks only when the active header chain contains the exact pinned hash and the block is on that chain at or below the anchor. See **assumevalid**.
 
 **Mempool expiry.** Removal of transactions strictly older than 336 hours along with their in-pool descendants. Expiry runs after each committed admission and during reorg trim; a read-only preview never expires an entry.
 

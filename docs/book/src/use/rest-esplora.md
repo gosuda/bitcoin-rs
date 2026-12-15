@@ -1,6 +1,6 @@
 # REST and Esplora
 
-Turn on REST with `--rest=true`. Esplora-compatible routes are served on the JSON-RPC listener under `/api` and `/esplora` while `--esplora-enabled` is true. REST is off by default; those Esplora routes answer even when REST is off.
+Turn on REST with `--rest=true`. Esplora-compatible routes are served under `/api` and `/esplora` while `--esplora-enabled` is true: on the shared listener by default, or on the public listener with `--public-bind`. REST is off by default; those Esplora routes answer even when REST is off.
 
 > **Warning**: REST and Esplora are unauthenticated, as in Core. Anyone who can reach the listener can read chain and mempool data and can POST a transaction. Keep the listener on loopback or behind your own access control.
 
@@ -28,12 +28,12 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:45871/rest/chaininfo
 
 Routes are GET-only except for `POST /rest/getutxos.bin` and `POST /rest/getutxos.hex`. A format suffix selects the encoding: `.json` for `application/json`, `.hex` for `text/plain`, `.bin` for `application/octet-stream`.
 
-- `/rest/tx/{txid}` looks up a transaction. A confirmed transaction outside the mempool needs the transaction index; a lagging or disabled index answers 503, not an empty body.
+- `/rest/tx/{txid}` checks the mempool first. It looks up confirmed transactions only when the transaction index is enabled.
 - `/rest/block/{hash}` and `/rest/block/notxdetails/{hash}` return a block. The second form replaces transaction objects with transaction ids.
 - `/rest/blockpart/{hash}` returns the raw block and accepts only hex or binary.
 - `/rest/chaininfo` returns a chain summary. It accepts JSON only.
 - `/rest/mempool/info` and `/rest/mempool/contents` return the pool summary or its contents.
-- `/rest/headers/{hash}?count=N` walks forward by height from an active-chain hash. `count` defaults to 5 and must be between 1 and 2,000.
+- `/rest/headers/{hash}?count=N` walks forward by height from an active-chain hash. `count` defaults to 5 and must be between 1 and 2,000. A hash that is not on the active chain returns an empty result.
 - `/rest/getutxos/{txid}-{vout}...` looks up at most 15 outpoints. Add `/checkmempool` to include pool-created outputs, which carry Core's height sentinel `2147483647`.
 - `/rest/blockhashbyheight/{height}` returns the active hash at that height.
 - `/rest/deploymentinfo` reports native activation and script flags.
@@ -74,12 +74,12 @@ $ curl -s "http://127.0.0.1:45869/rest/headers/3e9c8412d0f5dc91599df01fae2e7336f
 
 ## REST status codes
 
-- 400 for malformed hashes, heights, outpoints, `count` values, and POST bodies.
-- 404 for an unknown route, a disabled REST gateway, a missing format suffix, or a well-formed identifier the node has never seen.
-- 503 when a required capability is not ready at the requested tip, when the chain generation moved during assembly, or when the two concurrent materialization permits are busy. Retry after a short delay.
-- 404 for a header hash that is not on the active chain, even when the header exists on a side branch.
+- 400 for malformed hashes, heights, outpoints, `count` values, or POST bodies. `/rest/deploymentinfo/<hash>.json` also returns 400 for an unknown hash.
+- 404 for an unknown route, a disabled REST gateway, a missing format suffix, or an unavailable block or transaction.
+- 503 when the two shared materialization permits are busy or the chain generation is unstable during `/rest/getutxos/checkmempool`. Retry for a fresh view.
+- 200 with an empty result for a headers hash that is not on the active chain: `[]` for JSON, an empty body for hex or binary, even when the header exists on a side branch.
 
-A coherent response never mixes a tip from one commit with coins or mempool rows from another. Unavailable is not empty: a lagging or disabled index never yields a successful empty body.
+A 404 from `/rest/tx` does not prove absence from the chain. With `--txindex=false`, even a confirmed transaction returns 404 after a mempool miss. With the index enabled, a miss returns 404, but an index error such as `Retry` or `Unavailable` returns 500.
 
 ## Esplora routes
 
@@ -126,14 +126,14 @@ $ curl -s http://127.0.0.1:45869/api/fee-estimates
 
 Chain history is paginated at 25 transactions per page. Cursors are exact lowercase txids. A malformed, uppercase, prefixed, unknown, or missing cursor restarts from the beginning; a valid cursor excludes itself and earlier entries. A lagging, rebuilding, or disabled capability returns the declared unavailable response instead of an empty success. Index lag and reorg map to 503; a storage failure maps to 500.
 
-The backend dialect adds `/esplora/internal/mempool/txs`, `/esplora/internal/block/{hash}/txs`, `/esplora/internal/txs`, and the batched outspend POST routes. Only declared backend routes exist. Mempool GET uses 25 transactions by default and accepts no value above 25. Each backend bulk POST accepts at most 25 entries, including duplicates. Transaction POST retains at most 16 MiB of distinct source transactions. Use the last transaction ID as the mempool cursor for the next page. An invalid or excessive limit returns 400. A source or response limit returns 503. On both Esplora namespaces, projecting transactions also returns 503 if the previous outputs need more than 16 MiB of working memory. Bulk responses stop at 16 MiB. If the full block exceeds this limit, read `/esplora/block/{hash}/txs/{start_index}` at offsets 0, 25, 50, and so on until the last page. All bulk routes share the expensive-query admission limit through response transmission.
+The backend dialect adds `/esplora/internal/mempool/txs`, `/esplora/internal/block/{hash}/txs`, `/esplora/internal/txs`, and the batched outspend POST routes. Mempool GET uses 25 transactions by default and accepts no value above 25. Each backend bulk POST accepts at most 25 entries, including duplicates. Transaction POST retains at most 16 MiB of distinct source transactions. Use the last transaction ID as the mempool cursor for the next page. An invalid or excessive limit returns 400. A source or response limit returns 503. On both Esplora namespaces, projecting transactions also returns 503 if the previous outputs need more than 16 MiB of working memory. Bulk responses stop at 16 MiB. If the full block exceeds this limit, read `/esplora/block/{hash}/txs/{start_index}` at offsets 0, 25, 50, and so on until the last page. All bulk routes share the expensive-query admission limit through response transmission.
 
 ## Listener behavior and limits
 
-The public listener checks `Host` against `--public-allowed-hosts` and refuses others with 403. Other methods on REST paths return 404; `HEAD /rest/chaininfo.json` is 404.
+Other methods on REST paths return 404; `HEAD /rest/chaininfo.json` is 404.
 
-Only the public Esplora surface sends CORS headers. REST and the backend Esplora surface send none. `--public-allowed-origins` controls the echoed origin; an empty list sends `*`. `--esplora-max-queries` limits concurrent expensive reads and defaults to 2. Shared materialization permits for full blocks and spent outputs can refuse a read with 503 under load.
+Only the public Esplora surface sends CORS headers. REST and the backend Esplora surface send none. `--esplora-max-queries` limits concurrent expensive reads and defaults to 2. Shared materialization permits for full blocks and spent outputs can refuse a read with 503 under load.
 
-The owner of every rule is [docs/rest-interface.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rest-interface.md). Clause [API-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-03-rest-dialect) governs REST status codes, and [API-09](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-09-esplora-dialects) governs the two Esplora dialects. The wallet-facing projection is described in [docs/contracts/wallet-facing.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/wallet-facing.md).
+Route and status details are described in [docs/rest-interface.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rest-interface.md). Clause [API-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-03-rest-dialect) governs REST status codes, and [API-09](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-09-esplora-dialects) governs the two Esplora dialects. The wallet-facing projection is described in [docs/contracts/wallet-facing.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/wallet-facing.md).
 
 Next: [ZeroMQ notifications](zmq.md) publish block and mempool events as they commit.

@@ -31,7 +31,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 
 The clippy profiles are not one command. They can be run as a whole or split into lanes: `services` and `node-runtime`. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features, checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. A clippy run over only the workspace misses those per-crate feature sets.
 
-The test lanes use `cargo nextest` when it is installed. Without nextest they fall back to `cargo test --no-fail-fast`. The two runners execute the same tests because the tree has no doctests.
+The test lanes use `cargo nextest` when it is installed and fall back to `cargo test --no-fail-fast` without it. The two runners are not identical in coverage: `cargo nextest` does not run doctests, while the `cargo test` fallback in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
 
 `cargo deny` failures are bug reports, not lint noise. The deny lane resolves the storage backends and the kernel graph without building the kernel.
 
@@ -49,13 +49,13 @@ Replace the package and target with the owner you changed. A single test name na
 cargo test --locked -p bitcoin-rs-consensus --lib superfluous_segwit_marker_is_rejected
 ```
 
-That second command ran in this checkout and passed. The exact filter is useful when a contract test names the behavior.
+The exact filter is useful when a contract test names the behavior.
 
 For a formatting-only change, run `./scripts/ci-pr.sh fmt`. For a contract or evidence-index change, run `./scripts/ci-pr.sh contracts`. For a proof-owning change, run `./scripts/ci-pr.sh proofs`.
 
 ## What CI runs
 
-Pull requests run `fmt`, `deny`, `contracts`, `clippy`, and `test-crates` in parallel jobs. Merge-group requests add `book`, `test-binary`, and `test-workspace`, plus the kernel-consensus and full-node-compile lanes. Main pushes and manual dispatches add the full-node feature set with the C++ kernel and `--include-ignored` consensus vectors. They also run the kernel oracle, the Core differential lane, and native-script evidence.
+For pull requests, the lint job runs `fmt`, `deny`, and `contracts`. Separate lanes run `clippy` and `test-crates`. Merge groups run `book`, `test-binary`, `test-workspace`, kernel Clippy checks, and kernel parity tests. Pushes to `main` and manual deep runs also exercise the full node with the C++ kernel, consensus vectors with `--include-ignored`, the kernel oracle, the Core differential lane, and native-script evidence.
 
 The compatibility campaign runs MSRV, dependency-range, and feature-matrix lanes. The model-check workflow is manual. The documented lane list is in [`CONCEPTS.md`](https://github.com/gosuda/bitcoin-rs/blob/main/CONCEPTS.md) under CI lane parity, and [`CONTRIBUTING.md`](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md) owns the pull-request verification rules.
 
@@ -63,7 +63,7 @@ The compatibility campaign runs MSRV, dependency-range, and feature-matrix lanes
 
 ## Read a gate result
 
-The fmt gate prints nothing when it passes. In this checkout it exited 0. The contracts gate prints the build line and the checker invocation:
+The fmt gate prints nothing when it passes. The contracts gate prints the build line and the checker invocation:
 
 ```
 $ ./scripts/ci-pr.sh contracts

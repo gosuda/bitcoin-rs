@@ -62,7 +62,7 @@ struct DurableHead {
 - Any malformed row MUST fail closed at load instead of decoding to absence.
 - The head record lives in the chainstate key-value store and the ordered protocol is owned by `crates/chain`.
 - One epoch or one disconnect commits one atomic named-family batch.
-- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-22`) when the coin store tracks coin statistics and the batch writes a new durable head, and the script attestation row. Coins and the head commit together. Coin statistics join that batch when the preceding condition holds.
+- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-22`) when the coin store tracks coin statistics and the batch writes a new durable head, and the script attestation row.
 - Appended body bytes and the blocks directory are synced before the batch MAY name them.
 - Coins commit directly in the engine `coins` keyspace in the atomic storage batch.
 - Undo records, body locators, and coin replacements in the batch make the committed tip recoverable.
@@ -317,7 +317,7 @@ The crash and error points produce exactly these results:
 - `CURRENT_SCHEMA` is the authoritative chainstate schema version.
 - `CURRENT_SCHEMA` increments only when the durable root format changes.
 - The fee estimator carries its own estimator-owned version.
-- The P2P discovery store its own discovery-owned version.
+- The P2P discovery store carries its own discovery-owned version.
 - The index carries its own durability marker (`[0x00, b'V']`, currently row-format 11) with full-reset rebuild on mismatch.
 - None of these increment `CURRENT_SCHEMA`.
 - A missing or unknown owner-local version never fails node startup.
@@ -542,5 +542,5 @@ The crash and error points produce exactly these results:
 
 ## Vocabulary
 
-Terms used above are defined in [`../../CONCEPTS.md`](../../CONCEPTS.md): ordered commit protocol, durable root, `DurableHead`, `CommitId`, `CapabilityState`.
+Shared project vocabulary lives in [`../../CONCEPTS.md`](../../CONCEPTS.md). This contract defines the ordered commit protocol, the durable root, `DurableHead`, and `CommitId` where they first appear; `CapabilityState` is defined in `crates/index/src/capabilities.rs`.
 

@@ -1,6 +1,6 @@
 # Peer-to-peer networking
 
-Inbound peers enter through a listener; outbound peers are redialed by one drain thread from the address book, feelers, and pinned peers. Both paths end in the same handshake and peer machine, and the node negotiates BIP324 v2 transport by default.
+A listener accepts inbound connections. One thread drains the outbound queue and starts a separate thread for each dial. Fixed peers enter the queue directly. Without fixed peers, the address-maintenance worker selects candidates from the address book. Both directions use the same peer state machine and default to BIP324 v2.
 
 The wire protocols live in [`crates/p2p`](https://github.com/gosuda/bitcoin-rs/tree/main/crates/p2p), and sync, dispatch, and orchestration live in [`crates/node/src/p2p`](https://github.com/gosuda/bitcoin-rs/tree/main/crates/node/src/p2p). Wire compatibility and deviations are owned by [docs/contracts/p2p-wire.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/p2p-wire.md) and [docs/policies/p2p-compatibility.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md).
 
@@ -39,7 +39,7 @@ A `:0` entry therefore does not reveal the chosen port in the log.
 
 One thread named `bitcoin-rs-p2p-outbound-drain` ticks every second. Each tick reaps finished dials, retires extra full-relay connections every 45 seconds, and starts dials for parked work when capacity frees. The default slot counts are 8 full-relay peers, 2 block-relay-only peers, and 200 total connections.
 
-Automatic peers have no per-peer retry timer. The drain re-selects from `AddressBook` each tick. Pinned and manual peers retry from 1 second up to 60 seconds, with the delay reset when the peer is seen ready. A dial runs on its own thread and carries `DialPurpose::{Regular, Feeler, Anchor}`.
+Automatic peers have no per-peer retry timer. When no fixed peers are configured, the `bitcoin-rs-address-maintenance` worker re-selects candidates from `AddressBook` each second and sends them to the drain thread. Pinned and manual peers retry from 1 second up to 60 seconds, with the delay reset when the peer is seen ready. A dial runs on its own thread and carries `DialPurpose::{Regular, Feeler, Anchor}`.
 
 A v2 dial that receives no handshake bytes retries once over v1 with failure accounting suppressed. That covers a peer that cannot speak BIP324 but is otherwise reachable.
 
@@ -115,9 +115,13 @@ Wire ingress is bounded: `addr` and `addrv2` messages accept at most 1000 entrie
 
 ## Header sync
 
-`BlockSync` owns header requests. A request goes to one selected peer, records `AwaitingResponse`, and times out after 5 seconds. A timeout disconnects the source rather than leaving a stalled request in place. A chain-sync probe fires after 20 minutes without progress, and up to 4 outbound peers are protected from eviction while syncing.
+`BlockSync` selects one peer and records `AwaitingResponse`. Ordinary requests time out after five seconds. Below the work floor or during presync, a timeout disconnects the source. After 20 minutes without progress, a chain-sync probe gives the peer two minutes to answer before eviction. Up to four outbound peers are protected while syncing.
 
-A peer page that continues a live presync state passes through `HeadersSyncState::process`, which decides presync, redownload, or final phase. `BlockSync::presync_fork` decides admission for every other nonempty peer page whose first parent is known and valid: it checks that the page is self-valid and compares its work with the anti-DoS work threshold. A page whose first parent is unknown is refused, and a page whose first parent is `Invalid` goes to `admit_headers`, which stores none of it. Empty pages and `submitheader` do not go through this gate (`P2P-10`). A nonempty page without a source goes through the same gate if its first parent is known and valid. A staged body keeps its recorded source after the peer disconnects. The node retries its header without starting a presync session. Only pages that clear the work gate reach `Chainstate::admit_headers`, the final admission check, and presync pages reach it only as their `ready_headers`. The sync contract is [docs/contracts/synchronization.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/synchronization.md) (`SYNC-01` through `SYNC-07`).
+`HeadersSyncState::process` handles pages in an active presync session. Only `ready_headers` reach `Chainstate::admit_headers`. For other nonempty pages with a known, valid first parent, `BlockSync::presync_fork` checks the page and its work, even without a peer source. Pages that clear the work threshold go directly to `Chainstate::admit_headers`.
+
+An unknown first parent causes refusal. Empty pages and pages with an `Invalid` first parent reach admission but store nothing. `submitheader` bypasses the presync gate (`P2P-10`). A staged body keeps its source after disconnect. The node can retry its header without starting presync.
+
+See [docs/contracts/synchronization.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/synchronization.md) (`SYNC-01` through `SYNC-07`).
 
 ## Contract clauses
 

@@ -6,7 +6,7 @@ The [adoption policy](policies/bip-adoption.md) owns promotion decisions, and th
 [evidence inventory](api/ecosystem-compat.toml) owns recorded external runs.
 
 **Support:** ✅ Implemented · ◐ Partial · 🧪 Experimental (default-off or
-draft-pinned) · ☐ Planned (unmerged PR or issue) · ❌ Unsupported.
+draft-pinned) · ☐ Planned (unmerged PR or active issue) · ❌ Unsupported (including deferral-only notes and rejected issues).
 
 **External evidence:** ✓ Recorded run of an unmodified external consumer for
 the noted scope · - No recorded external qualification for this capability.

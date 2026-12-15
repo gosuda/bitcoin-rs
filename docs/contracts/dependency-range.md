@@ -79,7 +79,7 @@ Proof: `scripts/check-dep-range.sh minimal` resolves the lower endpoint and chec
 - Their bans and sources sections document the forced-external splits only.
 - Bans and sources stay root-scoped.
 - `tools/ldk` has no deny coverage; only `--locked` checks apply to its lockfile.
-- Their only `serde_json` edges are third-party: `corepc-types`, `tracing-subscriber`, and `config` in the template provider.
+- Only `corepc-types` and `tracing-subscriber` depend on `serde_json` in these side workspaces.
 - No first-party crate in those workspaces names `serde_json`.
 - Wall-clock time MUST come from `std::time`.
 - Monotonic timing MUST come from `quanta`.
@@ -97,8 +97,8 @@ Proof: `scripts/check-dep-range.sh minimal` resolves the lower endpoint and chec
 - Four version-scoped exceptions are approved: `hex_lit@0.1.1` (MITNFA), `xxhash-rust@0.8.19` (BSL-1.0), and `fn-dsa-vrfy@0.3.0` and `fn-dsa-comm@0.3.0` (Unlicense). `fn-dsa-vrfy` compiles only with the optional `p2mr-pqsig` feature of `bitcoin-rs-consensus`. `fn-dsa-comm` also compiles without that feature, because the dev dependencies `fn-dsa-kgen@0.3.0` and `fn-dsa-sign@0.3.0` of `bitcoin-rs-consensus` use it. `cargo deny check licenses` does not encounter these two dev dependencies, so they have no exception.
 - Sources for the root workspace lockfile are restricted to the crates.io registry by `deny.toml` `[sources]`.
 - Unknown registries and git sources are denied.
-- The `deny` job in `ci.yml` owns the full `cargo deny check` (advisories, bans, licenses, sources).
-- The `deny` job in `ci.yml` also owns side-workspace `advisories` through each workspace scoped config.
+- The `lint` job in `ci.yml` runs `./scripts/ci-pr.sh deny` for advisories, bans, licenses, and sources.
+- The same script checks `advisories` for each covered side workspace with its own configuration.
 - The DEP-01 lanes run `check bans` only.
 
 ## Selected range prerequisites
@@ -146,9 +146,9 @@ Empty backend markers on non-storage crates are not combinations.
 - Each row is one combination CI MUST `cargo check` independently.
 - The `pure` lane covers engine-free crates such as `bitcoin-rs-consensus` (`--no-default-features`, and `--features usdt`).
 - These consensus rows check only the library target. Their test dependencies require the RocksDB native prerequisites.
-- Proof: `scripts/check-feature-matrix.sh pure` executes the `consensus-native` and `consensus-usdt` rows in `scripts/feature-matrix.tsv` with `--lib`; the `feature-combinations` pure job in `.github/workflows/compatibility-campaign.yml` skips `.github/actions/native-deps`.
+- Proof: `scripts/check-feature-matrix.sh pure` executes the `consensus-native` and `consensus-usdt` rows in `scripts/feature-matrix.tsv` with `--lib`; the `pure` lane of the scheduled `features` job needs no native setup.
 - The `native` lane checks all consensus targets for both combinations and runs the feature-off and feature-on `sdt_notes` tests.
-- Proof: `scripts/check-feature-matrix.sh native` executes the `consensus-native-tests` and `consensus-usdt-tests` rows after native prerequisites, and `.github/workflows/compatibility-campaign.yml` runs `crates/consensus/sdt_notes_tests.rs::embedded_sdt_notes_match_core_layout` for both feature-off and feature-on builds.
+- Proof: `scripts/check-feature-matrix.sh native` executes the `consensus-native-tests` and `consensus-usdt-tests` rows after native prerequisites, and the scheduled `features` job runs `crates/consensus/sdt_notes_tests.rs::embedded_sdt_notes_match_core_layout` for both feature-off and feature-on builds.
 - `lane=native` requires cmake, libboost (kernel), or C storage engines.
 - Kernel rows (`portable-kernel`, `full-node`, `consensus-kernel`) are capability builds with `kernel` compiled in.
 - Engine selection stays runtime via `validation.engine`.
@@ -165,6 +165,6 @@ Empty backend markers on non-storage crates are not combinations.
 - Empty backend markers are not combinations.
 - The matrix lists none.
 - Owner: `bin/bitcoin-rs/tests/gates/g17_dependency_direction.rs` via `bin/bitcoin-rs/tests/support/dependency_graph.rs`.
-- Proven by `scripts/check-feature-matrix.sh` in the `compatibility-campaign.yml` `feature-combinations` job.
+- Proven by `scripts/check-feature-matrix.sh` in the `features` job of `scheduled.yml`.
 - Proven by `scripts/tests/test_feature_matrix.py` for root and nested resolution and offline regression.
 - Proven by `cargo test -p bitcoin-rs --test suite g17_dependency_direction::`.

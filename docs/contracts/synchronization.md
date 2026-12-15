@@ -173,7 +173,7 @@ Distinguish, and never conflate:
 - Only the named execution evidence below discharges it.
 - The event loop sends a coalesced wake to the chain-owned network writer. The writer runs `BlockSync::tick`. A queued wake does not hold an apply or follower fence.
 - The sync tick does not drive the index worker.
-- Index worker work: the worker has its own wake/timeout reconciliation loop (`crates/index/src/runtime/reconciliation.rs`, with revision-coalesced quiet wait, 1 s `recv_timeout` tick, and `IDX-08`).
+- Index worker work: the worker has its own wake-driven reconciliation loop (`crates/index/src/runtime/reconciliation.rs`, with a 100 ms revision-coalesced quiet wait, a 100 ms buffered-batch deadline, and `IDX-08`).
 - Committed chain effects send its wakes (`crates/node/src/chain_effects.rs::wake_index`).
 - Sync tick and index wakes are separate drivers.
 - Post-commit mining/announce: committed chain effects drive them in commit order (`EVT-02` step 7).

@@ -46,9 +46,9 @@ Those values come from `MempoolLimits::default()` and the enforced standardness 
 | Full RBF | Always on; signaling does not decide admission. |
 | Ordering | Exact graph ordering, reported as `optimal: true`. |
 
-Sigops are bounded per transaction at 16,000 BIP141 cost. Policy weight is `max(wire_weight, sigops * 20)`, and policy vsize is that weight divided by four, rounded up. TRUC rules apply to versions 1 through 3: a root is at most 10,000 adjusted vbytes, a child at most 1,000, and at most one unconfirmed ancestor and one descendant are allowed. Ephemeral dust allows one dust output only when both base and modified fees are zero, and a child must spend all of it.
+Sigops are bounded per transaction at 16,000 BIP141 cost. Policy weight is `max(wire_weight, sigops * 20)`, and policy vsize is that weight divided by four, rounded up. An unconfirmed parent and child must agree on whether they use version 3. For version 3, a root is at most 10,000 adjusted vbytes, a child at most 1,000, and at most one unconfirmed ancestor and one descendant are allowed. Ephemeral dust allows one dust output only when both base and modified fees are zero, and a child must spend all of it.
 
-Packages are scoped. `submitpackage` accepts a singleton or one parent and one child, with Core individual-first partial acceptance. Wider packages, replacement inside a package, and capacity eviction are refused. `testmempoolaccept` previews without mutating membership, the estimator, or relay state.
+`submitpackage` accepts a singleton or one child after up to 24 independent direct parents (at most 25 transactions), with Core individual-first partial acceptance. Package replacement is limited to singletons and one-parent, one-child packages (including eligible TRUC siblings), not multi-parent packages. Capacity trimming can evict lower-ranked resident chunks and refuses before insertion if trimming would remove a new member. `testmempoolaccept` previews without mutating membership, the estimator, or relay state.
 
 ## Where this differs from Core
 
@@ -68,7 +68,7 @@ Replacement errors include `insufficient fee`, `replacement-failed`, `too many p
 
 `--persist-mempool` defaults to `true`. The TOML key is `persist_mempool`; the environment name is `BITCOIN_RS_PERSIST_MEMPOOL`.
 
-With persistence enabled, the node reads `<data-dir>/mempool-snapshot.dat` at startup. It saves the live pool automatically on clean shutdown if teardown has not failed and the node is not closed for recovery. There is no periodic save. Fee-estimator history has a separate file.
+With persistence enabled, the node reads `<data-dir>/mempool-snapshot.dat` at startup. It saves the live pool automatically on clean shutdown if teardown has not failed and the node is not closed for recovery. There is no periodic save. Fee-estimator history is stored separately in `fee-estimator-history.dat`.
 
 Two settings control the file size and the time available to restore or import transactions:
 

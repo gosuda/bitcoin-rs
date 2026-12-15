@@ -116,7 +116,8 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 - Every `shim/sitecustomize.py` patch is disclosed with the node gap it
   bridges, carries an env var that disables it so the raw failure reproduces,
   preserves upstream post-conditions where it applies, and is deleted once
-  the node-side gap closes.
+  the node-side gap closes. Patches (2) and (3) have disable switches.
+  Patch (1) is unconditional and does not meet this requirement.
 - Measured reports are scoped to exactly the selected candidate list
   (`tests/clean-candidates.txt`): failures are triaged to numbered node gaps
   or harness causes, and no compatibility claim is extrapolated to scripts

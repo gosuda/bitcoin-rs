@@ -545,10 +545,10 @@ Owners:
   - Scratch creation failures return the existing I/O refusal with the failing path.
   - Each phase removes its temporary work directory when it finishes.
   - Proof: `crates/index/tests.rs` (`export_then_restore_serves_the_same_queries_as_backfill`) starts with no receiver scratch directory, checks restored queries against backfill, and checks that temporary directories are removed.
-  - The row stream writes the receiver's 80-byte header for every height from 0 to the base (from its block tree, not the bundle).
-  - The stream then writes the `TxConfirmed` rows.
-  - A batch commits after 65,536 rows (headers included) or 8 MiB.
-  - Each batch is an ordinary fenced write.
+  - The import collects the receiver's 80-byte header for every height from 0 to the base (from its block tree, not the bundle) and writes missing headers into `BlockHeaders` during attachment.
+  - The import decodes the artifact into spill runs, orders the records, and passes them with a `tx_lookup_seal` to `attach_streamed_tx_lookup`.
+  - `stage_streamed` merges the spill runs and ingests the sorted `ColumnFamily::TxDir` rows via `ingest_sorted` under a new segment generation id.
+  - The sealing commit that writes the format marker, missing headers, segment metadata, floor, and watermark is a single ordinary fenced write (`commit_ordinary`).
   - The `TxLookup` watermark (base height and hash) and floor are written only in the final commit.
   - The watermark appears with that commit or not at all.
   - The apply pass hashes the artifact again and aborts before final commit if bytes differ from validated bytes.
@@ -702,19 +702,19 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 
 ### Compact-filter data and serving
 
-- `index/filters.rs` selects BIP158 basic-filter scripts and owns BIP157 hash and header commitments.
+- `crates/index/src/segment/tail.rs` (`build_filter`, `append_filter`) and `crates/index/src/segment/bulk_builder.rs` (`build_block_filter`, `filter_header`) select BIP158 basic-filter scripts and compute BIP157 filter hashes and chained header commitments; `crates/index/src/index/filters.rs` defines only the `BasicFilter` record.
 - `bitcoin::bip158::GcsFilterWriter` owns deduplication and encoding (P=19, M=784931), without a second block decode.
-- Proof: pinned Core-vector and same-block-spend tests in `index/filters.rs`.
+- Proof: pinned Core-vector and same-block-spend tests in `crates/index/src/segment.rs` (`core_filter_vectors_read_back_through_the_segment_snapshot`, `oversized_scripts_stay_in_basic_filters`, `same_block_spends_resolve_locally_and_empty_filters_encode_zero`).
 - Inputs are distinct nonempty output scripts excluding OP_RETURN, plus nonempty spent-prevout scripts.
 - Same-block spends resolve from the parsed block before consulting the existing authoritative undo record.
 - Genesis outputs and oversized scripts follow BIP158, not UTXO admission rules.
 - There is no second UTXO set or consensus-validation path.
-- The existing format-6 `UtxoMeta` table gains an additive namespace:
-  - `01 46 || block_hash` stores `filter_hash || filter_header || serialized_filter` (hashes in wire byte order).
-  - Watermark key `00 46` stores the usual height and hash.
+- Under the current format-11 index layout, compact-filter rows live in `ColumnFamily::Filters` alongside `UtxoMeta` metadata:
+  - In `ColumnFamily::Filters`, `generation_BE8 || height_BE4` stores `block_hash || filter_hash || filter_header || serialized_filter` (96-byte prefix; hashes in wire byte order).
+  - Watermark key `00 46` in `UtxoMeta` stores the usual height and hash.
 - Rows, header-chain advancement, cursor, and watermark commit atomically through the existing writer fence.
-- No storage table or schema conversion is introduced.
-- Selective reset deletes only this prefix and watermark.
+- `attach_compact_filter_segment` refuses an existing watermark with `WatermarkMismatch`. Without a watermark, it returns `CompactFiltersPopulated` if it finds legacy `01 46` rows in `UtxoMeta` or any rows in `ColumnFamily::Filters`. It does not convert either layout in place. An unsupported format at startup follows `IDX-05`.
+- Selective reset deletes the `Filters` family rows, its `IdxMeta` segment metadata, the legacy `01 46` prefix in `UtxoMeta`, and the watermark.
 - Rollback removes the disconnected block's row before reconnecting the active branch.
 - Activation after IBD backfills from genesis using existing bounded batches.
 - The node MUST retain all required block bodies and undo records.

@@ -1,8 +1,8 @@
 # Node lifecycle
 
-`Node::start` returns a running node. `Node::shutdown` stops it and publishes the clean checkpoint. Dropping the node without calling `shutdown` runs the same ordered teardown in startup-abort mode and publishes no checkpoint (`EMB-07`).
+`Node::start` returns a running node. `Node::shutdown` stops it and publishes a checkpoint when shutdown is clean and an applied tip exists. Dropping the node without calling `shutdown` runs the same ordered teardown in startup-abort mode and publishes no checkpoint (`EMB-07`).
 
-Both outcomes go through `crates/node/src/lifecycle.rs::start_node` and `NodeServices::teardown`; there is one lifecycle implementation, not two (`EMB-01`).
+`Node::start` uses `crates/node/src/lifecycle.rs::start_node`. Both shutdown paths use `NodeServices::teardown` (`EMB-01`).
 
 ## Start
 
@@ -17,11 +17,11 @@ Every worker, socket owner, and channel end is recorded in a startup guard at cr
 
 `Node::start` passes `install_signals = false` to `start_node`, so an embedded node does not install process signal handlers. The daemon's `run()` passes `true` and wires `SIGTERM` and `SIGINT` into the same shutdown path. An embedder that wants signal-driven shutdown passes its own receiver through `RuntimeInputs::with_shutdown`.
 
-The node never creates, enters, or retains a runtime. Both `start` and `shutdown` are futures that run on the caller's executor (`EMB-02`).
+The node never creates, enters, or retains a runtime. Both `start` and `shutdown` are futures that the caller polls on its executor (`EMB-02`); `Node::start` and `Node::shutdown` run lifecycle work on a spawned `bitcoin-rs-embed-lifecycle` thread, and `Node::start` also starts the `bitcoin-rs-embed` request worker for async `Node` calls.
 
 ## Readiness
 
-There is no ready flag and no sleep. `Node::start` returns after storage open, recovery, and thread spawn, and the first `snapshot()` reflects the resumed applied tip. That snapshot is the readiness fact.
+`Node::start` returns after storage open, recovery, and thread spawn. The first `snapshot()` reflects the resumed applied tip, not node readiness; call `Node::is_ready()` for the readiness predicate (`SYNC-01`).
 
 ```rust
 let node = runtime.block_on(Node::start(config, RuntimeInputs::default()))?;
@@ -47,7 +47,7 @@ The P2P listener logs its configured address, not the bound one. A run with `--p
 
 ## Shutdown
 
-`Node::shutdown(self)` consumes the node and runs the ordered sequence exactly once; repeated entry is inert (`EMB-07`). The order matters because later stages depend on earlier ones having stopped:
+`Node::shutdown(self)` consumes the node and runs the ordered sequence exactly once; repeated entry is inert (`EMB-07`). The list below describes the `EMB-01` contract. The implementation differs on step 1: it signals shutdown and drains commit producers and pruning before stopping the index. It still requires the index to release its stores before checkpoint publication.
 
 1. The derived-index worker stops first under a bounded join. If it cannot stop, the teardown records `JoinDeadlineExceeded`, poisons the namespace, and never publishes a checkpoint while detached index I/O could still write.
 2. The chainstate shutdown latch triggers. The node latch is a child of the chainstate latch (`crates/node/src/state/open.rs`), so a chainstate failure reaches every node worker.
@@ -55,7 +55,7 @@ The P2P listener logs its configured address, not the bound one. A run with `--p
 4. A clean checkpoint publishes only if every prior stage succeeded. The first failure is remembered while later stages still run.
 5. Fee-estimator history is saved, and the mempool snapshot is saved when `persist_mempool` is on and the teardown is clean.
 
-An injected shutdown receiver is served by one named forwarder thread. The forwarder waits on that receiver and on the node latch, so teardown ends it even when the caller keeps its sender open (`EMB-09`). No store handle outlives shutdown.
+The shutdown forwarder waits for the injected receiver or a stop signal from teardown. It can exit even when the caller keeps its sender open (`EMB-09`). A timed-out index worker can still hold a store handle. The node reports an error and refuses to publish a clean checkpoint.
 
 After a clean shutdown, the log ends with:
 

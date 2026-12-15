@@ -41,11 +41,11 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Snapshot restoration MUST NOT emit blanket relay notifications.
 - The existing P2P relay worker separately resumes saved pending initial broadcasts for successfully re-admitted entries.
 - The gateway clones one `MutationResult` into the envelope for each committed non-empty batch with an attached observer.
-- In this way, the gateway can both enqueue publication and return the original result.
+- The gateway queues the copy and returns the original result.
 - Publication of empty results enqueues nothing, allocates nothing, and spawns no thread.
 - Publication with an absent observer enqueues nothing, allocates nothing, and spawns no thread.
 - Internal admission-state updates MUST NOT depend on an observer being present or making progress.
-- Observers are best-effort mirrors.
+- Publication does not determine whether a mutation commits.
 - Observer errors and panics MUST NOT affect the committed mutation.
 - The gateway MUST NOT hold any gateway lock across an observer call.
 - An observer MAY re-enter the gateway.
@@ -233,7 +233,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - It drops announcements whose exact connection token is no longer live.
 - A same-address reconnect cannot inherit the old allocation.
 - A body with another live announcer stays resident.
-- These private defaults and indexes have one owner.
+- The gateway owns the orphan limits and indexes.
 - RPC missing-input rejections do not populate peer orphan state.
 - An out-of-range output index on a resident mempool parent is rejected under the same token and retry-claim checks.
 - It is not retained as an orphan awaiting an impossible parent.
@@ -272,7 +272,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
   - Peer policy-only rejects
 - Replaced bodies are captured before the pool commit.
 - They are inserted under the pool write lock after commit succeeds.
-- Policy rejects MUST be strictly below 100,000 serialized bytes.
+- Policy rejects MUST be strictly below 100,000 serialized bytes. The implementation checks retained heap size instead: `retains_rejected_body` calls `transaction_heap_usage`, which counts allocated capacity rather than serialized length.
 - Consensus rejects never fill it.
 - `MissingInputs` on null or invalid-outpoint bodies is excluded.
 - Policy evictions, block inclusions, reorg sweeps, and package submissions never fill it.
@@ -341,8 +341,8 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - It runs last so the walk cannot shed a parent before its child lands.
 - Node streams disconnected bodies oldest-first.
 - Node bounds the candidate set at 20,000,000 serialized bytes (Core's `MAX_DISCONNECTED_TX_POOL_BYTES`).
-- When the cap is hit, the newest descendants are dropped.
-- Those dropped descendants later fail admission as missing inputs (the defined overload outcome).
+- Collection stops before the first transaction that would exceed the cap.
+- The node does not submit that transaction or later bodies for re-admission during this reorg.
 - `remove_for_reorg` sweeps resident entries that the current chain no longer supports while the same guard is held.
 - Unsupported entries include an input that is neither a live coin nor a resident parent.
 - They include an immature coinbase input.

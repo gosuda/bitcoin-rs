@@ -53,7 +53,7 @@ On mainnet, template mode requires at least one live peer and a finished initial
 
 ## Native pool prerequisites
 
-Both Stratum modes require the `pool` build feature. PPLNS also supports Stratum V2 with `pool-sv2`. Neither feature starts a listener by default.
+Both Stratum modes require the `pool` build feature. PPLNS also supports Stratum V2 with `pool-sv2`. Compiling in the `pool` or `pool-sv2` feature does not enable a listener. The operator must select a mode and an explicit bind.
 
 This regtest example shows the refusal from a binary built without `pool`. Here `$DATA` is the node data directory and `$POOL_DATA` is the pool data directory:
 
@@ -108,7 +108,7 @@ Defaults and bounds:
 | `--pool-min-payout-sat` | 546 | 546 through 2,100,000,000,000,000. |
 | `--pool-max-payout-outputs` | 2,500 | 1 through 2,500. |
 
-Loopback binds are the default expectation. A non-loopback bind requires `--pool-allow-non-loopback`, including a wildcard address. The authority key authenticates the SV2 transport; it is not a payout key.
+A non-loopback bind requires `--pool-allow-non-loopback`, including a wildcard address. The authority key authenticates the SV2 transport; it is not a payout key.
 
 A regtest startup looks like this, with your own paths, address, script, and key file:
 
@@ -147,8 +147,8 @@ PPLNS fixes each found block's work window at its solving share. The ledger obse
 
 Once a block is accepted, the job retires immediately. Further shares on it are stale (SV1 error 21, SV2 `stale-share`), and an identical replay is a duplicate (SV1 error 22, SV2 `duplicate-share`). Neither earns a second credit.
 
-Protocol tests do not establish interoperability with a particular miner or proxy. No external miner interoperability is claimed, and deployment or existing-data cutover needs separate approval.
+No external miner interoperability is claimed, and deployment or existing-data cutover needs separate approval.
 
-The operator guide is [docs/pool.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/pool.md). The mode and acknowledgement rules are [POOL-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-01-explicit-enablement-and-operator-configuration) through [POOL-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-05-one-mining-owner-and-acknowledgement-boundaries). RPC generation is covered by [API-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-05-solo-mining-generate-path), and template extras by [API-11](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-11-bip22bip23-template-extras).
+The operator guide is [docs/pool.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/pool.md). The mode, admission, authority-key, and acknowledgement rules are [POOL-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-01-explicit-enablement-and-operator-configuration) through [POOL-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-05-one-mining-owner-and-acknowledgement-boundaries); reward fixing and account registration are `POOL-06`, reorg reconciliation is `POOL-07`, and external-signer payouts are `POOL-08` in the same contract. RPC generation is covered by [API-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-05-solo-mining-generate-path), and template extras by [API-11](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-11-bip22bip23-template-extras).
 
 Next: [Mempool policy](mempool-and-policy.md) decides which transactions reach these candidates.

@@ -46,8 +46,8 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - `Node::broadcast` passes the default fee-rate cap of `sendrawtransaction`.
   - `Node::broadcast_package` calls `MempoolGateway::submit_local_package` with the same default fee-rate cap (`DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB`).
   - A multi-transaction package contains one child and its independent direct parents. It has at most 25 transactions and a total weight of at most 404,000 weight units. The gateway accepts members in any order. It admits the new members atomically and applies one fee floor to the group. This lets the child pay for its parents (CPFP).
-  - RPC `submitpackage` uses the same admission owner but accepts only a single transaction or a one-parent, one-child package. Neither path does package replacement. See [POL-02](mempool-policy.md#pol-02-one-admission-owner-and-admission-mode) and [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy).
-  - Calls run under the node's one write-lock interval.
+  - RPC `submitpackage` accepts one transaction or up to 24 independent parents followed by their child. It uses the same gateway as `Node::broadcast_package`. Both paths limit replacement to a single transaction or a parent and its child. See [POL-02](mempool-policy.md#pol-02-one-admission-owner-and-admission-mode) and [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy).
+  - The gateway rechecks admission before it commits a mutation. RPC submission can admit an independent parent even if the child fails.
   - Block-connect eviction (`remove_for_block`) commits through the same gateway.
   - Reorg re-admission (`reconsider_disconnected`) commits through the same gateway.
   - In-place prioritise (`prioritisetransaction`) commits through the same gateway.
@@ -106,11 +106,15 @@ impl Node {
     pub fn spender_at_prefix(&self, outpoint: OutPoint) -> Result<Answer<Option<SpendingRecord>>, TxQueryError>;
 }
 ```
-`Answer<T>` carries `coverage.floor`, `coverage.height`, `coverage.hash`, `height`, `block_hash`, `verification_state`, plus `value` (`Some((height, tx))` with `floor <= height <= coverage.height`, `ScriptIndexSnapshot`, or `Some(record)`). Types are `bitcoin_rs_index::query_api` (already public, not re-exported). `Txid`/`Tx`/`OutPoint` keep `bitcoin_rs_consensus::primitives` paths, the rest keep projection paths. Calls are synchronous bounded blocking reads on the calling thread (place on a blocking worker; the existing `async` reads are not a pattern). `transaction_at_prefix` needs `TxLookup` only (tx-only nodes OK). The script operations need `ScriptHistory`. Each call returns its own prefix (compare prefixes, never assume one anchor). Absence is scoped to `[coverage.floor, coverage.height]` on `chain(coverage.hash)` (never global absence, unspentness, or existence; no mempool is merged in). A positive floor refuses full history with `Unavailable(HistoryUnproven { floor })` while a standalone spend lookup may return scoped `None`. Ordinary chain extension never produces `Retry` for historical queries (QRY-03); the view epoch is pinned. `Unavailable` names the gap (`OutsideCoverage` or shared budget/body/capability cause; match the variant, never the string). `Storage` reports a durable read failure. `ScriptLive` reads are self-contained and do not take the chain transition reservation (format 10, IDX-02 and PRJ-11). Core RPC behavior is unchanged.
+`Answer<T>` carries `coverage.floor`, `coverage.height`, `coverage.hash`, `height`, `block_hash`, `verification_state`, plus `value` (`Some((height, tx))` with `floor <= height <= coverage.height`, `ScriptIndexSnapshot`, or `Some(record)`). The index crate re-exports these types from `bitcoin_rs_index::query_api`. `Txid`/`Tx`/`OutPoint` keep `bitcoin_rs_consensus::primitives` paths, the rest keep projection paths.
+
+These bounded reads block the calling thread. Use a blocking worker when the caller runs on an async executor. `transaction_at_prefix` needs `TxLookup` only (tx-only nodes OK). The script operations need `ScriptHistory`.
+
+Each call returns its own prefix (compare prefixes, never assume one anchor). Absence is scoped to `[coverage.floor, coverage.height]` on `chain(coverage.hash)` (never global absence, unspentness, or existence; no mempool is merged in). A positive floor refuses full history with `Unavailable(HistoryUnproven { floor })` while a standalone spend lookup may return scoped `None`. Ordinary chain extension never produces `Retry` for historical queries (QRY-03); the view epoch is pinned. `Unavailable` names the gap (`OutsideCoverage` or shared budget/body/capability cause; match the variant, never the string). `Storage` reports a durable read failure. `ScriptLive` reads are self-contained and do not take the chain transition reservation (IDX-02 and PRJ-11). Core RPC behavior is unchanged.
 
 ## Error behavior
 
-Typed lifecycle, readiness, `tx_by_id`/`block_by_hash` (EMB-06), mining, and broadcast errors are `NodeError`. Specific variants include `Startup` (config/storage/recovery/bind failure with rollback). Variants also include `Shutdown` (join/checkpoint failure, only from consuming shutdown, never Drop). Remaining variants are `Unavailable`, `NotFound`, and `Broadcast` (policy rejection). Prefix reads return `TxQueryError`, not `NodeError`. Daemon `run()` surfaces teardown failures as `anyhow`.
+The typed lifecycle, `tx_by_id` and `block_by_hash` (EMB-06), mining access, and broadcast use `NodeError`. `Startup` reports a configuration, storage, recovery, or bind failure. Consuming shutdown can return `Shutdown` for join or checkpoint failures, or `ClosedForRecovery` when a supervisor must restart the node and replay durable state. `Drop` cannot return these errors. `Unavailable` reports a missing capability or an unavailable worker. `NotFound` reports a missing object. `Broadcast` reports a rejected submission. Prefix reads return `TxQueryError`. The daemon's `run()` reports teardown failure as `RunError::Node`.
 
 ## Verification boundaries
 
@@ -118,5 +122,4 @@ The public node API, RPC/HTTP consumers, and process lifecycle harness own start
 
 ## Vocabulary
 
-Terms are defined in [../../CONCEPTS.md](../../CONCEPTS.md):
-embedded node, node lifecycle.
+See [../../CONCEPTS.md](../../CONCEPTS.md) for the definition of an embedded node.
