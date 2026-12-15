@@ -455,6 +455,58 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             self.assertEqual(result["candidate"]["revision"]["commit"], "de" * 20)
             self.assertEqual(result["baseline"]["revision"]["commit"], "ab" * 20)
 
+    def test_binary_comparison_binds_each_workload_to_its_own_executable(self) -> None:
+        def campaign(digest: str) -> dict[str, object]:
+            raw = _sample_report()["harness_result"]
+            assert isinstance(raw, dict)
+            workload = raw["workloads"][0]
+            return {
+                **raw,
+                "schema": CAMPAIGN_SCHEMA,
+                "binary_sha256": digest,
+                "workloads": [
+                    {
+                        **workload,
+                        "mode": mode,
+                        "identity": {**workload["identity"], "binary_sha256": digest},
+                    }
+                    for mode in ("local-no-index", "p2p-loopback")
+                ],
+            }
+
+        baseline = campaign("ab" * 32)
+        candidate = campaign("cd" * 32)
+        result, _ = compare_reports(baseline, candidate)
+        self.assertFalse(result["diagnostic_unmatched"])
+        self.assertEqual([row["mode"] for row in result["comparisons"]], ["local-no-index", "p2p-loopback"])
+        for fault in ("missing campaign", "missing workload", "mixed build", "malformed digest"):
+            report = campaign("invalid" if fault == "malformed digest" else "cd" * 32)
+            workloads = report["workloads"]
+            assert isinstance(workloads, list)
+            second = workloads[1]["identity"]
+            if fault == "missing campaign":
+                del report["binary_sha256"]
+            elif fault == "missing workload":
+                del second["binary_sha256"]
+            elif fault == "mixed build":
+                second["binary_sha256"] = baseline["binary_sha256"]
+            for left, right in ((report, candidate), (baseline, report)):
+                with self.subTest(fault=fault, arm="baseline" if left is report else "candidate"):
+                    self.assertRaises(ContractError, compare_reports, left, right)
+                    diagnostic, _ = compare_reports(left, right, allow_unmatched=True)
+                    self.assertTrue(diagnostic["diagnostic_unmatched"])
+                    self.assertTrue(any("binary_sha256" in reason for reason in diagnostic["mismatches"]))
+
+    def test_comparison_never_silently_drops_an_unnamed_workload(self) -> None:
+        for mode in (None, "", "  ", 7):
+            report = _sample_report()
+            raw = report["harness_result"]
+            assert isinstance(raw, dict)
+            raw["workloads"].append({**raw["workloads"][0], "mode": mode})
+            for diagnostic in (False, True):
+                with self.subTest(mode=mode, diagnostic=diagnostic), self.assertRaises(ContractError):
+                    compare_reports(_sample_report(), report, allow_unmatched=diagnostic)
+
     def test_duplicate_workload_is_rejected_even_for_diagnostic_comparison(self) -> None:
         candidate = _sample_report()
         workloads = candidate["harness_result"]["workloads"]

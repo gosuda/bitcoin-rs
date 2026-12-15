@@ -523,6 +523,14 @@ def _harness_source_revision(value: object) -> _HarnessSourceRevision:
     return {**revision, "branch": branch}
 
 
+def _workload_binary_sha256(workload: object) -> str:
+    identity = workload.get("identity") if isinstance(workload, dict) else None
+    digest = identity.get("binary_sha256") if isinstance(identity, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ContractError("missing or invalid workload identity.binary_sha256")
+    return digest
+
+
 def _harness_build_identity(report: object) -> tuple[_HarnessSourceRevision, str]:
     if (
         not isinstance(report, dict)
@@ -549,10 +557,7 @@ def _harness_build_identity(report: object) -> tuple[_HarnessSourceRevision, str
         raise ContractError("invalid harness workloads")
     binary_sha256 = None
     for workload in workloads:
-        identity = workload.get("identity") if isinstance(workload, dict) else None
-        digest = identity.get("binary_sha256") if isinstance(identity, dict) else None
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise ContractError("missing or invalid harness workload identity.binary_sha256")
+        digest = _workload_binary_sha256(workload)
         window = workload.get("schema") == "bitcoin-rs-window-attribution-v1"
         if (window or "revision" in workload) and _harness_source_revision(workload.get("revision")) != revision:
             raise ContractError("workload revision does not match harness revision")
@@ -1506,10 +1511,11 @@ def _extract_workloads(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
     by_mode: dict[str, dict[str, Any]] = {}
     for w in inner["workloads"]:
         mode = w.get("mode") if isinstance(w, dict) else None
-        if isinstance(mode, str):
-            if mode in by_mode:
-                raise ContractError(f"duplicate workload mode: {mode!r}")
-            by_mode[mode] = w
+        if not isinstance(mode, str) or not mode.strip():
+            raise ContractError("missing or invalid workload mode")
+        if mode in by_mode:
+            raise ContractError(f"duplicate workload mode: {mode!r}")
+        by_mode[mode] = w
     return meta, by_mode
 
 
@@ -1552,12 +1558,15 @@ def compare_reports(
         ("candidate", candidate_doc, cand_meta),
     ):
         wrapped = doc["schema"] == CAMPAIGN_SCHEMA
-        if wrapped and "harness_result" not in doc and "harness_binary_sha256" not in doc:
-            meta["revision"] = _binary_source_revision(doc.get("revision"))
-            if meta["revision"] is None:
-                _record_mismatch(f"missing {arm} campaign source revision")
-            continue
         try:
+            if wrapped and "harness_result" not in doc and "harness_binary_sha256" not in doc:
+                meta["revision"] = _binary_source_revision(doc.get("revision"))
+                if meta["revision"] is None:
+                    raise ContractError("missing campaign source revision")
+                for workload in doc["workloads"]:
+                    if _workload_binary_sha256(workload) != doc.get("binary_sha256"):
+                        raise ContractError("campaign binary_sha256 does not match workload identity")
+                continue
             revision, digest = _harness_build_identity(doc.get("harness_result") if wrapped else doc)
             if wrapped:
                 if _harness_source_revision(doc.get("revision")) != revision:
