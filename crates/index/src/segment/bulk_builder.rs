@@ -11,6 +11,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
+use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,7 +167,8 @@ impl BulkSegmentBuilder {
 
 /// Push/finish builder over the bounded external sort. `finish` ingests
 /// straight from the merged runs; `finish_rows` materializes the whole
-/// generation for in-memory consumers.
+/// generation for in-memory consumers. A failed write or a finish consumes
+/// the stream. Retry the build with a fresh stream.
 pub struct StreamingSegmentBuilder {
     gen_id: u64,
     _permit: Option<BackgroundCpuPermit>,
@@ -177,6 +179,7 @@ pub struct StreamingSegmentBuilder {
     script_post: SpillSorter,
     script_stats: SpillSorter,
     filters: SpillSorter,
+    closed: bool,
     first_height: Option<u32>,
     last_height: u32,
     last_hash: [u8; 32],
@@ -205,6 +208,7 @@ static LIVE_BUILDER_SERIALS: LazyLock<Mutex<HashSet<u64>>> =
 const RUN_FILE_PREFIX: &str = "segbuild-";
 const ROW_CHARGE_OVERHEAD: u64 = 64;
 const MAX_MERGE_FAN_IN: usize = 16;
+const RUN_WRITE_BYTES: usize = 64 << 10;
 
 fn serial_of_run_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(RUN_FILE_PREFIX)?;
@@ -238,7 +242,6 @@ struct ScriptReducer {
     hash: [u8; 32],
     script_id: u32,
     stats: ScriptStats,
-    pending: Option<(u32, u8)>,
     last_chunked_ordinal: u32,
     chunker: PostingChunker,
 }
@@ -249,7 +252,6 @@ impl ScriptReducer {
             hash,
             script_id,
             stats: ScriptStats::default(),
-            pending: None,
             last_chunked_ordinal: 0,
             chunker: PostingChunker::new(gen_id, script_id),
         }
@@ -259,7 +261,7 @@ impl ScriptReducer {
         &mut self,
         key: &[u8],
         value: &[u8],
-        output: &mut SpillSorter,
+        older_chunks: &mut SpillSorter,
     ) -> Result<(), BulkBuilderError> {
         let ordinal = decode_be_u32(
             key.get(32..36)
@@ -274,23 +276,36 @@ impl ScriptReducer {
             self.stats.spent_count = self.stats.spent_count.saturating_add(1);
             self.stats.spent_sats = self.stats.spent_sats.saturating_add(sats);
         }
-        self.flush_pending(output)?;
-        self.pending = Some((ordinal, flags));
-        Ok(())
-    }
-
-    fn flush_pending(&mut self, output: &mut SpillSorter) -> Result<(), BulkBuilderError> {
-        let Some((ordinal, flags)) = self.pending.take() else {
-            return Ok(());
-        };
         let delta = ordinal
             .checked_sub(self.last_chunked_ordinal)
             .ok_or(BulkBuilderError::InvalidBlockSequence)?;
         if let Some((key, value)) = self.chunker.push(delta, flags) {
-            output.push_row(key, value)?;
+            older_chunks.push_row(key, value)?;
         }
         self.last_chunked_ordinal = ordinal;
         Ok(())
+    }
+
+    fn finish(
+        self,
+        gen_id: u64,
+        dict: &mut BufWriter<File>,
+        post: &mut BufWriter<File>,
+        stats: &mut BufWriter<File>,
+    ) -> Result<(), BulkBuilderError> {
+        if let Some((key, value)) = self.chunker.finish() {
+            write_row(post, &key, &value)?;
+        }
+        write_row(
+            dict,
+            &encode_script_dict_key(gen_id, &self.hash),
+            &encode_script_dict_value(self.script_id),
+        )?;
+        write_row(
+            stats,
+            &encode_script_stats_key(gen_id, self.script_id),
+            &encode_script_stats_value(&self.stats),
+        )
     }
 }
 
@@ -330,6 +345,7 @@ impl StreamingSegmentBuilder {
             script_post: maker(),
             script_stats: maker(),
             filters: maker(),
+            closed: false,
             first_height: None,
             last_height: 0,
             last_hash: [0; 32],
@@ -355,9 +371,12 @@ impl StreamingSegmentBuilder {
     }
 
     pub fn push_block(&mut self, block: &CommittedBlock) -> Result<(), BulkBuilderError> {
-        if self.first_height.is_some() && block.height != self.last_height.saturating_add(1) {
+        if self.closed
+            || self.first_height.is_some() && block.height != self.last_height.saturating_add(1)
+        {
             return Err(BulkBuilderError::InvalidBlockSequence);
         }
+        self.closed = true;
         self.first_height.get_or_insert(block.height);
 
         for tx in &block.txs {
@@ -395,6 +414,7 @@ impl StreamingSegmentBuilder {
 
         self.last_height = block.height;
         self.last_hash = block.hash;
+        self.closed = false;
         Ok(())
     }
 
@@ -509,8 +529,7 @@ impl StreamingSegmentBuilder {
 
     // PRJ-09
     pub fn finish<S: KvStore + ?Sized>(&mut self, store: &S) -> Result<Coverage, BulkBuilderError> {
-        let coverage = self.coverage()?;
-        self.emit_script_rows()?;
+        let coverage = self.begin_finish()?;
 
         let families = [
             (&mut self.tx_dir, ColumnFamily::TxDir),
@@ -527,16 +546,15 @@ impl StreamingSegmentBuilder {
                 return Err(error);
             }
             ingested?;
+            drop(rows);
             sorter.release();
         }
-        self.release_all();
         Ok(coverage)
     }
 
     // PRJ-09
     pub fn finish_rows(&mut self) -> Result<GenerationRows, BulkBuilderError> {
-        let coverage = self.coverage()?;
-        self.emit_script_rows()?;
+        let coverage = self.begin_finish()?;
 
         let tx_dir = self.tx_dir.collect_rows()?;
         let script_dict = self.script_dict.collect_rows()?;
@@ -544,7 +562,6 @@ impl StreamingSegmentBuilder {
         let spend_dir = self.spend_dir.collect_rows()?;
         let script_stats = self.script_stats.collect_rows()?;
         let filters = self.filters.collect_rows()?;
-        self.release_all();
         Ok(GenerationRows {
             coverage,
             tx_dir,
@@ -556,10 +573,16 @@ impl StreamingSegmentBuilder {
         })
     }
 
-    fn coverage(&self) -> Result<Coverage, BulkBuilderError> {
+    fn begin_finish(&mut self) -> Result<Coverage, BulkBuilderError> {
+        if self.closed {
+            return Err(BulkBuilderError::InvalidBlockSequence);
+        }
         let Some(first_height) = self.first_height else {
             return Err(BulkBuilderError::EmptyRange);
         };
+        self.closed = true;
+        self.emit_script_rows()?;
+        self.occurrences.release();
         Ok(Coverage::new(
             first_height,
             self.last_height,
@@ -567,55 +590,38 @@ impl StreamingSegmentBuilder {
         ))
     }
 
-    /// Drains script occurrences in hash order, assigns dense dictionary
-    /// ids, and emits stats and size-chunked postings per script.
+    /// Hash order gives dictionary key order and increasing script IDs.
+    /// Posting keys invert the base ordinal. Only the newest chunk per
+    /// script can go straight to the ordered run. Older chunks need a merge.
     fn emit_script_rows(&mut self) -> Result<(), BulkBuilderError> {
-        self.occurrences.finalize()?;
-        let mut merged = self.occurrences.sorted_rows()?;
-        let mut script_id: u32 = 0;
-        let mut active: Option<ScriptReducer> = None;
+        let mut merged = self.occurrences.sorted_into_rows()?;
+        let Some((key, value)) = merged.try_next()? else {
+            return Ok(());
+        };
+        let mut dict = self.script_dict.create_run()?;
+        let mut newest = self.script_post.create_run()?;
+        let mut stats = self.script_stats.create_run()?;
+        let mut script = ScriptReducer::new(self.gen_id, decode_script_hash(&key)?, 0);
+        script.push(&key, &value, &mut self.script_post)?;
         while let Some((key, value)) = merged.try_next()? {
             let hash = decode_script_hash(&key)?;
-            if active.as_ref().is_some_and(|script| script.hash != hash) {
-                if let Some(script) = active.take() {
-                    self.finish_script(script)?;
-                }
-                script_id = script_id.saturating_add(1);
+            if script.hash != hash {
+                let next = script.script_id.saturating_add(1);
+                script.finish(self.gen_id, &mut dict, &mut newest, &mut stats)?;
+                script = ScriptReducer::new(self.gen_id, hash, next);
             }
-            let script =
-                active.get_or_insert_with(|| ScriptReducer::new(self.gen_id, hash, script_id));
             script.push(&key, &value, &mut self.script_post)?;
         }
-        if let Some(script) = active {
-            self.finish_script(script)?;
-        }
+        script.finish(self.gen_id, &mut dict, &mut newest, &mut stats)?;
+        dict.flush()?;
+        newest.flush()?;
+        stats.flush()?;
         Ok(())
-    }
-
-    fn finish_script(&mut self, mut script: ScriptReducer) -> Result<(), BulkBuilderError> {
-        script.flush_pending(&mut self.script_post)?;
-        if let Some((key, value)) = script.chunker.finish() {
-            self.script_post.push_row(key, value)?;
-        }
-        self.script_dict.push_row(
-            encode_script_dict_key(self.gen_id, &script.hash).to_vec(),
-            encode_script_dict_value(script.script_id).to_vec(),
-        )?;
-        self.script_stats.push_row(
-            encode_script_stats_key(self.gen_id, script.script_id).to_vec(),
-            encode_script_stats_value(&script.stats).to_vec(),
-        )?;
-        Ok(())
-    }
-
-    fn release_all(&mut self) {
-        self.occurrences.release();
     }
 }
 
 impl Drop for StreamingSegmentBuilder {
     fn drop(&mut self) {
-        self.release_all();
         LIVE_BUILDER_SERIALS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -692,7 +698,6 @@ struct SpillSorter {
     runs: Vec<PathBuf>,
     next_run_id: usize,
     spilled: usize,
-    finalized: bool,
 }
 
 impl SpillSorter {
@@ -716,7 +721,6 @@ impl SpillSorter {
             runs: Vec::new(),
             next_run_id: 0,
             spilled: 0,
-            finalized: false,
         }
     }
 
@@ -745,45 +749,31 @@ impl SpillSorter {
         Ok(())
     }
 
+    fn create_run(&mut self) -> Result<BufWriter<File>, BulkBuilderError> {
+        let path = self
+            .scratch_dir
+            .join(format!("{}{:06}", self.file_prefix, self.next_run_id));
+        self.next_run_id = self.next_run_id.saturating_add(1);
+        let file = File::create(&path)?;
+        self.runs.push(path);
+        self.spilled = self.spilled.saturating_add(1);
+        Ok(BufWriter::with_capacity(RUN_WRITE_BYTES, file))
+    }
+
     fn spill(&mut self) -> Result<(), BulkBuilderError> {
         if self.buffer.is_empty() {
             return Ok(());
         }
         self.buffer
             .sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let path = self
-            .scratch_dir
-            .join(format!("{}{:06}", self.file_prefix, self.next_run_id));
-        self.next_run_id = self.next_run_id.saturating_add(1);
-        let file = std::fs::File::create(&path)?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = self.create_run()?;
         for (key, value) in &self.buffer {
-            let key_len = u32::try_from(key.len()).map_err(|_| BulkBuilderError::RowTooLarge)?;
-            let value_len =
-                u32::try_from(value.len()).map_err(|_| BulkBuilderError::RowTooLarge)?;
-            writer.write_all(&key_len.to_le_bytes())?;
-            writer.write_all(&value_len.to_le_bytes())?;
-            writer.write_all(key)?;
-            writer.write_all(value)?;
+            write_row(&mut writer, key, value)?;
         }
         writer.flush()?;
-        drop(writer);
-        self.runs.push(path);
-        self.spilled = self.spilled.saturating_add(1);
         self.charge.give_back(self.buffered_bytes);
         self.buffered_bytes = 0;
         self.buffer = Vec::new();
-        Ok(())
-    }
-
-    fn finalize(&mut self) -> Result<(), BulkBuilderError> {
-        if !self.finalized {
-            self.spill()?;
-            self.buffer
-                .sort_unstable_by(|left, right| left.0.cmp(&right.0));
-            self.consolidate()?;
-            self.finalized = true;
-        }
         Ok(())
     }
 
@@ -806,16 +796,11 @@ impl SpillSorter {
         Ok(())
     }
 
-    /// Non-consuming ascending stream over runs plus a clone of the sorted
-    /// remainder; the clone is bounded by the budget window.
-    fn sorted_rows(&mut self) -> Result<SortedRows, BulkBuilderError> {
-        self.finalize()?;
-        SortedRows::open(&self.runs, self.buffer.clone())
-    }
-
     /// Consuming ascending stream used by ingestion.
     fn sorted_into_rows(&mut self) -> Result<SortedRows, BulkBuilderError> {
-        self.finalize()?;
+        self.buffer
+            .sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        self.consolidate()?;
         SortedRows::open(&self.runs, std::mem::take(&mut self.buffer))
     }
 
@@ -825,6 +810,7 @@ impl SpillSorter {
         while let Some(row) = merged.try_next()? {
             rows.push(row);
         }
+        drop(merged);
         self.release();
         Ok(rows)
     }
@@ -833,7 +819,8 @@ impl SpillSorter {
         for path in std::mem::take(&mut self.runs) {
             let _unused = std::fs::remove_file(path);
         }
-        self.buffered_bytes = 0;
+        self.charge
+            .give_back(std::mem::take(&mut self.buffered_bytes));
         self.buffer = Vec::new();
     }
 }
@@ -844,6 +831,20 @@ impl Drop for SpillSorter {
             let _unused = std::fs::remove_file(path);
         }
     }
+}
+
+fn write_row(
+    writer: &mut BufWriter<File>,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), BulkBuilderError> {
+    let key_len = u32::try_from(key.len()).map_err(|_| BulkBuilderError::RowTooLarge)?;
+    let value_len = u32::try_from(value.len()).map_err(|_| BulkBuilderError::RowTooLarge)?;
+    writer.write_all(&key_len.to_le_bytes())?;
+    writer.write_all(&value_len.to_le_bytes())?;
+    writer.write_all(key)?;
+    writer.write_all(value)?;
+    Ok(())
 }
 
 fn merge_run_prefix(inputs: &[PathBuf], out: &Path) -> Result<(), BulkBuilderError> {
@@ -857,15 +858,10 @@ fn merge_run_prefix(inputs: &[PathBuf], out: &Path) -> Result<(), BulkBuilderErr
             heap.push(Reverse((key, value, index)));
         }
     }
-    let file = std::fs::File::create(out)?;
-    let mut writer = BufWriter::new(file);
+    let file = File::create(out)?;
+    let mut writer = BufWriter::with_capacity(RUN_WRITE_BYTES, file);
     while let Some(Reverse((key, value, index))) = heap.pop() {
-        let key_len = u32::try_from(key.len()).map_err(|_| BulkBuilderError::RowTooLarge)?;
-        let value_len = u32::try_from(value.len()).map_err(|_| BulkBuilderError::RowTooLarge)?;
-        writer.write_all(&key_len.to_le_bytes())?;
-        writer.write_all(&value_len.to_le_bytes())?;
-        writer.write_all(&key)?;
-        writer.write_all(&value)?;
+        write_row(&mut writer, &key, &value)?;
         cursors[index].advance()?;
         if let Some((key, value)) = cursors[index].current.take() {
             heap.push(Reverse((key, value, index)));
@@ -1168,10 +1164,18 @@ mod tests {
     // PRJ-09
     #[test]
     fn tiny_budget_spills_runs_and_matches_unbounded_bytes() -> Result<(), StreamError> {
-        let blocks = synthetic_blocks(60);
+        let mut blocks = synthetic_blocks(60);
+        for tx in blocks.iter_mut().flat_map(|block| &mut block.txs) {
+            tx.outputs.push(CreatedOutput {
+                vout: 1,
+                value: 7,
+                script: FactsScript::copy_from_slice(&tx.txid),
+            });
+        }
         let bounded = run_build(PoolBudget::new(POOL_BYTES), &blocks)?;
         let unbounded = run_build(PoolBudget::new(u64::MAX), &blocks)?;
-        assert!(bounded.spills > 0, "tiny budget must spill sorted runs");
+        assert!(bounded.input_runs > 0, "tiny budget must spill sorted runs");
+        assert_eq!(unbounded.input_runs, 0);
         assert!(
             unbounded.retained_max > POOL_BYTES + POOL_SLACK_BYTES,
             "fixture must exceed the pool or the bound proves nothing"
@@ -1213,7 +1217,7 @@ mod tests {
 
     struct BuildOutcome {
         digests: Vec<[u8; 32]>,
-        spills: usize,
+        input_runs: usize,
         leftover_files: usize,
         retained_max: u64,
     }
@@ -1231,8 +1235,17 @@ mod tests {
         for block in blocks {
             stream.push_block(block)?;
         }
+        let input_runs = stream.total_runs_spilled();
         stream.finish(&store)?;
-        let spills = stream.total_runs_spilled();
+        let output_runs = stream.total_runs_spilled() - input_runs;
+        assert!(
+            output_runs <= 3,
+            "expected at most one run per family for single-chunk scripts, got {output_runs}"
+        );
+        assert_eq!(
+            pool.available_bytes(BudgetOwner::IndexBuilder),
+            pool.capacity
+        );
         let retained_max = pool.peak_outstanding.load(Ordering::SeqCst);
         let cfs = [
             ColumnFamily::TxDir,
@@ -1263,7 +1276,7 @@ mod tests {
         }
         Ok(BuildOutcome {
             digests,
-            spills,
+            input_runs,
             leftover_files,
             retained_max,
         })
@@ -1564,6 +1577,73 @@ mod tests {
         (at == bytes.len()).then_some(count)
     }
 
+    // PRJ-08, PRJ-09
+    #[test]
+    fn multiple_scripts_merge_their_chunks_newest_first() -> Result<(), StreamError> {
+        let per_chunk = u32::try_from(SCRIPT_POST_CHUNK_MAX_BYTES / 2)?;
+        let mut blocks = synthetic_blocks(per_chunk / 3 + 1);
+        for tx in blocks.iter_mut().flat_map(|block| &mut block.txs) {
+            tx.outputs.push(CreatedOutput {
+                vout: 1,
+                value: 7,
+                script: FactsScript::copy_from_slice(&[0x51]),
+            });
+        }
+        let scratch = tempfile::tempdir()?;
+        let rows = BulkSegmentBuilder::new(
+            Arc::new(PoolBudget::new(POOL_BYTES)),
+            None,
+            scratch.path().to_path_buf(),
+        )
+        .without_filter()
+        .build_generation_rows(1, &blocks)?;
+        let keys: Vec<_> = rows
+            .script_post
+            .iter()
+            .map(|(key, _)| decode_script_post_chunk_key(key))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                Some((1, 0, per_chunk)),
+                Some((1, 0, 0)),
+                Some((1, 1, per_chunk)),
+                Some((1, 1, 0)),
+            ]
+        );
+        Ok(())
+    }
+
+    // PRJ-09
+    #[test]
+    fn failed_scratch_write_cannot_publish_a_partial_build() -> Result<(), StreamError> {
+        let blocks = synthetic_blocks(2);
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        for capacity in [0, POOL_BYTES] {
+            let scratch = tempfile::tempdir()?;
+            let missing = scratch.path().join("runs");
+            let pool = Arc::new(PoolBudget::new(capacity));
+            let builder = BulkSegmentBuilder::new(pool.clone(), None, missing.clone());
+            let mut stream = builder.stream(1);
+            let result = stream.push_block(&blocks[0]);
+            if capacity == 0 {
+                assert!(matches!(result, Err(BulkBuilderError::Io(_))));
+            } else {
+                result?;
+                assert!(matches!(stream.finish_rows(), Err(BulkBuilderError::Io(_))));
+            }
+            std::fs::create_dir(&missing)?;
+            assert!(stream.finish(&store).is_err());
+            assert!(stream.finish_rows().is_err());
+            assert!(stream.push_block(&blocks[1]).is_err());
+            drop(stream);
+            assert_eq!(pool.available_bytes(BudgetOwner::IndexBuilder), capacity);
+            assert!(std::fs::read_dir(&missing)?.next().is_none());
+        }
+        Ok(())
+    }
+
     // PRJ-09
     #[test]
     fn truncated_run_fails_finish_without_fake_key() -> Result<(), StreamError> {
@@ -1734,7 +1814,9 @@ mod tests {
             sorter.push_row(key.clone(), value.clone())?;
             pushed.push((key, value));
         }
+        let spilled = sorter.spilled;
         let merged = sorter.collect_rows()?;
+        assert_eq!(sorter.spilled, spilled);
         let mut expected = pushed;
         expected.sort();
         assert_eq!(merged, expected);
