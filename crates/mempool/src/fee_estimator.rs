@@ -86,10 +86,12 @@ impl Bucket {
             let first = usize::try_from(waited - 1).unwrap_or(0);
             let through = usize::try_from(resolved.min(limit)).unwrap_or(0);
             let samples = self.window_mut(index);
-            let mut weight = decay;
-            for sample in samples[first..first.max(through)].iter_mut().rev() {
-                sample.confirmed += weight;
-                weight *= decay;
+            if first < through {
+                let mut weight = decay_weight(decay, resolved.saturating_sub(limit) + 1);
+                for sample in samples[first..through].iter_mut().rev() {
+                    sample.confirmed += weight;
+                    weight *= decay;
+                }
             }
             for sample in &mut samples[first.max(through)..] {
                 sample.confirmed += decay;
@@ -141,6 +143,11 @@ impl FeeEstimator {
         if self.pending.len() >= MAX_PENDING_ENTRIES {
             return;
         }
+        if self.confirmed_at.len() + self.pending.len() >= MAX_CONFIRMED_RECORDS
+            && !self.confirmed_at.contains_key(&txid)
+        {
+            return;
+        }
         let bucket_index = self.bucket_index_for_rate(fee_rate_sat_per_kvb);
         self.pending.insert(
             txid,
@@ -167,25 +174,35 @@ impl FeeEstimator {
             self.last_decayed_height = Some(block_height);
         }
 
+        self.record_confirmations(confirmed_txids, block_height, MAX_CONFIRMED_RECORDS);
+
+        if elapsed != 0 {
+            self.expire_targets(block_height);
+        }
+    }
+
+    fn record_confirmations(
+        &mut self,
+        confirmed_txids: &[Txid],
+        block_height: u32,
+        record_limit: usize,
+    ) {
         for txid in confirmed_txids {
             let Some(entry) = self.pending.remove(txid) else {
                 continue;
             };
-            if self.confirmed_at.get(txid) == Some(&block_height) {
+            let previous = self.confirmed_at.get(txid);
+            if previous == Some(&block_height) {
                 continue;
             }
             let waited = block_height.saturating_sub(entry.entry_height).max(1);
-            if waited <= Self::MAX_TARGET
-                && (self.confirmed_at.len() < MAX_CONFIRMED_RECORDS
-                    || self.confirmed_at.contains_key(txid))
-            {
+            if waited <= Self::MAX_TARGET {
+                if previous.is_none() && self.confirmed_at.len() >= record_limit {
+                    continue;
+                }
                 self.confirmed_at.insert(*txid, block_height);
             }
             self.buckets[entry.bucket_index].record_confirmation(entry.resolved_through, waited);
-        }
-
-        if elapsed != 0 {
-            self.expire_targets(block_height);
         }
     }
 
@@ -246,12 +263,11 @@ impl FeeEstimator {
             };
             cumulative.confirmed += sample.confirmed;
             cumulative.resolved += sample.resolved;
-            if sample.confirmed > 0.0
+            if sample.resolved > 0.0
                 && cumulative.resolved >= MIN_OBSERVATIONS
                 && cumulative.confirmed >= threshold * cumulative.resolved
             {
                 result = Some(FeeRate(bucket.fee_rate_sat_per_kvb));
-                cumulative = Sample::default();
             }
         }
         result
@@ -512,7 +528,10 @@ mod history_codec {
             let index = usize::try_from(reader.u32_le()?).map_err(|_| HistoryReject::Corrupt)?;
             let entry_height = reader.u32_le()?;
             let resolved_through = reader.u32_le()?;
-            if index >= bucket_count || resolved_through > max_target {
+            let elapsed = last_decayed_height
+                .unwrap_or(0)
+                .saturating_sub(entry_height);
+            if index >= bucket_count || resolved_through > max_target.min(elapsed) {
                 return Err(HistoryReject::Corrupt);
             }
             let entry = PendingEntry {
@@ -533,7 +552,9 @@ mod history_codec {
         for _ in 0..confirmed_count {
             let txid = reader.txid()?;
             let height = reader.u32_le()?;
-            if confirmed_at.insert(txid, height).is_some() {
+            if last_decayed_height.is_none_or(|last| height > last)
+                || confirmed_at.insert(txid, height).is_some()
+            {
                 return Err(HistoryReject::Corrupt);
             }
         }
@@ -880,23 +901,56 @@ mod tests {
     }
 
     #[test]
-    fn fresh_high_fees_do_not_revive_expired_low_fee_evidence() {
-        let mut est = FeeEstimator::new();
-        let low = [test_txid(1), test_txid(2)];
-        let high = [test_txid(3), test_txid(4)];
-        for txid in low {
-            est.tx_entered(txid, 100, 100);
-        }
-        est.block_connected(&low, 101);
-        for txid in high {
-            est.tx_entered(txid, 1_000, 120);
-        }
-        est.block_connected(&high, 121);
+    fn higher_fees_supply_the_minimum_weight_only_for_still_observed_lower_rates() {
         let cheap = Some(FeeRate(100));
         let expensive = Some(FeeRate(1_000));
-        assert_eq!(est.estimate_raw_fee(2, 0.95), [expensive, cheap, cheap]);
-        assert_eq!(est.estimate(2), expensive);
-        assert_eq!(est.estimate(20), cheap);
+        for (gap, short) in [(20, cheap), (20_000, expensive)] {
+            let mut est = FeeEstimator::new();
+            let low = [test_txid(1), test_txid(2)];
+            let high = [test_txid(3), test_txid(4)];
+            for txid in low {
+                est.tx_entered(txid, 100, 100);
+            }
+            est.block_connected(&low, 101);
+            est.block_connected(&[], 100 + gap);
+            assert_eq!(est.estimate(2), None);
+            for txid in high {
+                est.tx_entered(txid, 1_000, 100 + gap);
+            }
+            est.block_connected(&high, 101 + gap);
+            assert_eq!(est.estimate_raw_fee(2, 0.95), [short, cheap, cheap]);
+            assert_eq!(est.estimate(2), short);
+            assert_eq!(est.estimate(20), cheap);
+        }
+    }
+
+    #[test]
+    fn a_lower_bucket_with_only_misses_qualifies_at_the_combined_success_rate() {
+        let mut est = FeeEstimator::new();
+        let high: Vec<_> = (1..=9).map(test_txid).collect();
+        for txid in &high {
+            est.tx_entered(*txid, 1_000, 100);
+        }
+        est.tx_entered(test_txid(10), 100, 100);
+        est.block_connected(&high, 101);
+
+        let cheap = Some(FeeRate(100));
+        let expensive = Some(FeeRate(1_000));
+        assert_eq!(est.estimate_smart_fee(1, false), cheap);
+        assert_eq!(est.estimate_smart_fee(1, true), expensive);
+        assert_eq!(est.estimate_raw_fee(1, 0.85), [cheap, expensive, expensive]);
+    }
+
+    #[test]
+    fn a_zero_threshold_accepts_resolved_misses_but_not_unobserved_targets() {
+        let mut est = FeeEstimator::new();
+        for txid in [test_txid(1), test_txid(2)] {
+            est.tx_entered(txid, 1_000, 100);
+        }
+        est.block_connected(&[], 101);
+        let rate = Some(FeeRate(1_000));
+        assert_eq!(est.estimate_raw_fee(1, 0.0), [rate, None, None]);
+        assert_eq!(est.estimate_raw_fee(1, 0.01), [None; 3]);
     }
 
     #[test]
@@ -1055,6 +1109,27 @@ mod tests {
     }
 
     #[test]
+    fn a_full_reconnect_window_never_counts_an_unmarked_confirmation() {
+        let mut est = FeeEstimator::new();
+        let first = test_txid(1);
+        let overflow = test_txid(2);
+        est.block_connected(&[], 101);
+        for order in [[first, overflow], [overflow, first]] {
+            for txid in order {
+                est.tx_entered(txid, 1_000, 100);
+            }
+            est.record_confirmations(&order, 101, 1);
+            assert_eq!(est.estimate(1), None);
+            assert!(est.pending.is_empty());
+        }
+
+        est.block_connected(&[], 127);
+        est.tx_entered(overflow, 1_000, 126);
+        est.record_confirmations(&[overflow], 127, 1);
+        assert_eq!(est.estimate(1), Some(FeeRate(1_000)));
+    }
+
+    #[test]
     fn confirmation_records_expire_with_the_reconnect_window() {
         let mut est = FeeEstimator::new();
         est.tx_entered(test_txid(1), 2_000, 100);
@@ -1090,6 +1165,85 @@ mod tests {
                 restored.estimate_raw_fee(target, 0.95)
             );
         }
+    }
+
+    #[test]
+    fn reorg_confirmations_restore_only_the_decayed_miss_weight() {
+        for (index, target) in [(0, 12), (1, 48)] {
+            let mut est = FeeEstimator::new();
+            let mined = test_txid(1);
+            let pending = test_txid(2);
+            for txid in [mined, pending] {
+                est.tx_entered(txid, 100, 100);
+            }
+            est.block_connected(&[], 100 + target);
+            est.block_connected(&[], 101 + target);
+            est.block_connected(&[mined], 100 + target);
+
+            let bytes = est.to_history_bytes();
+            let mut restored = FeeEstimator::from_history_bytes(&bytes).expect("first correction");
+            assert_eq!(restored.to_history_bytes(), bytes);
+            assert_eq!(restored.estimate_raw_fee(target, 0.501)[index], None);
+            assert_eq!(
+                restored.estimate_raw_fee(target, 0.499)[index],
+                Some(FeeRate(100))
+            );
+            restored.block_connected(&[pending], 100 + target);
+            let bytes = restored.to_history_bytes();
+            let restored = FeeEstimator::from_history_bytes(&bytes).expect("both corrections");
+            assert_eq!(restored.to_history_bytes(), bytes);
+            assert_eq!(
+                restored.estimate_raw_fee(target, 1.0)[index],
+                Some(FeeRate(100))
+            );
+        }
+    }
+
+    #[test]
+    fn history_bounds_resolutions_and_confirmations_by_the_highest_connected_block() {
+        let mut est = FeeEstimator::new();
+        let txid = test_txid(1);
+        est.tx_entered(txid, 100, 100);
+        let mut bytes = est.to_history_bytes();
+        let restored = FeeEstimator::from_history_bytes(&bytes).expect("before the first block");
+        assert_eq!(restored.to_history_bytes(), bytes);
+        let through = bytes.len() - 8;
+        bytes[through..through + 4].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+
+        est.block_connected(&[], 101);
+        let mut bytes = est.to_history_bytes();
+        let through = bytes.len() - 8;
+        bytes[through..through + 4].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+
+        est.block_connected(&[txid], 70);
+        est.tx_entered(txid, 100, 69);
+        est.tx_entered(test_txid(2), 100, 102);
+        let mut bytes = est.to_history_bytes();
+        let restored = FeeEstimator::from_history_bytes(&bytes).expect("backward reconnect");
+        assert_eq!(restored.to_history_bytes(), bytes);
+        let height = bytes.len() - 4;
+        bytes[height..].copy_from_slice(&102_u32.to_le_bytes());
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+
+        bytes[height..].fill(0);
+        let marker = HISTORY_MAGIC.len() + 4;
+        bytes[marker] = 0;
+        bytes.drain(marker + 1..marker + 5);
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
     }
 
     #[test]
