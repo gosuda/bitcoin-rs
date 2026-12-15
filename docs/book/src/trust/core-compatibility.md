@@ -68,7 +68,7 @@ BIP324 v2 transport is on by default in the node. `--v2transport=false` keeps ev
 
 ## Mempool policy
 
-The mempool policy records these differences under `POL-01` to `POL-07` in [`docs/policies/mempool-policy.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md). Replacement does not depend on BIP125 signaling. The incremental relay fee is 1,000 sat/kvB, while pinned Core 31.1 uses 100. The node measures capacity as dynamic memory usage, not virtual size. The mempool keeps cluster order exact at each mutation instead of Core's bounded linearization. The node claims no default or throughput equivalence from these choices.
+The mempool policy records these rules under `POL-01` to `POL-07` in [`docs/policies/mempool-policy.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md). Replacement does not depend on BIP125 signaling. Both bitcoin-rs and Core 31.1 default to 100 sat/kvB for the minimum and incremental relay fees. The node measures capacity as dynamic memory usage, not virtual size. The mempool keeps cluster order exact at each mutation instead of Core's bounded linearization. The node claims no default or throughput equivalence from these choices.
 
 ## Where we differ
 
@@ -83,7 +83,6 @@ Each row is a verified difference with a named owner. The linked owners remain t
 | `getblocks` and `mempool` | Ignored | Core answers with an `inv` ([policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md)) |
 | BIP330 `sendtxrcncl` | Ignore a 12-byte offer with nonzero version during negotiation. Reject a malformed offer. | With reconciliation off, Core ignores the offer without parsing it ([policy §7](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md)) |
 | Block download window | Up to 256 requests in flight and 1,024 pending and staged bodies combined, subject to byte limits. Striping starts at 2 eligible peers. | Core runs 1,024 ahead, with 16 per peer ([policy §7](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/p2p-compatibility.md)) |
-| Rolling minimum fee | 1,000 sat/kvB incremental fee; dynamic memory usage | Core 31.1 uses 100 sat/kvB and allocator usage ([mempool policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md)) |
 | Default validation engine | Native Rust interpreter; `kernel` is optional | Core runs its C++ engine ([VALID-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/validation-default.md)) |
 
 Owner: [`docs/contracts/core-differential.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/core-differential.md). Next: [BIP support](bip-support.md) explains the capability matrix, and [Verification](verification.md) explains how to run each lane.

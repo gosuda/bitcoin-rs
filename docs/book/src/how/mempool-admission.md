@@ -127,7 +127,7 @@ The rolling minimum starts at zero and only moves on evidence (`crates/mempool/s
 - After a block stamp, decay begins only once more than 10 seconds have passed since the stamp.
 - The half-life is 12 hours, divided by 4 when usage is below one quarter of the limit and by 2 when below one half.
 - When the decayed rate falls below half the incremental relay fee, it resets to zero.
-- The published floor is `max(rolling, min_relay_fee_sat_per_kvb)`, which defaults to 1,000 sat/kvB (`crates/mempool/src/pool.rs:530`).
+- The published floor is `max(rolling, min_relay_fee_sat_per_kvb)`. The minimum relay fee defaults to 100 sat/kvB (`MempoolLimits::default` in `crates/mempool/src/policy.rs`).
 
 The decay mirrors Core's `GetMinFee` arithmetic, including the double-precision rate and the usage thresholds. `mempool_min_fee_holds_until_a_block_connects_then_halves_each_half_life` pins the schedule, and `mempool_min_fee_remembers_a_capacity_eviction_and_the_preview_enforces_it` pins that a preview sees a raised floor.
 
@@ -201,7 +201,7 @@ testmempoolaccept -> [{"allowed":false,
   "reject-reason":"aggregate nulldata script bytes exceed the policy limit", ...}]
 ```
 
-The pool still reports its enforced snapshot:
+The [default relay rates](../use/mempool-and-policy.md) are each 0.000001 BTC/kvB (100 sat/kvB). In this regtest run, `getmempoolinfo` reported ten times that rate for both fees:
 
 ```json
 {"bytes":0,"fullrbf":true,"incrementalrelayfee":1e-05,"limitclustercount":64,

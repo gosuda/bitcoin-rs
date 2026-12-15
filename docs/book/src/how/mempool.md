@@ -36,7 +36,7 @@ The check order is:
 7. Cluster and replacement limits.
 8. Commit, sequence assignment, and publication.
 
-The default minimum relay is 1000 sat/kvB. The rolling minimum rises when the pool is above its memory limit and decays with a 12 hour half-life. `sendrawtransaction` and `Node::broadcast` cap the fee rate at 10,000,000 sat/kvB, which is Core's 0.1 BTC/kvB default.
+The minimum relay fee defaults to 100 sat/kvB. The rolling minimum rises when the pool is above its memory limit and decays with a 12 hour half-life. `sendrawtransaction` and `Node::broadcast` cap the fee rate at 10,000,000 sat/kvB, which is Core's 0.1 BTC/kvB default.
 
 Admission returns a typed outcome. `AlreadyKnown` is an empty result, `AlreadyConfirmed` or `Held` is a policy rejection for missing inputs, and a committed transaction returns the mutation result with its sequence.
 
@@ -54,7 +54,7 @@ Replacement does not depend on BIP125 signaling, and the old new-unconfirmed-inp
 
 - conflict with at most 100 distinct clusters;
 - pay an absolute fee covering the sum of the victims' modified fees;
-- pay an incremental relay fee of at least 1000 sat/kvB;
+- cover the additional charge for the replacement's virtual size at the incremental relay rate (100 sat/kvB by default);
 - pass the fee diagram check: the affected clusters' after-diagram must be strictly greater than the before-diagram, compared as checked rationals.
 
 Failure returns a typed error such as `insufficient fee`, `replacement-failed`, or `too many potential replacements`. Sibling-eviction cases carry a suffix.

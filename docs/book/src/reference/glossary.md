@@ -50,7 +50,7 @@ The project's shared vocabulary is [`CONCEPTS.md`](https://github.com/gosuda/bit
 
 **REST gateway.** The optional, unauthenticated Core-compatible HTTP surface served on the existing JSON-RPC listener. It is enabled with `rest=1`, and JSON-RPC requests on the same listener keep their configured authentication.
 
-**Rolling minimum fee.** The mempool admission and relay floor. It rises with eviction or replacement trim, decays after a block with an occupancy-scaled half-life, and resets once the decayed rate falls below half the incremental relay fee; this node uses 1,000 sat/kvB and dynamic memory usage.
+**Rolling minimum fee.** A rate that rises after eviction or replacement trim. After a block connects, it decays at a rate that depends on the pool's dynamic memory usage. It resets to zero below half the incremental relay fee, which defaults to 100 sat/kvB. The admission floor is the higher of the rolling minimum and the configured minimum relay fee.
 
 **Script-flag exceptions (BIP16Exception).** Blocks Core hardcodes to validate under a reduced script-flag set: mainnet heights 170060 (no flags) and 692261 (P2SH and WITNESS), and testnet3 height 394 (no flags). Every other block validates with P2SH, WITNESS, and TAPROOT at every height. `verify_flags` matches the exceptions by block hash.
 
