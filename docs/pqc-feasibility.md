@@ -446,6 +446,30 @@ Record the median of the seven valid script validation times from each
 run. For each revision and workload, calculate the median and sample
 variance of those six run medians.
 
+#### Mixed inputs and script cache
+
+Use `mixed` for one transaction with four inputs, in this order: ML-DSA-44,
+SLH-DSA-SHA2-128s, Falcon-512 and Schnorr. Each input has the same number of
+checks. The harness reduces that count to fit the spending weight limit.
+It rejects `max-inputs` below four. Before timing the scripts, the child
+checks the spending weight and the number of signatures in the leaves against
+the requested count. Without `mixed`, the four schemes still run separately.
+
+```sh
+PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=4 \
+  cargo bench --locked -p bitcoin-rs-consensus --no-default-features \
+  --features p2mr-pqsig --bench pq_block_validation --profile test \
+  -- rounds=7 max-inputs=4 max-checks=4 mixed
+```
+
+Each mixed input must fail at its own index after a signature bit changes.
+A cached result for the valid transaction must not mask that failure.
+The child measures uncached scripts before it inserts the verified witness
+transaction ID and flags for each cache hit. It checks that each hit consumes
+the entry. The cache time excludes insertion. This is whole-transaction
+script reuse, not a cache of individual post-quantum signatures. The RSS
+sample precedes the cache trials. Neither timing measures chain commitment.
+
 #### Earlier schedule
 
 The table below shows an earlier schedule for one input with 33 checks.
