@@ -40,13 +40,15 @@ impl MempoolSnapshots {
         }
     }
 
-    fn stopping(&self) -> bool {
-        self.shutdown.is_triggered() || self.chainstate.is_closed_for_recovery()
+    fn stopping(&self, cancellation: &LatchReader) -> bool {
+        cancellation.is_triggered()
+            || self.shutdown.is_triggered()
+            || self.chainstate.is_closed_for_recovery()
     }
 
-    fn begin(&self) -> io::Result<MutexGuard<'_, ()>> {
+    fn begin(&self, cancellation: &LatchReader) -> io::Result<MutexGuard<'_, ()>> {
         let permit = self.active.try_lock().ok_or(io::ErrorKind::WouldBlock)?;
-        if self.stopping() {
+        if self.stopping(cancellation) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(permit)
@@ -58,23 +60,22 @@ impl MempoolSnapshots {
 }
 
 impl MempoolSnapshotControl for MempoolSnapshots {
-    fn save(&self) -> io::Result<()> {
-        let _permit = self.begin()?;
-        let prepared = snapshot::prepare(
+    fn save(&self, cancellation: &LatchReader) -> io::Result<()> {
+        let _permit = self.begin(cancellation)?;
+        snapshot::save_cancellable(
             &self.data_dir,
             &self.gateway,
-            self.network,
-            self.max_bytes,
-            Instant::now() + SAVE_TIMEOUT,
-        )?;
-        if self.stopping() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        prepared.publish()
+            snapshot::SaveOptions {
+                network: self.network,
+                max_bytes: self.max_bytes,
+                deadline: Instant::now() + SAVE_TIMEOUT,
+                cancelled: &|| self.stopping(cancellation),
+            },
+        )
     }
 
-    fn import(&self) -> io::Result<Option<snapshot::ImportReport>> {
-        let _permit = self.begin()?;
+    fn import(&self, cancellation: &LatchReader) -> io::Result<Option<snapshot::ImportReport>> {
+        let _permit = self.begin(cancellation)?;
         let deadline = Instant::now()
             .checked_add(self.import_timeout)
             .ok_or(io::ErrorKind::InvalidInput)?;
@@ -94,8 +95,56 @@ impl MempoolSnapshotControl for MempoolSnapshots {
                 now: unix_time_secs(),
                 max_bytes: self.max_bytes,
                 deadline,
-                cancelled: &|| self.stopping(),
+                cancelled: &|| self.stopping(cancellation),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeConfig;
+    use crate::test_support::TestError;
+    use bitcoin_rs_consensus::latch::LatchWriter;
+
+    // API-02
+    #[test]
+    fn cancelling_a_blocked_save_releases_the_permit_without_stopping_the_node()
+    -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let mut config = NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = dir.path().to_owned();
+        let state = NodeState::open(config, None)?;
+        let snapshots = MempoolSnapshots::new(&state);
+        let stop = LatchWriter::new();
+        let cancellation = stop.reader();
+        let pool = state.mempool();
+        let writer = pool.write();
+        let (finished, result) = std::sync::mpsc::sync_channel(1);
+        let bound = Duration::from_secs(2);
+        std::thread::scope(|scope| -> Result<(), TestError> {
+            scope.spawn(|| {
+                let _ = finished.send(snapshots.save(&cancellation));
+            });
+            let deadline = Instant::now() + bound;
+            while !snapshots.active.is_locked() {
+                if Instant::now() >= deadline {
+                    return Err(TestError::Timeout("snapshot never started"));
+                }
+                std::thread::yield_now();
+            }
+            stop.trigger();
+            let outcome = result.recv_timeout(bound);
+            drop(writer);
+            assert!(matches!(outcome?, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            Ok(())
+        })?;
+        assert!(!state.shutdown_reader().is_triggered());
+        let live = dir.path().join(snapshot::FILE_NAME);
+        assert!(!live.exists());
+        snapshots.save(&LatchReader::fixture_never())?;
+        assert!(live.is_file());
+        Ok(())
     }
 }

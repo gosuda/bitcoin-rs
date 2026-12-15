@@ -880,7 +880,7 @@ impl MempoolGateway {
         &self,
         request: &AdmissionRequest,
         claim: Option<(&crate::orphan::HeldOrphan, &crate::PeerToken)>,
-        fence: crate::admission::AdmissionFence,
+        fence: crate::admission::AdmissionFence<'_>,
     ) -> Result<AdmitOutcome, AdmitError> {
         let mut prepared = {
             let pool = fence.read(self).ok_or(AdmitError::GenerationChanged)?;
@@ -906,13 +906,13 @@ impl MempoolGateway {
 
         let cache_key = prepared.script_cache_key;
 
-        let deadline = match fence {
-            crate::admission::AdmissionFence::Import(end) => Some(end),
+        let budget = match fence {
+            crate::admission::AdmissionFence::Import(budget) => Some(budget),
             _ => None,
         };
         let outcome = self.commit_until(
             request.origin,
-            deadline,
+            budget,
             |pool| {
                 self.check_admission_state(
                     pool,
@@ -935,7 +935,7 @@ impl MempoolGateway {
                     return Ok(AdmitOutcome::AlreadyKnown);
                 }
                 if let Some((error, scope)) = prepared.rejection {
-                    if deadline.is_none()
+                    if budget.is_none()
                         && let Some(bump) = prepared.refused_bump
                     {
                         if pool.track_refused_trim(bump).is_err() {
@@ -950,7 +950,7 @@ impl MempoolGateway {
                 let ReplacementStage::Verified(plan) = prepared.replacement else {
                     return Err(AdmitError::MempoolChanged);
                 };
-                if deadline.is_some() && !plan.removals.is_empty() {
+                if budget.is_some() && !plan.removals.is_empty() {
                     return Err(AdmitError::Policy(MempoolError::Full.into()));
                 }
                 let replaced: Vec<_> = plan
@@ -987,7 +987,7 @@ impl MempoolGateway {
         pool: &Mempool,
         expected_generation: u64,
         expected_sequence: u64,
-        fence: crate::admission::AdmissionFence,
+        fence: crate::admission::AdmissionFence<'_>,
         stamp: Option<crate::pool::fee_policy::PolicyStamp>,
     ) -> Result<(), AdmitError> {
         if fence.current(self) != Some(expected_generation) {
@@ -1006,7 +1006,7 @@ impl MempoolGateway {
         pool: &Mempool,
         request: &AdmissionRequest,
         mode: AdmissionMode,
-        fence: crate::admission::AdmissionFence,
+        fence: crate::admission::AdmissionFence<'_>,
         engine: ValidationEngine,
     ) -> PreparedAdmission {
         let policy = pool.policy_snapshot();
@@ -1457,14 +1457,9 @@ impl MempoolGateway {
         IN_DRAIN.with(|active| active.get())
     }
 
-    fn reserve_delivery(&self, deadline: Option<Instant>) -> bool {
+    fn reserve_delivery(&self, deadline: Option<Instant>) -> Option<()> {
         let mut publish = match deadline {
-            Some(end) => {
-                let Some(guard) = self.publish.try_lock_until(end) else {
-                    return false;
-                };
-                guard
-            }
+            Some(end) => self.publish.try_lock_until(end)?,
             None => self.publish.lock(),
         };
         publish.waiters += 1;
@@ -1472,7 +1467,7 @@ impl MempoolGateway {
             if let Some(end) = deadline {
                 if self.publish_ready.wait_until(&mut publish, end).timed_out() {
                     publish.waiters -= 1;
-                    return false;
+                    return None;
                 }
             } else {
                 self.publish_ready.wait(&mut publish);
@@ -1480,7 +1475,7 @@ impl MempoolGateway {
         }
         publish.waiters -= 1;
         publish.reserved += 1;
-        true
+        Some(())
     }
 
     fn release_reservation(&self) {
@@ -1513,7 +1508,7 @@ impl MempoolGateway {
     fn commit_until<T, E>(
         &self,
         origin: AdmissionOrigin,
-        deadline: Option<Instant>,
+        budget: Option<crate::snapshot::SnapshotBudget<'_>>,
         mutate: impl FnOnce(&mut Mempool) -> Result<T, E>,
         mutation: impl FnOnce(&T) -> Option<&MutationResult>,
         refused: impl FnOnce() -> E,
@@ -1526,14 +1521,20 @@ impl MempoolGateway {
             .as_ref()
             .is_some_and(|observer| observer.wants_bodies());
         let reserved = self.observer.is_some() && !Self::in_drain();
-        if reserved && !self.reserve_delivery(deadline) {
-            return Err(refused());
+        if reserved {
+            let slot = match budget {
+                Some(budget) => budget.wait(|end| self.reserve_delivery(Some(end))),
+                None => self.reserve_delivery(None),
+            };
+            if slot.is_none() {
+                return Err(refused());
+            }
         }
-        let locks = match deadline {
-            Some(end) => self
-                .commit_order
-                .try_lock_until(end)
-                .and_then(|order| self.pool.try_write_until(end).map(|pool| (order, pool))),
+        let locks = match budget {
+            Some(budget) => budget.wait(|end| {
+                let order = self.commit_order.try_lock_until(end)?;
+                Some((order, self.pool.try_write_until(end)?))
+            }),
             None => Some((self.commit_order.lock(), self.pool.write())),
         };
         let Some((order, pool)) = locks else {
@@ -2383,7 +2384,7 @@ mod tests {
         let gateway = gateway_with(Some(dyn_observer(&observer)));
         let before = gateway.read().sequence_number();
 
-        let poor = MempoolEntry::new(Arc::new(tx(4)), 100, 50, 1, 7, 0);
+        let poor = MempoolEntry::new(Arc::new(tx(4)), 100, 0, 1, 7, 0);
         assert!(gateway.insert_entry(AdmissionOrigin::Rpc, poor).is_err());
         let stranger = tx(5);
         gateway
@@ -3520,6 +3521,7 @@ mod tests {
         let gateway = MempoolGateway::new(
             Arc::new(RwLock::new(Mempool::new(MempoolLimits {
                 min_relay_fee_sat_per_kvb: 0,
+                incremental_relay_fee_sat_per_kvb: 1_000,
                 max_total_bytes: unit() * 3 / 2,
                 ..MempoolLimits::default()
             }))),
@@ -5058,6 +5060,7 @@ mod tests {
         let gateway = MempoolGateway::new(
             Arc::new(RwLock::new(Mempool::new(MempoolLimits {
                 min_relay_fee_sat_per_kvb: 0,
+                incremental_relay_fee_sat_per_kvb: 1_000,
                 max_total_bytes: unit() * 3 / 2,
                 ..MempoolLimits::default()
             }))),
@@ -5216,6 +5219,7 @@ mod tests {
         let gateway = MempoolGateway::new(
             Arc::new(RwLock::new(Mempool::new(MempoolLimits {
                 min_relay_fee_sat_per_kvb: 1_000,
+                incremental_relay_fee_sat_per_kvb: 1_000,
                 max_total_bytes: 2 * unit(),
                 ..MempoolLimits::default()
             }))),

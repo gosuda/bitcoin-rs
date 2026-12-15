@@ -47,7 +47,7 @@ pub(crate) fn savemempool(
     cancellation: &LatchReader,
 ) -> Result<Value, RpcError> {
     snapshot_control(ctx, params, cancellation)?
-        .save()
+        .save(cancellation)
         .map_err(snapshot_error)?;
     Ok(sonic_rs::json!({"filename": bitcoin_rs_mempool::snapshot::FILE_NAME}))
 }
@@ -58,7 +58,7 @@ pub(crate) fn importmempool(
     cancellation: &LatchReader,
 ) -> Result<Value, RpcError> {
     let report = snapshot_control(ctx, params, cancellation)?
-        .import()
+        .import(cancellation)
         .map_err(snapshot_error)?
         .ok_or(RpcError::NotFound("mempool snapshot"))?;
     Ok(sonic_rs::json!({
@@ -570,12 +570,12 @@ mod tests {
         struct Snapshots(AtomicBool);
 
         impl MempoolSnapshotControl for Snapshots {
-            fn save(&self) -> std::io::Result<()> {
+            fn save(&self, _: &LatchReader) -> std::io::Result<()> {
                 self.0.store(true, Ordering::SeqCst);
                 Ok(())
             }
 
-            fn import(&self) -> std::io::Result<Option<ImportReport>> {
+            fn import(&self, _: &LatchReader) -> std::io::Result<Option<ImportReport>> {
                 Ok(self.0.load(Ordering::SeqCst).then_some(ImportReport {
                     candidates: 7,
                     imported: 2,
@@ -623,6 +623,48 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    // API-02
+    #[test]
+    fn stopping_the_handler_interrupts_running_snapshot_rpcs() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Waiting(mpsc::SyncSender<()>);
+
+        impl MempoolSnapshotControl for Waiting {
+            fn save(&self, cancellation: &LatchReader) -> std::io::Result<()> {
+                self.0.send(()).expect("signal entry");
+                let _ = cancellation.closed().recv_timeout(Duration::from_secs(2));
+                if cancellation.is_triggered() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }
+
+            fn import(
+                &self,
+                cancellation: &LatchReader,
+            ) -> std::io::Result<Option<bitcoin_rs_mempool::snapshot::ImportReport>> {
+                self.save(cancellation)?;
+                Ok(None)
+            }
+        }
+
+        for method in ["savemempool", "importmempool"] {
+            let (entered, started) = mpsc::sync_channel(1);
+            let ctx = Context::new().with_mempool_snapshot_control(Arc::new(Waiting(entered)));
+            let handler = crate::Handler::new(Arc::new(ctx));
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| handler.dispatch(method, &json!([])));
+                started
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("RPC started");
+                handler.stop();
+                assert!(matches!(request.join(), Ok(Err(RpcError::Misc(_)))));
+            });
+        }
     }
 
     #[test]

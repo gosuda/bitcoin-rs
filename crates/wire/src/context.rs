@@ -175,11 +175,14 @@ pub trait LoggingControl: Send + Sync {
 /// The node serializes both operations on its fixed snapshot file, bounds
 /// their size and duration, and imports through live mempool admission.
 pub trait MempoolSnapshotControl: Send + Sync {
-    fn save(&self) -> std::io::Result<()>;
+    fn save(&self, cancellation: &LatchReader) -> std::io::Result<()>;
 
     /// A missing file returns `None`. A timeout during admission returns the
     /// partial report, including transactions already committed.
-    fn import(&self) -> std::io::Result<Option<bitcoin_rs_mempool::snapshot::ImportReport>>;
+    fn import(
+        &self,
+        cancellation: &LatchReader,
+    ) -> std::io::Result<Option<bitcoin_rs_mempool::snapshot::ImportReport>>;
 }
 
 pub trait ChainControl: Send + Sync {

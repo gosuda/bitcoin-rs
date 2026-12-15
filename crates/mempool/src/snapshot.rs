@@ -52,6 +52,57 @@ pub struct RestoreReport {
     pub package_attempts: u64,
 }
 
+pub struct SaveOptions<'a> {
+    pub network: Network,
+    pub max_bytes: u64,
+    pub deadline: Instant,
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotBudget<'a> {
+    pub(crate) deadline: Instant,
+    pub(crate) cancelled: &'a dyn Fn() -> bool,
+}
+
+impl From<Instant> for SnapshotBudget<'static> {
+    fn from(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            cancelled: &|| false,
+        }
+    }
+}
+
+impl SnapshotBudget<'_> {
+    fn check_cancelled(self) -> io::Result<()> {
+        if (self.cancelled)() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(self) -> io::Result<()> {
+        self.check_cancelled()?;
+        check_deadline(self.deadline)
+    }
+
+    pub(crate) fn wait<T>(self, mut acquire: impl FnMut(Instant) -> Option<T>) -> Option<T> {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+        while !(self.cancelled)() {
+            let now = Instant::now();
+            if now >= self.deadline {
+                break;
+            }
+            if let Some(guard) = acquire(self.deadline.min(now + POLL)) {
+                return Some(guard);
+            }
+        }
+        None
+    }
+}
+
 pub struct ImportOptions<'a> {
     pub network: Network,
     pub now: u64,
@@ -100,8 +151,12 @@ fn check_deadline(deadline: Instant) -> io::Result<()> {
     }
 }
 
-fn read_file(path: &Path, max_bytes: u64, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
-    check_deadline(deadline)?;
+fn read_file(
+    path: &Path,
+    max_bytes: u64,
+    budget: SnapshotBudget<'_>,
+) -> io::Result<Option<Vec<u8>>> {
+    budget.check()?;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -113,7 +168,7 @@ fn read_file(path: &Path, max_bytes: u64, deadline: Instant) -> io::Result<Optio
     let mut bytes = Vec::new();
     let mut file = std::fs::File::open(path)?.take(max_bytes.saturating_add(1));
     loop {
-        check_deadline(deadline)?;
+        budget.check()?;
         if (&mut file).take(64 * 1024).read_to_end(&mut bytes)? == 0 {
             break;
         }
@@ -121,17 +176,17 @@ fn read_file(path: &Path, max_bytes: u64, deadline: Instant) -> io::Result<Optio
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(invalid("snapshot exceeds its size limit"));
     }
-    check_deadline(deadline)?;
+    budget.check()?;
     Ok(Some(bytes))
 }
 
-fn checksum(bytes: &[u8], deadline: Instant) -> io::Result<[u8; 32]> {
+fn checksum(bytes: &[u8], budget: SnapshotBudget<'_>) -> io::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     for chunk in bytes.chunks(64 * 1024) {
-        check_deadline(deadline)?;
+        budget.check()?;
         digest.update(chunk);
     }
-    check_deadline(deadline)?;
+    budget.check()?;
     Ok(digest.finalize().into())
 }
 
@@ -146,31 +201,36 @@ fn take<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
 impl Snapshot {
     fn capture(
         gateway: &MempoolGateway,
-        deadline: Instant,
+        budget: SnapshotBudget<'_>,
         max_bytes: u64,
         max_records: usize,
     ) -> io::Result<Self> {
-        check_deadline(deadline)?;
-        let pool = gateway
-            .pool
-            .try_read_for(deadline.saturating_duration_since(Instant::now()))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "mempool snapshot read lock busy")
-            })?;
-        let deltas = pool.fee_deltas();
+        let Some(pool) = budget.wait(|end| gateway.pool.try_read_until(end)) else {
+            budget.check_cancelled()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mempool snapshot read lock busy",
+            ));
+        };
+        let fee_deltas = pool.fee_deltas();
         if 84_u64.saturating_add(
-            u64::try_from(deltas.len())
+            u64::try_from(fee_deltas.len())
                 .unwrap_or(u64::MAX)
                 .saturating_mul(40),
         ) > max_bytes
         {
             return Err(invalid("too many mempool snapshot fee deltas"));
         }
-        let mut deltas: Vec<_> = deltas.collect();
+        let mut deltas = Vec::with_capacity(fee_deltas.len());
+        for delta in fee_deltas {
+            check_deadline(budget.deadline)?;
+            deltas.push(delta);
+        }
         let mut bytes = 84 + u64::try_from(deltas.len()).unwrap_or(u64::MAX) * 40;
-        let mut transactions = Vec::with_capacity(pool.len().min(max_records));
+        let pool_len = pool.len();
+        let mut transactions = Vec::with_capacity(pool_len.min(max_records));
         for cluster in pool.iter_clusters() {
-            check_deadline(deadline)?;
+            check_deadline(budget.deadline)?;
             let cluster_bytes: u64 = cluster.iter().map(|row| u64::from(row.size) + 17).sum();
             if transactions.len() + cluster.len() > max_records
                 || bytes.saturating_add(cluster_bytes) > max_bytes
@@ -191,17 +251,17 @@ impl Snapshot {
                 });
             }
         }
-        if transactions.len() < pool.len() {
-            tracing::warn!(
-                saved = transactions.len(),
-                omitted = pool.len() - transactions.len(),
-                "mempool snapshot capacity reached; saving complete families within the budget"
+        drop(pool);
+        if transactions.len() < pool_len {
+            log::warn!(
+                "mempool snapshot capacity reached; saving complete families within the budget: saved={} omitted={}",
+                transactions.len(),
+                pool_len - transactions.len()
             );
         }
-        drop(pool);
-        check_deadline(deadline)?;
+        budget.check()?;
         transactions.sort_unstable_by_key(|row| row.txid);
-        check_deadline(deadline)?;
+        budget.check()?;
         deltas.sort_unstable_by_key(|row| row.0);
         Ok(Self {
             transactions,
@@ -214,6 +274,15 @@ impl Snapshot {
         network: Network,
         max_bytes: u64,
         deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        self.encode_checked(network, max_bytes, deadline.into())
+    }
+
+    fn encode_checked(
+        &self,
+        network: Network,
+        max_bytes: u64,
+        budget: SnapshotBudget<'_>,
     ) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
@@ -230,7 +299,7 @@ impl Snapshot {
                 .to_le_bytes(),
         );
         for row in &self.transactions {
-            check_deadline(deadline)?;
+            budget.check()?;
             bytes.extend_from_slice(&row.time.to_le_bytes());
             bytes.push(u8::from(row.unbroadcast));
             bytes.extend_from_slice(&row.sigop_cost.to_le_bytes());
@@ -242,11 +311,11 @@ impl Snapshot {
             bytes.extend_from_slice(&consensus_bytes(row.tx.as_ref()));
         }
         for (txid, delta) in &self.deltas {
-            check_deadline(deadline)?;
+            budget.check()?;
             bytes.extend_from_slice(txid.as_bytes());
             bytes.extend_from_slice(&delta.to_le_bytes());
         }
-        bytes.extend_from_slice(&checksum(&bytes, deadline)?);
+        bytes.extend_from_slice(&checksum(&bytes, budget)?);
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
             return Err(invalid("snapshot exceeds its size limit"));
         }
@@ -259,21 +328,27 @@ impl Snapshot {
         max_bytes: u64,
         deadline: Instant,
     ) -> io::Result<Self> {
-        Self::decode_records(bytes, network, max_bytes, deadline, FeeDeltas::Retain)
+        Self::decode_records(
+            bytes,
+            network,
+            max_bytes,
+            deadline.into(),
+            FeeDeltas::Retain,
+        )
     }
 
     fn decode_records(
         bytes: &[u8],
         network: Network,
         max_bytes: u64,
-        deadline: Instant,
+        budget: SnapshotBudget<'_>,
         fee_deltas: FeeDeltas,
     ) -> io::Result<Self> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes || bytes.len() < 84 {
             return Err(invalid("invalid snapshot size"));
         }
         let (payload, expected) = bytes.split_at(bytes.len() - 32);
-        if checksum(payload, deadline)?.as_slice() != expected {
+        if checksum(payload, budget)?.as_slice() != expected {
             return Err(invalid("snapshot checksum mismatch"));
         }
         let mut input = payload;
@@ -296,7 +371,7 @@ impl Snapshot {
         let mut transactions = Vec::new();
         let mut ids = hashbrown::HashSet::new();
         for _ in 0..count {
-            check_deadline(deadline)?;
+            budget.check()?;
             let saved = decode_saved_transaction(&mut input)?;
             if !ids.insert(saved.txid) {
                 return Err(invalid("duplicate snapshot transaction"));
@@ -307,7 +382,7 @@ impl Snapshot {
         let mut deltas = Vec::new();
         let mut ids = hashbrown::HashSet::new();
         for _ in 0..delta_count {
-            check_deadline(deadline)?;
+            budget.check()?;
             let (txid, delta) = decode_fee_delta(&mut input)?;
             if !ids.insert(txid) {
                 return Err(invalid("duplicate snapshot fee delta"));
@@ -319,7 +394,7 @@ impl Snapshot {
         if !input.is_empty() {
             return Err(invalid("trailing snapshot bytes"));
         }
-        check_deadline(deadline)?;
+        budget.check()?;
         transactions.sort_unstable_by_key(|row| row.txid);
         Ok(Self {
             transactions,
@@ -424,11 +499,18 @@ pub struct PreparedSnapshot {
 
 impl PreparedSnapshot {
     pub fn publish(self) -> io::Result<()> {
-        self.publish_with_sync(crate::fee_history::sync_dir)
+        self.publish_with_sync(crate::fee_history::sync_dir, &|| false)
     }
 
-    pub(crate) fn publish_with_sync(self, sync: crate::fee_history::SyncDir) -> io::Result<()> {
-        check_deadline(self.deadline)?;
+    fn publish_with_sync(
+        self,
+        sync: crate::fee_history::SyncDir,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        let budget = SnapshotBudget {
+            deadline: self.deadline,
+            cancelled,
+        };
         let data_dir = self
             .file
             .path()
@@ -436,36 +518,36 @@ impl PreparedSnapshot {
             .ok_or_else(|| invalid("missing staging directory"))?
             .to_path_buf();
         let live = data_dir.join(FILE_NAME);
-        let validation = read_file(&live, self.max_bytes, self.deadline).and_then(|bytes| {
+        let validation = read_file(&live, self.max_bytes, budget).and_then(|bytes| {
             bytes
                 .map(|bytes| {
                     Snapshot::decode_records(
                         &bytes,
                         self.network,
                         self.max_bytes,
-                        self.deadline,
+                        budget,
                         FeeDeltas::ValidateOnly,
                     )
                 })
                 .transpose()
         });
         match validation {
-            Ok(_) => {}
+            Ok(_) => budget.check()?,
             Err(error)
                 if error.kind() == io::ErrorKind::InvalidData
                     && std::fs::symlink_metadata(&live)?.is_file() =>
             {
-                check_deadline(self.deadline)?;
+                budget.check()?;
                 let rejected = tempfile::Builder::new()
                     .prefix("mempool-snapshot-rejected-")
                     .tempdir_in(&data_dir)?;
+                budget.check()?;
                 std::fs::rename(&live, rejected.path().join(FILE_NAME))?;
                 let path = rejected.keep();
                 tracing::warn!(%error, path = %path.display(), "quarantined rejected mempool snapshot");
             }
             Err(error) => return Err(error),
         }
-        check_deadline(self.deadline)?;
         self.file.persist(&live).map_err(|error| error.error)?;
         sync(&data_dir)
             .map_err(|error| io::Error::new(error.kind(), PostRenameSyncFailed { live, error }))?;
@@ -480,26 +562,53 @@ pub fn prepare(
     max_bytes: u64,
     deadline: Instant,
 ) -> io::Result<PreparedSnapshot> {
+    prepare_with_options(
+        data_dir,
+        gateway,
+        SaveOptions {
+            network,
+            max_bytes,
+            deadline,
+            cancelled: &|| false,
+        },
+    )
+}
+
+fn prepare_with_options(
+    data_dir: &Path,
+    gateway: &MempoolGateway,
+    options: SaveOptions<'_>,
+) -> io::Result<PreparedSnapshot> {
     let started = Instant::now();
+    let SaveOptions {
+        network,
+        max_bytes,
+        deadline,
+        cancelled,
+    } = options;
+    let budget = SnapshotBudget {
+        deadline,
+        cancelled,
+    };
     let snapshot = Snapshot::capture(
         gateway,
-        deadline,
+        budget,
         max_bytes,
         usize::try_from(u32::MAX).unwrap_or(usize::MAX),
     )?;
-    let bytes = snapshot.encode(network, max_bytes, deadline)?;
-    check_deadline(deadline)?;
+    let bytes = snapshot.encode_checked(network, max_bytes, budget)?;
+    budget.check()?;
     let mut file = tempfile::Builder::new()
         .prefix("mempool-snapshot-")
         .suffix(".tmp")
         .tempfile_in(data_dir)?;
     for chunk in bytes.chunks(64 * 1024) {
-        check_deadline(deadline)?;
+        budget.check()?;
         file.write_all(chunk)?;
     }
-    check_deadline(deadline)?;
+    budget.check()?;
     file.as_file().sync_all()?;
-    check_deadline(deadline)?;
+    budget.check()?;
     tracing::info!(
         transactions = snapshot.transactions.len(),
         bytes = bytes.len(),
@@ -512,6 +621,16 @@ pub fn prepare(
         deadline,
         max_bytes,
     })
+}
+
+pub fn save_cancellable(
+    data_dir: &Path,
+    gateway: &MempoolGateway,
+    options: SaveOptions<'_>,
+) -> io::Result<()> {
+    let cancelled = options.cancelled;
+    prepare_with_options(data_dir, gateway, options)?
+        .publish_with_sync(crate::fee_history::sync_dir, cancelled)
 }
 
 pub fn save(
@@ -540,31 +659,18 @@ pub fn import(
         deadline,
         cancelled,
     } = options;
-    let check_cancelled = || {
-        if cancelled() {
-            Err(io::Error::from(io::ErrorKind::Interrupted))
-        } else {
-            Ok(())
-        }
+    let budget = SnapshotBudget {
+        deadline,
+        cancelled,
     };
-    check_cancelled()?;
-    let Some(bytes) = read_file(&data_dir.join(FILE_NAME), max_bytes, deadline)? else {
+    let Some(bytes) = read_file(&data_dir.join(FILE_NAME), max_bytes, budget)? else {
         return Ok(None);
     };
-    let snapshot = Snapshot::decode_records(
-        &bytes,
-        network,
-        max_bytes,
-        deadline,
-        FeeDeltas::ValidateOnly,
-    )?;
+    let snapshot =
+        Snapshot::decode_records(&bytes, network, max_bytes, budget, FeeDeltas::ValidateOnly)?;
     drop(bytes);
-    check_cancelled()?;
-    check_deadline(deadline)?;
-    let order = snapshot.order_checked(|| {
-        check_cancelled()?;
-        check_deadline(deadline)
-    })?;
+    budget.check()?;
+    let order = snapshot.order_checked(|| budget.check())?;
     let mut report = ImportReport {
         candidates: order.len(),
         imported: 0,
@@ -573,7 +679,7 @@ pub fn import(
         timed_out: false,
     };
     for index in order {
-        check_cancelled()?;
+        budget.check_cancelled()?;
         if Instant::now() >= deadline {
             break;
         }
@@ -581,7 +687,7 @@ pub fn import(
         if !row.eligible_at(now) {
             continue;
         }
-        match gateway.submit_import(Arc::clone(&row.tx), row.time, chain, deadline) {
+        match gateway.submit_import(Arc::clone(&row.tx), row.time, chain, budget) {
             Ok(SubmitOutcome::Committed(_)) => report.imported += 1,
             Err(SubmitError::RetryExhausted) if Instant::now() >= deadline => break,
             Err(SubmitError::RetryExhausted) => report.limited += 1,
@@ -593,6 +699,7 @@ pub fn import(
             | Err(SubmitError::Policy(_) | SubmitError::Consensus) => {}
         }
     }
+    budget.check_cancelled()?;
     report.skipped = report.candidates - report.imported;
     report.timed_out = Instant::now() >= deadline;
     Ok(Some(report))
@@ -613,7 +720,7 @@ pub fn restore(
             return Err(invalid("snapshot restore requires a fresh mempool"));
         }
     }
-    let Some(bytes) = read_file(&data_dir.join(FILE_NAME), max_bytes, deadline)? else {
+    let Some(bytes) = read_file(&data_dir.join(FILE_NAME), max_bytes, deadline.into())? else {
         return Ok(None);
     };
     let snapshot = Snapshot::decode(&bytes, network, max_bytes, deadline)?;
@@ -1574,7 +1681,8 @@ mod tests {
             )
         };
         assert!(load(DEFAULT_MAX_BYTES, deadline())?.is_none());
-        let mut snapshot = Snapshot::capture(&source, deadline(), DEFAULT_MAX_BYTES, usize::MAX)?;
+        let mut snapshot =
+            Snapshot::capture(&source, deadline().into(), DEFAULT_MAX_BYTES, usize::MAX)?;
         snapshot.deltas = vec![(child.txid(), 1), (child.txid(), 2)];
         let path = dir.path().join(FILE_NAME);
         let invalid = snapshot.encode(Network::Regtest, DEFAULT_MAX_BYTES, deadline())?;
@@ -1721,6 +1829,126 @@ mod tests {
         Ok(())
     }
 
+    // MPL-04
+    #[test]
+    fn cancelling_a_contended_import_keeps_the_prefix_and_releases_the_waiter() -> TestResult {
+        use bitcoin_rs_consensus::latch::LatchWriter;
+
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, child) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        admit(&source, &child, &chain)?;
+        save(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let target = gateway(MempoolLimits::default(), None);
+        admit(&target, &parent, &chain)?;
+        let guard = target.read();
+        let sequence = guard.sequence_number();
+        let stop = LatchWriter::new();
+        let cancellation = stop.reader();
+        let (finished, result) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| -> TestResult {
+            scope.spawn(|| {
+                let outcome = import(
+                    dir.path(),
+                    &target,
+                    &chain,
+                    ImportOptions {
+                        cancelled: &|| cancellation.is_triggered(),
+                        ..import_options()
+                    },
+                );
+                let _ = finished.send(outcome);
+            });
+            let bound = Instant::now() + Duration::from_secs(2);
+            while target.pool.try_read().is_some() {
+                assert!(
+                    Instant::now() < bound,
+                    "import did not reach the write lock"
+                );
+                std::thread::yield_now();
+            }
+            stop.trigger();
+            let outcome = result.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert!(matches!(outcome?, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            Ok(())
+        })?;
+        let pool = target.read();
+        assert_eq!(pool.sequence_number(), sequence);
+        assert!(pool.contains_txid(&parent.txid()));
+        assert!(!pool.contains_txid(&child.txid()));
+        Ok(())
+    }
+
+    #[test]
+    fn save_polls_cancellation_without_holding_the_pool_lock() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, _) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        source.prioritise(parent.txid(), 500)?;
+        let polled = std::cell::Cell::new(false);
+        save_cancellable(
+            dir.path(),
+            &source,
+            SaveOptions {
+                network: Network::Regtest,
+                max_bytes: DEFAULT_MAX_BYTES,
+                deadline: deadline(),
+                cancelled: &|| {
+                    assert!(source.pool.try_write().is_some());
+                    polled.set(true);
+                    false
+                },
+            },
+        )?;
+        assert!(polled.get());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_staging_preserves_the_previous_snapshot() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, child) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        save(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let live = dir.path().join(FILE_NAME);
+        let original = std::fs::read(&live)?;
+        admit(&source, &child, &chain)?;
+        let result = save_cancellable(
+            dir.path(),
+            &source,
+            SaveOptions {
+                network: Network::Regtest,
+                max_bytes: DEFAULT_MAX_BYTES,
+                deadline: deadline(),
+                cancelled: &|| {
+                    dir.path()
+                        .read_dir()
+                        .is_ok_and(|entries| entries.count() > 1)
+                },
+            },
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(std::fs::read(live)?, original);
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+
     #[test]
     fn failed_directory_sync_fails_snapshot_publication() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -1736,7 +1964,10 @@ mod tests {
             deadline(),
         )?;
         let error = prepared
-            .publish_with_sync(|_| Err(io::Error::other("directory sync unavailable")))
+            .publish_with_sync(
+                |_| Err(io::Error::other("directory sync unavailable")),
+                &|| false,
+            )
             .err()
             .ok_or("a failed directory sync must fail publication")?;
         assert_eq!(error.kind(), io::ErrorKind::Other);
@@ -2054,7 +2285,7 @@ mod tests {
                 &chain,
             )?;
             let mut snapshot =
-                Snapshot::capture(&source, deadline(), DEFAULT_MAX_BYTES, usize::MAX)?;
+                Snapshot::capture(&source, deadline().into(), DEFAULT_MAX_BYTES, usize::MAX)?;
             for row in &mut snapshot.transactions {
                 row.time = if row.txid == parent.txid() {
                     NOW - 100
@@ -2214,7 +2445,7 @@ mod tests {
         let family_bytes =
             84 + 40 + u64::try_from(parent.total_size())? + u64::try_from(child.total_size())? + 34;
         for (bytes, count) in [(family_bytes, usize::MAX), (DEFAULT_MAX_BYTES, 2)] {
-            let snapshot = Snapshot::capture(&source, deadline(), bytes, count)?;
+            let snapshot = Snapshot::capture(&source, deadline().into(), bytes, count)?;
             assert_eq!(snapshot.transactions.len(), 2);
             assert!(
                 snapshot
@@ -2235,11 +2466,12 @@ mod tests {
             std::fs::write(dir.path().join(FILE_NAME), encoded)?;
         }
         assert_eq!(
-            Snapshot::capture(&source, deadline(), family_bytes - 1, usize::MAX)?.transactions,
+            Snapshot::capture(&source, deadline().into(), family_bytes - 1, usize::MAX)?
+                .transactions,
             []
         );
         assert_eq!(
-            Snapshot::capture(&source, deadline(), DEFAULT_MAX_BYTES, 1)?.transactions,
+            Snapshot::capture(&source, deadline().into(), DEFAULT_MAX_BYTES, 1)?.transactions,
             []
         );
         let dir = tempfile::tempdir()?;
@@ -2359,11 +2591,8 @@ mod tests {
         let (chain, parent, _) = family();
         let source = gateway(MempoolLimits::default(), None);
         admit(&source, &parent, &chain)?;
-        let valid = Snapshot::capture(&source, deadline(), DEFAULT_MAX_BYTES, usize::MAX)?.encode(
-            Network::Regtest,
-            DEFAULT_MAX_BYTES,
-            deadline(),
-        )?;
+        let valid = Snapshot::capture(&source, deadline().into(), DEFAULT_MAX_BYTES, usize::MAX)?
+            .encode(Network::Regtest, DEFAULT_MAX_BYTES, deadline())?;
         let mut version = valid.clone();
         version[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         reseal(&mut version);
@@ -2963,7 +3192,8 @@ mod tests {
         source.prioritise(parent.txid(), 500)?;
         source.prioritise(Txid(Hash256::from_le_bytes(&[8; 32])), i64::MIN)?;
         source.prioritise(Txid(Hash256::from_le_bytes(&[9; 32])), i64::MAX)?;
-        let snapshot = Snapshot::capture(&source, deadline(), DEFAULT_MAX_BYTES, usize::MAX)?;
+        let snapshot =
+            Snapshot::capture(&source, deadline().into(), DEFAULT_MAX_BYTES, usize::MAX)?;
         let bytes = snapshot.encode(Network::Regtest, DEFAULT_MAX_BYTES, deadline())?;
         let decoded = Snapshot::decode(&bytes, Network::Regtest, DEFAULT_MAX_BYTES, deadline())?;
         let target = gateway(MempoolLimits::default(), None);
