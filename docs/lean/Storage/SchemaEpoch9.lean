@@ -76,10 +76,22 @@ def Scope.chainstate : Scope → Bool
   | .live | .image => true
   | .txindex | .ledger => false
 
+inductive BlockInput where
+  | external (outpoint : Nat)
+  | sameBlock (outpoint : Nat)
+  deriving DecidableEq
+
+def BlockInput.outpoint : BlockInput → Nat
+  | .external key | .sameBlock key => key
+
 inductive UndoBody where
   | missing
   | invalid
-  | present (file recordIndex : Nat) (inputs : List Nat)
+  | present (file recordIndex : Nat) (inputs : List BlockInput)
+
+def UndoBody.available : UndoBody → Bool
+  | .present .. => true
+  | .missing | .invalid => false
 
 structure LegacyUndo where
   height : Nat
@@ -104,9 +116,13 @@ structure BlockRecord where
   body : List Nat
   deriving DecidableEq
 
-structure BlockFile where
+structure BlockImage where
   number : Nat
+  bytes : List Nat
   records : List BlockRecord
+  deriving DecidableEq
+
+structure BlockFile extends BlockImage where
   readBack : List (Option BlockRecord)
   targetDigest : Nat
 
@@ -114,8 +130,17 @@ def BlockFile.recordAt (files : List BlockFile) (number index : Nat) : Option Bl
   let file ← files.find? (fun f => f.number == number)
   file.records[index]?
 
+def LegacyUndo.inputCoin (r : LegacyUndo) (i : BlockInput) : Option Nat :=
+  (r.restores.find? (fun c => c.1 == i.outpoint)).map Prod.snd
+
+def LegacyUndo.covers (r : LegacyUndo) (inputs : List BlockInput) : Bool :=
+  decide ((inputs.map BlockInput.outpoint).Nodup) &&
+    inputs.all (fun i => match i with
+      | .external _ => (r.inputCoin i).isSome
+      | .sameBlock _ => true)
+
 def LegacyUndo.valid (version : Nat) (scope : Scope) (files : List BlockFile)
-    (authenticatedBlock : List Nat → Option (Nat × List Nat)) (r : LegacyUndo) : Bool :=
+    (authenticatedBlock : List Nat → Option (Nat × List BlockInput)) (r : LegacyUndo) : Bool :=
   r.version == version && r.embeddedHash == r.keyHash &&
     r.entriesParsed && r.trailingBytes == 0 &&
     ((version == 1 && r.removes.isSome) || (version == 2 && r.removes.isNone)) &&
@@ -127,15 +152,15 @@ def LegacyUndo.valid (version : Nat) (scope : Scope) (files : List BlockFile)
         match BlockFile.recordAt files number index with
         | none => false
         | some b => b.height == r.height && b.hash == r.keyHash &&
-            authenticatedBlock b.body == some (r.keyHash, inputs))
+            authenticatedBlock b.body == some (r.keyHash, inputs) && r.covers inputs)
 
 def LegacyUndo.encodeV3 (scope : Scope) (r : LegacyUndo) : UndoV3 :=
   let inputs := match r.body with
     | .present _ _ xs => if scope.chainstate then xs else []
     | _ => []
-  ⟨(r.height, r.keyHash), r.keyHash,
-    inputs.map (fun i => (r.restores.find? (fun c => c.1 == i)).map Prod.snd),
-    r.restores.filter (fun c => !(inputs.contains c.1))⟩
+  let outpoints := inputs.map BlockInput.outpoint
+  ⟨(r.height, r.keyHash), r.keyHash, inputs.map r.inputCoin,
+    r.restores.filter (fun c => !(outpoints.contains c.1))⟩
 
 inductive Boundary where
   | position | liveExtent | imageExtent
@@ -191,14 +216,28 @@ structure Engine where
   positions : List Binding
   metadata : List Binding
 
+structure Replay where
+  checkpointHeight : Nat
+  headHeight : Nat
+  canonicalHash : Nat → Nat
+
+def Replay.covers (s : Replay) (undo : List LegacyUndo) : Bool :=
+  decide (s.checkpointHeight ≤ s.headHeight) &&
+    (List.range (s.headHeight - s.checkpointHeight)).all (fun i =>
+      let height := s.checkpointHeight + i + 1
+      undo.any (fun row => row.height == height &&
+        (row.keyHash == s.canonicalHash height && row.body.available)))
+
 structure Evidence where
   checkpointComplete : Bool
+  replay : Replay
   live : Engine
   txindex : Option Engine
   ledger : Option Engine
   images : List Engine
   blockFiles : Option (List BlockFile)
-  authenticatedBlock : List Nat → Option (Nat × List Nat)
+  copiedBlockFiles : Option (List BlockImage)
+  authenticatedBlock : List Nat → Option (Nat × List BlockInput)
   storedLength : BlockRecord → Nat
   bodyDigest : List Nat → Nat
   bindingDigest : List (Nat × Nat × Option (Nat × Nat)) → Nat
@@ -258,18 +297,23 @@ theorem Family.matchesCopy_iff (w : Expected) (f : Family) :
   simp [Family.matchesCopy, Family.Correct, and_assoc]
 
 def Evidence.verify (e : Evidence) (p : Plan) : Bool :=
-  (p.images != .replay || e.checkpointComplete) &&
-    (p.rewriteBlocks == false || (e.blockFiles.isSome &&
-      (e.blockFiles.getD []).all (fun b => b.readBack == b.records.map some &&
-        b.targetDigest == e.bodyDigest (b.records.flatMap BlockRecord.body)))) &&
+  (p.images != .replay || (e.checkpointComplete && e.replay.covers e.live.undo)) &&
+    (e.blockFiles.isSome &&
+      (p.rewriteBlocks == false || (e.blockFiles.getD []).all (fun b =>
+        b.readBack == b.records.map some &&
+        b.targetDigest == e.bodyDigest (b.records.flatMap BlockRecord.body))) &&
+      (p.rewriteBlocks || e.copiedBlockFiles == some ((e.blockFiles.getD []).map BlockFile.toBlockImage))) &&
     e.engines.all (fun s => s.2.families.map Family.column == Column.all &&
       s.2.families.all (fun f => f.matchesCopy (e.expected p s f))) && e.routeVerified p
 
 def Verified (e : Evidence) (p : Plan) : Prop :=
-  (p.images = .replay → e.checkpointComplete = true) ∧ e.routeVerified p = true ∧
-    (p.rewriteBlocks = true → e.blockFiles.isSome = true ∧
-      ∀ b ∈ e.blockFiles.getD [], b.readBack = b.records.map some ∧
+  (p.images = .replay → e.checkpointComplete = true ∧ e.replay.covers e.live.undo = true) ∧
+    e.routeVerified p = true ∧
+    (e.blockFiles.isSome = true ∧
+      (p.rewriteBlocks = true → ∀ b ∈ e.blockFiles.getD [], b.readBack = b.records.map some ∧
         b.targetDigest = e.bodyDigest (b.records.flatMap BlockRecord.body)) ∧
+      (p.rewriteBlocks = false →
+        e.copiedBlockFiles = some ((e.blockFiles.getD []).map BlockFile.toBlockImage))) ∧
     ∀ s ∈ e.engines, s.2.families.map Family.column = Column.all ∧
       ∀ f ∈ s.2.families, f.Correct (e.expected p s f)
 
@@ -294,12 +338,12 @@ theorem verified_present_txindex (e : Evidence) (p : Plan) (h : Verified e p)
 
 -- RCV-09, RCV-10
 theorem compact_inputs_match_block (e : Evidence) (version : Nat) (s : Scope) (r : LegacyUndo)
-    (chainstate : s.chainstate = true) (number index : Nat) (inputs : List Nat)
+    (chainstate : s.chainstate = true) (number index : Nat) (inputs : List BlockInput)
     (present : r.body = .present number index inputs)
     (valid : r.valid version s (e.blockFiles.getD []) e.authenticatedBlock = true) :
     ∃ b, BlockFile.recordAt (e.blockFiles.getD []) number index = some b ∧
       b.height = r.height ∧ b.hash = r.keyHash ∧
-      e.authenticatedBlock b.body = some (r.keyHash, inputs) := by
+      e.authenticatedBlock b.body = some (r.keyHash, inputs) ∧ r.covers inputs = true := by
   simp only [LegacyUndo.valid, Bool.and_eq_true] at valid
   have body := valid.2
   cases found : BlockFile.recordAt (e.blockFiles.getD []) number index with
@@ -307,6 +351,20 @@ theorem compact_inputs_match_block (e : Evidence) (version : Nat) (s : Scope) (r
   | some b =>
     refine ⟨b, rfl, ?_⟩
     simpa [chainstate, present, found, and_assoc] using body
+
+-- RCV-09, RCV-10
+theorem compact_external_inputs_restored (e : Evidence) (version : Nat) (s : Scope) (r : LegacyUndo)
+    (chainstate : s.chainstate = true) (number index : Nat) (inputs : List BlockInput)
+    (present : r.body = .present number index inputs)
+    (valid : r.valid version s (e.blockFiles.getD []) e.authenticatedBlock = true) :
+    (inputs.map BlockInput.outpoint).Nodup ∧
+      (r.encodeV3 s).inputCoins = inputs.map r.inputCoin ∧
+      ∀ key, BlockInput.external key ∈ inputs → (r.inputCoin (.external key)).isSome = true := by
+  obtain ⟨_, _, _, _, _, covered⟩ :=
+    compact_inputs_match_block e version s r chainstate number index inputs present valid
+  simp only [LegacyUndo.covers, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at covered
+  refine ⟨covered.1, ?_, fun key mem => covered.2 (.external key) mem⟩
+  simp [LegacyUndo.encodeV3, present, chainstate]
 
 -- RCV-09, RCV-10
 theorem verified_undo_recode (e : Evidence) (p : Plan) (h : Verified e p)
@@ -318,6 +376,29 @@ theorem verified_undo_recode (e : Evidence) (p : Plan) (h : Verified e p)
       f.targetDigest = e.undoDigest (e.live.undo.map (LegacyUndo.encodeV3 .live)) := by
   have ok := (h.2.2.2 (.live, e.live) (by simp [Evidence.engines])).2 f member
   simpa [Evidence.expected, kind, rewrite] using ok.2
+
+-- RCV-09, RCV-10
+theorem verified_replay_suffix (e : Evidence) (h : Verified e ⟨9, true, 1, false, .replay⟩)
+    (height : Nat) (above : e.replay.checkpointHeight < height)
+    (through : height ≤ e.replay.headHeight) :
+    ∃ row ∈ e.live.undo, row.height = height ∧ row.keyHash = e.replay.canonicalHash height ∧
+      row.valid 1 .live (e.blockFiles.getD []) e.authenticatedBlock = true ∧
+      ∃ number index inputs, row.body = .present number index inputs := by
+  have covered := (h.1 rfl).2
+  simp only [Replay.covers, Bool.and_eq_true, List.all_eq_true, List.mem_range,
+    List.any_eq_true, beq_iff_eq] at covered
+  have found := covered.2 (height - e.replay.checkpointHeight - 1) (by omega)
+  rw [show e.replay.checkpointHeight + (height - e.replay.checkpointHeight - 1) + 1 = height
+    by omega] at found
+  obtain ⟨row, member, atHeight, canonical, available⟩ := found
+  have column := verified_covers_every_column e _ h (.live, e.live)
+    (by simp [Evidence.engines]) .undoData
+  obtain ⟨f, inLive, kind⟩ := List.mem_map.mp column
+  have valid := (verified_undo_recode e _ h (by decide) f inLive kind).2.1 row member
+  refine ⟨row, member, atHeight, canonical, valid, ?_⟩
+  cases body : row.body with
+  | missing | invalid => simp [body, UndoBody.available] at available
+  | present number index inputs => exact ⟨number, index, inputs, rfl⟩
 
 -- RCV-09, RCV-10
 theorem verified_head_rebind (e : Evidence) (p : Plan) (h : Verified e p)
@@ -334,8 +415,17 @@ theorem verified_head_rebind (e : Evidence) (p : Plan) (h : Verified e p)
 theorem verified_block_readback (e : Evidence) (p : Plan) (h : Verified e p)
     (rewrite : p.rewriteBlocks = true) (b : BlockFile) (member : b ∈ e.blockFiles.getD []) :
     none ∉ b.readBack ∧ b.targetDigest = e.bodyDigest (b.records.flatMap BlockRecord.body) := by
-  obtain ⟨readBack, digest⟩ := (h.2.2.1 rewrite).2 b member
+  obtain ⟨readBack, digest⟩ := h.2.2.1.2.1 rewrite b member
   exact ⟨by simp [readBack], digest⟩
+
+-- RCV-09, RCV-10
+theorem verified_block_copy (e : Evidence) (p : Plan) (h : Verified e p)
+    (copy : p.rewriteBlocks = false) :
+    ∃ files, e.blockFiles = some files ∧ e.copiedBlockFiles = some (files.map BlockFile.toBlockImage) := by
+  obtain ⟨present, _, copied⟩ := h.2.2.1
+  cases found : e.blockFiles with
+  | none => simp [found] at present
+  | some files => exact ⟨files, rfl, by simpa [found] using copied copy⟩
 
 -- RCV-09, RCV-10
 theorem legacy_undo_requires_complete_distinct_entries :
@@ -352,26 +442,44 @@ theorem legacy_undo_requires_complete_distinct_entries :
 
 -- RCV-09, RCV-10
 theorem undo_recode_preserves_extras :
-    let file : BlockFile := ⟨0, [⟨5, 8, [7]⟩], [some ⟨5, 8, [7]⟩], 7⟩
-    let auth := fun bytes : List Nat => if bytes == [7] then some (8, [1, 3]) else none
-    let row : LegacyUndo := ⟨5, 8, 2, 8, [(2, 31), (3, 41)], none, true, 0, .present 0 0 [1, 3]⟩
+    let file : BlockFile := ⟨⟨0, [7], [⟨5, 8, [7]⟩]⟩, [some ⟨5, 8, [7]⟩], 7⟩
+    let inputs : List BlockInput := [.sameBlock 1, .external 3]
+    let auth := fun bytes : List Nat => if bytes == [7] then some (8, inputs) else none
+    let row : LegacyUndo := ⟨5, 8, 2, 8, [(2, 31), (3, 41)], none, true, 0, .present 0 0 inputs⟩
     let valid := LegacyUndo.valid 2 .live [file] auth
     row.valid 1 .live [file] auth = false ∧ valid row = true ∧
       valid { row with removes := some [] } = false ∧
       valid { row with trailingBytes := 1 } = false ∧
       valid { row with height := 6 } = false ∧
-      valid { row with body := .present 0 0 [3, 1] } = false ∧
-      valid { row with body := .present 0 1 [1, 3] } = false ∧
+      valid { row with body := .present 0 0 [.external 3, .sameBlock 1] } = false ∧
+      valid { row with body := .present 0 0 [.sameBlock 1, .sameBlock 3] } = false ∧
+      valid { row with body := .present 0 1 inputs } = false ∧
+      valid { row with restores := [(2, 31)] } = false ∧
       row.valid 2 .image [file] (fun _ => none) = false ∧
-      row.valid 2 .live [file] (fun _ => some (9, [1, 3])) = false ∧
+      row.valid 2 .live [file] (fun _ => some (9, inputs)) = false ∧
       (row.encodeV3 .live).inputCoins = [none, some 41] ∧
       (row.encodeV3 .live).extras = [(2, 31)] ∧
       (row.encodeV3 .txindex).extras = [(2, 31), (3, 41)] := by
   decide
 
 -- RCV-09, RCV-10
+theorem undo_recode_follows_authenticated_input_order :
+    let file : BlockFile := ⟨⟨0, [7], [⟨5, 8, [7]⟩]⟩, [some ⟨5, 8, [7]⟩], 7⟩
+    let inputs : List BlockInput := [.external 3, .sameBlock 1, .external 2]
+    let auth := fun _ : List Nat => some (8, inputs)
+    let row : LegacyUndo := ⟨5, 8, 1, 8, [(2, 31), (3, 41)], some [], true, 0, .present 0 0 inputs⟩
+    let duplicate : List BlockInput := [.external 3, .external 3]
+    row.valid 1 .image [file] auth = true ∧
+      (row.encodeV3 .image).inputCoins = [some 41, none, some 31] ∧
+      (row.encodeV3 .image).extras = [] ∧
+      LegacyUndo.valid 1 .image [file] auth { row with restores := [(3, 41)] } = false ∧
+      LegacyUndo.valid 1 .live [file] (fun _ => some (8, duplicate))
+        { row with body := .present 0 0 duplicate } = false := by
+  decide
+
+-- RCV-09, RCV-10
 theorem stale_extent_refused :
-    let file : BlockFile := ⟨0, [⟨1, 2, [7]⟩], [some ⟨1, 2, [7]⟩], 0⟩
+    let file : BlockFile := ⟨⟨0, [7], [⟨1, 2, [7]⟩]⟩, [some ⟨1, 2, [7]⟩], 0⟩
     let head : Binding := ⟨0, 0, .location 0 45, some (0, 45)⟩
     let rebound : Binding := { head with target := some (0, 53) }
     head.valid [file] (fun _ => 5) .liveExtent = false ∧
@@ -570,27 +678,83 @@ theorem conversion_completes (m : Marker) (p : Plan) (e : Evidence)
   obtain ⟨hs, hf, ht, hrn, hd, hw⟩ := hio
   simp [run, step, admission, hr, (verify_iff e p).mpr hv, hs, hf, ht, hrn, hd, hw]
 
+private def liveEngine (undo : List LegacyUndo) : Engine :=
+  let families := Column.all.map fun c =>
+    let rows := if c == .undoData then undo.length else 0
+    (⟨c, rows, rows, 0, 0⟩ : Family)
+  ⟨families, [], undo, [], []⟩
+
+private def emptyConversion (base : Evidence) : Evidence :=
+  { base with
+    live := liveEngine []
+    txindex := none
+    ledger := none
+    images := []
+    blockFiles := some []
+    copiedBlockFiles := some []
+    coinDigest := fun _ => 0
+    undoDigest := fun _ => 0
+    bindingDigest := fun _ => 0
+    routeVerified := fun _ => true
+    scratchRemoved := true
+    filesSynced := true
+    tempSynced := true
+    renamed := true
+    directorySynced := true
+    reportFlushed := true }
+
 -- RCV-09, RCV-10
 theorem conversion_without_txindex (base : Evidence) :
-    let complete : Engine := ⟨Column.all.map (fun c => ⟨c, 0, 0, 0, 0⟩), [], [], [], []⟩
+    let e := emptyConversion base
+    let complete := e.live
     let incomplete := { complete with families := [] }
-    let e := { base with
-      live := complete
-      txindex := none
-      ledger := none
-      images := []
-      routeVerified := fun _ => true
-      scratchRemoved := true
-      filesSynced := true
-      tempSynced := true
-      renamed := true
-      directorySynced := true
-      reportFlushed := true }
     let request := Request.convert (.canonical 9) true .disjoint
     run request e 7 = .success 9 ∧
       run request { e with txindex := some complete } 7 = .success 9 ∧
       run request { e with txindex := some incomplete } 7 = .aborted ∧
       run request { e with live := incomplete } 7 = .aborted := by
   exact ⟨rfl, rfl, rfl, rfl⟩
+
+-- RCV-09, RCV-10
+theorem copied_blocks_require_exact_evidence (base : Evidence) :
+    let image : BlockImage := ⟨1, [7, 9], [⟨5, 8, [7]⟩]⟩
+    let file : BlockFile := ⟨image, [], 0⟩
+    let e := { emptyConversion base with blockFiles := some [file], copiedBlockFiles := some [image] }
+    let convert := fun epoch evidence => run (.convert (.canonical epoch) true .disjoint) evidence 7
+    convert 7 e = .success 9 ∧ convert 8 e = .success 9 ∧ convert 9 e = .success 9 ∧
+      convert 7 { e with blockFiles := none, copiedBlockFiles := some [] } = .aborted ∧
+      convert 8 { e with copiedBlockFiles := none } = .aborted ∧
+      convert 9 { e with copiedBlockFiles := some [] } = .aborted ∧
+      convert 7 { e with copiedBlockFiles := some [{ image with bytes := [7, 8] }] } = .aborted ∧
+      convert 8 { e with copiedBlockFiles := some [{ image with number := 2 }] } = .aborted ∧
+      convert 9 { e with copiedBlockFiles := some [{ image with records := [] }] } = .aborted := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+-- RCV-09, RCV-10
+theorem replay_requires_only_the_canonical_suffix (base : Evidence) :
+    let block : BlockRecord := ⟨5, 8, [7]⟩
+    let file : BlockFile := ⟨⟨0, [7], [block]⟩, [some block], 7⟩
+    let inputs : List BlockInput := [.sameBlock 1, .external 3]
+    let row : LegacyUndo := ⟨5, 8, 1, 8, [(3, 41)], some [], true, 0, .present 0 0 inputs⟩
+    let stale := { row with keyHash := 9, embeddedHash := 9, body := .missing }
+    let e := { emptyConversion base with
+      checkpointComplete := true
+      replay := ⟨4, 5, fun _ => 8⟩
+      live := liveEngine [row, stale]
+      blockFiles := some [file]
+      authenticatedBlock := fun _ => some (8, inputs)
+      bodyDigest := fun _ => 7 }
+    let convert := fun evidence => run (.convert (.canonical 3) true .disjoint) evidence 7
+    convert e = .success 9 ∧
+      convert { e with live := liveEngine [{ row with body := .missing }] } = .aborted ∧
+      convert { e with live := liveEngine [] } = .aborted ∧
+      convert { e with replay := ⟨4, 5, fun _ => 9⟩ } = .aborted ∧
+      convert { e with live := liveEngine [{ row with restores := [] }] } = .aborted ∧
+      convert { e with replay := ⟨3, 5, fun _ => 8⟩ } = .aborted ∧
+      convert { e with replay := ⟨6, 5, fun _ => 8⟩ } = .aborted ∧
+      convert { e with
+        replay := ⟨5, 5, fun _ => 8⟩
+        live := liveEngine [{ row with body := .missing }] } = .success 9 := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end Storage.SchemaEpoch9
