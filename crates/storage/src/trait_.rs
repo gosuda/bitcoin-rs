@@ -322,6 +322,27 @@ pub trait KvSnapshot: Send + Sync {
         Err(crate::BoundedReadError::Unsupported)
     }
 
+    /// Visit matching rows in key order. Reject a key and value that together
+    /// exceed `max_row_bytes` before copying them or calling `visit` for that row.
+    fn visit_prefix_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        max_row_bytes: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<(), crate::BoundedReadError> {
+        let mut seek = prefix.to_vec();
+        while let Some((key, value)) =
+            self.first_prefix_from_bounded(cf, prefix, &seek, max_row_bytes)?
+        {
+            visit(&key, &value);
+            seek.clear();
+            seek.extend_from_slice(&key);
+            seek.push(0);
+        }
+        Ok(())
+    }
+
     /// Read the last prefix row at or before `start`. Bound the key and value together before copying.
     fn last_prefix_from_bounded(
         &self,
