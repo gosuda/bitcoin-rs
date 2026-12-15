@@ -361,7 +361,7 @@ harness changes one bit of the signature of the last input. It makes sure that
 validation then fails at that input with `PQ_SIG` (post-quantum rows) or
 `SCHNORR_SIG` (Schnorr rows).
 
-Command, on Linux only, from the repository root:
+Run these commands from the repository root:
 
 ```sh
 cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
@@ -372,6 +372,17 @@ RAYON_NUM_THREADS=1 cargo bench --locked -p bitcoin-rs-consensus \
 cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
   --bench pq_block_validation --profile release -- rounds=7 max-inputs=31 schnorr
 ```
+
+The benchmark times the same call to `verify_block_input_scripts` for
+valid signatures and for a changed first or last signature. The timer
+excludes block parsing and the comparison of the error with the expected
+input and error code. The parent process tests rejections. The child
+process measures valid signatures and reports its peak RSS.
+
+On Linux, set `PQ_BENCH_PROCESS_RSS=1` if the process cannot write to
+`/proc/self/clear_refs`. In this mode and on macOS, the peak includes
+child process setup. On macOS, the benchmark converts the byte count
+from `getrusage` to KiB. Other platforms report timings without RSS.
 
 Host: two Intel Xeon Gold 6138 (2.0 GHz, 40 cores, 80 threads in total),
 shared with other builds. The one-minute load average was 11.7 to 15.5 before
@@ -465,7 +476,8 @@ done
 
 These are medians in microseconds from one run per pool width on a shared
 dual Xeon Gold 6138 (rustc 1.100.1, optimized test profile, x86-64 with
-AVX2). Valid times cover script validation only. Rejections include parsing.
+AVX2). Valid times cover script validation only. The earlier benchmark
+included parsing in rejection times.
 The last column gives the validation child's peak RSS in KiB from process
 start, **including** setup. Omit `PQ_BENCH_PROCESS_RSS` to reset the peak
 after setup on a host that permits writes to `/proc/self/clear_refs`.
