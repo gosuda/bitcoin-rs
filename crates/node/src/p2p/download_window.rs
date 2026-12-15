@@ -473,34 +473,43 @@ impl DownloadWindow {
     }
 
     pub(crate) fn has_request_capacity(&self, stager: &BlockStager) -> bool {
-        let (blocks, bytes) = self.request_headroom(stager, 0, 0);
-        blocks > 0 && bytes >= self.ewma_block_bytes
+        self.request_slots(stager, 0, 0) != 0
     }
 
-    fn request_headroom(
+    fn frontier_only(&self) -> bool {
+        self.ewma_block_bytes > self.budget.max_retained_bytes
+    }
+
+    fn reservation_bytes(&self) -> usize {
+        if self.frontier_only() {
+            self.budget
+                .max_retained_bytes
+                .min(self.budget.max_received_bytes)
+                .min(self.budget.max_pending_bytes)
+        } else {
+            self.ewma_block_bytes
+        }
+    }
+
+    fn request_slots(
         &self,
         stager: &BlockStager,
         expired_blocks: usize,
         expired_bytes: usize,
-    ) -> (usize, usize) {
+    ) -> usize {
         let live_blocks = self.pending.len().saturating_sub(expired_blocks);
         let live_bytes = self.pending_bytes.saturating_sub(expired_bytes);
-        let blocks = self
-            .budget
-            .max_pending_blocks
-            .min(stager.count_headroom())
-            .saturating_sub(live_blocks);
-        let staging_limit = if stager.received_len() == 0 && self.budget.max_received_bytes > 0 {
-            self.budget.max_retained_bytes
+        let (slots, wire) = stager.request_headroom(live_blocks, live_bytes, self.ewma_block_bytes);
+        let blocks = self.budget.max_pending_blocks.saturating_sub(live_blocks);
+        let pending = self.budget.max_pending_bytes.saturating_sub(live_bytes);
+        let bytes = if stager.received_len() == 0 && self.budget.max_received_bytes > 0 {
+            pending
         } else {
-            stager.byte_headroom()
+            pending.min(wire)
         };
-        let bytes = self
-            .budget
-            .max_pending_bytes
-            .min(staging_limit)
-            .saturating_sub(live_bytes);
-        (blocks, bytes)
+        blocks
+            .min(slots)
+            .min(bytes.checked_div(self.reservation_bytes()).unwrap_or(0))
     }
 
     pub(crate) fn request_peer_scan_limit(&self, stager: &BlockStager, now: Instant) -> usize {
@@ -511,12 +520,11 @@ impl DownloadWindow {
             .budget
             .getdata_batch_limit
             .min(self.effective_peer_inflight());
-        if per_peer == 0 || self.ewma_block_bytes == 0 {
+        if per_peer == 0 {
             return 0;
         }
         let (expired_blocks, expired_bytes) = self.expired_pending_capacity(now);
-        let (blocks, bytes) = self.request_headroom(stager, expired_blocks, expired_bytes);
-        let request_blocks = blocks.min(bytes / self.ewma_block_bytes);
+        let request_blocks = self.request_slots(stager, expired_blocks, expired_bytes);
         if request_blocks == 0 {
             return 0;
         }
@@ -1374,16 +1382,23 @@ impl DownloadWindow {
             return None;
         }
         let mut expired = self.expire_pending(now);
-        expired.sort_by_key(|entry| entry.height);
-
-        let (batch_limit, mut byte_capacity) = self.compute_request_capacity(stager, source)?;
+        let batch_limit = self.compute_request_capacity(stager, source);
+        if batch_limit == 0 {
+            return None;
+        }
+        let mut request_tip_height = chain_tip.height.min(peer_best_height);
+        if self.frontier_only() {
+            expired.clear();
+            request_tip_height = request_tip_height.min(request_start_height);
+        } else {
+            expired.sort_by_key(|entry| entry.height);
+        }
 
         let mut entries = self.expired_request_entries(
             stager,
             expired,
             batch_limit,
             servable_floor.max(request_start_height),
-            &mut byte_capacity,
             refusals,
         );
         let selected_hashes = SelectedHashes::from_entries(&entries);
@@ -1393,10 +1408,7 @@ impl DownloadWindow {
             .max(self.next_request_height)
             .max(servable_floor);
         let mut next_request_height = self.next_request_height;
-        let request_tip_height = chain_tip.height.min(peer_best_height);
-        let remaining_limit = batch_limit
-            .saturating_sub(entries.len())
-            .min(byte_capacity / self.ewma_block_bytes);
+        let remaining_limit = batch_limit.saturating_sub(entries.len());
         if height <= request_tip_height && remaining_limit > 0 {
             let scan = RequestScan {
                 height,
@@ -1428,24 +1440,13 @@ impl DownloadWindow {
         }
         non_empty_request(source, entries, next_request_height)
     }
-    fn compute_request_capacity(
-        &self,
-        stager: &BlockStager,
-        source: PeerSource,
-    ) -> Option<(usize, usize)> {
+    fn compute_request_capacity(&self, stager: &BlockStager, source: PeerSource) -> usize {
         let owned = self.pending_count_for(source);
         let peer_capacity = self.effective_peer_inflight().saturating_sub(owned);
-        let (block_capacity, byte_capacity) = self.request_headroom(stager, 0, 0);
-        let batch_limit = self
-            .budget
+        self.budget
             .getdata_batch_limit
             .min(peer_capacity)
-            .min(block_capacity);
-        if batch_limit == 0 || byte_capacity < self.ewma_block_bytes {
-            None
-        } else {
-            Some((batch_limit, byte_capacity))
-        }
+            .min(self.request_slots(stager, 0, 0))
     }
 
     fn maybe_rewind_request_frontier(
@@ -1703,12 +1704,11 @@ impl DownloadWindow {
         expired: Vec<PeerRequestEntry>,
         batch_limit: usize,
         request_floor: u32,
-        byte_capacity: &mut usize,
         refusals: &mut RefusalFilter,
     ) -> Vec<PeerRequestEntry> {
         let mut entries = Vec::with_capacity(batch_limit);
         for entry in expired {
-            if entries.len() >= batch_limit || *byte_capacity < self.ewma_block_bytes {
+            if entries.len() >= batch_limit {
                 break;
             }
             if !refusals.keep(entry.hash, entry.height) {
@@ -1721,7 +1721,6 @@ impl DownloadWindow {
             {
                 continue;
             }
-            *byte_capacity = byte_capacity.saturating_sub(self.ewma_block_bytes);
             entries.push(entry);
         }
         entries
@@ -1893,7 +1892,13 @@ impl DownloadWindow {
         if self.pending.is_empty() && !request.entries.is_empty() {
             self.prefix_probe_attempted_owner = None;
         }
-        self.mark_entries(stager, &request.entries, owner, self.ewma_block_bytes, now);
+        self.mark_entries(
+            stager,
+            &request.entries,
+            owner,
+            self.reservation_bytes(),
+            now,
+        );
         self.next_request_height = self.next_request_height.max(request.next_request_height);
         self.has_request_capacity(stager)
     }
@@ -2505,18 +2510,21 @@ impl DownloadWindow {
                 return Err(BlockFetchError::Busy);
             }
         } else {
-            if self.compute_request_capacity(stager, owner).is_none() {
+            if self.compute_request_capacity(stager, owner) == 0 {
                 return Err(BlockFetchError::Busy);
             }
             let needs_frontier_slot = hash != frontier
                 && !self.pending.contains_key(&frontier)
                 && !stager.contains(&frontier);
-            if needs_frontier_slot
-                && (stager.count_headroom() <= self.pending.len().saturating_add(1)
-                    || stager.byte_headroom().saturating_sub(self.pending_bytes)
-                        < self.ewma_block_bytes.saturating_mul(2))
-            {
-                return Err(BlockFetchError::Busy);
+            if needs_frontier_slot {
+                let (slots, wire) = stager.request_headroom(
+                    self.pending.len(),
+                    self.pending_bytes,
+                    self.ewma_block_bytes,
+                );
+                if slots < 2 || wire < self.ewma_block_bytes.saturating_mul(2) {
+                    return Err(BlockFetchError::Busy);
+                }
             }
         }
 
@@ -2526,7 +2534,7 @@ impl DownloadWindow {
             self.reject_delivery(hash, Some(prior.owner), now);
             prior.estimated_bytes
         } else {
-            self.ewma_block_bytes
+            self.reservation_bytes()
         };
         self.mark_entries(
             stager,
@@ -2556,7 +2564,8 @@ impl DownloadWindow {
             stager.clear_gate_pending(&hash);
             return true;
         }
-        if !self.has_request_capacity(stager)
+        if self.frontier_only()
+            || !self.has_request_capacity(stager)
             || self.pending_count_for(owner) >= self.effective_peer_inflight()
         {
             return false;
@@ -3514,6 +3523,88 @@ mod tests {
         }
     }
 
+    // P2P-05, SYNC-03
+    #[test]
+    fn a_sub_estimate_reservation_is_exclusive_to_the_canonical_frontier() {
+        let tree = test_tree();
+        let tip = tip_at(&tree, 2);
+        let owner = test_source(healthy_addr());
+        let now = Instant::now();
+        let tail = tree
+            .node(tip.tip_id)
+            .unwrap_or_else(|error| panic!("test tip: {error}"));
+        let front = tree
+            .node_by_hash(hash(1))
+            .unwrap_or_else(|| panic!("test frontier"));
+        let budget = SyncBudget {
+            max_retained_bytes: 128 * 1024,
+            ..test_budget()
+        };
+        let mut window = DownloadWindow::new(budget);
+        let mut stager = test_stager(&window);
+        assert!(!window.mark_owned_fetch(&mut stager, owner, tail.hash, tail.height, now));
+        assert_eq!(
+            window.enqueue_on_demand(&stager, owner, tail, front.hash, || Ok(())),
+            Err(super::BlockFetchError::Busy)
+        );
+        for (floor, refused) in [(2, false), (1, true)] {
+            assert!(
+                window
+                    .next_peer_request(
+                        &mut stager,
+                        owner,
+                        &tip,
+                        1,
+                        tip.height,
+                        floor,
+                        &tree,
+                        now,
+                        &mut super::RefusalFilter::new(&|hash| refused && hash == front.hash),
+                    )
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            window.enqueue_on_demand(&stager, owner, front, front.hash, || Ok(())),
+            Ok(())
+        );
+        assert_eq!(window.pending_owner(&front.hash), Some(owner));
+        assert_eq!(window.pending_bytes(), budget.max_retained_bytes);
+        assert!(!window.has_request_capacity(&stager));
+
+        for disabled in [
+            SyncBudget {
+                max_retained_bytes: 0,
+                ..budget
+            },
+            SyncBudget {
+                max_received_bytes: 0,
+                ..budget
+            },
+            SyncBudget {
+                max_pending_bytes: 0,
+                ..budget
+            },
+            SyncBudget {
+                max_received_blocks: 0,
+                ..budget
+            },
+            SyncBudget {
+                max_pending_blocks: 0,
+                ..budget
+            },
+        ] {
+            let mut window = DownloadWindow::new(disabled);
+            let stager = test_stager(&window);
+            assert!(!window.has_request_capacity(&stager));
+            assert_eq!(window.request_peer_scan_limit(&stager, now), 0);
+            assert_eq!(
+                window.enqueue_on_demand(&stager, owner, front, front.hash, || Ok(())),
+                Err(super::BlockFetchError::Busy)
+            );
+        }
+    }
+
     // SYNC-03, SYNC-04
     #[test]
     fn expired_requests_release_staged_wire_and_retained_headroom_for_peer_selection() {
@@ -3542,6 +3633,61 @@ mod tests {
             assert_ne!(window.request_peer_scan_limit(&stager, now + timeout), 0);
             assert_eq!(window.pending_owner(&hash(1)), Some(owner));
             assert!(stager.contains(&hash(2)));
+        }
+    }
+
+    // SYNC-03
+    #[test]
+    fn request_batches_budget_each_body_with_its_decoded_heap() {
+        let mut block = padded_regtest_block_with_script(0);
+        let output = block.txs[0].outputs[0].clone();
+        block.txs[0].outputs.resize(256, output);
+        let image = BlockImage::from_local(block);
+        let wire = image.bytes().len();
+        let retained = wire + image.retained_heap_bytes();
+        let tree = test_tree();
+        let tip = tip_at(&tree, 8);
+        let owner = test_source(healthy_addr());
+        let now = Instant::now();
+        for (limit, first_batch) in [(3 * retained - 1, 1), (3 * retained, 2)] {
+            let mut window = DownloadWindow::new(SyncBudget {
+                max_retained_bytes: limit,
+                ..test_budget()
+            });
+            window.ewma_block_bytes = wire;
+            let mut stager = test_stager(&window);
+            assert!(matches!(
+                stager.insert(hash(1), None, image.clone(), None, now),
+                crate::p2p::block_stager::StagedBlock::Memory { .. }
+            ));
+            if first_batch == 1 {
+                let target = tree
+                    .node(tip.tip_id)
+                    .unwrap_or_else(|error| panic!("test tip: {error}"));
+                assert_eq!(
+                    window.enqueue_on_demand(&stager, owner, target, hash(2), || Ok(())),
+                    Err(super::BlockFetchError::Busy)
+                );
+            }
+            let request = window
+                .next_peer_request(
+                    &mut stager,
+                    owner,
+                    &tip,
+                    2,
+                    tip.height,
+                    0,
+                    &tree,
+                    now,
+                    &mut super::RefusalFilter::new(&|_| false),
+                )
+                .unwrap_or_else(|| panic!("at least one more body fits"));
+            assert_eq!(request.len(), first_batch);
+            window.mark_requested(&stager, &request, owner, now);
+            assert!(!window.has_request_capacity(&stager));
+            assert!(stager.retire_applied(&hash(1)));
+            assert!(window.mark_owned_fetch(&mut stager, owner, hash(8), 8, now));
+            assert!(!window.has_request_capacity(&stager));
         }
     }
 
@@ -7874,6 +8020,55 @@ mod tests {
                     .hedge_body_request(source, front.hash)
                     .is_none()
             );
+        }
+
+        // P2P-05, SYNC-03, SYNC-04
+        #[test]
+        fn a_small_retained_budget_starts_retries_and_advances_one_frontier_at_a_time() {
+            let timeout = Duration::from_secs(10);
+            for limit in [1, 128 * 1024] {
+                let budget = test_budget()
+                    .with_byte_ceiling(limit)
+                    .with_pending_timeout_override(timeout);
+                let mut script = DownloadScript::new(budget);
+                let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+                let (front, body) = script.append(&genesis, 0);
+                let (tip, _) = script.append(&front, 0);
+                assert!(script.window.has_request_capacity(&script.stager));
+                script.request(OWNER, &tip, 1, tip.height);
+                assert_eq!(script.peers[OWNER].requests, [front.hash]);
+                assert_eq!(script.window.pending_bytes(), limit);
+                assert_eq!(
+                    script
+                        .window
+                        .request_peer_scan_limit(&script.stager, script.clock.now()),
+                    0
+                );
+                script.clock.0 += timeout;
+                assert_ne!(
+                    script
+                        .window
+                        .request_peer_scan_limit(&script.stager, script.clock.now()),
+                    0
+                );
+                script.request(ALTERNATE, &tip, 1, tip.height);
+                assert_eq!(script.peers[ALTERNATE].requests, [front.hash]);
+                assert_eq!(script.window.pending_bytes(), limit);
+                if limit == 1 {
+                    assert!(matches!(
+                        script.try_deliver(ALTERNATE, body, front.hash),
+                        StagedBlock::DroppedForRetry { .. }
+                    ));
+                    assert_eq!(script.stager.retained_attributed_bytes(), 0);
+                } else {
+                    script.deliver(ALTERNATE, body, front.hash);
+                    assert!(script.stager.retained_attributed_bytes() <= limit);
+                    assert!(!script.window.has_request_capacity(&script.stager));
+                    assert!(script.stager.retire_applied(&front.hash));
+                    script.request(OWNER, &tip, 2, tip.height);
+                    assert_eq!(script.peers[OWNER].requests, [front.hash, tip.hash]);
+                }
+            }
         }
 
         // SYNC-03
