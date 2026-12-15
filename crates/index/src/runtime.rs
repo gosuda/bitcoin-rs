@@ -7415,6 +7415,32 @@ mod recovery_tests {
             .expect("covered range");
         assert!(range.is_some());
         assert_eq!(emitted, [first.hash, second.hash]);
+
+        let replacement = f.tip(f.b[1]);
+        h.set_tip(&replacement);
+        for hash in [second.hash, replacement.hash] {
+            assert_eq!(engine.block_filter(hash), Err(pending.clone()));
+            assert_eq!(
+                engine.for_each_filter(1, hash, 1, &mut |_, _| panic!("unsettled fork")),
+                Err(pending.clone())
+            );
+        }
+        h.settle(&mut None);
+        assert_eq!(engine.block_filter(second.hash), Ok(None));
+        assert_eq!(
+            engine.for_each_filter(1, second.hash, 1, &mut |_, _| panic!("stale branch")),
+            Ok(None)
+        );
+        assert!(matches!(engine.block_filter(replacement.hash), Ok(Some(_))));
+        emitted.clear();
+        let range = engine
+            .for_each_filter(1, replacement.hash, 1, &mut |hash, _| {
+                emitted.push(hash);
+                true
+            })
+            .expect("replacement range");
+        assert!(range.is_some());
+        assert_eq!(emitted, [f.b[0].1, replacement.hash]);
     }
 
     // IDX-07
