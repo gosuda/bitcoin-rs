@@ -53,27 +53,26 @@ refuses a lease over deleted history.
 ## Cache budget
 
 `dbcache` is one cache budget, clamped to `[16 MiB, 1 TiB]`.
-`cache_budget::split_cache_budget_with_txindex` first divides it across the
-persistent namespaces. Txindex receives 20%, floored to whole bytes.
-Chainstate receives the remainder.
-`cache_budget::split_cache_budget_without_txindex` gives the whole budget to
-chainstate when the transaction index is disabled.
+When a derived index is enabled, `cache_budget::split_cache_budget_with_txindex`
+reserves 20% for indexes, rounded down to whole bytes. Chainstate receives
+the remainder. With no derived indexes, `cache_budget::split_cache_budget_without_txindex`
+gives the whole budget to chainstate.
 
-`cache_budget::split_chainstate_cache_budget` then splits the chainstate allowance
-equally between the storage engine and the `CoinStore` cache.
-It returns a `ChainstateCacheBudget`. The engine receives half, floored to whole
-bytes. Coins receive the remainder, including the extra byte when the allowance
-is odd. The backend receives only the engine share through `open_with_cache`.
-RocksDB uses it to size its LRU block cache. MDBX ignores the engine share.
-That share is not reassigned to coins. The txindex share is unchanged.
+`ChainstateCacheBudget::for_backend` allocates the chainstate allowance.
+For RocksDB and SurrealKV, `cache_budget::split_chainstate_cache_budget`
+gives the engine half, rounded down to whole bytes. `CoinStore` receives
+the remainder, including any odd byte.
 
-The node ledger uses these engine and coin shares as the corresponding owner
-caps, not the full `dbcache` for each owner.
-Engine cache sampling and `CoinStore` charges remain separate.
-The other owner budgets and the foreground reserve are unchanged.
+MDBX uses the operating system page cache. Its engine receives no chainstate
+allocation, so `CoinStore` receives the entire chainstate allowance.
+The index reservation does not change.
+
+The node ledger caps `CoinStore` at its allocation. The engine cap includes
+the index reservation and the engine's share of the chainstate allowance.
+MDBX incurs no engine cache charge.
 
 The startup log's `chainstate_cache_bytes` field reports the full chainstate
-allowance before the engine/coin split, not either owner's capacity.
+allowance, including both the engine and `CoinStore` shares.
 `txindex_cache_bytes` and `total_cache_bytes` retain their namespace and total
 budget meanings. Cache allowances and resident accounting do not limit process RSS.
 
