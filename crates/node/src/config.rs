@@ -17,7 +17,7 @@ use bitcoin_rs_wire::mining::pool::ledger as pool_ledger;
 use core::fmt;
 use crossbeam_channel::Receiver;
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -682,15 +682,18 @@ impl RpcConfig {
         if self.auth == Auth::GeneratedCookie && self.binds().any(|addr| !addr.ip().is_loopback()) {
             return Err(ConfigError::RpcNonLoopbackNeedsAuth);
         }
+        let ips_overlap = |a: IpAddr, b: IpAddr| match (a, b) {
+            (IpAddr::V4(_), IpAddr::V6(v6)) | (IpAddr::V6(v6), IpAddr::V4(_)) => {
+                v6.is_unspecified()
+            }
+            _ => a == b || a.is_unspecified() || b.is_unspecified(),
+        };
         let mut listeners = self.binds().chain(self.public_bind);
         while let Some(address) = listeners.next() {
             let ip = address.ip().to_canonical();
             if address.port() != 0
                 && listeners.clone().any(|other| {
-                    let other_ip = other.ip().to_canonical();
-                    address.port() == other.port()
-                        && ip.is_ipv4() == other_ip.is_ipv4()
-                        && (ip == other_ip || ip.is_unspecified() || other_ip.is_unspecified())
+                    address.port() == other.port() && ips_overlap(ip, other.ip().to_canonical())
                 })
             {
                 return Err(ConfigError::RpcBindOverlap);
@@ -2693,7 +2696,13 @@ pool_share_difficulty = "1"
         ));
         config.rpc.auth = Auth::basic("operator", "secret");
         config.validate()?;
-        for address in ["127.0.0.1:18443", "[::]:18443", "127.0.0.1:8000"] {
+        for address in [
+            "127.0.0.1:18443",
+            "[::]:18443",
+            "127.0.0.1:8000",
+            "[::]:8000",
+            "[::ffff:127.0.0.1]:8000",
+        ] {
             config.rpc.additional_binds.push(address.parse()?);
             assert!(matches!(
                 config.validate(),
@@ -2706,6 +2715,30 @@ pool_share_difficulty = "1"
                 Err(ConfigError::RpcBindOverlap)
             ));
             config.rpc.public_bind = None;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_cross_family_overlap_needs_ipv6_wildcard_on_same_fixed_port() -> Result<(), TestError> {
+        let mut config = NodeConfig::default_for_network(super::Network::Regtest);
+        config.rpc.auth = Auth::basic("operator", "secret");
+        config.rpc.bind = "[::]:8000".parse()?;
+        for public in ["127.0.0.1:8000", "[::ffff:127.0.0.1]:8000"] {
+            config.rpc.public_bind = Some(public.parse()?);
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::RpcBindOverlap)
+            ));
+        }
+        for (rpc, public) in [
+            ("0.0.0.0:8000", "[::1]:8000"),
+            ("[::]:8000", "0.0.0.0:8001"),
+            ("[::]:0", "0.0.0.0:0"),
+        ] {
+            config.rpc.bind = rpc.parse()?;
+            config.rpc.public_bind = Some(public.parse()?);
+            config.validate()?;
         }
         Ok(())
     }

@@ -98,7 +98,7 @@ For an externally managed onion service, use `p2p_listen = ["127.0.0.1:8334=onio
 
 The highest-priority layer that sets the list replaces it in full, in the order given. If the selected network section sets `rpcbind`, its list replaces the global list. `norpcbind=1` clears the list and restores the loopback default unless a later entry supplies an address. `norpcbind=0` is an invalid address.
 
-On a nonzero port, the node rejects duplicate addresses and a wildcard paired with any address in the same IP family. This check includes `public_bind` and treats IPv4-mapped IPv6 addresses as IPv4. Repeating port `0` requests independent ports. If any `rpc_bind` address is not loopback, set `rpc_password` or `rpc_cookie`. Without `public_bind`, every RPC listener also serves enabled REST and Esplora routes without authentication.
+On the same nonzero port, the node rejects duplicate addresses across `rpc_bind` and `public_bind`. It treats IPv4-mapped IPv6 addresses as IPv4. The wildcard `0.0.0.0` overlaps only IPv4 addresses. Because `[::]` can accept IPv4 connections on dual-stack hosts, the node treats it as overlapping both families on every platform. Repeating port `0` requests independent ports. If any `rpc_bind` address is not loopback, set `rpc_password` or `rpc_cookie`. Without `public_bind`, every RPC listener also serves enabled REST and Esplora routes without authentication.
 
 `deprecated_rpc` accepts only the value `bip125`. The command-line forms are `--deprecatedrpc=bip125` and `-deprecatedrpc=bip125`; do not use `1` or `true`, which are refused.
 

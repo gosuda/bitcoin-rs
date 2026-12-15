@@ -88,7 +88,7 @@ Use one loopback socket with a nonzero port. Do not combine it with another P2P 
 | `--deprecatedrpc` | `bip125` | unset | Enables the deprecated `replaceable` argument of `createrawtransaction`; also accepts `-deprecatedrpc=bip125`. |
 | `--compressed-transactions` | `[bool]` | `false` | Enables the BIP337 compress and decompress RPCs. |
 
-Repeat `--rpc-bind` or separate addresses with commas. For example, `--rpc-bind 127.0.0.1:18443 --rpc-bind '[::1]:18443'` listens on both loopback addresses. The list replaces the default and any file or environment list. Duplicate sockets and same-family wildcard overlaps on a fixed port prevent startup. Each `:0` requests a separate port.
+Repeat `--rpc-bind` or separate addresses with commas. For example, `--rpc-bind 127.0.0.1:18443 --rpc-bind '[::1]:18443'` listens on both loopback addresses. The list replaces the default and any file or environment list. On the same fixed port, the node rejects duplicate addresses and wildcard overlaps across `--rpc-bind` and `--public-bind`. For this check, `[::]` covers both IP families, `0.0.0.0` covers only IPv4, and IPv4-mapped IPv6 addresses count as IPv4. Each `:0` requests a separate port.
 
 If any RPC address is outside loopback, supply `--rpc-password` or `--rpc-cookie`. All RPC listeners use the same credentials. Without `--public-bind`, every RPC address also exposes the enabled REST and Esplora routes without authentication.
 
@@ -107,7 +107,7 @@ If any RPC address is outside loopback, supply `--rpc-password` or `--rpc-cookie
 
 | Flag | Value | Default | Purpose |
 | --- | --- | --- | --- |
-| `--log-level` | level | `info` | Sets the tracing filter from a level or comma-separated `target=level` pairs. A bare target name is rejected; append `=trace` to trace one target. |
+| `--log-level` | level | `info` | Sets the log filter from a level or comma-separated `target=level` pairs. A bare target name is rejected; append `=trace` to trace one target. |
 | `--metrics-bind` | socket address | unset | Exposes the metrics listener. |
 | `--assume-valid-height` | height | `938343` on mainnet, `0` elsewhere | Skips script validation below the height. Only the network anchor height is accepted; any other nonzero height fails startup, and any explicit height fails with --validation-mode full. Omit the option in full mode; it resolves to `0`. |
 | `--validation-mode` | `full`, `assume-valid` | `assume-valid` | Chooses full or assume-valid validation. |
