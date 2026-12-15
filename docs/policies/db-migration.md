@@ -110,12 +110,13 @@ The `7 -> 8` step runs these actions in order:
 
 The converter applies the epoch 8 undo recode with the uncompressed source block records and the original body positions. It applies the historical epoch 7 block rewrite to the live files and rebinds body positions and head extents in the live chainstate and in each converted checkpoint image. It also converts the coin rows in the live chainstate and checkpoint images. It publishes only epoch 9.
 
-## Epoch 5 to 6 conversion
+## Epoch 5 to 9 conversion
 
-Epoch 6 is retired. The direct conversion from epoch 5 to epoch 9 includes the historical `5 -> 6` step, the block rewrite, the version 3 undo recode, and the coin conversion.
+The converter writes an epoch 9 datadir directly. It does not publish an intermediate datadir.
 
 The `5 -> 9` route runs these actions in order:
-1. The converter copies the `chainstate`, `txindex`, and `ledger` namespaces to the target engine. It checks the `coins` digest against the converted source rows. It checks unchanged families against the original rows. For each `UndoData` row, the converter reads the key hash, decodes the version 1 row, and writes the version 3 explicit form. The node derives created outputs from block bytes. The row count MUST equal the source row count.
+1. The converter copies the `chainstate`, `txindex`, and `ledger` namespaces to the target engine. It checks the `coins` digest against the converted source rows. It checks unchanged families against the original rows. For each `UndoData` row, the converter reads the key hash, decodes the version 1 row, and writes the version 3 explicit form. The row count MUST equal the source row count.
+   - The historical `5 -> 6` substep removes created outputs from the undo rows. The node derives these outputs from block bytes.
 2. The converter copies the other engine-independent files, omitting the retired `assumeutxo/` snapshot archive. It compacts live `UndoData` against the uncompressed source blocks, then recodes `blocks/` and rebinds body positions and the head extent in the target `chainstate`. The destination `UndoData` digest covers the final bytes.
 3. The converter converts each engine image under `chainstate-checkpoints/` and `assumeutxo-historical-checkpoints/`, including the coin conversion, version 3 undo recode, and block position rewrite. It recomputes engine commitments and manifest digests, then rebinds historical head references and `CURRENT` before snapshot finalization. It reads the converted durable head. If the head names no snapshot base (`Uninitialized`, or a `Failed` anchor the node refuses to open), the step performs no snapshot work.
 4. When the head names a snapshot base, the step resolves the compiled trust anchor for that height and hash. An unrecognized base stops the conversion with a typed error.
