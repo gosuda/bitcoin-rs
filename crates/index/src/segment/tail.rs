@@ -1425,11 +1425,20 @@ pub(crate) fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], I
     let header = |gen_id: u64| -> Result<Option<[u8; 32]>, IndexError> {
         #[cfg(test)]
         FILTER_HEAD_PROBES.with(|count| count.set(count.get() + 1));
-        Ok(snapshot
-            .last_prefix(ColumnFamily::Filters, &gen_id.to_be_bytes())?
-            .as_ref()
-            .and_then(|(_, value)| format::decode_filter_value(value))
-            .map(|(_, _, header, _)| header))
+        let prefix = gen_id.to_be_bytes();
+        let Some((_, value)) = snapshot.last_prefix(ColumnFamily::Filters, &prefix)? else {
+            return Ok(None);
+        };
+        let mut head = format::decode_filter_value(&value).map(|(_, _, header, _)| header);
+        if head.is_none() {
+            for item in snapshot.iter_prefix(ColumnFamily::Filters, &prefix)? {
+                let (_, value) = item?;
+                if let Some((_, _, header, _)) = format::decode_filter_value(&value) {
+                    head = Some(header);
+                }
+            }
+        }
+        Ok(head)
     };
     if let Some(head) = header(0)? {
         return Ok(head);
@@ -1486,5 +1495,53 @@ pub fn put_generation_descriptors(
             &super::meta_gen_key(capability),
             &super::IndexGeneration::encode_meta_value(&desc),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColumnFamily, Coverage, IndexCapabilities, format, load};
+    use crate::segment::publish_sealed;
+    use bitcoin_rs_storage::{KvStore, MemoryKvStore};
+
+    // PRJ-05
+    #[test]
+    fn tail_load_prefers_the_last_decodable_filter_over_sealed_history()
+    -> Result<(), crate::portable::TestError> {
+        let store = MemoryKvStore::new();
+        publish_sealed(
+            &store,
+            1,
+            Coverage::new(0, 1, [10; 32]),
+            0,
+            IndexCapabilities::COMPACT_FILTERS,
+        )?;
+        let mut batch = store.new_batch();
+        for (gen_id, height, header) in [(1, 0, [1; 32]), (0, 2, [2; 32]), (0, 3, [3; 32])] {
+            batch.put(
+                ColumnFamily::Filters,
+                &format::encode_filter_key(gen_id, height),
+                &format::encode_filter_value(&[10; 32], &[20; 32], &header, &[0]),
+            );
+        }
+        batch.put(
+            ColumnFamily::Filters,
+            &format::encode_filter_key(1, 1),
+            &[0; format::FILTER_HEADER_PREFIX_LEN - 1],
+        );
+        store.write_durable(batch)?;
+
+        for (height, expected) in [(4, [3; 32]), (3, [2; 32]), (2, [1; 32])] {
+            let mut batch = store.new_batch();
+            batch.put(
+                ColumnFamily::Filters,
+                &format::encode_filter_key(0, height),
+                &[0; format::FILTER_HEADER_PREFIX_LEN - 1],
+            );
+            store.write_durable(batch)?;
+            let state = load(store.snapshot()?.as_ref())?;
+            assert_eq!(state.prev_filter_header, expected);
+        }
+        Ok(())
     }
 }
