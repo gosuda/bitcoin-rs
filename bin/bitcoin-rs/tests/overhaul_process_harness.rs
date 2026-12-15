@@ -1356,14 +1356,10 @@ fn wait_txindex_synced(node: &mut ProcessNode, deadline: Instant) -> Result<(), 
     }
 }
 
-fn mine_on_node(node: &mut ProcessNode, blocks: u32) -> Result<Vec<String>, Error> {
+fn mine_on_node(node: &mut ProcessNode, blocks: u32, address: &str) -> Result<Vec<String>, Error> {
     let deadline = readiness_deadline();
     let mined = loop {
-        match node.rpc_until(
-            "generatetoaddress",
-            &json!([blocks, MINING_ADDRESS]),
-            deadline,
-        ) {
+        match node.rpc_until("generatetoaddress", &json!([blocks, address]), deadline) {
             Ok(mined) => break mined,
             Err(Error::Rpc { message, .. }) if message.contains("applied tip is not available") => {
                 assert!(
@@ -1618,10 +1614,10 @@ fn catch_up_poll_stays_inside_the_documented_outcomes() {
     let pid = node.pid();
     let deadline = readiness_deadline();
 
-    mine_on_node(&mut node, 20).expect("initial chain");
+    mine_on_node(&mut node, 20, MINING_ADDRESS).expect("initial chain");
     wait_until_ready(&mut node, deadline).expect("initial readiness");
 
-    mine_on_node(&mut node, 40).expect("catch-up chain");
+    mine_on_node(&mut node, 40, MINING_ADDRESS).expect("catch-up chain");
     let observed = wait_until_ready(&mut node, deadline).expect("catch-up readiness");
     for outcome in &observed {
         assert!(
@@ -1689,7 +1685,7 @@ fn destroyed_index_rebuilds_from_canonical_data_and_restores_history() {
     .expect("txindex node must start");
     let deadline = readiness_deadline();
 
-    mine_on_node(&mut node, COMMON_BLOCKS).expect("chain");
+    mine_on_node(&mut node, COMMON_BLOCKS, MINING_ADDRESS).expect("chain");
     wait_until_ready(&mut node, deadline).expect("initial readiness");
     wait_txindex_synced(&mut node, deadline).expect("initial sync");
 
@@ -1767,7 +1763,7 @@ fn clean_restart_restores_ready_readiness_at_the_pinned_tip() {
     let mut node = start_txindex_node();
     let deadline = readiness_deadline();
 
-    mine_on_node(&mut node, COMMON_BLOCKS).expect("chain");
+    mine_on_node(&mut node, COMMON_BLOCKS, MINING_ADDRESS).expect("chain");
     wait_until_ready(&mut node, deadline).expect("initial readiness");
     wait_txindex_synced(&mut node, deadline).expect("initial sync");
     let tip = node
@@ -1804,20 +1800,22 @@ fn clean_restart_restores_ready_readiness_at_the_pinned_tip() {
 
 #[test]
 fn reorg_returns_readiness_to_ready_on_the_forked_tip() {
+    const FORK_ADDRESS: &str = "bcrt1qjqmxmkpmxt80xz4y3746zgt0q3u3ferr34acd5";
     let mut node = start_txindex_node();
     let deadline = readiness_deadline();
 
-    mine_on_node(&mut node, COMMON_BLOCKS).expect("chain");
+    mine_on_node(&mut node, COMMON_BLOCKS, MINING_ADDRESS).expect("chain");
     wait_until_ready(&mut node, deadline).expect("initial readiness");
     wait_txindex_synced(&mut node, deadline).expect("initial sync");
 
-    let fork_base = node
+    let invalidated = node
         .rpc("getblockhash", &json!([COMMON_BLOCKS - 2]))
-        .expect("fork base hash");
-    node.rpc("invalidateblock", &json!([fork_base]))
-        .expect("invalidate the fork base");
-    let fork = mine_on_node(&mut node, 3).expect("fork blocks");
+        .expect("first block to replace");
+    node.rpc("invalidateblock", &json!([&invalidated]))
+        .expect("invalidate the last three blocks");
+    let fork = mine_on_node(&mut node, 3, FORK_ADDRESS).expect("fork blocks");
     assert_eq!(fork.len(), 3);
+    assert_ne!(fork.first().map(String::as_str), invalidated.as_str());
 
     wait_until_ready(&mut node, deadline).expect("readiness after reorg");
     wait_txindex_synced(&mut node, deadline).expect("index synced after reorg");
