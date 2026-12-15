@@ -254,7 +254,6 @@ fn replay_block(
     previous: BlockHash,
 ) -> Result<BlockHash, Error> {
     let image = read_block(text, height, previous, replay.anchor)?;
-    let tip = replay.dormant.take_if(|_| height == replay.anchor.height);
     let block = image.materialize();
     let txids: Vec<_> = image.identities().iter().map(|id| id.txid()).collect();
     let mut earlier = HashSet::new();
@@ -270,12 +269,12 @@ fn replay_block(
             let prev = input.previous_output;
             if !earlier.contains(&prev.txid) {
                 external.push(prev);
-            } else if !same_block.insert(prev) && tip.is_some() {
-                return Err(Error::Input("duplicate same-block spend at tip".into()));
+            } else if !same_block.insert(prev) {
+                return Err(Error::Input("duplicate same-block spend".into()));
             }
         }
-        if !earlier.insert(*txid) && tip.is_some() {
-            return Err(Error::Input("duplicate transaction at tip".into()));
+        if !earlier.insert(*txid) {
+            return Err(Error::Input("duplicate transaction".into()));
         }
     }
     let resolved = Prevouts(
@@ -285,8 +284,8 @@ fn replay_block(
             .map(|c| (c.outpoint, c))
             .collect(),
     );
-    if tip.is_some() && resolved.0.len() != external.len() {
-        return Err(Error::Input("missing or duplicate prevout at tip".into()));
+    if resolved.0.len() != external.len() {
+        return Err(Error::Input("missing or duplicate prevout".into()));
     }
     let (changes, undo, _) = build_block_changes(
         &BlockChangeInputs {
@@ -301,6 +300,7 @@ fn replay_block(
         &resolved,
     )?;
     let spent = block_spent_outputs(&block, height, &undo)?;
+    let tip = replay.dormant.take_if(|_| height == replay.anchor.height);
     replay
         .writer
         .add(&block_disclosures(&block, &spent, height, tip)?)?;

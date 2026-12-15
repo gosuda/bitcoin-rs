@@ -3,6 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use bitcoin_rs_consensus::compute_merkle_root;
 use bitcoin_rs_consensus::primitives::{
     Amount, Block, BlockHash, Network, OutPoint, Tx, TxIn, TxOut, consensus_bytes, deserialize,
     hex::{hex_decode, hex_encode},
@@ -221,17 +222,82 @@ fn dormant_p2pk_uses_spend_height_without_changing_the_census() -> Result<(), Te
     Ok(())
 }
 
+fn coinbase_successor(mut block: Block, height: u32) -> Block {
+    block.header.prev_blockhash = block.block_hash();
+    block.txs.truncate(1);
+    block.txs[0].inputs[0].script_sig = height.to_le_bytes().to_vec().into();
+    block.header.merkle_root = block.txs[0].txid().0;
+    block
+}
+
+#[test]
+fn replay_rejects_duplicate_txids_and_spends_at_and_before_the_tip() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let path = dir.path().join("blocks.hex");
+    let pool = dir.path().join("mempool");
+    fs::write(&pool, "")?;
+    let replay = |height: &str, block: &Block| {
+        let mut cmd = command(height, &block.block_hash().to_string());
+        cmd.arg("--blocks").arg(&path);
+        cmd
+    };
+    let dormant = |mut cmd: Command| {
+        cmd.args(["--dormant-blocks", "1", "--mempool"])
+            .arg(&pool)
+            .output()
+    };
+
+    let archive = fs::read_to_string(P2PK_ARCHIVE)?;
+    let (history, raw) = archive
+        .trim_end()
+        .rsplit_once('\n')
+        .ok_or(TestError::MissingTemplate(102))?;
+    let tip: Block = deserialize(&hex_decode(raw)?)?;
+    let mut sibling = tip.txs[2].clone();
+    sibling.outputs[0].value = Amount::from_sat(1);
+    let mut distinct = sibling.clone();
+    distinct.inputs[0].previous_output.vout = 1;
+    let mut external = sibling.clone();
+    external.inputs[0].previous_output = tip.txs[1].inputs[0].previous_output;
+    for (extra, valid) in [
+        (distinct, true),
+        (sibling, false),
+        (external, false),
+        (tip.txs[0].clone(), false),
+    ] {
+        let mut block = tip.clone();
+        block.txs.push(extra);
+        let mut leaves = block.txs.iter().map(|tx| *tx.txid().as_bytes()).collect();
+        let root = compute_merkle_root(&mut leaves).ok_or(TestError::MissingTemplate(102))?;
+        block.header.merkle_root = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&root);
+        let mut file = File::create(&path)?;
+        writeln!(file, "{history}\n{}", hex_encode(&consensus_bytes(&block)))?;
+        let mut anchored = replay("102", &block);
+        let ordinary = anchored.output()?;
+        let observed = dormant(anchored)?;
+        let next = coinbase_successor(block, 103);
+        writeln!(file, "{}", hex_encode(&consensus_bytes(&next)))?;
+        let historical = dormant(replay("103", &next))?;
+        if valid {
+            assert_eq!(report(ordinary)?["total"]["outputs"], 110);
+            assert_eq!(report(observed)?["total"]["outputs"], 110);
+            assert_eq!(report(historical)?["total"]["outputs"], 111);
+        } else {
+            refused(ordinary);
+            refused(observed);
+            refused(historical);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn dormant_tip_does_not_accumulate_spends_from_earlier_blocks() -> Result<(), TestError> {
     let dir = tempdir()?;
     let path = dir.path().join("blocks.hex");
     let pool = dir.path().join("mempool");
     fs::write(&pool, "")?;
-    let mut next = p2pk_tip()?;
-    next.header.prev_blockhash = next.block_hash();
-    next.txs.truncate(1);
-    next.txs[0].inputs[0].script_sig = 103_u32.to_le_bytes().to_vec().into();
-    next.header.merkle_root = next.txs[0].txid().0;
+    let next = coinbase_successor(p2pk_tip()?, 103);
     fs::copy(P2PK_ARCHIVE, &path)?;
     writeln!(
         File::options().append(true).open(&path)?,
