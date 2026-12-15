@@ -6,6 +6,8 @@ from relay import (
     EXPERIMENT,
     MAX_PENDING,
     Peer,
+    _inverse,
+    _mul,
     inventory_bytes,
     relay,
     syndromes,
@@ -17,6 +19,26 @@ def ids(*numbers: int) -> frozenset[bytes]:
 
 
 class RelayTests(unittest.TestCase):
+    def test_field_element_times_its_inverse_is_one(self) -> None:
+        for invalid in (0, -1, 1 << 32):
+            with self.assertRaises(ValueError):
+                _inverse(invalid)
+        self.assertEqual(_inverse(2), 0x80000046)
+        for x in [*(1 << bit for bit in range(32)), 0xA5A5A5A5, 0xFFFFFFFF]:
+            inverse = _inverse(x)
+            self.assertTrue(0 < inverse < 1 << 32)
+            self.assertEqual(_mul(x, inverse), 1)
+
+    def test_high_degree_products_match_minisketch_32_bit_sketches(self) -> None:
+        self.assertEqual(
+            syndromes([0xFFFFFFFF]),
+            (0xFFFFFFFF, 0x333507A7, 0x733348CB, 0xA3922C6D),
+        )
+        self.assertEqual(
+            syndromes([0x80000000, 0x55555555, 0xA5A5A5A5, 0xFFFFFFFF]),
+            (0x8F0F0F0F, 0x4B819B9C, 0x3FB73FBA, 0xE2C2F450),
+        )
+
     def test_odd_powers_cancel_in_characteristic_two(self) -> None:
         self.assertEqual(syndromes([1, 2, 3]), (0, 6, 18, 126))
         self.assertEqual(syndromes([1 << 16, 1 << 16, 1]), (1, 1, 1, 1))
