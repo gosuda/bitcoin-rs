@@ -9,6 +9,8 @@ fn required_env(name: &str) -> String {
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .arg("--no-optional-locks")
+        .arg("--git-dir=.git")
+        .arg("--work-tree=.")
         .args(args)
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -27,16 +29,20 @@ fn git_output(root: &Path, args: &[&str]) -> Option<String> {
 
 fn source_revision() -> Option<(String, bool)> {
     let manifest = required_env("CARGO_MANIFEST_DIR");
-    let root = Path::new(&manifest).join("../..");
-    let git = root.join(".git");
-    if !git.exists() {
+    let manifest = Path::new(&manifest);
+    if !manifest.ends_with("bin/bitcoin-rs") {
         return None;
     }
-    if git.is_file() {
+    let root = manifest.parent()?.parent()?;
+    let git = root.join(".git");
+    if !git.is_dir() {
         println!("cargo:rerun-if-changed={}", git.display());
+        if !git.is_file() {
+            return None;
+        }
     }
-    if let Some(paths) = git_output(
-        &root,
+    let paths = git_output(
+        root,
         &[
             "rev-parse",
             "--path-format=absolute",
@@ -51,21 +57,45 @@ fn source_revision() -> Option<(String, bool)> {
             "--git-path",
             "reftable",
         ],
-    ) {
-        for path in paths.lines() {
-            let path = Path::new(path);
-            if path.exists() {
-                println!("cargo:rerun-if-changed={}", path.display());
-            }
+    )?;
+    for path in paths.lines() {
+        let path = Path::new(path);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
-    let tracked = git_output(&root, &["ls-files", "-z"])?;
+    let tracked = git_output(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--with-tree=HEAD",
+            "--error-unmatch",
+            "--",
+            ".",
+            "Cargo.toml",
+            "bin/bitcoin-rs/Cargo.toml",
+        ],
+    )?;
     for path in tracked.split_terminator('\0') {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
-    let commit = git_output(&root, &["rev-parse", "--verify", "HEAD"])?;
-    let status = git_output(&root, &["status", "--porcelain", "--untracked-files=no"])?;
-    Some((commit, !status.is_empty()))
+    let status = git_output(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=no",
+        ],
+    )?;
+    let mut lines = status.lines();
+    let commit = lines.next()?.strip_prefix("# branch.oid ")?;
+    if commit == "(initial)" {
+        return None;
+    }
+    Some((commit.into(), lines.any(|line| !line.starts_with("# "))))
 }
 
 fn main() {
@@ -106,8 +136,8 @@ fn main() {
     println!("cargo:rustc-env=IBD_BUILD_FEATURES={}", features.join(","));
     let revision = source_revision();
     let (commit, dirty) = match revision.as_ref() {
-        Some((commit, true)) => (commit.trim(), "true"),
-        Some((commit, false)) => (commit.trim(), "false"),
+        Some((commit, true)) => (commit.as_str(), "true"),
+        Some((commit, false)) => (commit.as_str(), "false"),
         None => ("", ""),
     };
     println!("cargo:rustc-env=IBD_BUILD_SOURCE_COMMIT={commit}");

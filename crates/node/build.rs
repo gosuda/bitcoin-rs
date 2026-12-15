@@ -76,7 +76,19 @@ fn source_revision() -> Option<(String, String, &'static str)> {
             watch(path)?;
         }
     }
-    let tracked = git_output(root, &["ls-files", "-z"])?;
+    let tracked = git_output(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--with-tree=HEAD",
+            "--error-unmatch",
+            "--",
+            ".",
+            "Cargo.toml",
+            "crates/node/Cargo.toml",
+        ],
+    )?;
     for path in tracked.split_terminator('\0') {
         watch(&root.join(path))?;
     }
