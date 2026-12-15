@@ -77,13 +77,12 @@ fn measure(blocks: u32, capabilities: IndexCapabilities) -> Result<(), BenchErro
     let dir = tempfile::tempdir()?;
     populate(RocksDbStore::open(dir.path())?, blocks, capabilities)?;
     let store = Arc::new(RocksDbStore::open(dir.path())?);
-    let mut writer = IndexWriter::open(Arc::clone(&store), 2)?;
     let tip = IndexWatermark {
         height: blocks - 1,
         hash: txid(blocks),
     };
     let history = capabilities == IndexCapabilities::HISTORICAL;
-    writer.restore_tail_bounds()?;
+    IndexWriter::open(Arc::clone(&store), 2)?.restore_tail_bounds()?;
     let mut reload_us = Vec::new();
     let mut restore_us = Vec::new();
     for _ in 0..7 {
@@ -105,6 +104,7 @@ fn measure(blocks: u32, capabilities: IndexCapabilities) -> Result<(), BenchErro
             }
         }
         drop(state);
+        let mut writer = IndexWriter::open(Arc::clone(&store), 2)?;
         let start = Instant::now();
         writer.restore_tail_bounds()?;
         restore_us.push(start.elapsed().as_micros());
