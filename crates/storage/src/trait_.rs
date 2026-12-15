@@ -120,7 +120,13 @@ fn kill_process() -> ! {
         target_os = "android",
         target_os = "redox"
     ))]
-    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    if rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+        .is_ok()
+    {
+        loop {
+            std::thread::park();
+        }
+    }
     std::process::abort()
 }
 
