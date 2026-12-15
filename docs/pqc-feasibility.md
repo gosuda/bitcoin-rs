@@ -470,6 +470,16 @@ the entry. The cache time excludes insertion. This is whole-transaction
 script reuse, not a cache of individual post-quantum signatures. The RSS
 sample precedes the cache trials. Neither timing measures chain commitment.
 
+For each changed signature, the benchmark reports two medians from the
+same uncached runs. The scripts-only timer covers
+`verify_block_input_scripts` on both success and rejection. The longer
+interval also includes serialization, parsing, and setup of the block
+view. Neither interval includes signing or the error comparison. The
+position names identify the changed signature. They do not count the
+checks that ran: a batch can run other checks before it reports failure.
+In a mixed transaction, the SLH-DSA and Falcon probes change the last
+signature checked in their respective inputs.
+
 #### Earlier schedule
 
 The table below shows an earlier schedule for one input with 33 checks.

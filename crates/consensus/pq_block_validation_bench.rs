@@ -393,11 +393,23 @@ fn block_of(tx: Tx) -> Block {
     block
 }
 
+struct ScriptRun {
+    result: Result<(), ConsensusError>,
+    elapsed: Duration,
+}
+
+impl ScriptRun {
+    fn valid_duration(self) -> Result<Duration, BenchError> {
+        self.result.map_err(BenchError::Consensus)?;
+        Ok(self.elapsed)
+    }
+}
+
 fn verify_block(
     block: &Block,
     prevouts: &[TxOut],
     cache: BlockScriptCache<'_>,
-) -> Result<Duration, BenchError> {
+) -> Result<ScriptRun, BenchError> {
     let parsed = BlockParse::parse(&consensus_bytes(block), ValidationEngine::Native)
         .map_err(BenchError::Consensus)?;
     let (source, facts) = parsed
@@ -407,9 +419,9 @@ fn verify_block(
     view.set_resolved(vec![prevouts.iter().cloned().map(Some).collect()]);
     let mut timings = ScriptStageTimings::default();
     let started = Instant::now();
-    verify_block_input_scripts(&mut view, 0, 0, FLAGS, &mut timings, &source, cache)
-        .map_err(BenchError::Consensus)?;
-    Ok(started.elapsed())
+    let result = verify_block_input_scripts(&mut view, 0, 0, FLAGS, &mut timings, &source, cache);
+    let elapsed = started.elapsed();
+    Ok(ScriptRun { result, elapsed })
 }
 
 fn timing_samples(rounds: NonZeroUsize) -> Result<Vec<Duration>, BenchError> {
@@ -554,11 +566,8 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     let start_rss = status_kib("VmRSS")?;
     let mut samples = timing_samples(rounds)?;
     for _ in 0..rounds.get() {
-        samples.push(verify_block(
-            &block,
-            &holder.outputs,
-            BlockScriptCache::Uncached,
-        )?);
+        let run = verify_block(&block, &holder.outputs, BlockScriptCache::Uncached)?;
+        samples.push(run.valid_duration()?);
     }
     let peak_rss = status_kib("VmHWM")?;
     println!(
@@ -584,11 +593,8 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
     let mut hits = timing_samples(rounds)?;
     for _ in 0..rounds.get() {
         cache.insert(wtxid, FLAGS);
-        hits.push(verify_block(
-            &block,
-            &holder.outputs,
-            BlockScriptCache::Consume(&cache),
-        )?);
+        let run = verify_block(&block, &holder.outputs, BlockScriptCache::Consume(&cache))?;
+        hits.push(run.valid_duration()?);
         if cache.take(wtxid, FLAGS) {
             return Err(BenchError::CacheMismatch);
         }
@@ -612,7 +618,7 @@ impl Rejection {
         block: &Block,
         prevouts: &[TxOut],
         rounds: NonZeroUsize,
-    ) -> Result<Duration, BenchError> {
+    ) -> Result<(Duration, Duration), BenchError> {
         let mut forged = block.clone();
         let input = &mut forged.txs[0].inputs[self.index];
         let mut stack: Vec<Vec<u8>> = input.witness.iter().map(<[u8]>::to_vec).collect();
@@ -624,14 +630,14 @@ impl Rejection {
         .to_string();
         let reject = |cache| {
             let start = Instant::now();
-            let result = verify_block(&forged, prevouts, cache);
-            let elapsed = start.elapsed();
-            match result {
-                Err(BenchError::Consensus(ConsensusError::Script {
+            let run = verify_block(&forged, prevouts, cache)?;
+            let total = start.elapsed();
+            match run.result {
+                Err(ConsensusError::Script {
                     input_index,
                     reason,
                     ..
-                })) if input_index == self.index && reason == expected => Ok(elapsed),
+                }) if input_index == self.index && reason == expected => Ok((total, run.elapsed)),
                 _ => Err(BenchError::Unexpected {
                     scheme: self.scheme,
                     expected: "fail with a signature error at the input whose signature bit changed",
@@ -645,11 +651,14 @@ impl Rejection {
         if !cache.take(wtxid, FLAGS) {
             return Err(BenchError::CacheMismatch);
         }
-        let mut samples = timing_samples(rounds)?;
+        let mut totals = timing_samples(rounds)?;
+        let mut scripts = timing_samples(rounds)?;
         for _ in 0..rounds.get() {
-            samples.push(reject(BlockScriptCache::Uncached)?);
+            let (total, script) = reject(BlockScriptCache::Uncached)?;
+            totals.push(total);
+            scripts.push(script);
         }
-        Ok(median(samples))
+        Ok((median(totals), median(scripts)))
     }
 }
 
@@ -687,7 +696,7 @@ fn run(
         built.tx.weight(),
     );
     let block = block_of(built.tx);
-    verify_block(&block, &built.prevouts, BlockScriptCache::Uncached)?;
+    verify_block(&block, &built.prevouts, BlockScriptCache::Uncached)?.valid_duration()?;
     let mut probes = vec![("first", 0, layout[0] - 1)];
     if matches!(workload, Workload::Mixed) {
         probes.extend([("SLH-DSA", 1, 0), ("Falcon", 2, 0)]);
@@ -699,10 +708,14 @@ fn run(
             index,
             signature,
         };
-        let elapsed = check.measure(&block, &built.prevouts, rounds)?;
+        let (elapsed, scripts) = check.measure(&block, &built.prevouts, rounds)?;
         println!(
             "  invalid {position} check, including parsing: median {} us over {rounds} runs",
             elapsed.as_micros()
+        );
+        println!(
+            "  invalid {position} check, scripts only: median {} us over {rounds} runs",
+            scripts.as_micros()
         );
     }
 
