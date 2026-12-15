@@ -5182,6 +5182,60 @@ mod tests {
                 .collect()
         }
 
+        fn assert_committed_prefix_survives_forgery(
+            state: &NodeState,
+            parent: Hash256,
+            valid: Tx,
+            forged: Tx,
+        ) -> Result<(), TestError> {
+            let accepted = block(parent, 104, 2, vec![valid])?;
+            let accepted_hash = hash_of(&accepted);
+            let rejected = block(accepted_hash, 105, 2, vec![forged])?;
+            let rejected_hash = hash_of(&rejected);
+            let child = block(rejected_hash, 106, 2, Vec::new())?;
+            let child_hash = hash_of(&child);
+            let mut announced = Vec::new();
+            let branch = [accepted, rejected, child];
+            match switch_to_recording(state, parent, &branch, &mut announced) {
+                Err(TestError::Reorg(bitcoin_rs_chain::reorg::ReorgError::ConnectFailed {
+                    disconnected,
+                    connected,
+                    stopped_at,
+                    hash,
+                    source,
+                    disposition,
+                    invalidated,
+                    ..
+                })) => {
+                    assert_eq!((disconnected, connected, stopped_at), (2, 1, 104));
+                    assert_eq!(hash, rejected_hash);
+                    assert_eq!(
+                        disposition,
+                        bitcoin_rs_chain::WindowApplyDisposition::Permanent
+                    );
+                    assert_script_failure(&source, ScriptErrCode::PqSig);
+                    assert!(!invalidated.contains(&accepted_hash));
+                    assert!(invalidated.contains(&rejected_hash));
+                    assert!(invalidated.contains(&child_hash));
+                }
+                other => panic!("the forged suffix must stop the reorg, got {other:?}"),
+            }
+            assert_eq!(announced, [accepted_hash]);
+            assert_eq!(state.undo_store().load_undo(105, rejected_hash)?, None);
+            assert_eq!(
+                state
+                    .chainstate()
+                    .applied_tip_snapshot()
+                    .map(|tip| tip.hash),
+                Some(accepted_hash)
+            );
+            assert_eq!(
+                state.storage.durable_head().load()?.map(|head| head.tip),
+                Some(accepted_hash)
+            );
+            Ok(())
+        }
+
         // SCR-07, SYNC-04
         #[test]
         fn a_heavier_branch_with_a_forged_post_quantum_signature_leaves_the_old_tip()
@@ -5192,7 +5246,7 @@ mod tests {
             let leaf = ml_dsa_leaf(&signer.verifying_key().encode())?;
             let control = vec![P2MR_CONTROL_BYTE];
             let pq_output = p2mr_output(tap_leaf(&leaf).into());
-            let (prefix, _) = funded_prefix()?;
+            let (prefix, spends) = funded_prefix()?;
             let tip_102 = prefix
                 .last()
                 .map(hash_of)
@@ -5286,7 +5340,23 @@ mod tests {
                 )?);
             }
             assert!(!state.mempool().read().contains_txid(&forged.txid()));
+            assert_committed_prefix_survives_forgery(
+                &state,
+                funded_hash,
+                spends.valid(spends.two_leaf),
+                forged,
+            )?;
+            assert!(!coin_exists(&state, &spends.two_leaf)?);
+            assert!(coin_exists(&state, &pq_coin)?);
+            assert!(!coin_exists(&state, &spent_output)?);
+            let committed = observe(&state)?;
             drop(state);
+            let reopened = NodeState::open(config(dir.path(), true), None)?;
+            let recovered = observe(&reopened)?;
+            assert_eq!(recovered.durable_head, committed.durable_head);
+            assert_eq!(recovered.utxo_hash, committed.utxo_hash);
+            assert_eq!(recovered.coin_stats, committed.coin_stats);
+            drop(reopened);
 
             let default_dir = tempfile::tempdir()?;
             let default_state = open_with(config(default_dir.path(), false), &prefix)?;

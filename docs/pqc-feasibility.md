@@ -871,10 +871,13 @@ and signing in external processes.
    stay unchanged, and the forged block has no undo record. The followers
    receive connect events only for the restored blocks of the old branch. The
    default profile accepts the same branch. With the default profile, the node
-   accepts a P2MR spend that the profile refuses. No test covers a branch in
-   which valid blocks connect before the block with the forged signature. In the
-   process test file, the default profile and the default build accept each
-   block that Core connects.
+   accepts a P2MR spend that the profile refuses.
+   A second branch connects a valid P2MR spend before the forged signature.
+   The node keeps that block as its durable tip. It invalidates the failed
+   block and its descendants. After restart, the UTXO hash, coin statistics
+   and durable head match the committed prefix. In the process test file,
+   the default profile and the default build accept each block that Core
+   connects.
 4. Established for startup. Only the native engine enforces the profile.
    Startup refuses the profile with the `kernel` engine, on each network
    other than regtest, and in a build without the post-quantum verifiers.
