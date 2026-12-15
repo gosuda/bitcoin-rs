@@ -9,9 +9,9 @@ use crate::{IndexError, IndexWatermark};
 use bitcoin_rs_chain::chain::{TipSnapshot, softfork_state};
 use bitcoin_rs_consensus::BlockRuleContext;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
-use bitcoin_rs_storage::CommittedBlock;
 use bitcoin_rs_storage::block_body::BlockBodyReader;
 use bitcoin_rs_storage::pruning::HistoryLease;
+use bitcoin_rs_storage::{BoundedReadError, CommittedBlock, StorageError};
 use std::ops::ControlFlow;
 
 struct TweakReplay<'a> {
@@ -32,8 +32,11 @@ impl Worker {
                 | DerivedIndexWorkerError::Index(IndexError::MissingSpentCoin { .. })
                 | DerivedIndexWorkerError::Tweaks(
                     TweakIndexError::NotReady { .. }
+                    | TweakIndexError::Read(BoundedReadError::Storage(_))
                     | TweakIndexError::Index(
-                        IndexError::ResetInProgress | IndexError::StaleIndexState,
+                        IndexError::ResetInProgress
+                        | IndexError::StaleIndexState
+                        | IndexError::Storage(StorageError::Io(_) | StorageError::Backend(_)),
                     ),
                 ),
             ) => Ok(ReconcileAction::Stalled),

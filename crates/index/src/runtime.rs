@@ -9695,6 +9695,51 @@ mod recovery_tests {
     }
 
     #[cfg(feature = "silent-payments")]
+    // IDX-03, IDX-06, IDX-07, IDX-10
+    #[test]
+    fn tweak_write_faults_preserve_tx_queries_and_resume_from_visible_coverage() {
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::PersistFault;
+
+        let f = ForkFixture::new(1);
+        f.persist_undo();
+        let target = f.tip(f.a[0]);
+        let tip = at(&target);
+        let genesis = IndexWatermark {
+            height: 0,
+            hash: f.genesis.to_le_bytes(),
+        };
+        let absent = Txid(Hash256::from_le_bytes(&[0; 32]));
+        for (fault, visible) in [
+            (PersistFault::FailApply, None),
+            (PersistFault::FailSync, Some(genesis)),
+        ] {
+            let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+            h.set_tip(&target);
+            h.settle(&mut None);
+            h.worker.silent_payments = Some(Network::Regtest);
+            let query = Arc::unwrap_or_clone(h.query_engine(&f, h.worker.enabled))
+                .with_silent_payments(h.worker.silent_payments);
+
+            h.store.arm_persist_fault(fault);
+            assert!(matches!(
+                h.worker.reconcile_once(&mut None).expect("tweak write"),
+                ReconcileAction::Stalled
+            ));
+            assert!(query.index_info().expect("tx progress").synced);
+            assert!(matches!(query.transaction(&absent), Ok(None)));
+            assert!(matches!(
+                query.block_tweaks(tip, tip, true),
+                Err(crate::TweakIndexError::NotReady { actual, .. }) if actual == visible
+            ));
+
+            h.settle(&mut None);
+            let row = query.block_tweaks(tip, tip, true).expect("recovered tip");
+            assert_eq!(row.hash.0, target.hash);
+        }
+    }
+
+    #[cfg(feature = "silent-payments")]
     // IDX-03, IDX-06, IDX-07
     #[test]
     fn corrupt_tweak_rollback_preserves_tx_queries_and_refuses_the_returning_branch() {
