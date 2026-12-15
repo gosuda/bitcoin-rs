@@ -4082,6 +4082,7 @@ mod policy_contract {
         let cheap_txid = rpc_txid(&cheap);
         {
             let mut pool = ctx.mempool.gateway.pool().write();
+            pool.limits.incremental_relay_fee_sat_per_kvb = 1_000;
             pool.limits.max_total_bytes = bitcoin_rs_mempool::entry_memory_usage(&cheap) + 2 * unit;
             pool.insert_entry(seeded_entry(Arc::new(cheap), 300, 300))?;
             let middle = tx(staged_outpoint(0x86), 1_000, 0xffff_ffff);
@@ -4948,6 +4949,7 @@ mod policy_contract {
         };
         let (high_txid, low_txid, mid_txid) = {
             let mut pool = ctx.mempool.gateway.pool().write();
+            pool.limits.incremental_relay_fee_sat_per_kvb = 1_000;
             let unit = bitcoin_rs_mempool::entry_memory_usage(&tx(root(0x90), 1_000, 0xffff_ffff));
             let heavy = |label: u8| {
                 let mut heavy = tx(root(label), 1_000, 0xffff_ffff);
