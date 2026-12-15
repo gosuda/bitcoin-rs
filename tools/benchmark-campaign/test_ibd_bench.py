@@ -49,7 +49,17 @@ from ibd_bench import (  # noqa: E402
 )
 from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 
-_CHATTY_NODE = '''import http.server, json, sys, threading
+_FULL_VALIDATION = """import argparse
+parser = argparse.ArgumentParser(allow_abbrev=False)
+validation = parser.add_mutually_exclusive_group(required=True)
+validation.add_argument("--validation-mode", choices=["full"])
+validation.add_argument("--assume-valid-height")
+settings, _ = parser.parse_known_args()
+if settings.validation_mode != "full":
+    parser.error("replay requires full validation")
+"""
+
+_CHATTY_NODE = _FULL_VALIDATION + '''import http.server, json, sys, threading
 args = sys.argv[1:]
 assert "--v2transport=false" in args
 rpc = args[args.index("--rpc-bind") + 1].rsplit(":", 1)
@@ -202,6 +212,7 @@ def _hanging_binary_source(pid_file: Path) -> str:
         "import hashlib, json, os, subprocess, sys, time\n"
         "from pathlib import Path\n"
         f"PID_FILE = {str(pid_file)!r}\n"
+        f"{_FULL_VALIDATION}"
         "if '--benchmark-identity' in sys.argv:\n"
         "    print(json.dumps({\n"
         "        'identity': {\n"
