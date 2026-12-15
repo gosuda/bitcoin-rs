@@ -70,6 +70,10 @@ def backgroundCommitted (s : State) : Nat :=
   s.factsQueue + s.indexBuilder + s.queryViews +
   s.reservedFactsQueue + s.reservedIndexBuilder + s.reservedQueryViews
 
+private abbrev backgroundFits (s : State) (amt : Nat) : Prop :=
+  backgroundCommitted s + amt ≤ totalBudget - foregroundReserve ∧
+  nonReceiveCommitted s + amt ≤ totalBudget - receiveCap
+
 def init (isMdbx : Bool) : State :=
   { coinCache := 0,
     engineCache := 0,
@@ -150,8 +154,7 @@ def step (s : State) : Action → State
       { s with stagedImages := s.stagedImages - amt }
     else s
   | .reserveFactsQueue amt =>
-    if totalCommitted s + amt ≤ totalBudget - foregroundReserve ∧
-       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap then
+    if backgroundFits s amt then
       { s with reservedFactsQueue := s.reservedFactsQueue + amt }
     else s
   | .allocateFactsQueue amt =>
@@ -164,8 +167,7 @@ def step (s : State) : Action → State
       { s with factsQueue := s.factsQueue - amt }
     else s
   | .reserveIndexBuilder amt =>
-    if totalCommitted s + amt ≤ totalBudget - foregroundReserve ∧
-       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap then
+    if backgroundFits s amt then
       { s with reservedIndexBuilder := s.reservedIndexBuilder + amt }
     else s
   | .allocateIndexBuilder amt =>
@@ -178,8 +180,7 @@ def step (s : State) : Action → State
       { s with indexBuilder := s.indexBuilder - amt }
     else s
   | .reserveQueryViews amt =>
-    if totalCommitted s + amt ≤ totalBudget - foregroundReserve ∧
-       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap then
+    if backgroundFits s amt then
       { s with reservedQueryViews := s.reservedQueryViews + amt }
     else s
   | .allocateQueryViews amt =>
@@ -266,12 +267,23 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
     dsimp only [step]
     try split
   all_goals
-    dsimp [safety, totalCommitted, totalCharges, totalReserved, backgroundCommitted, receiveCommitted, nonReceiveCommitted, totalBudget, foregroundReserve, receiveCap, stagedBudget, imageCap, imageForegroundReserve, imageIngressCap] at *
+    dsimp [safety, totalCommitted, totalCharges, totalReserved, backgroundFits, backgroundCommitted, receiveCommitted, nonReceiveCommitted, totalBudget, foregroundReserve, receiveCap, stagedBudget, imageCap, imageForegroundReserve, imageIngressCap] at *
     refine ⟨by omega, by omega, hInv, ?_, by omega, by omega, by omega⟩
   all_goals
     first
       | exact hMdbx
       | (intro h1; exfalso; rename_i he; exact he.1 h1)
+
+theorem background_capacity_is_independent_of_receive (s : State) (amt : Nat)
+    (room : nonReceiveCommitted s + amt ≤ totalBudget - receiveCap) :
+    step s (.reserveFactsQueue amt) = { s with reservedFactsQueue := s.reservedFactsQueue + amt } ∧
+    step s (.reserveIndexBuilder amt) = { s with reservedIndexBuilder := s.reservedIndexBuilder + amt } ∧
+    step s (.reserveQueryViews amt) = { s with reservedQueryViews := s.reservedQueryViews + amt } := by
+  have fits : backgroundFits s amt := by
+    refine ⟨?_, room⟩
+    dsimp [backgroundCommitted, nonReceiveCommitted, totalBudget, foregroundReserve, receiveCap, stagedBudget] at *
+    omega
+  simp only [step, ite_eq_left fits, and_self]
 
 -- BUD-05
 theorem staged_execution_uses_foreground_reserve (isMdbx : Bool) :
