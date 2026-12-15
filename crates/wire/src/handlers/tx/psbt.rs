@@ -627,6 +627,89 @@ mod tests {
         broken.inputs[0].final_script_witness = Some(Witness::from_slice(&[&[1_u8, 2]]));
         let invalid = analyze(&json!(encoded(&broken)));
         assert_ne!(invalid["next"].as_str(), Some("extractor"));
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).expect("secret");
+        let key = bitcoin::PublicKey::new(secret.public_key(&secp));
+        let mut parent = fixture(20).unsigned_tx;
+        parent.output[0].script_pubkey = ScriptBuf::new_p2pkh(&key.pubkey_hash());
+        let mut legacy = fixture(6);
+        legacy.unsigned_tx.input[0].previous_output.txid = parent.compute_txid();
+        legacy.inputs[0].witness_utxo = Some(parent.output[0].clone());
+        legacy.inputs[0].non_witness_utxo = Some(parent);
+        let mut cache = bitcoin::sighash::SighashCache::new(&legacy.unsigned_tx);
+        let (message, sighash_type) = legacy.sighash_ecdsa(0, &mut cache).expect("legacy sighash");
+        legacy.inputs[0].partial_sigs.insert(
+            key,
+            bitcoin::ecdsa::Signature {
+                signature: secp.sign_ecdsa(&message, &secret),
+                sighash_type,
+            },
+        );
+        let bound = analyze(&json!(encoded(&legacy)));
+        assert_eq!(bound["next"].as_str(), Some("finalizer"));
+        legacy.inputs[0].non_witness_utxo = None;
+        let unbound = analyze(&json!(encoded(&legacy)));
+        assert_eq!(unbound["next"].as_str(), Some("updater"));
+        assert_eq!(unbound["inputs"][0]["next"].as_str(), Some("updater"));
+        assert!(unbound["inputs"][0].get("missing").is_none());
+    }
+
+    // API-02
+    #[test]
+    fn analysis_requires_the_committed_witness_policy_before_naming_signers() {
+        let rpc = Handler::new(Arc::new(Context::new()));
+        let witness = ScriptBuf::from_hex(concat!(
+            "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ad",
+            "76a91406afd46bcdfd22ef94ac122aa11f241244a37ecc88ac"
+        ))
+        .expect("and_v(v:pk(G),pkh(2G))");
+        let program = witness.to_p2wsh();
+        let analyze = |psbt: &Psbt| {
+            rpc.dispatch("analyzepsbt", &json!([encoded(psbt)]))
+                .expect("analyze")
+        };
+        for wrapped in [false, true] {
+            let mut psbt = fixture(6);
+            psbt.inputs[0].witness_utxo = Some(TxOut {
+                value: Amount::from_sat(20),
+                script_pubkey: if wrapped {
+                    program.to_p2sh()
+                } else {
+                    program.clone()
+                },
+            });
+            psbt.inputs[0].redeem_script = wrapped.then(|| program.clone());
+            psbt.inputs[0].witness_script = Some(ScriptBuf::new());
+            let mismatch = analyze(&psbt);
+            assert_eq!(mismatch["next"].as_str(), Some("updater"));
+            assert_eq!(
+                mismatch["inputs"][0]["missing"]["witnessscript"],
+                json!(witness.wscript_hash().to_string())
+            );
+            psbt.inputs[0].witness_script = Some(witness.clone());
+            let unknown = analyze(&psbt);
+            assert_eq!(unknown["next"].as_str(), Some("updater"));
+            assert_eq!(
+                unknown["inputs"][0]["missing"]["pubkeys"],
+                json!(["06afd46bcdfd22ef94ac122aa11f241244a37ecc"])
+            );
+            psbt.inputs[0].bip32_derivation.insert(
+                "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+                    .parse()
+                    .expect("2G"),
+                Default::default(),
+            );
+            let known = analyze(&psbt);
+            assert_eq!(known["next"].as_str(), Some("signer"));
+            assert_eq!(known["inputs"][0]["next"].as_str(), Some("signer"));
+            assert_eq!(
+                known["inputs"][0]["missing"]["signatures"],
+                json!([
+                    "751e76e8199196d454941c45d1b3a323f1433bd6",
+                    "06afd46bcdfd22ef94ac122aa11f241244a37ecc"
+                ])
+            );
+        }
     }
 
     // API-02
@@ -731,6 +814,73 @@ mod tests {
             rpc.dispatch("utxoupdatepsbt", &json!([encoded(&psbt)]))
                 .is_err()
         );
+    }
+
+    // API-02
+    #[test]
+    fn updater_uses_live_coins_for_missing_index_bodies_but_propagates_query_failures() {
+        use crate::context::{
+            DerivedIndexInfo, DerivedIndexQuery, TxQueryError, TxUnavailableCause,
+        };
+
+        struct IndexFailure(TxQueryError);
+
+        impl DerivedIndexQuery for IndexFailure {
+            fn transaction(&self, _: &native::Txid) -> Result<Option<native::Tx>, TxQueryError> {
+                Err(self.0.clone())
+            }
+
+            fn outpoint_value(&self, _: &native::OutPoint) -> Result<Option<u64>, TxQueryError> {
+                Err(self.0.clone())
+            }
+
+            fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
+                Ok(DerivedIndexInfo {
+                    synced: true,
+                    best_block_height: 1,
+                    applied_height: 1,
+                    historical_height: 1,
+                    verified_height: 1,
+                    coverage_height: 1,
+                })
+            }
+        }
+
+        let mut changes = BlockChanges::default();
+        let program = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+        changes.add(UtxoAdd::new(
+            native::OutPoint::new(native::Txid(native::Hash256::from_le_bytes(&[6; 32])), 0),
+            native::TxOut {
+                value: native::Amount::from_sat(35),
+                script_pubkey: native::Script::from_bytes(program.as_bytes().to_vec()),
+            },
+            false,
+            1,
+        ));
+        let params = json!([encoded(&fixture(6))]);
+        let update = |error| {
+            let mut ctx = Context::new();
+            ctx.indexes.derived_index = Some(Arc::new(IndexFailure(error)));
+            ctx.populate_fixture_coins(&changes).expect("seed");
+            Handler::new(Arc::new(ctx)).dispatch("utxoupdatepsbt", &params)
+        };
+        let result = update(TxQueryError::Unavailable(
+            TxUnavailableCause::BlockBodyMissing { height: 1 },
+        ))
+        .expect("live coin");
+        let mut expected = fixture(6);
+        expected.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(35),
+            script_pubkey: program,
+        });
+        assert_eq!(decoded(&result), expected);
+        for error in [
+            TxQueryError::Unavailable(TxUnavailableCause::BodyReadBudgetExhausted),
+            TxQueryError::Storage("body read failed".into()),
+            TxQueryError::ExpiredView,
+        ] {
+            assert_eq!(update(error).expect_err("index failure").code(), -32_603);
+        }
     }
 
     // API-02

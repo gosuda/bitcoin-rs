@@ -7,8 +7,10 @@ use bitcoin::secp256k1::{Secp256k1, VerifyOnly};
 use bitcoin::sighash::Prevouts;
 use bitcoin::transaction::{InputWeightPrediction, predict_weight};
 use bitcoin::{PublicKey, Script, TxOut, Witness};
+use hashbrown::HashMap;
 use miniscript::interpreter::Interpreter;
 use miniscript::psbt::PsbtExt as _;
+use miniscript::{Miniscript, Segwitv0, Terminal};
 use sonic_rs::{Array, Value, json};
 
 use super::{fee, funding_output, psbt_param};
@@ -61,7 +63,7 @@ pub(crate) fn analyzepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, 
         let mut row = json!({"has_utxo":coin.is_some(), "is_final":is_final});
         let role = if is_final {
             Role::Extractor
-        } else if !coin.is_some_and(|coin| super::uses_default_sighash(&psbt.inputs[index], coin)) {
+        } else if !coin.is_some_and(|coin| can_sign(&psbt.inputs[index], coin)) {
             Role::Updater
         } else if can_finalize(&mut psbt, index, &secp) {
             Role::Finalizer
@@ -139,6 +141,20 @@ fn verified_inputs(psbt: &Psbt, secp: &Secp256k1<VerifyOnly>) -> Vec<bool> {
         .collect()
 }
 
+fn can_sign(input: &Input, coin: &TxOut) -> bool {
+    if !super::uses_default_sighash(input, coin) {
+        return false;
+    }
+    let script = &coin.script_pubkey;
+    input.non_witness_utxo.is_some()
+        || script.is_witness_program()
+        || (script.is_p2sh()
+            && input
+                .redeem_script
+                .as_ref()
+                .is_some_and(|redeem| redeem.is_witness_program() && redeem.to_p2sh() == *script))
+}
+
 fn can_finalize(psbt: &mut Psbt, index: usize, secp: &Secp256k1<VerifyOnly>) -> bool {
     let input = &psbt.inputs[index];
     if input.final_script_sig.is_some() || input.final_script_witness.is_some() {
@@ -150,18 +166,6 @@ fn can_finalize(psbt: &mut Psbt, index: usize, secp: &Secp256k1<VerifyOnly>) -> 
         && input.witness_script.is_none()
         && input.redeem_script.is_none()
         && input.tap_scripts.is_empty()
-    {
-        return false;
-    }
-    if input.non_witness_utxo.is_none()
-        && input
-            .witness_utxo
-            .as_ref()
-            .is_some_and(|coin| !coin.script_pubkey.is_witness_program())
-        && !input
-            .redeem_script
-            .as_ref()
-            .is_some_and(|script| script.is_witness_program())
     {
         return false;
     }
@@ -187,7 +191,8 @@ fn missing(input: &Input, vout: u32, row: &mut Value) -> Role {
         };
         script = redeem;
     }
-    if script.is_p2wsh() {
+    let is_wsh = script.is_p2wsh();
+    if is_wsh {
         let Some(witness) = input
             .witness_script
             .as_ref()
@@ -224,6 +229,9 @@ fn missing(input: &Input, vout: u32, row: &mut Value) -> Role {
     }
     let missing = if let Some(key) = script.p2pk_public_key() {
         vec![key.pubkey_hash().to_string()]
+    } else if is_wsh && let Ok(policy) = Miniscript::<PublicKey, Segwitv0>::decode_consensus(script)
+    {
+        missing_witness_signatures(&policy, input, row)
     } else {
         missing_multisig(script, input)
     };
@@ -232,6 +240,49 @@ fn missing(input: &Input, vout: u32, row: &mut Value) -> Role {
     }
     let _ = row.insert("missing", json!({"signatures":missing}));
     Role::Signer
+}
+
+fn missing_witness_signatures(
+    policy: &Miniscript<PublicKey, Segwitv0>,
+    input: &Input,
+    row: &mut Value,
+) -> Vec<String> {
+    let mut by_hash = HashMap::new();
+    for node in policy.iter() {
+        if let Terminal::RawPkH(hash) = node.node {
+            by_hash.insert(hash, None);
+        }
+    }
+    if !by_hash.is_empty() {
+        let partial = input.partial_sigs.keys().copied();
+        let derived = input.bip32_derivation.keys().copied().map(PublicKey::new);
+        for key in partial.chain(derived) {
+            if let Some(slot) = by_hash.get_mut(&key.pubkey_hash().to_raw_hash()) {
+                *slot = Some(key);
+            }
+        }
+    }
+    let mut signatures = Vec::new();
+    let mut require = |key: &PublicKey| {
+        if !input.partial_sigs.contains_key(key) {
+            signatures.push(key.pubkey_hash().to_string());
+        }
+    };
+    for node in policy.iter() {
+        match &node.node {
+            Terminal::PkK(key) | Terminal::PkH(key) => require(key),
+            Terminal::Multi(keys) => keys.iter().for_each(&mut require),
+            Terminal::RawPkH(hash) => {
+                let Some(Some(key)) = by_hash.get(hash) else {
+                    let _ = row.insert("missing", json!({"pubkeys":[hash.to_string()]}));
+                    return Vec::new();
+                };
+                require(key);
+            }
+            _ => {}
+        }
+    }
+    signatures
 }
 
 fn missing_multisig(script: &Script, input: &Input) -> Vec<String> {

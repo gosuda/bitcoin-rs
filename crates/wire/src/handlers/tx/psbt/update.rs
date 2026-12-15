@@ -13,7 +13,7 @@ use miniscript::psbt::PsbtExt as _;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 use super::{encode, funding_output, psbt_param, txout};
-use crate::context::Context;
+use crate::context::{Context, TxQueryError, TxUnavailableCause};
 use crate::error::RpcError;
 use crate::handlers::{params_array, util, wrong_type_plain};
 
@@ -132,13 +132,14 @@ fn previous_transaction(
     prevout: &native::OutPoint,
     remaining: &mut usize,
 ) -> Result<Option<Transaction>, RpcError> {
-    let indexed = if super::super::txindex_usable(ctx) {
-        ctx.indexes
-            .derived_index
-            .as_ref()
-            .map(|index| index.transaction(&prevout.txid))
-            .transpose()?
-            .flatten()
+    let indexed = if let Some(index) = &ctx.indexes.derived_index
+        && super::super::txindex_usable(ctx)
+    {
+        match index.transaction(&prevout.txid) {
+            Ok(tx) => tx,
+            Err(TxQueryError::Unavailable(TxUnavailableCause::BlockBodyMissing { .. })) => None,
+            Err(error) => return Err(error.into()),
+        }
     } else {
         None
     };
