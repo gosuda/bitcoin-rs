@@ -14,6 +14,9 @@ use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value, json};
 
 use crate::support::TestError;
 
+#[path = "../../../testdata/consensus/falcon_signing.rs"]
+mod falcon_signing;
+
 type Result<T = ()> = std::result::Result<T, TestError>;
 
 const PROFILE_FLAG: &str = "--bip360-p2mr-experiment";
@@ -24,11 +27,13 @@ const OP_PUSHDATA2: u8 = 0x4d;
 const OP_CHECKSIG: u8 = 0xac;
 const OP_CHECKMLSIG: u8 = 0xd0;
 const OP_CHECKSLHSIG: u8 = 0xd3;
+const OP_CHECKFALCONSIG: u8 = 0xd6;
 const P2MR_CONTROL_BYTE: u8 = 0xc1;
 const ML_DSA_KEY_VERSION: u8 = 1;
 const SLH_DSA_KEY_VERSION: u8 = 2;
-const P2MR_OUTPUT_SATS: u64 = 800_000_000;
-const P2MR_OUTPUTS: usize = 6;
+const FALCON_KEY_VERSION: u8 = 3;
+const P2MR_OUTPUT_SATS: u64 = 600_000_000;
+const P2MR_OUTPUTS: usize = 8;
 const SPEND_FEE_SATS: u64 = 10_000;
 const MATURE_HEIGHT: u32 = 101;
 
@@ -42,6 +47,7 @@ struct Leaf {
 struct Tree {
     ml_dsa: Leaf,
     slh_dsa: Leaf,
+    falcon: Leaf,
     schnorr: Leaf,
     output: TxOut,
 }
@@ -49,6 +55,7 @@ struct Tree {
 struct P2mrChain {
     ml_dsa: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>,
     slh_dsa: SlhDsa,
+    falcon: falcon_signing::Falcon512,
     tree: Tree,
     funded: Txid,
 }
@@ -65,12 +72,23 @@ fn control(path: &[[u8; 32]]) -> Vec<u8> {
     control
 }
 
-fn tree(ml_dsa_key: &[u8], slh_dsa_key: &[u8], schnorr_key: &[u8; 32]) -> Result<Tree> {
-    let mut ml_dsa = vec![OP_PUSHDATA2];
-    ml_dsa.extend_from_slice(&u16::try_from(ml_dsa_key.len())?.to_le_bytes());
-    ml_dsa.extend_from_slice(ml_dsa_key);
-    ml_dsa.push(OP_CHECKMLSIG);
-    let ml_dsa = ScriptBuf::from_bytes(ml_dsa);
+fn large_key_script(key: &[u8], opcode: u8) -> Result<ScriptBuf> {
+    let mut script = Vec::with_capacity(key.len() + 4);
+    script.push(OP_PUSHDATA2);
+    script.extend_from_slice(&u16::try_from(key.len())?.to_le_bytes());
+    script.extend_from_slice(key);
+    script.push(opcode);
+    Ok(ScriptBuf::from_bytes(script))
+}
+
+fn tree(
+    ml_dsa_key: &[u8],
+    slh_dsa_key: &[u8],
+    falcon_key: &[u8],
+    schnorr_key: &[u8; 32],
+) -> Result<Tree> {
+    let ml_dsa = large_key_script(ml_dsa_key, OP_CHECKMLSIG)?;
+    let falcon = large_key_script(falcon_key, OP_CHECKFALCONSIG)?;
     let mut slh_dsa = vec![u8::try_from(slh_dsa_key.len())?];
     slh_dsa.extend_from_slice(slh_dsa_key);
     slh_dsa.push(OP_CHECKSLHSIG);
@@ -79,24 +97,31 @@ fn tree(ml_dsa_key: &[u8], slh_dsa_key: &[u8], schnorr_key: &[u8; 32]) -> Result
     schnorr.extend_from_slice(schnorr_key);
     schnorr.push(OP_CHECKSIG);
     let schnorr = ScriptBuf::from_bytes(schnorr);
-    let (ml_hash, slh_hash, schnorr_hash) =
-        (tap_leaf(&ml_dsa), tap_leaf(&slh_dsa), tap_leaf(&schnorr));
-    let branch = TapNodeHash::from_node_hashes(ml_hash.into(), schnorr_hash.into());
-    let root = TapNodeHash::from_node_hashes(branch, slh_hash.into());
+    let ml_hash = tap_leaf(&ml_dsa);
+    let schnorr_hash = tap_leaf(&schnorr);
+    let slh_hash = tap_leaf(&slh_dsa);
+    let falcon_hash = tap_leaf(&falcon);
+    let left = TapNodeHash::from_node_hashes(ml_hash.into(), schnorr_hash.into());
+    let right = TapNodeHash::from_node_hashes(slh_hash.into(), falcon_hash.into());
+    let root = TapNodeHash::from_node_hashes(left, right);
     let mut script_pubkey = vec![OP_2, OP_PUSHBYTES_32];
     script_pubkey.extend_from_slice(&root.to_byte_array());
     Ok(Tree {
         ml_dsa: Leaf {
             script: ml_dsa,
-            control: control(&[schnorr_hash.to_byte_array(), slh_hash.to_byte_array()]),
+            control: control(&[schnorr_hash.to_byte_array(), right.to_byte_array()]),
         },
         slh_dsa: Leaf {
             script: slh_dsa,
-            control: control(&[branch.to_byte_array()]),
+            control: control(&[falcon_hash.to_byte_array(), left.to_byte_array()]),
+        },
+        falcon: Leaf {
+            script: falcon,
+            control: control(&[slh_hash.to_byte_array(), left.to_byte_array()]),
         },
         schnorr: Leaf {
             script: schnorr,
-            control: control(&[ml_hash.to_byte_array(), slh_hash.to_byte_array()]),
+            control: control(&[ml_hash.to_byte_array(), right.to_byte_array()]),
         },
         output: TxOut {
             value: Amount::from_sat(P2MR_OUTPUT_SATS),
@@ -183,6 +208,21 @@ impl P2mrChain {
             },
         )
     }
+
+    fn falcon_spend(&mut self, vout: u32, dest: &ScriptBuf) -> Result<Transaction> {
+        signed_spend(
+            &self.tree.output,
+            &self.tree.falcon,
+            OutPoint::new(self.funded, vout),
+            FALCON_KEY_VERSION,
+            dest,
+            |digest| {
+                let signature = self.falcon.sign(digest);
+                assert_eq!(signature.len(), 666);
+                Ok(signature)
+            },
+        )
+    }
 }
 
 fn node_options(profile: bool) -> SpawnOptions<'static> {
@@ -253,10 +293,14 @@ fn p2mr_chain(core: &mut ProcessNode, nodes: &mut [&mut ProcessNode]) -> Result<
     let signer =
         ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from([0x42; 32]));
     let slh_signer = SlhDsa::slh_keygen_internal(&[0x51; 16], &[0x52; 16], &[0x53; 16]);
+    let falcon_signer = falcon_signing::Falcon512::from_seed([0x35; 32])
+        .ok_or(TestError::Missing("generated Falcon-512 signing key"))?;
+    assert_eq!(falcon_signer.pubkey.len(), 897);
     let keypair = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[0x31; 32])?);
     let tree = tree(
         &signer.verifying_key().encode(),
         &AsRef::<slh_dsa::VerifyingKey<slh_dsa::Sha2_128s>>::as_ref(&slh_signer).to_bytes(),
+        &falcon_signer.pubkey,
         &keypair.x_only_public_key().0.serialize(),
     )?;
 
@@ -275,9 +319,10 @@ fn p2mr_chain(core: &mut ProcessNode, nodes: &mut [&mut ProcessNode]) -> Result<
     submit_everywhere(&mut [&mut *core], &hash, &hex)?;
     submit_everywhere(nodes, &hash, &hex)?;
 
-    let chain = P2mrChain {
+    let mut chain = P2mrChain {
         ml_dsa: signer,
         slh_dsa: slh_signer,
+        falcon: falcon_signer,
         tree,
         funded,
     };
@@ -296,8 +341,16 @@ fn p2mr_chain(core: &mut ProcessNode, nodes: &mut [&mut ProcessNode]) -> Result<
         },
     )?;
     let slh_dsa_signed = chain.slh_dsa_spend(3, &op_true())?;
-    let (valid_hash, hex) =
-        mine_candidate(core, &[&ml_dsa_signed, &schnorr_signed, &slh_dsa_signed])?;
+    let falcon_signed = chain.falcon_spend(6, &op_true())?;
+    let (valid_hash, hex) = mine_candidate(
+        core,
+        &[
+            &ml_dsa_signed,
+            &schnorr_signed,
+            &slh_dsa_signed,
+            &falcon_signed,
+        ],
+    )?;
     submit_everywhere(&mut [&mut *core], &valid_hash, &hex)?;
     submit_everywhere(nodes, &valid_hash, &hex)?;
     Ok(chain)
@@ -331,9 +384,11 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     let mut core = ProcessNode::spawn(Kind::Core)?;
     let mut enforcing = ProcessNode::spawn_with(Kind::BitcoinRs, &node_options(true))?;
     let mut default = ProcessNode::spawn_with(Kind::BitcoinRs, &node_options(false))?;
-    let chain = p2mr_chain(&mut core, &mut [&mut enforcing, &mut default])?;
+    let mut chain = p2mr_chain(&mut core, &mut [&mut enforcing, &mut default])?;
     let valid_hash = best_hash(&mut core)?;
     let (ml_dsa, slh_dsa) = ((2, "ML-DSA-44"), (4, "SLH-DSA-SHA2-128s"));
+    let falcon = (7, "Falcon-512");
+    let falcon_signed = chain.falcon_spend(falcon.0, &op_true())?;
     use bitcoin_rs_consensus::script::{ScriptErrCode, ScriptError};
     use bitcoin_rs_e2e::differential::{BlockVerdict, block_verdict};
 
@@ -345,6 +400,15 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     ));
 
     let refuse = |process: &mut ProcessNode, hex: &str, (vout, scheme): (u32, &str)| -> Result {
+        let proposal = process.rpc(
+            "getblocktemplate",
+            &json!([{"mode": "proposal", "data": hex}]),
+        )?;
+        assert_eq!(
+            block_verdict(&proposal)?,
+            forged_signature,
+            "the profile must reject a forged {scheme} proposal"
+        );
         let reply = submit(process, hex)?;
         assert_eq!(
             block_verdict(&reply)?,
@@ -362,8 +426,16 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     let slh_dsa_signed = chain.slh_dsa_spend(slh_dsa.0, &op_true())?;
     let (_, slh_dsa_forged_hex) = forged_block(&mut core, &slh_dsa_signed, 1_000)?;
     let (_, slh_dsa_reforged_hex) = forged_block(&mut core, &slh_dsa_signed, 2_000)?;
+    let (_, falcon_forged_hex) = forged_block(&mut core, &falcon_signed, 111)?;
+    let (_, falcon_reforged_hex) = forged_block(&mut core, &falcon_signed, 333)?;
     for (name, process) in [("Core", &mut core), ("default", &mut default)] {
-        for hex in [&reforged_hex, &slh_dsa_forged_hex, &slh_dsa_reforged_hex] {
+        for hex in [
+            &reforged_hex,
+            &slh_dsa_forged_hex,
+            &slh_dsa_reforged_hex,
+            &falcon_forged_hex,
+            &falcon_reforged_hex,
+        ] {
             let proposal = process.rpc(
                 "getblocktemplate",
                 &json!([{"mode": "proposal", "data": hex}]),
@@ -375,6 +447,7 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     assert!(default.rpc("gettxout", &coin(&chain, ml_dsa.0))?.is_null());
     refuse(&mut enforcing, &forged_hex, ml_dsa)?;
     refuse(&mut enforcing, &slh_dsa_forged_hex, slh_dsa)?;
+    refuse(&mut enforcing, &falcon_forged_hex, falcon)?;
 
     let datadir = enforcing.stop_keep_datadir()?;
     let mut enforcing =
@@ -382,6 +455,7 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     assert_eq!(best_hash(&mut enforcing)?, valid_hash);
     refuse(&mut enforcing, &reforged_hex, ml_dsa)?;
     refuse(&mut enforcing, &slh_dsa_reforged_hex, slh_dsa)?;
+    refuse(&mut enforcing, &falcon_reforged_hex, falcon)?;
 
     let mut datadir = enforcing.stop_keep_datadir()?;
     datadir.disable_cleanup(true);
@@ -398,7 +472,7 @@ fn core_and_both_profiles_accept_signed_p2mr_blocks_and_only_the_profile_refuses
     let mut enforcing =
         ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &node_options(true), datadir)?;
     assert_eq!(best_hash(&mut enforcing)?, valid_hash);
-    for (vout, _) in [ml_dsa, slh_dsa] {
+    for (vout, _) in [ml_dsa, slh_dsa, falcon] {
         assert!(!enforcing.rpc("gettxout", &coin(&chain, vout))?.is_null());
     }
     Ok(())
@@ -452,10 +526,11 @@ fn the_profile_admits_and_mines_post_quantum_spends_into_a_block_core_accepts_an
     let mut core = ProcessNode::spawn(Kind::Core)?;
     let mut enforcing = ProcessNode::spawn_with(Kind::BitcoinRs, &node_options(true))?;
     let mut default = ProcessNode::spawn_with(Kind::BitcoinRs, &node_options(false))?;
-    let chain = p2mr_chain(&mut core, &mut [&mut enforcing, &mut default])?;
+    let mut chain = p2mr_chain(&mut core, &mut [&mut enforcing, &mut default])?;
     let standard = funding_address()?.script_pubkey();
     let ml_dsa_signed = chain.ml_dsa_spend(4, &standard)?;
     let slh_dsa_signed = chain.slh_dsa_spend(5, &standard)?;
+    let falcon_signed = chain.falcon_spend(7, &standard)?;
 
     let core_refusal = refusal(&mut core, &ml_dsa_signed)?;
     assert_eq!(
@@ -468,16 +543,28 @@ fn the_profile_admits_and_mines_post_quantum_spends_into_a_block_core_accepts_an
     assert_eq!(refusal(&mut default, &ml_dsa_signed)?, core_refusal);
     assert_eq!(mempool_txids(&mut default)?, Vec::<String>::new());
 
-    assert_eq!(
-        refusal(&mut enforcing, &forge(&ml_dsa_signed, 1_000))?,
-        (
-            CORE_VERIFY_REJECTED,
-            "consensus-verification-failed".to_owned()
-        )
-    );
-    assert_eq!(mempool_txids(&mut enforcing)?, Vec::<String>::new());
-    let mut admitted = Vec::new();
-    for spend in [&ml_dsa_signed, &slh_dsa_signed] {
+    for (vout, spend, flip_at) in [
+        (4, &ml_dsa_signed, 1_000),
+        (5, &slh_dsa_signed, 1_000),
+        (7, &falcon_signed, 111),
+    ] {
+        assert_eq!(
+            refusal(&mut enforcing, &forge(spend, flip_at))?,
+            (
+                CORE_VERIFY_REJECTED,
+                "consensus-verification-failed".to_owned()
+            )
+        );
+        assert_eq!(mempool_txids(&mut enforcing)?, Vec::<String>::new());
+        assert!(!enforcing.rpc("gettxout", &coin(&chain, vout))?.is_null());
+    }
+    let spends = [
+        (4, &ml_dsa_signed),
+        (5, &slh_dsa_signed),
+        (7, &falcon_signed),
+    ];
+    let mut admitted = Vec::with_capacity(spends.len());
+    for (_, spend) in spends {
         let txid = spend.compute_txid().to_string();
         assert_eq!(send(&mut enforcing, spend)?.as_str(), Some(txid.as_str()));
         admitted.push(txid);
@@ -503,7 +590,6 @@ fn the_profile_admits_and_mines_post_quantum_spends_into_a_block_core_accepts_an
     let (hash, hex) = (block.block_hash().to_string(), serialize_hex(&block));
     core.rpc("setmocktime", &json!([curtime]))?;
     submit_everywhere(&mut [&mut enforcing, &mut core, &mut default], &hash, &hex)?;
-    let spends = [(4, &ml_dsa_signed), (5, &slh_dsa_signed)];
     assert_mined(&mut core, &chain, &spends)?;
     assert_mined(&mut enforcing, &chain, &spends)?;
 
@@ -522,10 +608,15 @@ fn the_default_build_accepts_the_p2mr_blocks_core_accepts_including_a_forged_pq_
 {
     let mut core = ProcessNode::spawn(Kind::Core)?;
     let mut node = ProcessNode::spawn_with(Kind::BitcoinRs, &node_options(false))?;
-    let chain = p2mr_chain(&mut core, &mut [&mut node])?;
-    let ml_dsa_signed = chain.ml_dsa_spend(2, &op_true())?;
-    let (forged_hash, forged_hex) = forged_block(&mut core, &ml_dsa_signed, 1_000)?;
-    submit_everywhere(&mut [&mut core, &mut node], &forged_hash, &forged_hex)?;
-    assert!(node.rpc("gettxout", &coin(&chain, 2))?.is_null());
+    let mut chain = p2mr_chain(&mut core, &mut [&mut node])?;
+    for (vout, signed, flip_at) in [
+        (2, chain.ml_dsa_spend(2, &op_true())?, 1_000),
+        (4, chain.slh_dsa_spend(4, &op_true())?, 1_000),
+        (7, chain.falcon_spend(7, &op_true())?, 111),
+    ] {
+        let (forged_hash, forged_hex) = forged_block(&mut core, &signed, flip_at)?;
+        submit_everywhere(&mut [&mut core, &mut node], &forged_hash, &forged_hex)?;
+        assert!(node.rpc("gettxout", &coin(&chain, vout))?.is_null());
+    }
     Ok(())
 }

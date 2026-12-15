@@ -1,3 +1,5 @@
+#[path = "../../testdata/consensus/falcon_signing.rs"]
+mod falcon_signing;
 mod pq_signing;
 
 use std::fs::File;
@@ -23,7 +25,8 @@ use bitcoin_rs_consensus::{
     BlockView, ConsensusError, ScriptExecutionCache, ScriptStageTimings, ValidationEngine,
     verify_block_input_scripts,
 };
-use pq_signing::{Falcon512, SigningError, p2mr_leaf_sighash};
+use falcon_signing::Falcon512;
+use pq_signing::{SigningError, p2mr_leaf_sighash};
 
 const FLAGS: VerifyFlags = VerifyFlags::MANDATORY
     .union(VerifyFlags::P2MR)
@@ -41,6 +44,8 @@ enum BenchError {
     Signing(#[from] SigningError),
     #[error("ML-DSA-44 or SLH-DSA signing failed")]
     Sign(#[source] ml_dsa::signature::Error),
+    #[error("the Falcon-512 fixture key is invalid")]
+    FalconKey,
     #[error("the Schnorr fixture key is invalid")]
     Secp(#[source] bitcoin::secp256k1::Error),
     #[error("cannot access {path}")]
@@ -190,7 +195,7 @@ impl Signer {
                 )
             }
             Scheme::Falcon512 => {
-                let key = Falcon512::from_seed([0x35; 32])?;
+                let key = Falcon512::from_seed([0x35; 32]).ok_or(BenchError::FalconKey)?;
                 (key.pubkey.clone(), Key::Falcon512(Box::new(key)))
             }
             Scheme::Schnorr => {

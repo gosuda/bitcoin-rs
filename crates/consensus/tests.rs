@@ -1,4 +1,7 @@
 #[cfg(feature = "p2mr-pqsig")]
+#[path = "../../testdata/consensus/falcon_signing.rs"]
+mod falcon_signing;
+#[cfg(feature = "p2mr-pqsig")]
 mod pq_signing;
 
 mod adversarial_consensus {
@@ -8511,7 +8514,7 @@ mod script_p2mr_spend_rules {
         #[test]
         fn a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails() {
             let mut signer =
-                crate::pq_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+                crate::falcon_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
             let leaf = [push(&signer.pubkey), vec![OP_CHECKFALCONSIG]].concat();
             let unsigned = p2mr_leaf(&leaf, Vec::new());
             let signed_with = |signature: Vec<u8>| {

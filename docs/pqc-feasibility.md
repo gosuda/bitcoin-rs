@@ -889,13 +889,13 @@ and signing in external processes.
    it is not an independent check.
 2. Established. The evidence is only the blocks in the process test file
    `bin/bitcoin-rs/tests/bip360_p2mr.rs`. Their P2MR spends use ML-DSA-44,
-   SLH-DSA-SHA2-128s, and BIP 340 Schnorr leaves. Unmodified Bitcoin Core 31.1
-   accepts each block that the profile accepts. One of these blocks is built
-   from a bitcoin-rs block template. Core connects a block with a forged
-   ML-DSA-44 signature. Core and the default profile also accept block
-   proposals with a forged ML-DSA-44 signature and with a forged
-   SLH-DSA-SHA2-128s signature. The profile refuses these blocks. No block in
-   the file has a Falcon-512 spend.
+   SLH-DSA-SHA2-128s, padded Falcon-512, and BIP 340 Schnorr leaves.
+   Unmodified Bitcoin Core 31.1 accepts the signed blocks, including one
+   built from a bitcoin-rs template. The tests submit changed signatures
+   for all three post-quantum schemes. Core and the default profile accept
+   the proposals. The experimental profile rejects the proposals and
+   blocks before and after a restart. The build without the verifiers
+   accepts blocks with changed signatures, as Core does.
    Core does not know witness version 2, so this result does not check the
    post-quantum rules (see item 1).
 3. There is no activation boundary to test. Regtest node tests cover
@@ -920,17 +920,18 @@ and signing in external processes.
    also cover admission and mining of P2MR and post-quantum signed spends. The
    process test file covers these paths with node processes:
    - Two tests restart the node after blocks with post-quantum signed spends.
-   - One test sends ML-DSA-44 and SLH-DSA-SHA2-128s signed spends with
-     `sendrawtransaction` and mines them from `getblocktemplate`. After a
-     restart, the node has the same tip, the two spent outputs stay spent, and
-     the two new outputs are present.
-   - The same test refuses a forged ML-DSA-44 signature at admission. It does
-     not send a forged SLH-DSA-SHA2-128s signature.
+   - One test sends signed ML-DSA-44, SLH-DSA-SHA2-128s, and padded
+     Falcon-512 spends with `sendrawtransaction` and mines them from
+     `getblocktemplate`. After restart, the tip and all three new outputs
+     remain. All three original outputs stay spent.
+   - Before admission, the test changes one signature bit in each spend.
+     Each changed spend must fail on its own. The mempool stays empty and
+     the original output stays unspent.
    - The default profile and Core refuse the valid ML-DSA-44 spend with the
      same reply, `bad-txns-nonstandard-inputs`.
 
-   No process test sends a Falcon-512 spend or sends a spend over the
-   peer-to-peer network. The wallet path is not covered.
+   No process test sends a spend over the peer-to-peer network. The
+   wallet path is not covered.
 6. Partly established. One host measured the script validation time and the
    peak memory of full blocks
    ([measurement](#measured-script-validation-of-full-blocks-on-one-host)).
