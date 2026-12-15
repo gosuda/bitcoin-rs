@@ -76,6 +76,7 @@ while (($# > 0)); do
         exit 2
       fi
       TIMEOUT_SECONDS=${BASH_REMATCH[1]}
+      curl -q --max-time "${TIMEOUT_SECONDS}" --version >/dev/null || exit 2
       shift 2
       ;;
     --skip-verifier)

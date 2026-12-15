@@ -69,7 +69,7 @@ class RunP2pCoreInteropTest(unittest.TestCase):
             workdir = Path(temporary) / "run"
             marker = workdir / "core" / "previous-run"
             marker.parent.mkdir(parents=True)
-            for value in ("bogus", "0", "-1", "1.5", "1+2", "9" * 40):
+            for value in ("bogus", "0", "-1", "1.5", "1+2", "9" * 18, "9" * 40):
                 with self.subTest(timeout=value):
                     marker.write_bytes(b"keep")
                     result = subprocess.run(
