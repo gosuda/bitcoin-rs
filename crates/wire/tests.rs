@@ -1200,7 +1200,21 @@ mod core_parity {
         Ok((node, server))
     }
 
-    fn as_tuple(response: RawResponse) -> HttpTuple {
+    fn replay_tuple(
+        mut response: RawResponse,
+        auth: RequestAuth,
+    ) -> support::GateResult<HttpTuple> {
+        if auth == RequestAuth::Valid {
+            let policies = response
+                .headers
+                .extract_if(.., |(name, _)| name.eq_ignore_ascii_case("cache-control"))
+                .map(|(_, value)| value);
+            if !policies.eq(["no-store"]) {
+                return Err(support::fail(
+                    "authenticated RPC requires exactly one Cache-Control: no-store header",
+                ));
+            }
+        }
         let body = if response.body.is_empty() {
             BodyForm::Empty
         } else if let Ok(value) = sonic_rs::from_slice::<Value>(&response.body) {
@@ -1210,12 +1224,12 @@ mod core_parity {
                 text: String::from_utf8_lossy(&response.body).into_owned(),
             }
         };
-        HttpTuple {
+        Ok(HttpTuple {
             status: response.status,
             headers: response.headers,
             body_len: Some(u64::try_from(response.body.len()).unwrap_or(u64::MAX)),
             body,
-        }
+        })
     }
 
     fn assert_typed_chaininfo(
@@ -1285,8 +1299,9 @@ mod core_parity {
                 &fixture.request.body,
                 fixture.request.fragment_at,
             )?;
-            compare::compare(fixture, &as_tuple(response.clone()), &live)?;
             assert_typed_chaininfo(fixture, &response)?;
+            let tuple = replay_tuple(response, fixture.request.auth)?;
+            compare::compare(fixture, &tuple, &live)?;
         }
 
         let rejected = server.replay(
