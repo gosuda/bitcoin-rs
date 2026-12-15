@@ -25,7 +25,7 @@ test-seam = [
     "bitcoin-rs-wire/test-seam",
     "dep:toml",
 ]
-ibd-bench = ["test-seam", "ibd-identity"]
+ibd-bench = ["ibd-identity"]
 ibd-identity = []
 
 # `kernel` is capability ("bitcoinkernel support is compiled in"), not
