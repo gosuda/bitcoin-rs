@@ -560,8 +560,8 @@ impl ConnectionShared {
     fn notify_peer_ready(&self, source: crate::PeerSource) {
         if let Some(peer_ready) = &self.peer_ready {
             peer_ready(source);
-            wake_sync(self.wake_tx.as_ref());
         }
+        wake_sync(self.wake_tx.as_ref());
     }
 
     fn publish_info_and_notify_ready_with_package(
@@ -5539,6 +5539,29 @@ mod ready_notify_tests {
         ));
         assert_eq!(notified.load(Ordering::Relaxed), 1);
         assert_eq!(shared.peer_table.infos()[0].start_height, 2);
+    }
+
+    // P2P-02, SYNC-06
+    #[test]
+    fn only_published_peers_wake_sync_without_a_ready_callback() {
+        let addr = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 18_451));
+        let mut shared = test_shared(
+            Arc::new(crate::PeerTable::new()),
+            crossbeam_channel::unbounded().0,
+            crossbeam_channel::unbounded().0,
+        );
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        shared.wake_tx = Some(wake_tx);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let lease = crate::PeerLease::new(tx);
+        let info = peer_info(addr, 3);
+
+        assert!(!shared.publish_info_and_notify_ready_with_package(addr, &lease, &info, 0));
+        assert!(wake_rx.is_empty());
+        shared.peer_table.register(addr, lease.clone());
+        assert!(shared.publish_info_and_notify_ready_with_package(addr, &lease, &info, 0));
+        assert_eq!(wake_rx.try_recv(), Ok(()));
+        assert_eq!(shared.peer_table.infos(), [info]);
     }
 
     #[test]

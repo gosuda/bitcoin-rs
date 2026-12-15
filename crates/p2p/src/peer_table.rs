@@ -431,7 +431,7 @@ impl PeerTable {
         let addr = addr.into();
         let mut entries = self.entries.write();
         match entries.get_mut(&addr) {
-            Some(entry) if entry.lease.same_connection(lease) => {
+            Some(entry) if entry.lease.same_connection(lease) && !entry.lease.is_cancelled() => {
                 entry.info = Some(info);
                 true
             }
@@ -1889,6 +1889,9 @@ mod tests {
         assert!(!table.publish_info(addr(1), &stale, info(addr(1), 1)));
         assert_eq!(table.infos(), []);
         assert!(table.publish_info(addr(1), &current, info(addr(1), 2)));
+        assert_eq!(table.infos()[0].start_height, 2);
+        current.cancel();
+        assert!(!table.publish_info(addr(1), &current, info(addr(1), 3)));
         assert_eq!(table.infos()[0].start_height, 2);
     }
 
