@@ -183,6 +183,7 @@ pub fn block_tweaks(
 pub fn committed_block_tweaks(
     block: &CommittedBlock,
     image: &BlockImage,
+    rules: BlockRuleContext,
     taproot_active: bool,
 ) -> Result<BlockTweaks, BlockSpendsError> {
     if image.bytes().len() > MAX_BODY_BYTES {
@@ -198,13 +199,8 @@ pub fn committed_block_tweaks(
             "silent payment block identity differs",
         ));
     }
-    check_image_body_binding(
-        image,
-        BlockRuleContext {
-            segwit_active: taproot_active || image.has_witness(),
-        },
-    )
-    .map_err(|_| BlockSpendsError::Corrupt("silent payment body commitment differs"))?;
+    check_image_body_binding(image, rules)
+        .map_err(|_| BlockSpendsError::Corrupt("silent payment body commitment differs"))?;
 
     let mut bytes = 0;
     let mut transactions = Vec::new();

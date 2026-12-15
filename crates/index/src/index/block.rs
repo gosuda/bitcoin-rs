@@ -562,12 +562,16 @@ mod tests {
         use crate::silent_payments::committed_block_tweaks;
         use bitcoin::hex::FromHex as _;
         use bitcoin_rs_chain::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
-        use bitcoin_rs_consensus::compute_merkle_root;
         use bitcoin_rs_consensus::primitives::{
-            Amount, Block, BlockImage, Hash256, OutPoint, Tx, TxIn, TxOut, Txid,
+            Amount, Block, BlockImage, Hash256, OutPoint, Tx, TxIn, TxOut, Txid, Witness,
             encode::double_sha256,
         };
+        use bitcoin_rs_consensus::{BlockRuleContext, compute_merkle_root};
         use bitcoin_rs_storage::utxo::contract::BlockSpendsError;
+
+        const SEGWIT: BlockRuleContext = BlockRuleContext {
+            segwit_active: true,
+        };
 
         fn witness_spend() -> Result<(Block, [u8; 33]), TestError> {
             let key = <[u8; 33]>::from_hex(
@@ -642,7 +646,7 @@ mod tests {
             let external = block_with_spend();
             let source = CommittedBlockSpentCoins::new(&external);
             let mut facts = committed_tweak_block(2, hash, &image, &source)?;
-            let result = committed_block_tweaks(&facts, &image, true);
+            let result = committed_block_tweaks(&facts, &image, SEGWIT, true);
             assert!(
                 matches!(&result, Ok(tweaks) if matches!(tweaks.transactions.as_slice(), [tx]
                     if tx.txid == block.txs[2].txid() && tx.input_public_key_sum == key)),
@@ -650,18 +654,51 @@ mod tests {
             );
             facts.txs[0].inputs.clear();
             assert_eq!(
-                committed_block_tweaks(&facts, &image, true).ok(),
+                committed_block_tweaks(&facts, &image, SEGWIT, true).ok(),
                 result.ok()
             );
             assert!(
-                committed_block_tweaks(&facts, &image, false)
+                committed_block_tweaks(&facts, &image, SEGWIT, false)
                     .is_ok_and(|tweaks| tweaks.transactions.is_empty())
             );
             block.txs[2].inputs[0].witness.push(&[0x50]);
             let swapped = BlockImage::from_local(block);
             assert_eq!(swapped.block_hash(), image.block_hash());
             assert!(matches!(
-                committed_block_tweaks(&facts, &swapped, true),
+                committed_block_tweaks(&facts, &swapped, SEGWIT, true),
+                Err(BlockSpendsError::Corrupt(_))
+            ));
+            Ok(())
+        }
+
+        // BLK-06, FLG-01
+        #[test]
+        fn pre_taproot_projection_enforces_segwit_even_when_witnesses_are_stripped()
+        -> Result<(), TestError> {
+            let (mut block, _) = witness_spend()?;
+            let image = BlockImage::from_local(block.clone());
+            let external = block_with_spend();
+            let source = CommittedBlockSpentCoins::new(&external);
+            let facts = committed_tweak_block(2, *image.block_hash().as_bytes(), &image, &source)?;
+            for input in block.txs.iter_mut().flat_map(|tx| &mut tx.inputs) {
+                input.witness = Witness::new();
+            }
+            let stripped = BlockImage::from_local(block);
+            assert_eq!(stripped.block_hash(), image.block_hash());
+            assert!(!stripped.has_witness());
+            let pre_segwit = BlockRuleContext {
+                segwit_active: false,
+            };
+            assert!(
+                committed_block_tweaks(&facts, &stripped, pre_segwit, false)
+                    .is_ok_and(|tweaks| tweaks.transactions.is_empty())
+            );
+            assert!(matches!(
+                committed_block_tweaks(&facts, &stripped, SEGWIT, false),
+                Err(BlockSpendsError::Corrupt(_))
+            ));
+            assert!(matches!(
+                committed_block_tweaks(&facts, &image, pre_segwit, false),
                 Err(BlockSpendsError::Corrupt(_))
             ));
             Ok(())
@@ -682,14 +719,14 @@ mod tests {
             let mut facts = committed_tweak_block(2, hash, &image, &source)?;
             facts.txs[2].inputs.reverse();
             assert!(matches!(
-                committed_block_tweaks(&facts, &image, true),
+                committed_block_tweaks(&facts, &image, SEGWIT, true),
                 Err(BlockSpendsError::Corrupt(_))
             ));
             facts.txs[2].inputs.reverse();
             facts.txs[1].inputs.clear();
             for active in [false, true] {
                 assert!(matches!(
-                    committed_block_tweaks(&facts, &image, active),
+                    committed_block_tweaks(&facts, &image, SEGWIT, active),
                     Err(BlockSpendsError::Corrupt(_))
                 ));
             }

@@ -37,6 +37,7 @@ mod tweaks {
     };
     use crate::silent_payments::{BlockTweaks, committed_block_tweaks};
     use crate::types::{TweakIndexError, tweak_row};
+    use bitcoin_rs_consensus::BlockRuleContext;
     use bitcoin_rs_storage::CommittedBlock;
 
     impl<S: KvStore> Indexer<S> {
@@ -73,6 +74,7 @@ mod tweaks {
             &self,
             block: &CommittedBlock,
             image: &BlockImage,
+            rules: BlockRuleContext,
             taproot_active: bool,
         ) -> Result<IndexWatermark, TweakIndexError> {
             let store = self.indexer.store.as_ref();
@@ -88,7 +90,7 @@ mod tweaks {
             if !contiguous {
                 return Err(IndexError::NonContiguousPrepared { watermark: current }.into());
             }
-            let material = committed_block_tweaks(block, image, taproot_active)?;
+            let material = committed_block_tweaks(block, image, rules, taproot_active)?;
             let bytes =
                 tweak_row::encode(block.height, block.parent_hash, taproot_active, &material)?;
             let mark = IndexWatermark {
@@ -1482,9 +1484,14 @@ mod prepare_from_facts_tests {
 mod tweak_tests {
     use super::*;
     use crate::types::TweakIndexError;
+    use bitcoin_rs_consensus::BlockRuleContext;
     use bitcoin_rs_consensus::primitives::{Block, Network, consensus_bytes};
     use bitcoin_rs_storage::{CommittedBlock, MemoryKvStore, PersistFault};
     use std::sync::Arc;
+
+    const SEGWIT: BlockRuleContext = BlockRuleContext {
+        segwit_active: true,
+    };
 
     fn facts(height: u32, block: &Block) -> Result<(CommittedBlock, BlockImage), IndexError> {
         let image = parse_body(&consensus_bytes(block))?;
@@ -1513,10 +1520,10 @@ mod tweak_tests {
         let (second, second_image) = facts(1, &child)?;
         assert!(
             writer
-                .commit_block_tweaks(&second, &second_image, true)
+                .commit_block_tweaks(&second, &second_image, SEGWIT, true)
                 .is_err()
         );
-        let base = writer.commit_block_tweaks(&first, &first_image, false)?;
+        let base = writer.commit_block_tweaks(&first, &first_image, SEGWIT, false)?;
         assert_eq!(base, sibling);
         assert!(
             writer
@@ -1529,16 +1536,16 @@ mod tweak_tests {
         let (orphan, orphan_image) = facts(1, &genesis)?;
         assert!(
             writer
-                .commit_block_tweaks(&orphan, &orphan_image, true)
+                .commit_block_tweaks(&orphan, &orphan_image, SEGWIT, true)
                 .is_err()
         );
         store.arm_persist_fault(PersistFault::FailApply);
         assert!(matches!(
-            writer.commit_block_tweaks(&second, &second_image, true),
+            writer.commit_block_tweaks(&second, &second_image, SEGWIT, true),
             Err(TweakIndexError::Index(IndexError::Storage(_)))
         ));
         assert_eq!(writer.block_tweaks_watermark()?, Some(base));
-        let tip = writer.commit_block_tweaks(&second, &second_image, true)?;
+        let tip = writer.commit_block_tweaks(&second, &second_image, SEGWIT, true)?;
         writer.commit_consumer_cursor(fence, b"other")?;
         assert!(matches!(
             writer.indexer().block_tweaks(base, base, false),
@@ -1571,14 +1578,14 @@ mod tweak_tests {
         );
         child.header.nonce ^= 1;
         let (fork, fork_image) = facts(1, &child)?;
-        let replacement = writer.commit_block_tweaks(&fork, &fork_image, true)?;
+        let replacement = writer.commit_block_tweaks(&fork, &fork_image, SEGWIT, true)?;
         assert!(matches!(
             writer.indexer().block_tweaks(tip, replacement, true),
             Err(TweakIndexError::NotReady { .. })
         ));
         assert_eq!(writer.rollback_block_tweaks(replacement)?, Some(base));
         assert_eq!(writer.rollback_block_tweaks(base)?, None);
-        writer.commit_block_tweaks(&first, &first_image, false)?;
+        writer.commit_block_tweaks(&first, &first_image, SEGWIT, false)?;
         writer.reset_block_tweaks()?;
         assert_eq!(writer.block_tweaks_watermark()?, None);
         assert_eq!(writer.watermarks()?, ordinary);
@@ -1597,7 +1604,7 @@ mod tweak_tests {
         let writer = IndexWriter::open(Arc::clone(&store), 1)?;
         let genesis = Network::Regtest.genesis_block();
         let (block, image) = facts(0, &genesis)?;
-        let tip = writer.commit_block_tweaks(&block, &image, false)?;
+        let tip = writer.commit_block_tweaks(&block, &image, SEGWIT, false)?;
         writer.reset_capabilities(IndexCapabilities::ALL)?;
         assert_eq!(
             writer.indexer().block_tweaks(tip, tip, false)?.hash,
@@ -1653,7 +1660,7 @@ mod tweak_tests {
         let (committed, image) = facts(0, &block)?;
         let store = Arc::new(MemoryKvStore::new());
         let writer = IndexWriter::open(Arc::clone(&store), 1)?;
-        let mark = writer.commit_block_tweaks(&committed, &image, true)?;
+        let mark = writer.commit_block_tweaks(&committed, &image, SEGWIT, true)?;
         drop(writer);
         let writer = IndexWriter::open(Arc::clone(&store), 2)?;
         let row = writer.indexer().block_tweaks(mark, mark, true)?;

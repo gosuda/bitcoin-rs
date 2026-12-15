@@ -6,7 +6,8 @@ use super::{
 use crate::index::{BuildCredit, committed_tweak_block};
 use crate::types::{TWEAK_ROW_BYTES, TweakIndexError};
 use crate::{IndexError, IndexWatermark};
-use bitcoin_rs_chain::chain::TipSnapshot;
+use bitcoin_rs_chain::chain::{TipSnapshot, softfork_state};
+use bitcoin_rs_consensus::BlockRuleContext;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
 use bitcoin_rs_storage::CommittedBlock;
 use bitcoin_rs_storage::block_body::BlockBodyReader;
@@ -123,6 +124,24 @@ impl Worker {
         Ok(ReconcileAction::Progressed)
     }
 
+    fn tweak_rules_on_target_chain(
+        &self,
+        network: Network,
+        identity: BlockIdentity,
+    ) -> Option<BlockRuleContext> {
+        let tip = self.applied_tip.load_full()?;
+        let tree = self.block_tree.read();
+        let id = tree.node_at_height_from(tip.tip_id, identity.height)?;
+        let node = tree.node(id).ok()?;
+        if node.hash.as_byte_array() != &identity.hash {
+            return None;
+        }
+        let state = softfork_state(&tree, network, node.parent, identity.height);
+        Some(BlockRuleContext {
+            segwit_active: state.segwit_active,
+        })
+    }
+
     fn ingest_tweak(
         &self,
         replay: &mut TweakReplay<'_>,
@@ -165,22 +184,16 @@ impl Worker {
             historical = historical_tweak_block(identity, &image, &anchor)?;
             &historical
         };
-        let endpoint = IndexWatermark {
-            height: identity.height,
-            hash: identity.hash,
-        };
-        if interrupted()
-            || self
-                .applied_tip
-                .load_full()
-                .as_deref()
-                .is_none_or(|tip| !self.watermark_is_on_target_chain(endpoint, tip))
-        {
+        if interrupted() {
             return Ok(None);
         }
+        let Some(rules) = self.tweak_rules_on_target_chain(replay.network, identity) else {
+            return Ok(None);
+        };
         self.writer.commit_block_tweaks(
             block,
             &image,
+            rules,
             replay.network.is_taproot_active(identity.height),
         )?;
         if queued.is_some() {

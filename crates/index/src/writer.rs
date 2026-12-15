@@ -9,6 +9,8 @@ use crate::{
     IndexWriteFence, IndexWriter, PreparedBatch, PreparedBlock, SpentCoins,
 };
 #[cfg(feature = "silent-payments")]
+use bitcoin_rs_consensus::BlockRuleContext;
+#[cfg(feature = "silent-payments")]
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_storage::ColumnFamily;
 #[cfg(feature = "silent-payments")]
@@ -50,6 +52,7 @@ pub trait TxIndexWriter: Send + Sync {
         &self,
         block: &CommittedBlock,
         image: &BlockImage,
+        rules: BlockRuleContext,
         taproot_active: bool,
     ) -> Result<IndexWatermark, TweakIndexError>;
     #[cfg(feature = "silent-payments")]
@@ -157,10 +160,11 @@ where
         &self,
         block: &CommittedBlock,
         image: &BlockImage,
+        rules: BlockRuleContext,
         taproot_active: bool,
     ) -> Result<IndexWatermark, TweakIndexError> {
         self.write()
-            .commit_block_tweaks(block, image, taproot_active)
+            .commit_block_tweaks(block, image, rules, taproot_active)
     }
 
     #[cfg(feature = "silent-payments")]
