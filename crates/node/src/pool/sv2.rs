@@ -32,6 +32,7 @@ const READY_BATCH: usize = 64;
 const WRITE_QUANTUM: usize = 16 * 1024;
 const WAKE: Token = Token(0);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -283,7 +284,8 @@ fn start_listener(
         .spawn(move || {
             let _wake = listener_wake;
             let _guard = guard;
-            if let Err(error) = accept_clients(poll, listener, shards, &limiter, &cancel) {
+            let admissions = Admissions { shards, limiter };
+            if let Err(error) = accept_clients(poll, || listener.accept(), admissions, &cancel) {
                 log::error!("SV2 listener failed: {error}");
             }
         })
@@ -316,29 +318,86 @@ fn spawn_shard(
     Ok((Ingress { sender, wake }, worker))
 }
 
+struct Admissions {
+    shards: VecDeque<Ingress>,
+    limiter: Arc<ConnectionLimiter>,
+}
+
+fn accept_needs_backoff(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+
+        return matches!(code, WSAEMFILE | WSAENOBUFS);
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        use rustix::io::Errno;
+
+        return [
+            Errno::PROTO,
+            Errno::NOPROTOOPT,
+            Errno::HOSTDOWN,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Errno::NONET,
+            Errno::OPNOTSUPP,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+        ]
+        .iter()
+        .any(|errno| errno.raw_os_error() == code);
+    }
+    false
+}
+
 fn accept_clients(
     mut poll: Poll,
-    listener: TcpListener,
-    mut shards: VecDeque<Ingress>,
-    limiter: &Arc<ConnectionLimiter>,
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    mut admissions: Admissions,
     cancel: &LatchReader,
 ) -> io::Result<()> {
+    use io::ErrorKind;
+
     let mut events = Events::with_capacity(2);
     while !cancel.is_triggered() {
         match poll.poll(&mut events, Some(MAINTENANCE_INTERVAL)) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             result => result?,
         }
         while !cancel.is_triggered() {
-            let (stream, peer) = match listener.accept() {
+            let (stream, peer) = match accept() {
                 Ok(accepted) => accepted,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) if accept_needs_backoff(&error) => {
+                    log::warn!("SV2 accept failed; retrying after backoff: {error}");
+                    let _ = cancel.closed().recv_timeout(ACCEPT_ERROR_BACKOFF);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
-            if let Ok(permit) = limiter.try_admit(peer.ip()) {
+            if let Ok(permit) = admissions.limiter.try_admit(peer.ip()) {
                 Ingress::dispatch(
-                    &mut shards,
+                    &mut admissions.shards,
                     Incoming {
                         stream,
                         peer,
@@ -1683,6 +1742,97 @@ mod tests {
                 return Ok(());
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sv2_accept_retries_exhausted_socket_and_buffer_capacity() {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+
+        for code in [WSAEMFILE, WSAENOBUFS] {
+            assert!(super::accept_needs_backoff(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!super::accept_needs_backoff(
+            &std::io::ErrorKind::InvalidInput.into()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sv2_accept_backs_off_for_pending_network_errors_not_broken_listeners() {
+        use rustix::io::Errno;
+
+        for errno in [
+            Errno::NETDOWN,
+            Errno::PROTO,
+            Errno::NOPROTOOPT,
+            Errno::HOSTDOWN,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Errno::NONET,
+            Errno::HOSTUNREACH,
+            Errno::OPNOTSUPP,
+            Errno::NETUNREACH,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+        ] {
+            let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(super::accept_needs_backoff(&error), "{errno:?}");
+        }
+        for errno in [Errno::BADF, Errno::INVAL, Errno::ACCESS] {
+            let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(!super::accept_needs_backoff(&error), "{errno:?}");
+        }
+    }
+
+    #[test]
+    fn sv2_accept_dispatches_after_transient_errors_and_returns_listener_failure() -> TestResult {
+        use std::io::ErrorKind;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, peer) = listener.accept()?;
+        stream.set_nonblocking(true)?;
+        let mut accepts = [
+            Err(ErrorKind::Interrupted.into()),
+            Err(ErrorKind::ConnectionAborted.into()),
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::NetworkDown.into()),
+            Ok((mio::net::TcpStream::from_std(stream), peer)),
+            Err(ErrorKind::InvalidInput.into()),
+        ]
+        .into_iter();
+        let limiter = Arc::new(ConnectionLimiter::new(1, 1).map_err(sv2("limiter"))?);
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let poll = mio::Poll::new()?;
+        let wake = Arc::new(mio::Waker::new(poll.registry(), super::WAKE)?);
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        wake.wake()?;
+        let start = Instant::now();
+        let result = super::accept_clients(
+            poll,
+            || {
+                accepts
+                    .next()
+                    .unwrap_or_else(|| panic!("retried an invalid listener"))
+            },
+            super::Admissions {
+                shards: VecDeque::from([super::Ingress { sender, wake }]),
+                limiter: Arc::clone(&limiter),
+            },
+            &cancel.reader(),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidInput));
+        assert!(start.elapsed() >= super::ACCEPT_ERROR_BACKOFF);
+        let queued = receiver.try_recv().map_err(sv2("queued admission"))?;
+        assert_eq!(queued.peer, client.local_addr()?);
+        assert_eq!(limiter.active(), 1);
+        drop(queued);
+        assert_eq!(limiter.active(), 0);
+        Ok(())
     }
 
     #[test]
