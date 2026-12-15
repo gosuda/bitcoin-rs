@@ -480,6 +480,60 @@ checks that ran: a batch can run other checks before it reports failure.
 In a mixed transaction, the SLH-DSA and Falcon probes change the last
 signature checked in their respective inputs.
 
+#### Script time and stack use on small inputs
+
+These measurements use `038116b242` on a shared x86-64 host with two
+Xeon Gold 6138 processors, rustc 1.100.1 and the optimized `test` profile.
+Each timing shows the median of five run medians and their range in
+microseconds. Each run used five uncached validations per case. The
+valid case ran in a separate child. The rejection cases ran in the
+parent. All columns time the script call, including preparation and
+failure selection. They do not isolate the cost of one opcode.
+
+| Workload | Workers | Valid | First signature changed | Last signature changed |
+| --- | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 1 | 4946 (3798–5436) | 808 (585–1052) | 3021 (2246–4047) |
+| SLH-DSA-SHA2-128s | 1 | 7352 (6624–7597) | 1418 (1051–1428) | 5278 (4078–5555) |
+| Padded Falcon-512 | 1 | 432 (262–567) | 104 (72–106) | 279 (193–295) |
+| Schnorr | 1 | 594 (550–1155) | 152 (56–153) | 581 (221–587) |
+| Mixed | 1 | 9459 (8139–9963) | 5218 (5146–6915) | 9130 (6780–9247) |
+| Mixed | 4 | 6485 (4982–8095) | 6068 (5622–7857) | 5392 (5048–6320) |
+
+Use the command above with `rounds=5 max-checks=4`. Set
+`RAYON_NUM_THREADS` to the worker count. Use `max-inputs=1` with
+`ml-dsa-44`, `slh-dsa-sha2-128s`, `falcon-512` or `schnorr` separately.
+Use `max-inputs=4 mixed` for 16 checks. Each post-quantum input repeats
+one signature four times. These runs do not justify a change to validation
+weights or predict full-block throughput.
+
+For a separate stack measurement, use the `measure` mode of the same
+benchmark executable. Read each row by ID from the `vectors` array in
+[pinned draft vectors](../testdata/consensus/vectors/p2mr-pq-draft-vectors.json).
+Write two binary files, concatenating bytes in the order shown:
+
+- `block`: hex `04000000`, 76 zero bytes, hex `01`, then the decoded `tx`.
+  The header only frames the script check. This is not a valid mined block.
+- `prevouts`: hex `0200000001`, 32 zero bytes, hex `ffffffff00ffffffff01`,
+  `spent_amount` as eight little-endian bytes, hex `22`, the decoded
+  `scriptPubKey`, then four zero bytes. This transaction holds one output
+  even for the four-check input.
+
+Set `PQ_BENCH_PROCESS_RSS=1` and `RAYON_NUM_THREADS=1`. Run Valgrind
+3.26.0 with `--tool=massif --heap=no --stacks=yes --time-unit=B` and
+`--peak-inaccuracy=0 --max-snapshots=150`, the executable and
+`measure block prevouts 1 N`. Set `N` to the check count. Take the largest
+`mem_stacks_B` in each of five profiles. This includes process startup,
+decoding, one uncached validation and one script-cache hit. It excludes
+signing. The samples cover all thread stacks together. They are not a
+per-thread limit or a worst-case bound.
+
+| Vector ID | Checks | Median recorded peak (bytes) | Range (bytes) |
+| --- | ---: | ---: | ---: |
+| `ml_valid_hashtype_00` | 1 | 137392 | 137392–137664 |
+| `slh_valid_hashtype_00` | 1 | 36632 | 36632–36632 |
+| `falcon_valid_hashtype_00` | 1 | 35888 | 35888–35888 |
+| `p2mr_slh_4_checks_ok` | 4 | 36632 | 36632–36632 |
+
 #### Earlier schedule
 
 The table below shows an earlier schedule for one input with 33 checks.
