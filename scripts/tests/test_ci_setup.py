@@ -1,10 +1,4 @@
-"""Regressions for scripts/ci-setup.sh shared-path races and reruns.
-
-The `changed` gate wrote its diff to a fixed /tmp path, so two concurrent
-invocations on one runner grepped each other's file set. The `corpus` fetch
-cloned into a fixed directory, so a rerun failed on the existing checkout. The refresh was also unconditional, so a caller-owned or unrelated checkout at that path was hard-reset; the script now refreshes only a checkout it cloned itself, from the canonical remote, with a clean tree.
-Both tests drive the script through a stubbed git binary.
-"""
+"""CI path selection, simultaneous checks and corpus refresh."""
 
 import os
 import stat
@@ -16,7 +10,6 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ci-setup.sh"
 SHARED_CHANGED = Path("/tmp/changed.txt")
@@ -25,11 +18,6 @@ GIT_STUB = """#!/usr/bin/env bash
 set -u
 state="${STUB_STATE:?}"
 case "$1" in
-  fetch)
-    role="${STUB_ROLE:?}"
-    touch "$state/fetched-$role"
-    exit 0
-    ;;
   diff)
     role="${STUB_ROLE:?}"
     cat "${STUB_DIFF:?}"
@@ -74,6 +62,102 @@ esac
 """
 
 
+class ChangedPathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": temp.name,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_BASE_REF": "main",
+            "CI_RETRY_DELAY": "0",
+        }
+        self.git("init", "-q", "--template=", "--object-format=sha1", "-b", "main")
+        self.assertEqual(
+            Path(self.git("rev-parse", "--show-toplevel")).resolve(),
+            self.root.resolve(),
+        )
+        self.commit("fuzz/input")
+        self.env["CI_BASE_SHA"] = self.git("rev-parse", "HEAD")
+
+    def git(self, *args: str, payload: str = "") -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.root,
+            env=self.env,
+            input=payload.encode("utf-8"),
+            capture_output=True,
+            check=True,
+            timeout=5,
+        ).stdout.decode("utf-8").strip()
+
+    def commit(self, path: str) -> None:
+        self.git(
+            "fast-import",
+            "--quiet",
+            payload=(
+                "commit refs/heads/main\n"
+                "committer Test <ci@example.invalid> 1 +0000\n"
+                "data 4\ntest\n"
+                + ("from refs/heads/main^0\n" if "CI_BASE_SHA" in self.env else "")
+                + f"deleteall\nM 100644 inline {path}\ndata 1\nx\n\ndone\n"
+            ),
+        )
+
+    def invoke(self, *args: str) -> int:
+        return subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        ).returncode
+
+    def test_rename_checks_both_paths_against_the_event_base(self) -> None:
+        self.commit("docs/input")
+        self.assertEqual(self.invoke("changed", "^fuzz/"), 0)
+        self.assertEqual(self.invoke("changed", "^deploy/"), 1)
+        self.assertEqual(self.invoke("changed", "^docs/input$"), 0)
+        self.env["CI_BASE_SHA"] = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.invoke("changed", "^docs/"), 1)
+
+    def test_newline_in_filename_does_not_split_or_hide_the_path(self) -> None:
+        self.commit(r'"docs/file\nscripts/ci-pr.sh"')
+        self.assertEqual(self.invoke("changed", "^docs/"), 0)
+        self.assertEqual(self.invoke("changed", "^deploy/"), 1)
+
+    def test_shared_inputs_select_an_unrelated_job(self) -> None:
+        for path in (
+            ".github/workflows/ci.yml",
+            "scripts/ci-pr.sh",
+            "scripts/ci-setup.sh",
+        ):
+            with self.subTest(path=path):
+                self.commit(path)
+                self.assertEqual(self.invoke("changed", "^deploy/"), 0)
+
+    def test_invalid_comparison_never_looks_unchanged(self) -> None:
+        self.assertEqual(self.invoke(), 2)
+        self.assertEqual(self.invoke("changed"), 2)
+        self.assertEqual(self.invoke("changed", ""), 2)
+        self.assertEqual(self.invoke("changed", "["), 2)
+        for invalid in ("main", "f" * 40, ""):
+            with self.subTest(base=invalid):
+                self.env["CI_BASE_SHA"] = invalid
+                self.assertEqual(self.invoke("changed", "^fuzz/"), 2)
+        del self.env["CI_BASE_SHA"]
+        self.assertEqual(self.invoke("changed", "^fuzz/"), 2)
+        for event in ("push", "merge_group", "workflow_dispatch"):
+            self.env["GITHUB_EVENT_NAME"] = event
+            self.assertEqual(self.invoke("changed", "^fuzz/"), 0)
+
+
 class CiSetupTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -89,7 +173,7 @@ class CiSetupTests(unittest.TestCase):
         self.base_env = dict(os.environ)
         self.base_env["PATH"] = str(self.bin) + os.pathsep + self.base_env.get("PATH", "")
         self.base_env["GITHUB_EVENT_NAME"] = "pull_request"
-        self.base_env["GITHUB_BASE_REF"] = "main"
+        self.base_env["CI_BASE_SHA"] = "1" * 40
         self.base_env["STUB_STATE"] = str(self.state)
         self.shared_original = SHARED_CHANGED.read_bytes() if SHARED_CHANGED.exists() else None
         self.addCleanup(self._drop_shared_changed)
@@ -126,9 +210,9 @@ class CiSetupTests(unittest.TestCase):
 
     def test_changed_concurrent_invocations_read_their_own_diff(self):
         diff_a = self.root / "diff-a.txt"
-        diff_a.write_text("fuzz/fuzz_targets/script_eval.rs\n", encoding="utf-8")
+        diff_a.write_bytes(b"fuzz/fuzz_targets/script_eval.rs\0")
         diff_b = self.root / "diff-b.txt"
-        diff_b.write_text("docs/book/intro.md\n", encoding="utf-8")
+        diff_b.write_bytes(b"docs/book/intro.md\0")
         proc_a = self._popen_changed("a", diff_a)
         try:
             for _ in range(600):

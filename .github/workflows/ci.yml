@@ -3,15 +3,20 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
+  CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -21,9 +26,9 @@ env:
 jobs:
   lint:
     name: lint${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: &validate github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +40,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           if [[ ( "$HEAD_REF" == research/* || "$HEAD_REF" == experiment/* ) && ( "$BASE_REF" == dev || "$BASE_REF" == main ) ]]; then
-            echo "::error::Research branch ${HEAD_REF} must not target ${BASE_REF}. Open a focused production PR instead (docs/policies/bip-adoption.md#8-branch-release-and-promotion-isolation)."
+            echo "::error::Research branch ${HEAD_REF} must not target ${BASE_REF}. Open a focused production PR instead (docs/policies/bip-adoption.md#branch-and-synchronization-rules)."
             exit 1
           fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -54,23 +59,26 @@ jobs:
 
   fuzz:
     name: fuzz${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: *validate
     runs-on: depot-ubuntu-24.04-8
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 60 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-changes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Lockfile drift
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(crates/[^/]+/Cargo\.toml|fuzz/|Cargo\.toml$|scripts/ci-setup\.sh)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(.*Cargo\.toml$|fuzz/|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh nightly
           NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
           cargo +"${NIGHTLY_TOOLCHAIN}" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
       - name: Fuzz targets build
+        if: github.event_name != 'merge_group'
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|.*Cargo\.toml$|scripts/ci-setup\.sh)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|crates/|testdata/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt nightly fuzz
           NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
@@ -78,18 +86,16 @@ jobs:
 
   template-provider:
     name: template-provider${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: &full-validation github.event_name != 'merge_group' && (github.event.action != 'edited' || github.event.changes.base.ref.from)
     runs-on: depot-ubuntu-24.04-4
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 45 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-changes
       - name: Lockfile, tests and clippy
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt
           m=tools/stratum-sv2/template-provider/Cargo.toml
@@ -99,22 +105,21 @@ jobs:
 
   template-provider-image:
     name: template-provider-image${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: *full-validation
     runs-on: depot-ubuntu-24.04-4
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 45 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-changes
       - name: Build image, start and probe
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/|\.dockerignore$)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|\.dockerignore$)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           docker build -f tools/stratum-sv2/template-provider/Dockerfile -t bitcoin-rs-template-provider:ci .
           cid=$(docker run -d --stop-signal SIGINT -p 127.0.0.1:18442:8442 -e TP_LISTEN=0.0.0.0:8442 bitcoin-rs-template-provider:ci)
           trap 'rc=$?; [ "$rc" -eq 0 ] || docker logs "$cid" 2>&1 || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           ready=0
-          deadline=$((SECONDS + 300)); while [ "${SECONDS}" -lt "$deadline" ]; do
+          deadline=$((SECONDS + 120))
+          while [ "$SECONDS" -lt "$deadline" ]; do
             if docker logs "$cid" 2>&1 | grep -q "TDP server listening"; then ready=1; break; fi
             [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ] || exit 1
             sleep 2
@@ -122,7 +127,7 @@ jobs:
           [ "$ready" = "1" ]
           [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ]
           probed=0
-          deadline=$((SECONDS + 300)); while [ "${SECONDS}" -lt "$deadline" ]; do
+          while [ "$SECONDS" -lt "$deadline" ]; do
             if timeout 5 bash -c '</dev/tcp/127.0.0.1/18442' 2>/dev/null; then probed=1; break; fi
             sleep 2
           done
@@ -133,16 +138,14 @@ jobs:
 
   deploy:
     name: deploy${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: *full-validation
     runs-on: depot-ubuntu-24.04-8
-    timeout-minutes: 120
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 120 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-changes
       - name: Compose and Helm deployment checks
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh helm kind kubeconform
           ./scripts/deploy-check.sh lint
@@ -152,31 +155,29 @@ jobs:
 
   exposure-explorer:
     name: exposure-explorer${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: *full-validation
     runs-on: depot-ubuntu-24.04-4
-    timeout-minutes: 20
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 20 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-changes
       - name: Typecheck, test, and build static bundle
         run: |
           changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/exposure-explorer/|tools/exposure-census/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
-          docker run --rm -v "${PWD}:/src" -w /src/tools/exposure-explorer node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 sh -c "npm ci && npm run typecheck && npm test && npm run build"
+          docker build --target builder -t bitcoin-rs-explorer:ci tools/exposure-explorer
+          docker run --rm --network none bitcoin-rs-explorer:ci sh -ec 'npm run typecheck && npm test && test -s dist/index.html'
 
   lane:
     name: lane (${{ matrix.lane }})${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
-    if: github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
-    runs-on: depot-ubuntu-24.04-4
-    timeout-minutes: 90
+    if: *validate
+    runs-on: ${{ startsWith(matrix.lane, 'test-') && 'depot-ubuntu-24.04-8' || 'depot-ubuntu-24.04-4' }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 90 }}
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      BITCOIN_RS_FUZZ_CORPUS: /tmp/fuzz-corpus/corpus
     strategy:
       fail-fast: false
       matrix:
-        lane: [clippy-services, clippy-node-runtime, test-silent-payments, test-storage, test-consensus-chain, test-node-wire]
+        lane: [clippy-services, clippy-node-runtime, test-silent-payments, test-storage-engine, test-index, test-consensus-chain, test-node, test-wire]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -186,25 +187,58 @@ jobs:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-registry-
-      - run: bash scripts/ci-setup.sh apt nextest corpus
-      - name: Run lane
+      - run: bash scripts/ci-setup.sh apt
+      - name: Identify the compiler
+        id: compiler
+        env:
+          BUILD_INPUTS: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-pr.sh', 'scripts/ci-setup.sh', '.github/workflows/ci.yml') }}
         run: |
-          L=${{ matrix.lane }}
-          case "${L}" in clippy-*) ./scripts/ci-pr.sh clippy "${L#*-}" ;; *) ./scripts/ci-pr.sh test-crates "${L#*-}" ;; esac
+          test -n "$BUILD_INPUTS"
+          version="$(rustc -vV)"
+          digest="$(sha256sum <<< "$version")"
+          printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            !target/debug/.fingerprint/bitcoin-rs-*
+          key: ${{ runner.os }}-${{ runner.arch }}-build-${{ matrix.lane }}-${{ steps.compiler.outputs.key }}
+      - if: startsWith(matrix.lane, 'test-')
+        run: bash scripts/ci-setup.sh nextest
+      - if: matrix.lane == 'test-consensus-chain'
+        run: bash scripts/ci-setup.sh corpus
+      - name: Run lane
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          if [ "$LANE" = test-consensus-chain ]; then export BITCOIN_RS_FUZZ_CORPUS=/tmp/fuzz-corpus/corpus; fi
+          case "$LANE" in
+            clippy-*) ./scripts/ci-pr.sh clippy "${LANE#clippy-}" ;;
+            test-*) ./scripts/ci-pr.sh test-crates "${LANE#test-}" ;;
+            *) exit 2 ;;
+          esac
 
   ci-gate:
     name: ci-gate${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
     needs: [lint, fuzz, template-provider, template-provider-image, deploy, exposure-explorer, lane]
-    if: always() && github.event.pull_request.head.repo.full_name != github.repository && (github.event.action != 'edited' || github.event.changes.base.ref.from != null)
+    if: always() && (github.event.action != 'edited' || github.event.changes.base.ref.from)
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require the gate jobs
+        shell: bash
+        env:
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          set -euo pipefail
-          echo "lint=${{ needs.lint.result }} fuzz=${{ needs.fuzz.result }} template-provider=${{ needs.template-provider.result }} template-provider-image=${{ needs.template-provider-image.result }} deploy=${{ needs.deploy.result }} exposure-explorer=${{ needs.exposure-explorer.result }} lane=${{ needs.lane.result }}"
-          [ "${{ needs.lint.result }}" = "success" ]
-          [ "${{ needs.lane.result }}" = "success" ]
-          for result in "${{ needs.fuzz.result }}" "${{ needs.template-provider.result }}" "${{ needs.template-provider-image.result }}" "${{ needs.deploy.result }}" "${{ needs.exposure-explorer.result }}"; do
-            [ "$result" = "success" ] || [ "$result" = "skipped" ] || exit 1
-          done
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e --arg event "$GITHUB_EVENT_NAME" '
+            all(to_entries[];
+              if $event == "merge_group" and
+                 (.key == "template-provider" or .key == "template-provider-image" or
+                  .key == "deploy" or .key == "exposure-explorer")
+              then .value.result == "skipped"
+              else .value.result == "success"
+              end)
+          ' <<< "$RESULTS"

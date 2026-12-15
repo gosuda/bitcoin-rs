@@ -110,10 +110,7 @@ outbound drain for bounded retries.
 bindings. `getnetworkinfo` reports configured routes, effective restrictions,
 live reachability observations and active inbound service addresses. A live
 control service is not evidence of end-to-end Bitcoin interoperability, and
-fresh SOCKS credentials alone do not establish anonymity. The manually run
-[overlay interoperability workflow](../.depot/workflows/scheduled.yml) (in the Depot dashboard, select the Scheduled workflow and dispatch it with `lane=overlay`)
-records external-backend Bitcoin exchange and restart evidence separately
-from deterministic local protocol fixtures.
+fresh SOCKS credentials alone do not establish anonymity. To test external backends, open [Scheduled](../.github/workflows/scheduled.yml) in GitHub Actions. Select **Run workflow** and set `lane` to `overlay`. The daily schedule does not run this check.
 
 ## Storage
 

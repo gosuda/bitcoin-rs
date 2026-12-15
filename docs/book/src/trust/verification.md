@@ -17,7 +17,7 @@ The contracts own the thresholds and the evidence records.
 
 ## Unit and property tests
 
-[`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. The script uses `cargo nextest` when it is installed and falls back to `cargo test --no-fail-fast` otherwise.
+[`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. In CI, `test-crates` runs as separate lanes for `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, and `wire`; locally, `storage` and `node-wire` remain group selectors that combine their old profiles. The script uses `cargo nextest` when it is installed and falls back to `cargo test --no-fail-fast` otherwise.
 
 A test that carries a contract clause id above it appears in the generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md). The tag is the link between a rule and its proof. [Contracts and evidence](../contribute/contracts.md) explains the tag format.
 
@@ -49,7 +49,7 @@ scripts/run-fuzz-campaign.sh all 60
 
 `all` discovers every target from `fuzz/Cargo.toml` and runs each for 60 seconds. A single target uses `scripts/run-fuzz-campaign.sh p2p_message 60`. The script exits nonzero when `fuzz/artifacts/<target>/` or `campaign-output/artifacts/` contains a crash, OOM, or timeout.
 
-Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and integer overflow checks. Campaigns enforce an RSS ceiling, a malloc ceiling, and a per-input timeout. The build gate on pull requests that touch `fuzz/**` or any `Cargo.toml` compiles every target, as enforced by the [`ci.yml` fuzz build step](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml#L69-L75). The daily campaign owns execution, minimizes seeds, and publishes non-empty corpora.
+Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and integer overflow checks. [CI](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml) checks the fuzz lockfile and builds the targets. A pull request runs the steps that match its inputs, including the shared CI scripts and workflow. Merge groups check the lockfile only. The [daily campaign](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/daily-fuzz.yml) runs the targets, minimizes seeds, and publishes non-empty corpora.
 
 The corpus verdict gate is separate from a live campaign:
 

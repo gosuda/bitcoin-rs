@@ -37,11 +37,6 @@ finish() {
   fi
 }
 
-# CI test lanes install cargo-nextest via `bash scripts/ci-setup.sh apt nextest`: its pooled scheduler runs test binaries
-# concurrently instead of serially, which removes the long tail of
-# process-harness binaries on the 4-vCPU runners. There are no doctests in
-# the tree, so the two runners execute the same tests. Environments without
-# nextest (local, pre-commit) fall back to `cargo test --no-fail-fast`.
 cargo_test() {
   if command -v cargo-nextest >/dev/null 2>&1; then
     cargo nextest run --locked --no-fail-fast "$@"
@@ -117,7 +112,7 @@ test_crates_silent_payments() {
     cargo_test -p bitcoin-rs-index --features silent-payments --test suite silent_payments::
 }
 
-test_crates_storage() {
+test_crates_storage_engine() {
   profile "test: bitcoin-rs-storage-convert" \
     cargo_test -p bitcoin-rs-storage-convert
   profile "test: bitcoin-rs-storage-convert (surrealkv, mdbx)" \
@@ -128,6 +123,9 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-storage --features surrealkv,mdbx --test mdbx_bounded_read_allocation
   profile "test: bitcoin-rs-storage utxo_query_lifetime" \
     cargo_test -p bitcoin-rs-storage --test utxo_query_lifetime
+}
+
+test_crates_index() {
   profile "test: bitcoin-rs-index (namespace recovery)" \
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib runtime::startup::tests::namespace_reset::
   profile "test: bitcoin-rs-index (populated namespace recreation)" \
@@ -161,7 +159,7 @@ test_crates_consensus_chain() {
     cargo_test -p bitcoin-rs-p2p
 }
 
-test_crates_node_wire() {
+test_crates_node() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
@@ -174,7 +172,9 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
     cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
       --bin bitcoin-rs bip360
-  # Isolated so node's default zmq feature cannot unify this package on.
+}
+
+test_crates_wire() {
   profile "test: bitcoin-rs-wire (no default features)" \
     cargo_test -p bitcoin-rs-wire --no-default-features
   profile "test: bitcoin-rs-wire (pool, pool-sv2)" \
@@ -188,22 +188,20 @@ test_crates_profiles() {
   case "$lane" in
     all)
       test_crates_silent_payments
-      test_crates_storage
+      test_crates_storage_engine
+      test_crates_index
       test_crates_consensus_chain
-      test_crates_node_wire
+      test_crates_node
+      test_crates_wire
       ;;
-    silent-payments)
-      test_crates_silent_payments
-      ;;
-    storage)
-      test_crates_storage
-      ;;
-    consensus-chain)
-      test_crates_consensus_chain
-      ;;
-    node-wire)
-      test_crates_node_wire
-      ;;
+    silent-payments) test_crates_silent_payments ;;
+    storage) test_crates_storage_engine; test_crates_index ;;
+    storage-engine) test_crates_storage_engine ;;
+    index) test_crates_index ;;
+    consensus-chain) test_crates_consensus_chain ;;
+    node-wire) test_crates_node; test_crates_wire ;;
+    node) test_crates_node ;;
+    wire) test_crates_wire ;;
     *)
       echo "unknown test-crates lane: $lane" >&2
       exit 2
@@ -533,8 +531,6 @@ case "$1" in
     ;;
 
   book)
-    # CI installs the pinned binary (.github/workflows/main.yml); the
-    # build lands in target/book per docs/book/book.toml.
     if ! command -v mdbook >/dev/null 2>&1; then
       echo "mdbook is missing; install it with: cargo install mdbook --locked --version 0.5.4" >&2
       exit 1

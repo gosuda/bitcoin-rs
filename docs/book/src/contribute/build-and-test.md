@@ -1,6 +1,6 @@
 # Build and test
 
-Run the smallest gate that covers your change, then run the full gate before you open a pull request. The gate command is [`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh), and CI invokes the same script.
+Run the smallest gate that covers your change, then run the full gate before you open a pull request. The gate command is [`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh), which CI uses for the Rust profiles.
 
 ## Toolchain and build
 
@@ -15,8 +15,8 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 | Subcommand | What it runs |
 | :--- | :--- |
 | `fmt` | `cargo fmt --all -- --check` |
-| `clippy [lane]` | Kernel-free clippy profiles (`all`, `services`, `node-runtime`) plus production cargo check |
-| `test-crates [lane]` | Library test lanes (`all`, `silent-payments`, `storage`, `consensus-chain`, `node-wire`) |
+| `clippy [lane]` | Kernel-free clippy profiles (`all`, `services`, `node-runtime`) with a production cargo check in node-runtime |
+| `test-crates [lane]` | Library test lanes (`all`, `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, `wire`); local groups `storage` and `node-wire` run the storage and index pair or the node and wire pair |
 | `test-binary` | Node binary test lane |
 | `test-workspace` | Workspace test lane |
 | `test` | `test-crates`, then `test-binary`, then `test-workspace` |
@@ -31,7 +31,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 
 The clippy profiles are not one command. They can be run as a whole or split into lanes: `services` and `node-runtime`. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features, checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. A clippy run over only the workspace misses those per-crate feature sets.
 
-The test lanes use `cargo nextest` when it is installed and fall back to `cargo test --no-fail-fast` without it. The two runners are not identical in coverage: `cargo nextest` does not run doctests, while the `cargo test` fallback in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
+CI passes the individual `test-crates` selectors `storage-engine`, `index`, `node`, and `wire` alongside `silent-payments` and `consensus-chain`; locally, `storage` still combines the `storage-engine` and `index` profiles, and `node-wire` still combines the `node` and `wire` profiles. The test lanes use `cargo nextest` when it is installed and fall back to `cargo test --no-fail-fast` without it. The two runners are not identical in coverage: `cargo nextest` does not run doctests, while the `cargo test` fallback in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
 
 `cargo deny` failures are bug reports, not lint noise. The deny lane resolves the storage backends and the kernel graph without building the kernel.
 
@@ -55,11 +55,13 @@ For a formatting-only change, run `./scripts/ci-pr.sh fmt`. For a contract or ev
 
 ## What CI runs
 
-For pull requests, the lint job runs `fmt`, `deny`, and `contracts`. Separate lanes run `clippy` and `test-crates`. Merge groups run `book`, `test-binary`, `test-workspace`, kernel Clippy checks, and kernel parity tests. Pushes to `main` and manual deep runs also exercise the full node with the C++ kernel, consensus vectors with `--include-ignored`, the kernel oracle, the Core differential lane, and native-script evidence.
+[CI](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml) runs on GitHub Actions with Depot runners. It checks pull requests from this repository and forks, merge groups, pushes to `main`, and manual runs. A base change starts validation. A title or description change alone does not.
 
-The compatibility campaign runs MSRV, dependency-range, and feature-matrix lanes. The model-check workflow is manual. The documented lane list is in [`CONCEPTS.md`](https://github.com/gosuda/bitcoin-rs/blob/main/CONCEPTS.md) under CI lane parity, and [`CONTRIBUTING.md`](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md) owns the pull-request verification rules.
+The `lint` job checks formatting, dependency policy, the contract index, and script tests. The matrix runs the Clippy and test selectors above. Pull requests also check affected fuzz targets, template providers, deployment files, and the exposure explorer. Merge groups check the fuzz lockfile without building the fuzz targets. `ci-gate` rejects a failure or an unexpected skip.
 
-> **Warning** A local `cargo test` is not lane parity. A branch is green only against `scripts/ci-pr.sh`, which is what CI invokes. A local approximation with different features or a different runner never counts.
+[Deep checks](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#post-merge-ci-lanes) add book, binary, workspace, and kernel checks on merge groups. Pushes to `main` and manual Deep runs also test the full node with the C++ kernel, run ignored consensus vectors, and compare the node with Core. [Scheduled checks](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#feature-combinations) cover compatibility. The model checker runs only on request. See [the verification rules](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#pull-request-verification).
+
+> **Warning** A local `cargo test` is not lane parity. The required GitHub Actions checks must pass on the branch revision. A local approximation with different features or a different runner never counts.
 
 ## Read a gate result
 
