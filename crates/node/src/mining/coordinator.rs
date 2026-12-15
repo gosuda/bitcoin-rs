@@ -364,7 +364,8 @@ impl MiningService {
             && epoch.commit_id != 0
         {
             return epoch.tip.hash == generation.tip_hash
-                && epoch.commit_id == generation.commit_id;
+                && epoch.commit_id == generation.commit_id
+                && self.mempool.settled_generation().0 == generation.commit_id;
         }
         let live = self.live_generation_key();
         (live.tip_hash, live.commit_id) == (generation.tip_hash, generation.commit_id)
@@ -4244,6 +4245,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    // API-30, MPS-03, SYNC-05
+    #[test]
+    fn fresh_generation_retries_when_settlement_precedes_epoch_publication() -> TestResult {
+        let tip = Arc::new(StaticTip::new(None));
+        tip.set_epoch(Some(tip_snapshot(Hash256::from_le_bytes(&[0x31; 32]))), 1);
+        let pool = Arc::new(StaticPool::new(5, 2));
+        pool.set_settled_commit(1);
+        let next = Hash256::from_le_bytes(&[0x32; 32]);
+        let chain = {
+            let pool = Arc::clone(&pool);
+            Arc::new(ValidationChain(move |candidate: &Candidate| {
+                if candidate.previous_block_hash == next {
+                    pool.set(6, 3);
+                } else {
+                    pool.set_settled_commit(2);
+                }
+                Ok(())
+            }))
+        };
+        let service = MiningService::new(
+            Network::Regtest,
+            tip.clone(),
+            pool,
+            chain,
+            Vec::new(),
+            CoinbaseReserve::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let stale = service.assemble_fresh(&[], &GenerateSelection::Mempool);
+        assert!(matches!(stale, Err(error) if error.is_template_generation_race()));
+
+        tip.set_epoch(Some(tip_snapshot(next)), 2);
+        let fresh = service.assemble_fresh(&[], &GenerateSelection::Mempool)?;
+        assert_eq!(fresh.previous_block_hash, next);
+        Ok(())
     }
 
     // API-30, SYNC-05
