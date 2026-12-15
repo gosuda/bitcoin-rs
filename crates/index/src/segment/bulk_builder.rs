@@ -577,10 +577,10 @@ impl StreamingSegmentBuilder {
         if self.closed {
             return Err(BulkBuilderError::InvalidBlockSequence);
         }
+        self.closed = true;
         let Some(first_height) = self.first_height else {
             return Err(BulkBuilderError::EmptyRange);
         };
-        self.closed = true;
         self.emit_script_rows()?;
         self.occurrences.release();
         Ok(Coverage::new(
@@ -1611,6 +1611,40 @@ mod tests {
                 Some((1, 1, 0)),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_finish_closes_the_stream() -> Result<(), StreamError> {
+        let scratch = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let builder = BulkSegmentBuilder::new(
+            Arc::new(PoolBudget::new(POOL_BYTES)),
+            None,
+            scratch.path().to_path_buf(),
+        );
+        let mut ingest = builder.stream(1);
+        let mut collect = builder.stream(2);
+        assert!(matches!(
+            ingest.finish(&store),
+            Err(BulkBuilderError::EmptyRange)
+        ));
+        assert!(matches!(
+            collect.finish_rows(),
+            Err(BulkBuilderError::EmptyRange)
+        ));
+        let blocks = synthetic_blocks(1);
+        for stream in [&mut ingest, &mut collect] {
+            assert!(matches!(
+                stream.push_block(&blocks[0]),
+                Err(BulkBuilderError::InvalidBlockSequence)
+            ));
+            assert!(matches!(
+                stream.finish_rows(),
+                Err(BulkBuilderError::InvalidBlockSequence)
+            ));
+        }
         Ok(())
     }
 
