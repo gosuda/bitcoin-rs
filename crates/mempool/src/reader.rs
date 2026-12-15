@@ -21,6 +21,21 @@ impl MempoolReader {
         self.inner.read()
     }
 
+    pub fn read_until_cancelled(
+        &self,
+        stop: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, Mempool>> {
+        while !stop.is_triggered() {
+            if let Some(pool) = self
+                .inner
+                .try_read_for(std::time::Duration::from_millis(10))
+            {
+                return (!stop.is_triggered()).then_some(pool);
+            }
+        }
+        None
+    }
+
     #[must_use]
     pub fn estimate_smart_fee(&self, blocks: u32, conservative: bool) -> Option<FeeRate> {
         self.read().estimate_smart_fee(blocks, conservative)

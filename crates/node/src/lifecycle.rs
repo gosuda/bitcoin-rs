@@ -532,7 +532,9 @@ impl NodeServices {
         if let Some(pool) = self.pool.as_ref() {
             pool.request_shutdown();
         }
-        let producers_quiescent = self.join_commit_producers(&mut first_error, teardown_deadline);
+        let overdue_embedding = self.stop_embedding(&mut first_error, teardown_deadline);
+        let producers_joined = self.join_commit_producers(&mut first_error, teardown_deadline);
+        let producers_quiescent = producers_joined && overdue_embedding.is_none();
         #[cfg(feature = "pool")]
         if let Some(mut pool) = self.pool.take() {
             if producers_quiescent {
@@ -565,7 +567,7 @@ impl NodeServices {
         };
         let chain_quiescent = producers_quiescent && prune_quiescent;
         let state = state.map(|state| {
-            if !producers_quiescent {
+            if !producers_joined {
                 state.mark_commit_producer_abandoned();
             }
             if chain_quiescent {
@@ -582,6 +584,11 @@ impl NodeServices {
         let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         self.join_core_services(state, &mut first_error, join_deadline);
         self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
+        if let Some(worker) = overdue_embedding
+            && worker.join().is_err()
+        {
+            log::error!("embedded request worker panicked after its shutdown deadline");
+        }
         if chain_quiescent && let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
@@ -617,34 +624,41 @@ impl NodeServices {
         Ok(())
     }
 
+    fn stop_embedding(
+        &mut self,
+        first_error: &mut Option<RunError>,
+        deadline: std::time::Instant,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let worker = self.embedding.take()?;
+        match worker.stop(deadline) {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => {
+                set_first_error(
+                    first_error,
+                    RunError::Node(crate::embed::NodeError::Shutdown(
+                        "embedded request worker panicked".into(),
+                    )),
+                );
+                None
+            }
+            Err(overdue) => {
+                set_first_error(
+                    first_error,
+                    RunError::ShutdownJoinTimeout {
+                        worker: "embedded requests",
+                    },
+                );
+                Some(overdue)
+            }
+        }
+    }
+
     fn join_commit_producers(
         &mut self,
         first_error: &mut Option<RunError>,
         deadline: std::time::Instant,
     ) -> bool {
         let mut quiescent = true;
-        if let Some(worker) = self.embedding.take() {
-            match join_with_deadline(worker.stop(), deadline, "embedded requests") {
-                JoinOutcome::Joined(Ok(())) => {}
-                JoinOutcome::Joined(Err(_)) => {
-                    set_first_error(
-                        first_error,
-                        RunError::Node(crate::embed::NodeError::Shutdown(
-                            "embedded request worker panicked".into(),
-                        )),
-                    );
-                }
-                JoinOutcome::TimedOut => {
-                    quiescent = false;
-                    set_first_error(
-                        first_error,
-                        RunError::ShutdownJoinTimeout {
-                            worker: "embedded requests",
-                        },
-                    );
-                }
-            }
-        }
         if let Some(handle) = self.event_loop.take() {
             match join_with_deadline(handle, deadline, "event loop") {
                 JoinOutcome::Joined(Ok(())) => {}

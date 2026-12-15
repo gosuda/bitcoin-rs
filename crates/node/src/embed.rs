@@ -1,3 +1,4 @@
+use bitcoin_rs_consensus::latch::{LatchReader, LatchWriter};
 use bitcoin_rs_consensus::primitives::{
     Block, BlockHash, Hash256, OutPoint, Tx, Txid, deserialize, unix_time_secs,
 };
@@ -13,6 +14,7 @@ use bitcoin_rs_wire::context::{ChainAdmissionView, DEFAULT_MAX_RAW_TX_FEE_RATE_S
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::thread;
+use std::time::Instant;
 use thiserror::Error;
 
 use crate::lifecycle::{NodeServices, TeardownMode, start_node};
@@ -46,6 +48,8 @@ type Job = Box<dyn FnOnce() + Send>;
 
 pub(crate) struct EmbeddingWorker {
     jobs: crossbeam_channel::Sender<Job>,
+    cancellation: LatchWriter,
+    finished: crossbeam_channel::Receiver<()>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -54,14 +58,26 @@ impl EmbeddingWorker {
 
     fn start() -> std::io::Result<Self> {
         let (jobs, receiver) = crossbeam_channel::bounded::<Job>(Self::MAX_PENDING);
+        let cancellation = LatchWriter::new();
+        let stop = cancellation.reader();
+        let (exit, finished) = crossbeam_channel::bounded(0);
         let thread = thread::Builder::new()
             .name("bitcoin-rs-embed".into())
             .spawn(move || {
                 for job in receiver {
+                    if stop.is_triggered() {
+                        break;
+                    }
                     job();
                 }
+                drop(exit);
             })?;
-        Ok(Self { jobs, thread })
+        Ok(Self {
+            jobs,
+            cancellation,
+            finished,
+            thread,
+        })
     }
 
     fn submit(&self, job: Job) -> Result<(), NodeError> {
@@ -75,10 +91,35 @@ impl EmbeddingWorker {
         })
     }
 
-    pub(crate) fn stop(self) -> thread::JoinHandle<()> {
-        drop(self.jobs);
-        self.thread
+    async fn request<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&LatchReader) -> Result<T, NodeError> + Send + 'static,
+    ) -> Result<T, NodeError> {
+        let stop = self.cancellation.reader();
+        Placement::Request(self).run(move || work(&stop)).await
     }
+
+    pub(crate) fn stop(
+        self,
+        deadline: Instant,
+    ) -> Result<thread::Result<()>, thread::JoinHandle<()>> {
+        self.cancellation.trigger();
+        drop(self.jobs);
+        if matches!(
+            self.finished.recv_deadline(deadline),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ) {
+            return Err(self.thread);
+        }
+        Ok(self.thread.join())
+    }
+}
+
+fn check_request(stop: &LatchReader) -> Result<(), NodeError> {
+    if stop.is_triggered() {
+        return Err(NodeError::Unavailable("embedded request cancelled".into()));
+    }
+    Ok(())
 }
 
 enum Placement<'a> {
@@ -169,11 +210,10 @@ impl Node {
             .await
     }
 
-    fn worker(&self) -> Result<Placement<'_>, NodeError> {
+    fn worker(&self) -> Result<&EmbeddingWorker, NodeError> {
         self.services
             .as_ref()
             .and_then(|services| services.embedding.as_ref())
-            .map(Placement::Request)
             .ok_or_else(|| NodeError::Unavailable("embedded request worker is not running".into()))
     }
 
@@ -208,11 +248,12 @@ impl Node {
     pub async fn block_by_hash(&self, hash: BlockHash) -> Result<Option<Block>, NodeError> {
         let context = Arc::clone(&self.context);
         self.worker()?
-            .run(move || {
+            .request(move |stop| {
                 let hash = Hash256::from(hash);
                 let Some(record) = context.chain.block_by_hash(hash) else {
                     return Ok(None);
                 };
+                check_request(stop)?;
                 let bytes = match context.chain.block_body_bytes(&record) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
@@ -226,6 +267,7 @@ impl Node {
                         )));
                     }
                 };
+                check_request(stop)?;
                 let block = deserialize::<Block>(&bytes).map_err(|error| {
                     NodeError::Unavailable(format!("block body decode failed: {error}"))
                 })?;
@@ -279,8 +321,12 @@ impl Node {
         let pool = self.state.mempool_reader();
         let index = self.state.esplora_derived_index_query();
         self.worker()?
-            .run(move || {
-                let pooled = pool.read().transaction_by_txid(&txid);
+            .request(move |stop| {
+                let pooled = pool
+                    .read_until_cancelled(stop)
+                    .ok_or_else(|| NodeError::Unavailable("embedded request cancelled".into()))?
+                    .transaction_by_txid(&txid);
+                check_request(stop)?;
                 if let Some(tx) = pooled {
                     return Ok((*tx).clone());
                 }
@@ -315,7 +361,7 @@ impl Node {
         let chainstate = self.state.chainstate();
         let gateway = self.state.mempool_gateway();
         self.worker()?
-            .run(move || {
+            .request(move |stop| {
                 let chain = ChainAdmissionView::new(
                     chainstate.utxo_reader(),
                     chainstate.applied_tip_reader(),
@@ -323,6 +369,7 @@ impl Node {
                     chainstate.network(),
                     chainstate.rule_profile(),
                 );
+                check_request(stop)?;
                 gateway
                     .submit_local_transaction(
                         Arc::new(tx),
@@ -340,7 +387,7 @@ impl Node {
         let chainstate = self.state.chainstate();
         let gateway = self.state.mempool_gateway();
         self.worker()?
-            .run(move || {
+            .request(move |stop| {
                 let chain = ChainAdmissionView::new(
                     chainstate.utxo_reader(),
                     chainstate.applied_tip_reader(),
@@ -348,6 +395,7 @@ impl Node {
                     chainstate.network(),
                     chainstate.rule_profile(),
                 );
+                check_request(stop)?;
                 gateway
                     .submit_local_package(
                         txs,
@@ -517,8 +565,81 @@ mod tests {
             ));
         }
         release.send(()).expect("release worker");
-        worker.stop().join().expect("drain worker");
+        worker
+            .stop(Instant::now() + Duration::from_secs(5))
+            .expect("worker stopped before the deadline")
+            .expect("drain worker");
         assert!(results.is_empty(), "cancelled work must not publish");
+    }
+
+    // EMB-01, EMB-07
+    #[test]
+    fn stopping_a_running_request_cancels_it_and_retains_an_overdue_worker() {
+        use std::time::Duration;
+
+        let worker = EmbeddingWorker::start().expect("spawn worker");
+        let (started, entered) = crossbeam_channel::bounded(1);
+        let (release, gate) = crossbeam_channel::bounded(1);
+        let (cancelled, observed) = crossbeam_channel::bounded(1);
+        let resource = Arc::new(());
+        let owner = Arc::downgrade(&resource);
+        let bound = Duration::from_secs(2);
+        {
+            let mut request = std::pin::pin!(worker.request(move |stop| {
+                started.send(()).expect("start");
+                let _ = stop.closed().recv_timeout(bound);
+                cancelled.send(stop.is_triggered()).expect("cancellation");
+                let _ = gate.recv_timeout(bound);
+                drop(resource);
+                Ok(())
+            }));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            entered.recv_timeout(bound).expect("worker started");
+        }
+        let overdue = worker
+            .stop(Instant::now())
+            .expect_err("worker still blocked");
+        assert!(observed.recv_timeout(bound).expect("wake running request"));
+        assert!(owner.upgrade().is_some());
+        release.send(()).expect("release");
+        overdue.join().expect("join overdue work");
+        assert!(owner.upgrade().is_none());
+    }
+
+    // EMB-01, EMB-06
+    #[test]
+    fn stopping_a_lookup_interrupts_the_mempool_lock_wait() {
+        use std::time::Duration;
+
+        let worker = EmbeddingWorker::start().expect("spawn worker");
+        let pool = bitcoin_rs_mempool::MempoolReader::new(Arc::new(parking_lot::RwLock::new(
+            bitcoin_rs_mempool::Mempool::new(bitcoin_rs_mempool::MempoolLimits::default()),
+        )));
+        let reader = pool.clone();
+        let lock = pool.write();
+        let (started, entered) = crossbeam_channel::bounded(1);
+        let (result, cancelled) = crossbeam_channel::bounded(1);
+        {
+            let mut future = std::pin::pin!(worker.request(move |stop| {
+                started.send(()).expect("signal entry");
+                result
+                    .send(reader.read_until_cancelled(stop).is_none())
+                    .expect("report lookup");
+                Ok(())
+            }));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            entered
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker entered lookup");
+        }
+        let joined = worker.stop(Instant::now() + Duration::from_secs(2));
+        drop(lock);
+        joined
+            .expect("lookup must stop before the writer exits")
+            .expect("join lookup");
+        assert_eq!(cancelled.try_recv(), Ok(true));
     }
 
     // EMB-02, EMB-06
