@@ -1894,6 +1894,17 @@ fn read_book(
     }))
 }
 
+fn file_matches(file: &mut File, expected: &[u8]) -> io::Result<bool> {
+    let mut buffer = [0; 8 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 fn preserve_incompatible(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     use bitcoin::hex::DisplayHex as _;
     let digest = Sha256::digest(bytes);
@@ -1909,11 +1920,7 @@ fn preserve_incompatible(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
                 return Err(invalid("address book backup size/type"));
             }
             let mut file = OpenOptions::new().read(true).write(true).open(&backup)?;
-            let mut existing = Vec::new();
-            (&mut file)
-                .take(MAX_FILE_BYTES + 1)
-                .read_to_end(&mut existing)?;
-            if existing != bytes {
+            if !file_matches(&mut file, bytes)? {
                 return Err(invalid("address book backup differs"));
             }
             file.sync_all()?;
@@ -2012,19 +2019,24 @@ fn publish_book_with_nonce(
     let mut bytes = sonic_rs::to_vec(&stored).map_err(io::Error::other)?;
     drop(stored);
     let checksum: [u8; 32] = Sha256::digest(&bytes).into();
+    bytes.extend_from_slice(&checksum);
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if len > MAX_FILE_BYTES {
+        return Err(invalid("address book too large"));
+    }
     if publication.installed && publication.checksum == Some(checksum) {
         match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => return Ok(()),
+            Ok(metadata) if metadata.is_file() => {
+                if metadata.len() == len && file_matches(&mut File::open(path)?, &bytes)? {
+                    return Ok(());
+                }
+            }
             Ok(_) => return Err(invalid("address book destination is not a file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 publication.installed = false;
             }
             Err(error) => return Err(error),
         }
-    }
-    bytes.extend_from_slice(&checksum);
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-        return Err(invalid("address book too large"));
     }
     publication.checksum = None;
     publish_bytes_with_nonce(path, &bytes, &mut publication.installed, nonce)?;
@@ -2217,6 +2229,45 @@ mod tests {
         book.save();
         let restored = AddressBook::open(Some(base), [1; 4], false, None);
         assert_eq!(restored.state.lock().stored.records[0].services, Some(9));
+    }
+
+    #[test]
+    fn save_repairs_a_changed_destination_after_reverting_to_the_published_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = dir.path().join("peers.dat");
+        let path = network_path(&base, [1; 4]);
+        let reopen = || AddressBook::open(Some(base.clone()), [1; 4], false, None);
+        let book = reopen();
+        book.learn_dns("seed", &[addr(1)], 10_000);
+        book.set_services(addr(1), 9);
+        book.save();
+        let repair = || {
+            book.set_services(addr(1), 73);
+            book.set_services(addr(1), 9);
+            book.save();
+            let restored = reopen();
+            assert!(restored.is_writable());
+            assert_eq!(restored.state.lock().stored.records[0].services, Some(9));
+        };
+
+        let mut bytes = fs::read(&path).expect("published book");
+        for offset in [0, bytes.len() - 1] {
+            bytes[offset] ^= 1;
+            fs::write(&path, &bytes).expect("corrupt payload or checksum");
+            bytes[offset] ^= 1;
+            repair();
+        }
+        fs::write(&path, &bytes[..bytes.len() - 1]).expect("truncate book");
+        repair();
+        bytes.push(0);
+        fs::write(&path, &bytes).expect("append trailing byte");
+        repair();
+
+        let replacement = reopen();
+        replacement.set_services(addr(1), 8);
+        replacement.save();
+        assert_eq!(reopen().state.lock().stored.records[0].services, Some(8));
+        repair();
     }
 
     #[test]
