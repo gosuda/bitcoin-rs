@@ -105,6 +105,7 @@ pub struct ScriptExecutionCache {
     hasher: RandomState,
     live: AtomicUsize,
     next_generation: AtomicU64,
+    head_publication: Mutex<()>,
 }
 
 impl ScriptExecutionCache {
@@ -118,6 +119,7 @@ impl ScriptExecutionCache {
             hasher: RandomState::new(),
             live: AtomicUsize::new(0),
             next_generation: AtomicU64::new(0),
+            head_publication: Mutex::new(()),
         }
     }
 
@@ -174,11 +176,18 @@ impl ScriptExecutionCache {
                 if front.generation != generation {
                     continue;
                 }
+                {
+                    let _publication = self.head_publication.lock();
+                    if self.oldest() != victim {
+                        continue;
+                    }
+                }
                 let old_key = front.key;
                 let removed = source.remove(old_key, self.hasher.hash_one(old_key), &self.hasher);
                 debug_assert!(removed);
                 evicted = Some(i);
             }
+            let _publication = state.live.is_empty().then(|| self.head_publication.lock());
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
             state.insert(key, hash, generation, &self.hasher);
             if let Some(i) = evicted {
@@ -443,6 +452,50 @@ mod tests {
             assert!(!cache.take(next, flags));
             break;
         }
+    }
+
+    #[test]
+    fn replacement_rechecks_an_older_head_published_after_the_scan() {
+        let cache = ScriptExecutionCache::new();
+        let flags = VerifyFlags::MANDATORY;
+        let shard_of = |tx| cache.location((tx, flags.bits())).0;
+        let [first, second, replacement] = std::array::from_fn(|index| {
+            (0..4096)
+                .map(key)
+                .find(|&tx| shard_of(tx) == index)
+                .unwrap_or_else(|| panic!("no key for shard {index}"))
+        });
+        cache.insert(first, flags);
+        cache.insert(second, flags);
+        for tx in (0..)
+            .map(key)
+            .filter(|&tx| shard_of(tx) > 2)
+            .take(SCRIPT_EXECUTION_CACHE_ENTRIES - 2)
+        {
+            cache.insert(tx, flags);
+        }
+
+        std::thread::scope(|scope| {
+            let pending = cache.shards[0].state.lock();
+            cache.shards[0].oldest.store(EMPTY, Ordering::Release);
+            let destination = cache.shards[2].state.lock();
+            scope.spawn(|| cache.insert(replacement, flags));
+            let start = std::time::Instant::now();
+            while !cache.shards[1].state.is_locked() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            cache.shards[0]
+                .oldest
+                .store(pending.oldest(), Ordering::Release);
+            drop(pending);
+            drop(destination);
+        });
+
+        assert_eq!(live_len(&cache), SCRIPT_EXECUTION_CACHE_ENTRIES);
+        assert!(!cache.take(first, flags));
+        assert!(cache.take(second, flags));
+        assert!(cache.take(replacement, flags));
     }
 
     #[test]
