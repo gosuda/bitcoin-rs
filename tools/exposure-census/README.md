@@ -43,13 +43,14 @@ python3 tools/exposure-census/observe_regtest.py \
   --dormant-blocks 144 --burst-outputs 3
 ```
 
-Each run writes one Prometheus text sample to stdout. Schedule it outside the
-node. Replace the collector's file only on success. Monitor sample freshness
-separately. A failed read, failed replay, changed tip, or changed mempool
-sequence or membership produces no sample. The observer compares endpoints,
+Each successful run writes a Prometheus text exposition with nine gauge
+samples to stdout. Schedule the observer outside the node. Replace the
+collector's file only on success. Monitor sample freshness separately.
+If a read or replay fails, or if the tip, mempool sequence or membership
+changes, the observer writes nothing to stdout. It compares endpoints,
 not an atomic RPC snapshot. It cannot detect a change that restores every
-observed value between reads. It starts from genesis on every run, so the next
-successful sample reflects the active branch after a reorg.
+observed value between reads. It starts from genesis on every run, so the
+next successful collection reflects the active branch after a reorg.
 
 `bitcoin_exposure_at_rest_sats` and `bitcoin_exposure_at_rest_outputs` count
 confirmed `EXPOSED_AT_REST` outputs. `bitcoin_exposure_dormant_p2pk_tip_outputs`
@@ -62,7 +63,8 @@ No signal changes transaction admission, mining or consensus.
 
 The driver connects only to loopback. It accepts at most height 100,000,
 256 MiB of block hex lines and 10,000 transactions in 32 MiB of mempool text.
-The default time budget is 120 seconds. For offline replay, pair `--blocks`
+`--timeout-seconds` sets one time budget for all RPC calls and the replay
+(default: 120 seconds). For offline replay, pair `--blocks`
 with `--dormant-blocks N --mempool FILE` on the census command. Supply one
 `txid raw-transaction-hex` pair per line in any order, or an empty file.
 Treat these files as sensitive. The optional `dormant_p2pk` report contains

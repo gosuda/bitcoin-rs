@@ -3,11 +3,14 @@ import base64
 import http.client
 import json
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 MAX_REPLY = 8_001_024
@@ -45,6 +48,9 @@ class Node:
             "Content-Type": "application/json",
         }
         self.deadline = deadline
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+        self._watching = False
 
     def remaining(self) -> float:
         seconds = self.deadline - time.monotonic()
@@ -52,27 +58,66 @@ class Node:
             raise TimeoutError
         return seconds
 
+    @contextmanager
+    def _watch_deadline(self) -> Generator[None, None, None]:
+        if self._watching:
+            yield
+            return
+        if self.remaining() > threading.TIMEOUT_MAX:
+            raise OverflowError
+        stopped = threading.Event()
+
+        def interrupt() -> None:
+            if stopped.wait(self.deadline - time.monotonic()):
+                return
+            with self._lock, suppress(OSError):
+                if self._socket is not None:
+                    socket.socket.shutdown(self._socket, socket.SHUT_RDWR)
+
+        watchdog = threading.Thread(target=interrupt, daemon=True)
+        watchdog.start()
+        self._watching = True
+        try:
+            yield
+        finally:
+            stopped.set()
+            watchdog.join(timeout=1)
+            self._watching = False
+            if watchdog.is_alive():
+                raise TimeoutError
+
     def rpc(self, method: str, *params: object) -> object:
         body = json.dumps(
             {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         )
-        conn = http.client.HTTPConnection(
-            "127.0.0.1", self.port, timeout=self.remaining()
-        )
-        try:
-            conn.request("POST", "/", body, self.headers)
-            response = conn.getresponse()
-            if response.status != 200:
-                raise ValueError("RPC refused")
-            raw = response.read(MAX_REPLY + 1)
-            if len(raw) > MAX_REPLY:
-                raise ValueError("RPC response exceeds limit")
-            reply = fields(json.loads(raw))
-            if number(reply["id"]) != 1 or reply.get("error") is not None:
-                raise ValueError("invalid RPC response")
-            return reply["result"]
-        finally:
-            conn.close()
+        with (
+            self._watch_deadline(),
+            closing(
+                http.client.HTTPConnection(
+                    "127.0.0.1", self.port, timeout=self.remaining()
+                )
+            ) as conn,
+        ):
+            conn.connect()
+            with self._lock:
+                self.remaining()
+                self._socket = conn.sock
+            try:
+                conn.request("POST", "/", body, self.headers)
+                with conn.getresponse() as response:
+                    if response.status != 200:
+                        raise ValueError("RPC refused")
+                    raw = response.read(MAX_REPLY + 1)
+            finally:
+                with self._lock:
+                    self._socket = None
+                self.remaining()
+        if len(raw) > MAX_REPLY:
+            raise ValueError("RPC response exceeds limit")
+        reply = fields(json.loads(raw))
+        if number(reply["id"]) != 1 or reply.get("error") is not None:
+            raise ValueError("invalid RPC response")
+        return reply["result"]
 
     def tip(self) -> tuple[int, str]:
         info = fields(self.rpc("getblockchaininfo"))
@@ -109,10 +154,10 @@ def write_lines(path: Path, lines: Iterable[str], limit: int) -> None:
 
 
 def observe(node: Node, binary: Path, age: int, burst: int) -> str:
-    tip = node.tip()
-    height, anchor = tip
-    pool = node.mempool()
-    with tempfile.TemporaryDirectory() as directory:
+    with node._watch_deadline(), tempfile.TemporaryDirectory() as directory:
+        tip = node.tip()
+        height, anchor = tip
+        pool = node.mempool()
         blocks = Path(directory) / "blocks.hex"
         mempool = Path(directory) / "mempool.hex"
         write_lines(blocks, (node.block(h) for h in range(height + 1)), MAX_HISTORY)
@@ -138,7 +183,7 @@ def observe(node: Node, binary: Path, age: int, burst: int) -> str:
             check=True,
             timeout=node.remaining(),
         )
-    node.verify(tip, pool)
+        node.verify(tip, pool)
     return metrics(fields(json.loads(result.stdout)), tip, age, burst)
 
 
