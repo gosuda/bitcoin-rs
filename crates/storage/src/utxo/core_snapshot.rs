@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 
 use bitcoin_rs_consensus::primitives::{AssumeUtxoData, Hash256, Network, varint};
+use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::utxo::{
@@ -572,15 +573,13 @@ impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
 
     fn write_record(&mut self, record: &UtxoRecord) -> Result<(), SnapshotError> {
         let txid_bytes = record.txid().to_le_bytes();
-        let mut outputs: Vec<OneUtxoOut<'_>> = record.outputs().collect();
+        let mut outputs: SmallVec<[OneUtxoOut<'_>; 2]> = record.outputs().collect();
         if outputs.is_empty() {
             return Ok(());
         }
         outputs.sort_unstable_by(|left, right| {
             crate::utxo::compress::cmp_core_varint_key(left.vout, right.vout)
         });
-        let mut commitment_outputs: Vec<_> = record.outputs().collect();
-        commitment_outputs.sort_unstable_by_key(|output| output.vout);
 
         let group_count =
             u64::try_from(outputs.len()).map_err(|_| SnapshotError::LimitExceeded {
@@ -592,13 +591,14 @@ impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
         self.write_counted(&txid_bytes)?;
         let group_encoded = varint::encode(group_count);
         self.write_counted(group_encoded.as_slice())?;
-        for output in outputs {
+        for output in &outputs {
             let entry_bytes =
-                write_output_entry(self.writer, &output, self.base_height, &mut self.varint_buf)?;
+                write_output_entry(self.writer, output, self.base_height, &mut self.varint_buf)?;
             self.add_bytes(entry_bytes)?;
             self.count_coin()?;
         }
-        for output in commitment_outputs {
+        outputs.sort_unstable_by_key(|output| output.vout);
+        for output in outputs {
             self.commitment
                 .add(txid_bytes, output, Some(self.base_height))?;
         }
