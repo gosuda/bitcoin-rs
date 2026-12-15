@@ -379,6 +379,14 @@ impl RocksDbStore {
     }
 }
 
+fn prefix_read_options(prefix: &[u8]) -> ReadOptions {
+    let mut options = ReadOptions::default();
+    if let Some(end) = crate::trait_::prefix_successor(prefix) {
+        options.set_iterate_upper_bound(end);
+    }
+    options
+}
+
 impl KvStore for RocksDbStore {
     fn get_bounded(
         &self,
@@ -408,7 +416,7 @@ impl KvStore for RocksDbStore {
         let prefix = prefix.to_vec();
         let iterator = self.db.iterator_cf_opt(
             handle,
-            ReadOptions::default(),
+            prefix_read_options(&prefix),
             IteratorMode::From(&prefix, Direction::Forward),
         );
         Ok(Box::new(
@@ -435,7 +443,7 @@ impl KvStore for RocksDbStore {
             .db
             .iterator_cf_opt(
                 self.cf_handle(cf)?,
-                ReadOptions::default(),
+                prefix_read_options(prefix),
                 IteratorMode::From(core::cmp::max(start, prefix), Direction::Forward),
             )
             .map(|item| item.map_err(StorageError::backend));
@@ -917,7 +925,7 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
         start: &[u8],
         max_bytes: usize,
     ) -> Result<Option<crate::KvPair>, crate::BoundedReadError> {
-        let mut options = ReadOptions::default();
+        let mut options = prefix_read_options(prefix);
         options.set_snapshot(&self.snapshot);
         let mut rows = self
             .db
@@ -1001,7 +1009,7 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
         let prefix = prefix.to_vec();
         let iterator = self.snapshot.iterator_cf_opt(
             handle,
-            ReadOptions::default(),
+            prefix_read_options(&prefix),
             IteratorMode::From(&prefix, Direction::Forward),
         );
         Ok(Box::new(
@@ -1052,7 +1060,7 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             .snapshot
             .iterator_cf_opt(
                 self.db.cf_handle(cf)?,
-                ReadOptions::default(),
+                prefix_read_options(prefix),
                 IteratorMode::From(core::cmp::max(start, prefix), Direction::Forward),
             )
             .map(|item| item.map_err(StorageError::backend));
@@ -1064,6 +1072,70 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
 mod bounded_snapshot_tests {
     use super::{KvStore, RocksDbStore};
     use crate::{BoundedReadError, ColumnFamily};
+
+    // ARCH-02
+    #[test]
+    fn forward_prefix_reads_do_not_skip_deletions_in_the_next_prefix()
+    -> Result<(), crate::test_support::TestError> {
+        use crate::{PrefixScan, PrefixScanLimit};
+        use rust_rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::TxDir;
+        let prefix = b"p\xff";
+        let mut rows = store.new_batch();
+        rows.put(cf, prefix, b"hit");
+        rows.put(cf, b"r", b"outside");
+        let mut deletes = store.new_batch();
+        for n in 0..32 {
+            rows.put(cf, &[b'q', n], b"old");
+            deletes.delete(cf, &[b'q', n]);
+        }
+        store.write(rows)?;
+        let before = store.snapshot()?;
+        store.write(deletes)?;
+        let after = store.snapshot()?;
+        let limit = PrefixScanLimit {
+            max_rows: 1,
+            max_bytes: 5,
+        };
+        let hit = PrefixScan {
+            rows: vec![(prefix.to_vec(), b"hit".to_vec())],
+            complete: true,
+        };
+        let page = before.scan_prefix_bounded(cf, b"q", limit)?;
+        assert!(!page.complete);
+        assert_eq!(page.rows, [(b"q\0".to_vec(), b"old".to_vec())]);
+        assert_eq!(
+            before.first_prefix_from_bounded(cf, b"q", b"q\x01", 5)?,
+            Some((b"q\x01".to_vec(), b"old".to_vec()))
+        );
+
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut stats = PerfContext::default();
+        stats.reset();
+        assert!(after.scan_prefix_bounded(cf, b"q", limit)?.rows.is_empty());
+        let control = stats.metric(PerfMetric::InternalDeleteSkippedCount);
+        stats.reset();
+        assert_eq!(store.scan_prefix_bounded(cf, prefix, limit)?, hit);
+        assert_eq!(after.scan_prefix_bounded(cf, prefix, limit)?, hit);
+        assert_eq!(store.scan_prefix_from_bounded(cf, prefix, b"", limit)?, hit);
+        assert_eq!(
+            after.scan_prefix_from_bounded(cf, prefix, prefix, limit)?,
+            hit
+        );
+        assert!(
+            after
+                .first_prefix_from_bounded(cf, prefix, b"p\xff\0", 5)?
+                .is_none()
+        );
+        let skipped = stats.metric(PerfMetric::InternalDeleteSkippedCount);
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert!(control > 0);
+        assert_eq!(skipped, 0);
+        Ok(())
+    }
 
     // BUD-01
     #[test]
