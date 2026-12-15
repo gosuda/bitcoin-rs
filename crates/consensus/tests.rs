@@ -8512,6 +8512,95 @@ mod script_p2mr_spend_rules {
 
         // SCR-07
         #[test]
+        fn mixed_signature_checks_require_every_scheme_in_verify_and_add() {
+            const OP_3: u8 = 0x53;
+            const OP_CHECKSLHSIGVERIFY: u8 = 0xd4;
+            const OP_CHECKSLHSIGADD: u8 = 0xd5;
+            const OP_CHECKFALCONSIGVERIFY: u8 = 0xd7;
+            const OP_CHECKFALCONSIGADD: u8 = 0xd8;
+
+            let ml = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from(
+                [0x24; 32],
+            ));
+            let slh = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::slh_keygen_internal(
+                &[1; 16], &[2; 16], &[3; 16],
+            );
+            let slh_key: &slh_dsa::VerifyingKey<slh_dsa::Sha2_128s> = slh.as_ref();
+            let mut falcon =
+                crate::falcon_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+            let keys = [
+                push(&ml.verifying_key().encode()),
+                push(&slh_key.to_bytes()),
+                push(&falcon.pubkey),
+            ];
+            let mut leaf = Vec::new();
+            for opcodes in [
+                [
+                    OP_CHECKMLSIGVERIFY,
+                    OP_CHECKSLHSIGVERIFY,
+                    OP_CHECKFALCONSIGVERIFY,
+                ],
+                [OP_CHECKMLSIGADD, OP_CHECKSLHSIGADD, OP_CHECKFALCONSIGADD],
+            ] {
+                for (key, opcode) in keys.iter().zip(opcodes) {
+                    leaf.extend_from_slice(key);
+                    leaf.push(opcode);
+                }
+            }
+            leaf.extend([OP_3, OP_EQUAL]);
+            let spend = p2mr_leaf(&leaf, Vec::new());
+            let digest = |version| leaf_sighash(&spend, &leaf, version);
+            let ml_sig = ml
+                .sign_deterministic(&digest(1), &[])
+                .expect("ML-DSA signature")
+                .encode()
+                .to_vec();
+            let slh_sig = slh
+                .try_sign_with_context(&digest(2), &[], None)
+                .expect("SLH-DSA signature")
+                .to_bytes()
+                .to_vec();
+            let falcon_sig = falcon.sign(&digest(3));
+            let mut witness = vec![
+                falcon_sig.clone(),
+                slh_sig.clone(),
+                ml_sig.clone(),
+                Vec::new(),
+                falcon_sig,
+                slh_sig,
+                ml_sig,
+            ];
+            witness.extend(spend.witness());
+            let verify = |stack, expected| {
+                let signed = spend.with_witness(stack);
+                assert_eq!(signed.verify(P2MR_PQ_ACTIVE), expected);
+                for flags in [
+                    VerifyFlags::MANDATORY,
+                    VerifyFlags::MANDATORY.union(VerifyFlags::P2MR_PQSIG),
+                    P2MR_ACTIVE,
+                ] {
+                    assert_eq!(signed.verify(flags), Ok(true));
+                }
+            };
+            verify(witness.clone(), Ok(true));
+            for index in [0, 1, 2, 4, 5, 6] {
+                let mut changed = witness.clone();
+                changed[index][100] ^= 1;
+                verify(changed, Err(script_error(ScriptErrCode::PqSig)));
+
+                let mut empty = witness.clone();
+                empty[index].clear();
+                let code = if index < 3 {
+                    ScriptErrCode::EvalFalse
+                } else {
+                    ScriptErrCode::CheckSigVerify
+                };
+                verify(empty, Err(script_error(code)));
+            }
+        }
+
+        // SCR-07
+        #[test]
         fn a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails() {
             let mut signer =
                 crate::falcon_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
