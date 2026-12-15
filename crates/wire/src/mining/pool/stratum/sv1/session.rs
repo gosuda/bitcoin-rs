@@ -7,7 +7,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::mining::pool::core::{Completion, Credited, Lease, ShareRequest, SubmitFailure};
@@ -19,9 +19,10 @@ use bitcoin_rs_consensus::primitives::BlockHash;
 
 use super::vardiff::VarDiff;
 use super::{
-    AccountResolver, Authorize, ClientRequest, Configure, Difficulty, DifficultyPolicy, Incoming,
-    Request, RequestId, Submit, Subscribe, decode_line, encode_error, encode_hex, encode_notify,
-    encode_reject, encode_result, encode_set_difficulty, errors, json_string, parse_wire_job_id,
+    AccountResolver, AuthDenied, Authorize, ClientRequest, Configure, Difficulty, DifficultyPolicy,
+    Incoming, Request, RequestId, Submit, Subscribe, decode_line, encode_error, encode_hex,
+    encode_notify, encode_reject, encode_result, encode_set_difficulty, errors, json_string,
+    parse_wire_job_id,
 };
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -346,7 +347,6 @@ impl Drop for ConnectionPermit {
 struct Shared {
     config: ServerConfig,
     pool: Arc<PoolCore>,
-    accounts: Arc<dyn AccountResolver>,
     observer: Option<Observer>,
     cancel: LatchReader,
     limiter: Arc<ConnectionLimiter>,
@@ -375,6 +375,8 @@ enum Verdict {
     Fatal(SessionEnd),
 }
 
+type Authorization = (Option<RequestId>, Authorize);
+
 struct SessionState {
     shared: Arc<Shared>,
     ordinal: usize,
@@ -386,6 +388,7 @@ struct SessionState {
     vardiff: VarDiff,
     seq: u64,
     poll_hint: bool,
+    authorization: Option<Authorization>,
     auth_failures: u32,
     violations: u32,
     rejects: u32,
@@ -416,6 +419,7 @@ impl SessionState {
             vardiff,
             seq: 0,
             poll_hint: false,
+            authorization: None,
             auth_failures: 0,
             violations: 0,
             rejects: 0,
@@ -436,7 +440,7 @@ impl SessionState {
                 Verdict::Violation
             }
             Ok(Incoming::Response) => Verdict::Ignored,
-            Ok(Incoming::Request(request)) => self.dispatch(&request, out),
+            Ok(Incoming::Request(request)) => self.dispatch(request, out),
         };
         self.apply(verdict)
     }
@@ -474,33 +478,36 @@ impl SessionState {
         }
     }
 
-    fn dispatch(&mut self, request: &Request, out: &mut Vec<u8>) -> Verdict {
-        let parsed = match ClientRequest::parse(request) {
+    fn dispatch(&mut self, request: Request, out: &mut Vec<u8>) -> Verdict {
+        let parsed = match ClientRequest::parse(&request) {
             Ok(parsed) => parsed,
             Err(error) => {
-                emit_reply(request, out, &encode_error(&request.id, &error));
+                emit_reply(&request, out, &encode_error(&request.id, &error));
                 return Verdict::Violation;
             }
         };
         match parsed {
-            ClientRequest::Configure(configure) => self.on_configure(request, &configure, out),
-            ClientRequest::Subscribe(subscribe) => self.on_subscribe(request, subscribe, out),
-            ClientRequest::Authorize(authorize) => self.on_authorize(request, authorize, out),
-            ClientRequest::Submit(submit) => self.on_submit(request, &submit, out),
+            ClientRequest::Configure(configure) => self.on_configure(&request, &configure, out),
+            ClientRequest::Subscribe(subscribe) => self.on_subscribe(&request, subscribe, out),
+            ClientRequest::Authorize(authorize) => {
+                self.authorization = Some((request.has_id.then_some(request.id), authorize));
+                Verdict::Ignored
+            }
+            ClientRequest::Submit(submit) => self.on_submit(&request, &submit, out),
             ClientRequest::ExtranonceSubscribe => {
                 emit_reply(
-                    request,
+                    &request,
                     out,
                     &encode_reject(&request.id, &errors::EXTRANONCE_SUBSCRIPTION_UNSUPPORTED),
                 );
                 Verdict::Ignored
             }
             ClientRequest::SuggestDifficulty(difficulty) => {
-                self.on_suggest(request, difficulty, out)
+                self.on_suggest(&request, difficulty, out)
             }
             ClientRequest::Unknown => {
                 emit_reply(
-                    request,
+                    &request,
                     out,
                     &encode_error(&request.id, &errors::METHOD_NOT_FOUND),
                 );
@@ -599,21 +606,16 @@ impl SessionState {
 
     fn on_authorize(
         &mut self,
-        request: &Request,
-        authorize: Authorize,
+        id: Option<RequestId>,
+        login: String,
+        identity: Result<WorkerIdentity, AuthDenied>,
         out: &mut Vec<u8>,
     ) -> Verdict {
-        let Ok(identity) = self
-            .shared
-            .accounts
-            .resolve(&authorize.login, &authorize.password)
-        else {
+        let Ok(identity) = identity else {
             self.auth_failures = self.auth_failures.saturating_add(1);
-            emit_reply(
-                request,
-                out,
-                &encode_reject(&request.id, &errors::UNAUTHORIZED_WORKER_ERROR),
-            );
+            if let Some(id) = id {
+                emit_line(out, &encode_reject(&id, &errors::UNAUTHORIZED_WORKER_ERROR));
+            }
             return if self.auth_failures >= self.shared.config.max_auth_failures {
                 Verdict::Fatal(SessionEnd::TooManyAuthFailures)
             } else {
@@ -621,22 +623,18 @@ impl SessionState {
             };
         };
 
-        if !self
-            .workers
-            .iter()
-            .any(|(login, _)| *login == authorize.login)
-        {
+        if !self.workers.iter().any(|(worker, _)| *worker == login) {
             if self.workers.len() >= self.shared.config.max_workers_per_session {
-                emit_reply(
-                    request,
-                    out,
-                    &encode_error(&request.id, &errors::TOO_MANY_WORKERS),
-                );
+                if let Some(id) = id {
+                    emit_line(out, &encode_error(&id, &errors::TOO_MANY_WORKERS));
+                }
                 return Verdict::Violation;
             }
-            self.workers.push((authorize.login, identity));
+            self.workers.push((login, identity));
         }
-        emit_reply(request, out, &encode_result(&request.id, "true"));
+        if let Some(id) = id {
+            emit_line(out, &encode_result(&id, "true"));
+        }
         if self.is_ready() {
             self.poll_hint = true;
         }
@@ -921,7 +919,7 @@ pub struct Server {
     local_addr: SocketAddr,
     limiter: Arc<ConnectionLimiter>,
     cancel: LatchWriter,
-    reactor: Option<JoinHandle<io::Result<ShutdownReport>>>,
+    reactor: Option<reactor::Threads>,
 }
 
 impl Server {
@@ -968,13 +966,12 @@ impl Server {
         let shared = Arc::new(Shared {
             config,
             pool: deps.pool,
-            accounts: deps.accounts,
             observer: deps.observer,
             cancel: cancel.reader(),
             limiter: Arc::clone(&limiter),
             max_jobs,
         });
-        let reactor = reactor::spawn(listener, shared)?;
+        let reactor = reactor::spawn(listener, shared, deps.accounts)?;
         Ok(Self {
             local_addr,
             limiter,
@@ -1020,9 +1017,7 @@ impl Server {
         let Some(handle) = self.reactor.take() else {
             return Ok(ShutdownReport::default());
         };
-        handle
-            .join()
-            .map_err(|_| io::Error::other("stratum reactor panicked during shutdown"))?
+        handle.join()
     }
 
     fn stop(&mut self) -> ShutdownReport {
@@ -1059,7 +1054,7 @@ impl Drop for Server {
 #[expect(clippy::expect_used, reason = "fixture setup must fail loudly")]
 mod tests {
     use super::*;
-    use crate::mining::pool::stratum::sv1::{AuthDenied, Password, StaticAccountResolver};
+    use crate::mining::pool::stratum::sv1::{Password, StaticAccountResolver};
     use crate::mining::pool::{ExtranonceLayout, JobBookConfig};
     use crate::mining::{CoinbaseBudget, FakeMiningControl};
     use std::collections::HashSet;
@@ -1176,6 +1171,39 @@ mod tests {
         assert_eq!(server.active_sessions(), 0);
     }
 
+    // POOL-03, POOL-09
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicking_refusal_preserves_admitted_sessions_and_is_reported() {
+        let mut config = config();
+        config.max_connections = 1;
+        let server = server(
+            config,
+            Arc::new(StaticAccountResolver::new()),
+            Arc::new(|event| {
+                if matches!(event, ServerEvent::Refused { .. }) {
+                    panic!("refusal observer");
+                }
+            }),
+        );
+        let mut admitted = client(&server);
+        admitted
+            .get_mut()
+            .write_all(b"{\"id\":1,\"method\":\"mining.subscribe\"}\n")
+            .expect("subscribe");
+        assert!(reply(&mut admitted).contains("\"id\":1"));
+        let mut excess = client(&server);
+        assert!(reply(&mut excess).is_empty());
+        admitted
+            .get_mut()
+            .write_all(b"{\"id\":2,\"method\":\"mining.suggest_difficulty\",\"params\":[1]}\n")
+            .expect("request after refusal");
+        assert!(reply(&mut admitted).contains("\"result\":true"));
+        let report = server.shutdown();
+        assert_eq!(report.sessions_joined, 1);
+        assert_eq!(report.sessions_panicked, 1);
+    }
+
     #[cfg(panic = "unwind")]
     #[test]
     fn a_panicking_session_releases_its_only_slot_without_losing_the_worker() {
@@ -1283,12 +1311,18 @@ mod tests {
             observed.recv_timeout(WAIT).expect("frame deadline"),
             partial.get_ref().local_addr().expect("partial peer")
         );
+        let mut other = client(&server);
+        other
+            .get_mut()
+            .write_all(b"{\"id\":2,\"method\":\"mining.subscribe\"}\n")
+            .expect("subscribe while all resolvers are blocked");
+        assert!(reply(&mut other).contains("\"id\":2"));
         for _ in &stalled {
             release
                 .send_timeout((), WAIT)
                 .expect("worker still waiting");
         }
-        assert_eq!(server.shutdown().sessions_joined, 5);
+        assert_eq!(server.shutdown().sessions_joined, 6);
     }
 
     fn stalled_auth() -> (Server, BufReader<TcpStream>, crossbeam_channel::Sender<()>) {
@@ -1310,6 +1344,61 @@ mod tests {
             .expect("authorize");
         waiting.recv_timeout(WAIT).expect("auth started");
         (server, slow, release)
+    }
+
+    // POOL-03, POOL-09
+    #[test]
+    fn a_pending_resolution_cannot_extend_the_handshake_or_hold_its_permit() {
+        let (entered, waiting) = mpsc::sync_channel(1);
+        let (release, resume) = crossbeam_channel::bounded(0);
+        let (ended, observed) = mpsc::sync_channel(1);
+        let mut config = config();
+        config.max_connections = 1;
+        config.handshake_timeout = Duration::from_millis(250);
+        let server = server(
+            config,
+            Arc::new(SlowResolver {
+                entered,
+                release: resume,
+            }),
+            Arc::new(move |event| {
+                if let ServerEvent::SessionEnded { end, .. } = event {
+                    let _ = ended.try_send(end.clone());
+                }
+            }),
+        );
+        let mut slow = client(&server);
+        slow.get_mut()
+            .write_all(b"{\"id\":1,\"method\":\"mining.authorize\",\"params\":[\"x\",\"p\"]}\n")
+            .expect("authorize");
+        waiting.recv_timeout(WAIT).expect("resolver entered");
+        assert_eq!(
+            observed.recv_timeout(WAIT).expect("handshake deadline"),
+            SessionEnd::HandshakeTimeout
+        );
+        assert!(reply(&mut slow).is_empty());
+        assert_eq!(server.active_sessions(), 0);
+        let mut next = client(&server);
+        next.get_mut()
+            .write_all(b"{\"id\":2,\"method\":\"mining.subscribe\"}\n")
+            .expect("subscribe after expiry");
+        assert!(reply(&mut next).contains("\"id\":2"));
+        release
+            .send_timeout((), WAIT)
+            .expect("resolver still blocked");
+        assert_eq!(server.shutdown().sessions_joined, 2);
+    }
+
+    // POOL-09
+    #[test]
+    fn ordinary_shutdown_closes_sessions_without_waiting_for_a_stalled_resolver() {
+        let (server, mut slow, release) = stalled_auth();
+        let report = server.shutdown();
+        assert!(reply(&mut slow).is_empty());
+        assert_eq!(report.sessions_joined, 1);
+        release
+            .send_timeout((), WAIT)
+            .expect("resolver still blocked");
     }
 
     #[test]

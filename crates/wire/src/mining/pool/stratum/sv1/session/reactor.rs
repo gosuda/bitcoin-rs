@@ -1,7 +1,7 @@
 use super::super::LineBuffer;
 use super::{
-    ConnectionPermit, Flow, RefusalReason, ServerEvent, SessionEnd, SessionState, Shared,
-    ShutdownReport,
+    AccountResolver, AuthDenied, Authorization, ConnectionPermit, Flow, LatchReader, RefusalReason,
+    RequestId, ServerEvent, SessionEnd, SessionState, Shared, ShutdownReport, WorkerIdentity,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use mio::net::{TcpListener, TcpStream};
@@ -81,7 +81,7 @@ impl Protocol {
                 self.closing = Some(end);
                 return;
             }
-            if self.session.poll_hint {
+            if self.session.poll_hint || self.session.authorization.is_some() {
                 break;
             }
         }
@@ -105,6 +105,7 @@ enum Step {
     Again,
     Park,
     Process,
+    Authorize,
 }
 
 fn write_chunk(
@@ -183,6 +184,9 @@ impl Client {
         if let Some(end) = protocol.closing.take() {
             return Err(end);
         }
+        if protocol.session.authorization.is_some() {
+            return Ok(Step::Authorize);
+        }
         if protocol.buffered {
             return Ok(Step::Process);
         }
@@ -213,7 +217,45 @@ impl Client {
     }
 }
 
-type Completed = (Token, Option<Box<Protocol>>);
+enum Completed {
+    Processed(Token, Option<Box<Protocol>>),
+    Authorized {
+        token: Token,
+        id: Option<RequestId>,
+        login: String,
+        identity: Option<Result<WorkerIdentity, AuthDenied>>,
+    },
+}
+
+fn resolve(
+    jobs: &Receiver<(Token, Authorization)>,
+    done: &Sender<Completed>,
+    wake: &std::sync::Weak<Waker>,
+    cancel: &LatchReader,
+    accounts: &dyn AccountResolver,
+) {
+    while let Ok((token, (id, authorize))) = jobs.recv() {
+        if cancel.is_triggered() {
+            break;
+        }
+        let identity = catch_unwind(AssertUnwindSafe(|| {
+            accounts.resolve(&authorize.login, &authorize.password)
+        }))
+        .ok();
+        let result = Completed::Authorized {
+            token,
+            id,
+            login: authorize.login,
+            identity,
+        };
+        if done.send(result).is_err() {
+            break;
+        }
+        if let Some(wake) = wake.upgrade() {
+            let _ = wake.wake();
+        }
+    }
+}
 
 fn work(jobs: &Receiver<Box<Protocol>>, done: &Sender<Completed>, wake: &Waker) {
     while let Ok(mut protocol) = jobs.recv() {
@@ -224,7 +266,7 @@ fn work(jobs: &Receiver<Box<Protocol>>, done: &Sender<Completed>, wake: &Waker) 
             }
             protocol
         }));
-        if done.send((token, result.ok())).is_err() {
+        if done.send(Completed::Processed(token, result.ok())).is_err() {
             break;
         }
         let _ = wake.wake();
@@ -239,6 +281,8 @@ struct Reactor {
     ready: VecDeque<Token>,
     pending: VecDeque<Token>,
     running: usize,
+    auth_pending: VecDeque<Token>,
+    resolving: Vec<Token>,
     next_token: usize,
     report: ShutdownReport,
 }
@@ -255,9 +299,15 @@ fn register(
 
 impl Reactor {
     fn admit(&mut self, mut stream: TcpStream, peer: SocketAddr) {
-        let refuse = |stream: &TcpStream, reason| {
+        let mut refuse = |stream: &TcpStream, reason| {
             let _ = stream.shutdown(Shutdown::Both);
-            self.shared.emit(&ServerEvent::Refused { peer, reason });
+            if catch_unwind(AssertUnwindSafe(|| {
+                self.shared.emit(&ServerEvent::Refused { peer, reason })
+            }))
+            .is_err()
+            {
+                self.report.sessions_panicked += 1;
+            }
         };
         if self.clients.len() >= self.shared.config.max_connections {
             refuse(&stream, RefusalReason::ConnectionLimit);
@@ -273,7 +323,7 @@ impl Reactor {
         let token = loop {
             self.next_token = self.next_token.wrapping_add(1).max(2);
             let next = Token(self.next_token);
-            if !self.clients.contains_key(&next) {
+            if !self.clients.contains_key(&next) && !self.resolving.contains(&next) {
                 break next;
             }
         };
@@ -388,6 +438,10 @@ impl Reactor {
                 self.deadlines.insert((client.expiry(&protocol).0, token));
                 self.pending.push_back(token);
             }
+            Ok(Step::Authorize) => {
+                self.deadlines.insert((client.expiry(&protocol).0, token));
+                self.auth_pending.push_back(token);
+            }
             Ok(Step::Park) => {
                 client.scheduled = false;
                 self.deadlines.insert((client.deadline(&protocol), token));
@@ -401,15 +455,54 @@ impl Reactor {
         client.protocol = Some(protocol);
     }
 
-    fn complete(&mut self, (token, protocol): Completed) {
-        self.running -= 1;
-        if let Some(protocol) = protocol {
-            if let Some(client) = self.clients.get_mut(&token) {
+    fn complete(&mut self, completed: Completed) {
+        match completed {
+            Completed::Processed(token, protocol) => {
+                self.running -= 1;
+                let Some(protocol) = protocol else {
+                    self.finish(token, None);
+                    return;
+                };
+                if let Some(client) = self.clients.get_mut(&token) {
+                    client.protocol = Some(protocol);
+                    self.ready.push_back(token);
+                }
+            }
+            Completed::Authorized {
+                token,
+                id,
+                login,
+                identity,
+            } => {
+                self.resolving.retain(|&active| active != token);
+                let Some(client) = self.clients.get_mut(&token) else {
+                    return;
+                };
+                let Some(mut protocol) = client.protocol.take() else {
+                    return;
+                };
+                let (deadline, end) = client.expiry(&protocol);
+                self.deadlines.remove(&(deadline, token));
+                let Some(identity) = identity else {
+                    drop(protocol);
+                    self.finish(token, None);
+                    return;
+                };
+                if Instant::now() >= deadline {
+                    drop(protocol);
+                    self.finish(token, Some(end));
+                    return;
+                }
+                let verdict =
+                    protocol
+                        .session
+                        .on_authorize(id, login, identity, &mut protocol.output);
+                if let Flow::Close(end) = protocol.session.apply(verdict) {
+                    protocol.closing = Some(end);
+                }
                 client.protocol = Some(protocol);
                 self.ready.push_back(token);
             }
-        } else {
-            self.finish(token, None);
         }
     }
 
@@ -417,6 +510,7 @@ impl Reactor {
         &mut self,
         listener: &TcpListener,
         jobs: &Sender<Box<Protocol>>,
+        auth_jobs: &Sender<(Token, Authorization)>,
         results: &Receiver<Completed>,
         workers: usize,
     ) -> io::Result<()> {
@@ -467,6 +561,8 @@ impl Reactor {
             if expired_pending {
                 self.pending
                     .retain(|token| self.clients.contains_key(token));
+                self.auth_pending
+                    .retain(|token| self.clients.contains_key(token));
             }
             for _ in 0..self.ready.len().min(IO_BATCH) {
                 if let Some(token) = self.ready.pop_front() {
@@ -483,6 +579,19 @@ impl Reactor {
                     jobs.try_send(protocol)
                         .map_err(|_| io::Error::other("stratum worker unavailable"))?;
                     self.running += 1;
+                }
+            }
+            while self.resolving.len() < workers
+                && let Some(token) = self.auth_pending.pop_front()
+            {
+                if let Some(client) = self.clients.get_mut(&token)
+                    && let Some(protocol) = &mut client.protocol
+                    && let Some(auth) = protocol.session.authorization.take()
+                {
+                    auth_jobs
+                        .try_send((token, auth))
+                        .map_err(|_| io::Error::other("stratum resolver unavailable"))?;
+                    self.resolving.push(token);
                 }
             }
             let timeout = if self.ready.is_empty() {
@@ -515,10 +624,37 @@ impl Reactor {
     }
 }
 
+pub(super) struct Threads {
+    reactor: JoinHandle<io::Result<(ShutdownReport, bool)>>,
+    resolvers: Vec<JoinHandle<()>>,
+}
+
+impl Threads {
+    pub(super) fn is_finished(&self) -> bool {
+        self.reactor.is_finished() && self.resolvers.iter().all(JoinHandle::is_finished)
+    }
+
+    pub(super) fn join(self) -> io::Result<ShutdownReport> {
+        let (report, drained) = self
+            .reactor
+            .join()
+            .map_err(|_| io::Error::other("stratum reactor panicked during shutdown"))??;
+        for worker in self.resolvers {
+            if (drained || worker.is_finished()) && worker.join().is_err() {
+                return Err(io::Error::other(
+                    "stratum resolver panicked during shutdown",
+                ));
+            }
+        }
+        Ok(report)
+    }
+}
+
 pub(super) fn spawn(
     listener: std::net::TcpListener,
     shared: Arc<Shared>,
-) -> io::Result<JoinHandle<io::Result<ShutdownReport>>> {
+    accounts: Arc<dyn AccountResolver>,
+) -> io::Result<Threads> {
     listener.set_nonblocking(true)?;
     let mut listener = TcpListener::from_std(listener);
     let poll = Poll::new()?;
@@ -526,6 +662,22 @@ pub(super) fn spawn(
         .register(&mut listener, LISTENER, Interest::READABLE)?;
     let wake = Arc::new(Waker::new(poll.registry(), WAKE)?);
     let workers = shared.config.max_connections.min(MAX_WORKERS);
+    let (done, results) = bounded(workers * 2);
+    let (auth_jobs, auth_tasks) = bounded(workers);
+    let mut resolvers = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let tasks = auth_tasks.clone();
+        let done = done.clone();
+        let wake = Arc::downgrade(&wake);
+        let cancel = shared.cancel.clone();
+        let accounts = Arc::clone(&accounts);
+        resolvers.push(
+            thread::Builder::new()
+                .name(format!("sv1-auth-{index}"))
+                .stack_size(shared.config.thread_stack_bytes)
+                .spawn(move || resolve(&tasks, &done, &wake, &cancel, accounts.as_ref()))?,
+        );
+    }
     let mut reactor = Reactor {
         shared,
         poll,
@@ -534,6 +686,8 @@ pub(super) fn spawn(
         ready: VecDeque::new(),
         pending: VecDeque::new(),
         running: 0,
+        auth_pending: VecDeque::new(),
+        resolving: Vec::with_capacity(workers),
         next_token: 1,
         report: ShutdownReport::default(),
     };
@@ -545,7 +699,6 @@ pub(super) fn spawn(
             let _guard = reactor.shared.cancel.on_cancel(move || {
                 let _ = cancel.wake();
             });
-            let (done, results) = bounded(workers);
             let outcome = thread::scope(|scope| -> io::Result<()> {
                 let (jobs, tasks) = bounded(workers);
                 for index in 0..workers {
@@ -558,7 +711,8 @@ pub(super) fn spawn(
                         .spawn_scoped(scope, move || work(&tasks, &done, &wake))?;
                 }
                 let _ = started.send(());
-                let result = reactor.run(&listener, &jobs, &results, workers);
+                let result = reactor.run(&listener, &jobs, &auth_jobs, &results, workers);
+                drop(auth_jobs);
                 drop(listener);
                 for client in reactor.clients.values() {
                     let _ = client.stream.shutdown(Shutdown::Both);
@@ -576,7 +730,7 @@ pub(super) fn spawn(
             for client in std::mem::take(&mut reactor.clients).into_values() {
                 reactor.close(client, Some(end.clone()));
             }
-            outcome.map(|()| reactor.report)
+            outcome.map(|()| (reactor.report, reactor.resolving.is_empty()))
         })?;
     if ready.recv().is_err() {
         return match handle.join() {
@@ -584,7 +738,10 @@ pub(super) fn spawn(
             _ => Err(io::Error::other("stratum worker startup failed")),
         };
     }
-    Ok(handle)
+    Ok(Threads {
+        reactor: handle,
+        resolvers,
+    })
 }
 
 #[cfg(test)]
