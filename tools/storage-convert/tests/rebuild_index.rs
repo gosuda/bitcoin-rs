@@ -1504,8 +1504,14 @@ fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails() -> TestRe
     let datadir = seeded_datadir(root.path())?;
     let scratch = datadir.join("txindex_rebuild_scratch");
     fs::write(&scratch, b"occupied")?;
+    let expected = fs::create_dir_all(&scratch).expect_err("a file occupies the scratch path");
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("I/O error: {expected}")),
+        "expected the scratch directory creation error, got {stderr}"
+    );
     assert_eq!(fs::read(scratch)?, b"occupied");
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     assert_eq!(
