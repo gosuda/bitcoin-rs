@@ -13,15 +13,39 @@ pub(crate) enum SigningError {
     SigningData(#[source] bitcoin::sighash::SigningDataError<bitcoin::sighash::TaprootError>),
 }
 
+pub(crate) struct LeafSignature<'a> {
+    pub(crate) leaf: &'a [u8],
+    pub(crate) key_version: u8,
+    pub(crate) annex: Option<&'a [u8]>,
+    pub(crate) codesep_pos: u32,
+    pub(crate) hash_type: TapSighashType,
+}
+
+impl<'a> LeafSignature<'a> {
+    pub(crate) const fn new(leaf: &'a [u8], key_version: u8) -> Self {
+        Self {
+            leaf,
+            key_version,
+            annex: None,
+            codesep_pos: u32::MAX,
+            hash_type: TapSighashType::Default,
+        }
+    }
+}
+
 pub(crate) fn p2mr_leaf_sighash(
     tx: &Tx,
     spent: &[TxOut],
     input: usize,
-    leaf: &[u8],
-    key_version: u8,
-    annex: Option<&[u8]>,
-    codesep_pos: u32,
+    signature: LeafSignature<'_>,
 ) -> Result<[u8; 32], SigningError> {
+    let LeafSignature {
+        leaf,
+        key_version,
+        annex,
+        codesep_pos,
+        hash_type,
+    } = signature;
     let annex = annex
         .map(Annex::new)
         .transpose()
@@ -45,7 +69,7 @@ pub(crate) fn p2mr_leaf_sighash(
             &Prevouts::All(&spent),
             annex,
             Some((leaf_hash, codesep_pos)),
-            TapSighashType::Default,
+            hash_type,
         )
         .map_err(SigningError::SigningData)?;
     let key_version_at = message.len() - 5;

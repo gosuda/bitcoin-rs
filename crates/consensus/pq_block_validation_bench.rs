@@ -26,7 +26,7 @@ use bitcoin_rs_consensus::{
     verify_block_input_scripts,
 };
 use falcon_signing::Falcon512;
-use pq_signing::{SigningError, p2mr_leaf_sighash};
+use pq_signing::{LeafSignature, SigningError, p2mr_leaf_sighash};
 
 const FLAGS: VerifyFlags = VerifyFlags::MANDATORY
     .union(VerifyFlags::P2MR)
@@ -313,10 +313,7 @@ fn shape(signers: &mut [Signer], layout: &[usize]) -> Result<Built, BenchError> 
             &tx,
             &prevouts,
             input,
-            leaf,
-            signer.scheme.key_version(),
-            None,
-            u32::MAX,
+            LeafSignature::new(leaf, signer.scheme.key_version()),
         )?;
         let stack = if signer.scheme == Scheme::Schnorr {
             (0_u64..)
