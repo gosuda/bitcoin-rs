@@ -63,12 +63,7 @@ pub(crate) fn getblocktweaks(ctx: &Arc<Context>, params: &Value) -> Result<Value
     if ctx.chain.closed_for_recovery.is_triggered() {
         return Err(unavailable("closed for recovery"));
     }
-    if ctx
-        .chain
-        .applied_view()
-        .tip()
-        .is_none_or(|now| now.height != tip.height || now.hash != tip.hash)
-    {
+    if !view.is_same_publication(&ctx.chain.applied_view()) {
         return Err(unavailable(
             "applied chain changed during index read; retry",
         ));
@@ -126,7 +121,7 @@ fn read_error(error: TweakIndexError) -> RpcError {
     match error {
         TweakIndexError::NotReady { .. } => unavailable("index not at the applied tip; retry"),
         error => {
-            tracing::warn!(%error, "silent payment index read failed");
+            log::warn!("silent payment index read failed: {error}");
             RpcError::Internal("Unable to read silent payment index".to_owned())
         }
     }
@@ -279,20 +274,31 @@ mod tests {
         Ok(())
     }
 
+    // API-02
     #[test]
     fn moved_tip_and_recovery_after_index_read_refuse_publication() -> Result {
-        for close in [false, true] {
+        enum Change {
+            Move,
+            MoveAndReturn,
+            Recover,
+        }
+
+        for change in [Change::Move, Change::MoveAndReturn, Change::Recover] {
             let (mut ctx, block) = fixture()?;
             let applied = ctx.chain.applied_tip.clone();
-            let mut changed = applied.load_full().ok_or("tip")?.as_ref().clone();
-            changed.hash = Hash256::default();
+            let original = applied.load_full().ok_or("tip")?;
             let closed = bitcoin_rs_consensus::latch::LatchWriter::new();
             ctx.chain.closed_for_recovery = closed.reader();
             ctx.tweak_index = Some(Arc::new(Query(move |_, _, _| {
-                if close {
+                if matches!(change, Change::Recover) {
                     closed.trigger();
                 } else {
-                    applied.store(Some(Arc::new(changed.clone())));
+                    let mut changed = original.as_ref().clone();
+                    changed.hash = Hash256::default();
+                    applied.store(Some(Arc::new(changed)));
+                    if matches!(change, Change::MoveAndReturn) {
+                        applied.store(Some(Arc::new(original.as_ref().clone())));
+                    }
                 }
                 Ok(BlockTweaks {
                     hash: block.block_hash(),
