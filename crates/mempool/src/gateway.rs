@@ -1531,10 +1531,13 @@ impl MempoolGateway {
             }
         }
         let locks = match budget {
-            Some(budget) => budget.wait(|end| {
-                let order = self.commit_order.try_lock_until(end)?;
-                Some((order, self.pool.try_write_until(end)?))
-            }),
+            Some(budget) => budget.lock_for_update(
+                || Some((self.commit_order.try_lock()?, self.pool.try_write()?)),
+                |end| {
+                    let order = self.commit_order.try_lock_until(end)?;
+                    Some((order, self.pool.try_write_until(end)?))
+                },
+            ),
             None => Some((self.commit_order.lock(), self.pool.write())),
         };
         let Some((order, pool)) = locks else {

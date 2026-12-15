@@ -631,10 +631,13 @@ impl MempoolGateway {
             if confirmed {
                 let (pool, mut lifecycle) = match fence {
                     AdmissionFence::Import(budget) => budget
-                        .wait(|end| {
-                            let pool = self.pool.try_read_until(end)?;
-                            Some((pool, self.lifecycle.try_lock_until(end)?))
-                        })
+                        .lock_for_update(
+                            || Some((self.pool.try_read()?, self.lifecycle.try_lock()?)),
+                            |end| {
+                                let pool = self.pool.try_read_until(end)?;
+                                Some((pool, self.lifecycle.try_lock_until(end)?))
+                            },
+                        )
                         .ok_or(SubmitError::RetryExhausted)?,
                     _ => (self.read(), self.lifecycle.lock()),
                 };
@@ -2262,6 +2265,76 @@ mod tests {
             gateway.submit_import(Arc::clone(&child), 1, &chain, budget),
             Err(SubmitError::RetryExhausted)
         );
+        let retried = gateway.retry_orphans(&Confirmed(Coins(vec![])), 2);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].wtxid, child.wtxid());
+        assert_eq!(retried[0].result, Ok(SubmitOutcome::AlreadyConfirmed));
+    }
+
+    // MPL-04
+    #[test]
+    fn cancelled_import_cannot_clean_up_orphans_after_a_lock_wait() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct ConfirmedAtHandoff(AtomicBool);
+        impl AdmissionChain for ConfirmedAtHandoff {
+            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+                Some(ChainAdmissionSnapshot::default())
+            }
+
+            fn is_confirmed(&self, _: Txid) -> Option<bool> {
+                self.0.store(true, Ordering::Release);
+                Some(true)
+            }
+        }
+
+        let gateway = gateway();
+        let (parent, child) = parent_and_child();
+        assert!(matches!(
+            gateway.submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &Coins(vec![])
+            ),
+            Ok(SubmitOutcome::Held { .. })
+        ));
+        gateway.chain_changed(&[parent.txid()]);
+        let chain = ConfirmedAtHandoff(AtomicBool::new(false));
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let lifecycle = gateway.lifecycle.lock();
+        std::thread::scope(|scope| {
+            let admission = scope.spawn(|| {
+                gateway.submit_import(
+                    Arc::clone(&child),
+                    1,
+                    &chain,
+                    SnapshotBudget {
+                        deadline,
+                        cancelled: &|| {
+                            assert!(!gateway.pool.is_locked());
+                            cancelled.load(Ordering::Acquire)
+                        },
+                    },
+                )
+            });
+            while !chain.0.load(Ordering::Acquire) || !gateway.pool.is_locked() {
+                assert!(
+                    Instant::now() < deadline,
+                    "import never waited for the orphan table"
+                );
+                std::thread::yield_now();
+            }
+            cancelled.store(true, Ordering::Release);
+            drop(lifecycle);
+            assert!(matches!(
+                admission.join(),
+                Ok(Err(SubmitError::RetryExhausted))
+            ));
+        });
         let retried = gateway.retry_orphans(&Confirmed(Coins(vec![])), 2);
         assert_eq!(retried.len(), 1);
         assert_eq!(retried[0].wtxid, child.wtxid());

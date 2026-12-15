@@ -87,6 +87,20 @@ impl SnapshotBudget<'_> {
         check_deadline(self.deadline)
     }
 
+    pub(crate) fn lock_for_update<T>(
+        self,
+        mut try_now: impl FnMut() -> Option<T>,
+        mut wait_until: impl FnMut(Instant) -> Option<T>,
+    ) -> Option<T> {
+        self.wait(|end| {
+            if let Some(guards) = try_now() {
+                return Some(guards);
+            }
+            drop(wait_until(end));
+            None
+        })
+    }
+
     pub(crate) fn wait<T>(self, mut acquire: impl FnMut(Instant) -> Option<T>) -> Option<T> {
         const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
