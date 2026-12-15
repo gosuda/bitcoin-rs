@@ -4131,7 +4131,7 @@ mod tests {
     // P2P-05
     #[test]
     fn warm_stall_needs_one_descendant_and_a_full_silent_interval()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> crate::test_support::TestResult {
         let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
         let mut stager = test_stager(&window);
         let mut tree = test_tree();
