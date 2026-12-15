@@ -45,7 +45,7 @@ The [option declarations](../crates/node/src/options.rs) use flat TOML keys. For
 | --- | --- | --- |
 | `--pool` / `pool` | Boolean; `false` | Enables PPLNS. |
 | `--pool-solo` / `pool_solo` | Bitcoin address; unset | Enables solo SV1 without `--pool`. |
-| `--pool-v1-bind` / `pool_v1_bind` | Socket address; unset | Required for solo. For PPLNS, specify SV1, SV2, or both. Example: `127.0.0.1:3333`. |
+| `--pool-v1-bind` / `pool_v1_bind` | Socket address; unset | SV1 listener address, for example `127.0.0.1:3333`. Required for solo. For SV2-only PPLNS, omit this option and use `--pool-sv2-bind` instead. |
 | `--pool-allow-non-loopback` / `pool_allow_non_loopback` | Boolean; `false` | Explicit permission for non-loopback mining binds. |
 | `--pool-share-difficulty` / `pool_share_difficulty` | Exact plain-decimal string; required | Initial share difficulty. |
 | `--pool-max-connections` / `pool_max_connections` | Positive `u32`; `128` | Aggregate live connection limit across SV1 and SV2. |
