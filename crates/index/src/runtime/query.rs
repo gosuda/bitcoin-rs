@@ -988,6 +988,7 @@ impl DerivedIndexQuery for DerivedIndexQueryEngine {
         let ready = || {
             !self.generation.is_revoked()
                 && !self.runtime.should_stop()
+                && !self.runtime.tweaks_failed()
                 && self.at_expected_tip(tip)
         };
         let revision = self.runtime.revision();
@@ -1004,7 +1005,6 @@ impl DerivedIndexQuery for DerivedIndexQueryEngine {
             u64::try_from(crate::types::TWEAK_DECODE_BYTES).unwrap_or(u64::MAX),
         )
         .ok_or_else(not_ready)?;
-        // The reader checks the tweak watermark and block row in one snapshot.
         let result = self.reader.block_tweaks(expected, tip, taproot_active)?;
         if !ready() || self.runtime.revision() != revision {
             return Err(not_ready());

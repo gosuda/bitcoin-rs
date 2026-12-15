@@ -721,10 +721,12 @@ impl Worker {
     pub(super) fn drain_facts_into_buffer(&self) {
         if let Some(rx) = &self.facts_rx {
             let mut buffer = self.buffered_facts.lock();
+            #[cfg(feature = "silent-payments")]
+            let queue_tweaks = self.silent_payments.is_some() && !self.runtime.tweaks_failed();
             for facts in rx.try_iter().take(rx.len()) {
                 let group = QueuedFacts::new(facts, self.facts_charge.clone());
                 #[cfg(feature = "silent-payments")]
-                if self.silent_payments.is_some() {
+                if queue_tweaks {
                     buffer.push_with_tweaks(group, self.enabled);
                     continue;
                 }

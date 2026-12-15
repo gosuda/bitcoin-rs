@@ -182,6 +182,8 @@ pub struct DerivedIndexRuntime {
     pub(super) shutdown: AtomicBool,
     cancel: LatchWriter,
     pub(super) failed: AtomicBool,
+    #[cfg(feature = "silent-payments")]
+    tweaks_failed: AtomicBool,
     wake_tx: Sender<()>,
     failure_message: RwLock<Option<CompactString>>,
     compact_filter_failure: RwLock<Option<CompactString>>,
@@ -202,6 +204,8 @@ impl DerivedIndexRuntime {
             shutdown: AtomicBool::new(false),
             cancel: LatchWriter::new(),
             failed: AtomicBool::new(false),
+            #[cfg(feature = "silent-payments")]
+            tweaks_failed: AtomicBool::new(false),
             wake_tx,
             failure_message: RwLock::new(None),
             compact_filter_failure: RwLock::new(None),
@@ -392,6 +396,11 @@ impl DerivedIndexRuntime {
     #[must_use]
     pub(crate) fn should_stop(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn tweaks_failed(&self) -> bool {
+        self.tweaks_failed.load(Ordering::Acquire)
     }
 
     pub fn request_shutdown(&self) {
@@ -672,7 +681,6 @@ pub struct DerivedIndexOpenSpec {
     pub storage_backend: bitcoin_rs_storage::StorageBackend,
     pub epoch: u64,
     pub enabled: IndexCapabilities,
-    /// Network activation rules for the opt-in silent payment index.
     pub silent_payments: Option<bitcoin_rs_consensus::primitives::Network>,
     pub rollback_rebuild_cutover: u32,
     pub canonical_data_root: PathBuf,
@@ -9608,7 +9616,7 @@ mod recovery_tests {
     }
 
     #[cfg(feature = "silent-payments")]
-    // IDX-06, IDX-07
+    // IDX-04, IDX-06, IDX-07
     #[test]
     fn tweaks_resume_from_their_own_mark_and_rewind_replaced_hashes() {
         use bitcoin_rs_consensus::primitives::Network;
@@ -9657,8 +9665,10 @@ mod recovery_tests {
             Some(at(&tip))
         );
         f.restore_bodies(prefix);
-        assert_eq!(h.watermarks().tx_lookup, Some(at(&tip)));
+        assert_eq!(h.watermarks(), IndexWatermarks::default());
         h.worker.enabled = IndexCapabilities::TX_LOOKUP;
+        h.settle(&mut None);
+        h.assert_at(&tip);
 
         let replacement = f.tip(f.b[1]);
         h.set_tip(&replacement);
@@ -9682,6 +9692,46 @@ mod recovery_tests {
                 .0,
             f.b[0].1
         );
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-03, IDX-06, IDX-07
+    #[test]
+    fn corrupt_tweak_rollback_preserves_tx_queries_and_refuses_the_returning_branch() {
+        use bitcoin_rs_consensus::primitives::Network;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        h.worker.silent_payments = Some(Network::Regtest);
+        let query = Arc::unwrap_or_clone(h.query_engine(&f, h.worker.enabled))
+            .with_silent_payments(h.worker.silent_payments);
+        let original = f.tip(f.a[1]);
+        let first = at(&f.tip(f.a[0]));
+        h.set_tip(&original);
+        h.settle(&mut None);
+        assert_eq!(
+            query
+                .block_tweaks(first, at(&original), true)
+                .expect("indexed prefix")
+                .hash
+                .0,
+            f.a[0].1
+        );
+        h.store
+            .put(ColumnFamily::IdxMeta, b"bip352/\x00\x00\x00\x02", &[0])
+            .expect("damage the published tip row");
+        let absent = Txid(Hash256::from_le_bytes(&[0; 32]));
+        for tip in [f.tip(f.b[1]), original] {
+            h.set_tip(&tip);
+            h.settle(&mut None);
+            h.assert_at(&tip);
+            assert!(query.index_info().expect("tx progress").synced);
+            assert!(matches!(query.transaction(&absent), Ok(None)));
+            assert!(matches!(
+                query.block_tweaks(first, at(&tip), true),
+                Err(crate::TweakIndexError::NotReady { .. })
+            ));
+        }
     }
 
     #[cfg(feature = "silent-payments")]

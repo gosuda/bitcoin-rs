@@ -117,17 +117,31 @@ impl Worker {
         #[cfg(feature = "silent-payments")]
         let action = if let Some(network) = self.silent_payments
             && pending.is_none()
+            && !self.runtime.tweaks_failed()
         {
-            match (action, self.reconcile_tweaks(network)?) {
-                (ReconcileAction::Progressed, _) | (_, ReconcileAction::Progressed) => {
+            match (action, self.reconcile_tweaks(network)) {
+                (action, Err(DerivedIndexWorkerError::Tweaks(error))) => {
+                    self.runtime
+                        .tweaks_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.buffered_facts.lock().tweaks = super::catch_up::FactsQueue::default();
+                    log::error!("silent payment index unavailable until restart: {error}");
+                    action
+                }
+                (_, Err(error)) => return Err(error),
+                (ReconcileAction::Progressed, _) | (_, Ok(ReconcileAction::Progressed)) => {
                     ReconcileAction::Progressed
                 }
-                (_, ReconcileAction::Stalled) => ReconcileAction::Stalled,
+                (_, Ok(ReconcileAction::Stalled)) => ReconcileAction::Stalled,
                 (action, _) => action,
             }
         } else {
             action
         };
+        #[cfg(feature = "silent-payments")]
+        if self.enabled.is_empty() && self.runtime.tweaks_failed() {
+            self.clear_buffered_facts();
+        }
         if !matches!(action, ReconcileAction::CaughtUp) {
             return Ok(action);
         }
@@ -166,16 +180,16 @@ impl Worker {
         if self.has_facts_gap() {
             self.clear_buffered_facts();
         }
-        #[cfg(feature = "silent-payments")]
-        if self.enabled.is_empty() && self.silent_payments.is_some() {
-            return Ok(ReconcileAction::CaughtUp);
-        }
         let leftover = self.enabled.leftover(watermarks);
         if !leftover.is_empty() {
             self.writer
                 .reset_capabilities(leftover)
                 .map_err(DerivedIndexWorkerError::Index)?;
             return Ok(ReconcileAction::Progressed);
+        }
+        #[cfg(feature = "silent-payments")]
+        if self.enabled.is_empty() && self.silent_payments.is_some() {
+            return Ok(ReconcileAction::CaughtUp);
         }
 
         if pending.is_some() {
