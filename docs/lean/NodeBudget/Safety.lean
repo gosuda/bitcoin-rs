@@ -274,6 +274,7 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
       | exact hMdbx
       | (intro h1; exfalso; rename_i he; exact he.1 h1)
 
+-- BUD-05
 theorem background_capacity_is_independent_of_receive (s : State) (amt : Nat)
     (room : nonReceiveCommitted s + amt ≤ totalBudget - receiveCap) :
     step s (.reserveFactsQueue amt) = { s with reservedFactsQueue := s.reservedFactsQueue + amt } ∧
