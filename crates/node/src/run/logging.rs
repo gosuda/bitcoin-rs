@@ -1,17 +1,9 @@
 use std::collections::BTreeMap;
-use std::io::IsTerminal as _;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bitcoin_rs_wire::context::{LoggingControl, LoggingError};
-use parking_lot::Mutex;
-use tracing::Level;
-use tracing_subscriber::{
-    EnvFilter, Layer, Registry,
-    filter::{FilterExt as _, LevelFilter, Targets},
-    layer::{Filter, SubscriberExt},
-    reload,
-    util::SubscriberInitExt as _,
-};
+use log::{Level, LevelFilter, Log, Metadata, Record};
+use parking_lot::RwLock;
 
 const CATEGORIES: &[(&str, &[&str])] = &[
     (
@@ -57,98 +49,90 @@ const CATEGORIES: &[(&str, &[&str])] = &[
 ];
 
 type Overrides = [Option<bool>; CATEGORIES.len()];
-type RuntimeFilter = Box<dyn Filter<Registry> + Send + Sync>;
 
-struct RuntimeLogging {
-    startup: String,
+pub(super) struct Categories {
     defaults: [bool; CATEGORIES.len()],
-    overrides: Mutex<Overrides>,
-    handle: reload::Handle<RuntimeFilter, Registry>,
+    overrides: RwLock<Overrides>,
 }
 
-pub(super) fn install(startup: String) -> Option<Arc<dyn LoggingControl>> {
-    let (filter, logging) = RuntimeLogging::new(startup).ok()?;
-    let subscriber = tracing_subscriber::registry();
-    let output = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
-    let installed = if std::io::stderr().is_terminal() {
-        subscriber
-            .with(output.with_target(true).with_filter(filter))
-            .try_init()
-    } else {
-        subscriber
-            .with(output.json().with_filter(filter))
-            .try_init()
-    };
-    installed.ok()?;
-    Some(Arc::new(logging))
-}
+struct Control(Weak<Categories>);
 
-fn startup_categories(startup: &str) -> [bool; CATEGORIES.len()] {
-    let mut levels = Targets::new();
-    for directive in startup.split(',') {
-        let Ok(parsed) = directive.parse::<Targets>() else {
-            continue;
-        };
-        if let Some(level) = parsed.default_level() {
-            levels = levels.with_default(level);
-        }
-        levels = levels.with_targets(parsed.iter());
-    }
-    std::array::from_fn(|i| {
-        CATEGORIES[i].1.iter().any(|&root| {
-            levels.would_enable(root, &Level::DEBUG)
-                || levels
-                    .iter()
-                    .any(|(target, level)| target.starts_with(root) && level >= LevelFilter::DEBUG)
+impl Categories {
+    pub(super) fn new(levels: &[(String, LevelFilter)]) -> Arc<Self> {
+        let defaults = std::array::from_fn(|i| {
+            CATEGORIES[i].1.iter().any(|&root| {
+                threshold(levels, root) >= LevelFilter::Debug
+                    || levels.iter().any(|(target, level)| {
+                        target.starts_with(root) && *level >= LevelFilter::Debug
+                    })
+            })
+        });
+        Arc::new(Self {
+            defaults,
+            overrides: RwLock::new([None; CATEGORIES.len()]),
         })
-    })
-}
-
-impl RuntimeLogging {
-    fn new(
-        startup: String,
-    ) -> Result<(reload::Layer<RuntimeFilter, Registry>, Self), LoggingError> {
-        let initial: RuntimeFilter =
-            Box::new(EnvFilter::try_new(&startup).map_err(|_| LoggingError::Unavailable)?);
-        let (filter, handle) = reload::Layer::new(initial);
-        let defaults = startup_categories(&startup);
-        Ok((
-            filter,
-            Self {
-                startup,
-                defaults,
-                overrides: Mutex::new([None; CATEGORIES.len()]),
-                handle,
-            },
-        ))
     }
 
-    fn filter(&self, overrides: &Overrides) -> Result<RuntimeFilter, LoggingError> {
-        let startup = EnvFilter::try_new(&self.startup).map_err(|_| LoggingError::Unavailable)?;
-        let mut include = Targets::new();
-        let mut cap = Targets::new().with_default(LevelFilter::TRACE);
-        for (&(_, targets), &active) in CATEGORIES.iter().zip(overrides) {
-            match active {
-                Some(true) => {
-                    include =
-                        include.with_targets(targets.iter().map(|&target| (target, Level::DEBUG)));
-                }
-                Some(false) => {
-                    cap = cap.with_targets(targets.iter().map(|&target| (target, Level::INFO)));
-                }
-                None => {}
-            }
+    pub(super) fn control(self: &Arc<Self>) -> Arc<dyn LoggingControl> {
+        Arc::new(Control(Arc::downgrade(self)))
+    }
+
+    pub(super) fn override_level(&self, target: &str, level: Level) -> Option<bool> {
+        let i = CATEGORIES
+            .iter()
+            .position(|(_, roots)| roots.iter().any(|root| target.starts_with(root)))?;
+        let active = self.overrides.read()[i];
+        match active {
+            Some(true) if level <= Level::Debug => Some(true),
+            Some(false) if level > Level::Info => Some(false),
+            _ => None,
         }
-        Ok(startup.or(include).and(cap).boxed())
     }
 }
 
-impl LoggingControl for RuntimeLogging {
+fn threshold(levels: &[(String, LevelFilter)], target: &str) -> LevelFilter {
+    levels
+        .iter()
+        .find(|(prefix, _)| target.starts_with(prefix))
+        .map_or(LevelFilter::Off, |(_, level)| *level)
+}
+
+pub(super) struct Logger<F> {
+    pub(super) categories: Arc<Categories>,
+    pub(super) levels: Vec<(String, LevelFilter)>,
+    pub(super) emit: F,
+}
+
+impl<F: Fn(&Record<'_>) -> std::io::Result<()> + Send + Sync> Log for Logger<F> {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        let target = metadata.target();
+        let level = metadata.level();
+        self.categories
+            .override_level(target, level)
+            .unwrap_or_else(|| level <= threshold(&self.levels, target))
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if self.enabled(record.metadata()) && (self.emit)(record).is_err() {
+            metrics::counter!("node.log.write_failures").increment(1);
+        }
+    }
+
+    fn flush(&self) {
+        use std::io::Write as _;
+        if std::io::stderr().flush().is_err() {
+            metrics::counter!("node.log.write_failures").increment(1);
+        }
+    }
+}
+
+impl LoggingControl for Control {
     fn logging(
         &self,
         include: &[&str],
         exclude: &[&str],
     ) -> Result<BTreeMap<&'static str, bool>, LoggingError> {
+        let categories = self.0.upgrade().ok_or(LoggingError::Unavailable)?;
         let mut requested = [None; CATEGORIES.len()];
         for (names, active) in [(include, true), (exclude, false)] {
             for &name in names {
@@ -163,182 +147,153 @@ impl LoggingControl for RuntimeLogging {
                 }
             }
         }
-        let mut overrides = self.overrides.lock();
-        let next = std::array::from_fn(|i| requested[i].or(overrides[i]));
-        if next != *overrides {
-            self.handle
-                .reload(self.filter(&next)?)
-                .map_err(|_| LoggingError::Unavailable)?;
-            *overrides = next;
+        let current = if include.is_empty() && exclude.is_empty() {
+            *categories.overrides.read()
         } else {
-            self.handle
-                .with_current(|_| ())
-                .map_err(|_| LoggingError::Unavailable)?;
-        }
-        drop(overrides);
+            let mut overrides = categories.overrides.write();
+            *overrides = std::array::from_fn(|i| requested[i].or(overrides[i]));
+            *overrides
+        };
         Ok(CATEGORIES
             .iter()
             .enumerate()
-            .map(|(i, &(name, _))| (name, next[i].unwrap_or(self.defaults[i])))
+            .map(|(i, &(name, _))| (name, current[i].unwrap_or(categories.defaults[i])))
             .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
-
-    use tracing_subscriber::filter::dynamic_filter_fn;
-
     use super::*;
-
-    #[derive(Default)]
-    struct Buffer(Mutex<Vec<u8>>);
-
-    impl Write for &Buffer {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.lock().flush()
-        }
-    }
-
-    #[derive(Default)]
-    struct Capture {
-        emitted: Arc<Buffer>,
-        logged: Arc<Buffer>,
-    }
-
-    impl Capture {
-        #[track_caller]
-        fn assert_messages(&self, emitted: &[&str], logged: &[&str]) {
-            for (buffer, expected) in [(&self.emitted, emitted), (&self.logged, logged)] {
-                let mut bytes = buffer.0.lock();
-                let actual = String::from_utf8_lossy(&bytes);
-                assert!(
-                    actual.lines().eq(expected.iter().copied()),
-                    "expected {expected:?}, got {actual:?}"
-                );
-                bytes.clear();
-            }
-        }
-    }
+    use parking_lot::Mutex;
 
     fn with_logging(
         startup: &str,
-        test: impl FnOnce(&dyn LoggingControl, &Capture) -> Result<(), LoggingError>,
+        test: impl FnOnce(&dyn LoggingControl, &dyn Log) -> Result<(), LoggingError>,
     ) -> Result<(), LoggingError> {
-        let (filter, logging) = RuntimeLogging::new(startup.to_owned())?;
-        let capture = Capture::default();
-        let output = |writer| {
-            tracing_subscriber::fmt::layer()
-                .without_time()
-                .with_ansi(false)
-                .with_level(false)
-                .with_target(false)
-                .with_writer(writer)
+        let levels = super::super::startup_levels(startup);
+        let categories = Categories::new(&levels);
+        let control = categories.control();
+        let logger = Logger {
+            levels,
+            categories,
+            emit: |_: &Record<'_>| -> std::io::Result<()> { panic!("unexpected record") },
         };
-        let logged = output(Arc::clone(&capture.logged)).with_filter(filter);
-        let dynamic_control = output(Arc::clone(&capture.emitted))
-            .with_filter(dynamic_filter_fn(|meta, _| meta.is_event()));
-        let subscriber = tracing_subscriber::registry().with(logged.and_then(dynamic_control));
-        tracing::subscriber::with_default(subscriber, || test(&logging, &capture))
+        test(control.as_ref(), &logger)
+    }
+
+    fn enabled(logger: &dyn Log, target: &str, level: Level) -> bool {
+        logger.enabled(&Metadata::builder().level(level).target(target).build())
     }
 
     #[test]
     fn reload_controls_live_targets_without_replacing_startup_directives()
     -> Result<(), LoggingError> {
-        with_logging(
-            "warn,bitcoin_rs_chain::connect=trace,rocksdb=error",
-            |logging, capture| {
-                let check = |expected: &[&str]| {
-                    tracing::debug!(target: "bitcoin_rs_p2p::listener", "listener");
-                    tracing::debug!(target: "bitcoin_rs_node::p2p::sync::headers", "headers");
-                    tracing::info!(target: "bitcoin_rs_p2p::listener", "net-info");
-                    tracing::trace!(target: "bitcoin_rs_chain::connect", "connect");
-                    tracing::debug!(target: "bitcoin_rs_wire::handlers::chain", "rpc");
-                    tracing::warn!(target: "rocksdb", "rocks-warn");
-                    tracing::error!(target: "rocksdb", "rocks-error");
-                    capture.assert_messages(
-                        &[
-                            "listener",
-                            "headers",
-                            "net-info",
-                            "connect",
-                            "rpc",
-                            "rocks-warn",
-                            "rocks-error",
-                        ],
-                        expected,
-                    );
-                };
-                let initial = logging.logging(&[], &[])?;
-                assert!(!initial["net"] && initial["validation"]);
-                check(&["connect", "rocks-error"]);
-                let updated = logging.logging(&["net", "rpc", "validation"], &[])?;
-                assert!(updated["net"] && updated["rpc"] && updated["validation"]);
-                check(&[
-                    "listener",
-                    "headers",
-                    "net-info",
-                    "connect",
-                    "rpc",
-                    "rocks-error",
-                ]);
-                let updated = logging.logging(&[], &["net"])?;
-                assert!(!updated["net"] && updated["rpc"]);
-                check(&["connect", "rpc", "rocks-error"]);
+        let levels =
+            super::super::startup_levels("warn,bitcoin_rs_chain::connect=trace,rocksdb=error");
+        let categories = Categories::new(&levels);
+        let control = categories.control();
+        let messages = Mutex::new(Vec::new());
+        let logger = Logger {
+            levels,
+            categories,
+            emit: |record: &Record<'_>| {
+                messages.lock().push(record.args().to_string());
                 Ok(())
             },
-        )
+        };
+        let check = |expected: &[&str]| {
+            for (level, target, text) in [
+                (Level::Debug, "bitcoin_rs_p2p::listener", "listener"),
+                (
+                    Level::Debug,
+                    "bitcoin_rs_node::p2p::sync::headers",
+                    "headers",
+                ),
+                (Level::Info, "bitcoin_rs_p2p::listener", "net-info"),
+                (Level::Trace, "bitcoin_rs_chain::connect", "connect"),
+                (Level::Debug, "bitcoin_rs_wire::handlers::chain", "rpc"),
+                (Level::Warn, "rocksdb", "rocks-warn"),
+                (Level::Error, "rocksdb", "rocks-error"),
+            ] {
+                logger.log(
+                    &Record::builder()
+                        .level(level)
+                        .target(target)
+                        .args(format_args!("{text}"))
+                        .build(),
+                );
+            }
+            assert_eq!(std::mem::take(&mut *messages.lock()), expected);
+        };
+        let initial = control.logging(&[], &[])?;
+        assert!(!initial["net"] && initial["validation"]);
+        check(&["connect", "rocks-error"]);
+        let updated = control.logging(&["net", "rpc", "validation"], &[])?;
+        assert!(updated["net"] && updated["rpc"] && updated["validation"]);
+        check(&[
+            "listener",
+            "headers",
+            "net-info",
+            "connect",
+            "rpc",
+            "rocks-error",
+        ]);
+        let updated = control.logging(&[], &["net"])?;
+        assert!(!updated["net"] && updated["rpc"]);
+        check(&["connect", "rpc", "rocks-error"]);
+        Ok(())
     }
 
     #[test]
     fn exclusions_win_over_all_and_startup_debug_without_silencing_info() -> Result<(), LoggingError>
     {
-        with_logging("debug", |logging, capture| {
-            let check = |expected: &[&str]| {
-                tracing::debug!(target: "bitcoin_rs_p2p::handshake", "handshake");
-                tracing::info!(target: "bitcoin_rs_p2p::handshake", "net-info");
-                tracing::debug!(target: "bitcoin_rs_mempool::fee_history", "fees");
-                tracing::debug!(target: "bitcoin_rs_node::tx_ingress", "ingress");
-                tracing::debug!(target: "unrelated", "unrelated");
-                capture.assert_messages(
-                    &["handshake", "net-info", "fees", "ingress", "unrelated"],
-                    expected,
-                );
-            };
+        with_logging("debug", |logging, logger| {
             let status = logging.logging(&["all", "net"], &["net"])?;
             assert!(
                 status
                     .iter()
                     .all(|(&name, &active)| active == (name != "net"))
             );
-            check(&["net-info", "fees", "ingress", "unrelated"]);
+            assert!(!enabled(logger, "bitcoin_rs_p2p::handshake", Level::Debug));
+            assert!(enabled(logger, "bitcoin_rs_p2p::handshake", Level::Info));
+            assert!(enabled(
+                logger,
+                "bitcoin_rs_mempool::fee_history",
+                Level::Debug
+            ));
+            assert!(enabled(logger, "bitcoin_rs_node::tx_ingress", Level::Debug));
             let status = logging.logging(&[], &["1"])?;
             assert!(status.values().all(|active| !active));
-            check(&["net-info", "unrelated"]);
+            assert!(!enabled(
+                logger,
+                "bitcoin_rs_node::tx_ingress",
+                Level::Debug
+            ));
+            assert!(enabled(logger, "unrelated", Level::Debug));
             Ok(())
         })
     }
 
     #[test]
     fn all_aliases_enable_only_the_mapped_targets() -> Result<(), LoggingError> {
-        with_logging("info", |logging, capture| {
-            let check = |expected: &[&str]| {
-                tracing::debug!(target: "bitcoin_rs_node::state::storage", "read");
-                tracing::debug!(target: "unrelated", "unrelated");
-                capture.assert_messages(&["read", "unrelated"], expected);
-            };
+        with_logging("info", |logging, logger| {
             for alias in ["all", "1", ""] {
-                let enabled = logging.logging(&[alias], &[])?;
-                assert!(enabled.values().all(|active| *active));
-                check(&["read"]);
+                let enabled_flags = logging.logging(&[alias], &[])?;
+                assert!(enabled_flags.values().all(|active| *active));
+                assert!(enabled(
+                    logger,
+                    "bitcoin_rs_node::state::storage",
+                    Level::Debug
+                ));
+                assert!(!enabled(logger, "unrelated", Level::Debug));
                 let disabled = logging.logging(&[], &[alias])?;
                 assert!(disabled.values().all(|active| !active));
-                check(&[]);
+                assert!(!enabled(
+                    logger,
+                    "bitcoin_rs_node::state::storage",
+                    Level::Debug
+                ));
             }
             Ok(())
         })
@@ -346,35 +301,31 @@ mod tests {
 
     #[test]
     fn unknown_categories_do_not_partially_apply_either_list() -> Result<(), LoggingError> {
-        with_logging("info", |logging, capture| {
+        with_logging("info", |logging, logger| {
             let before = logging.logging(&["rpc"], &[])?;
             for (include, exclude) in [
                 (&["net", "bad"][..], &[][..]),
                 (&["net"][..], &["rpc", "bad"][..]),
             ] {
-                assert!(matches!(
-                    logging.logging(include, exclude),
-                    Err(LoggingError::UnknownCategory(name)) if name == "bad"
-                ));
+                assert!(
+                    matches!(logging.logging(include, exclude), Err(LoggingError::UnknownCategory(name)) if name == "bad")
+                );
                 assert_eq!(logging.logging(&[], &[])?, before);
-                tracing::debug!(target: "bitcoin_rs_p2p", "net");
-                tracing::debug!(target: "bitcoin_rs_wire::handlers", "rpc");
-                capture.assert_messages(&["net", "rpc"], &["rpc"]);
+                assert!(!enabled(logger, "bitcoin_rs_p2p", Level::Debug));
+                assert!(enabled(logger, "bitcoin_rs_wire::handlers", Level::Debug));
             }
             Ok(())
         })
     }
 
     #[test]
-    fn detached_subscriber_cannot_report_or_mutate_logging() -> Result<(), LoggingError> {
-        let (filter, logging) = RuntimeLogging::new("info".to_owned())?;
-        drop(filter);
+    fn detached_logger_cannot_report_or_mutate_logging() {
+        let logging = Categories::new(&[]).control();
         for include in [&[][..], &["net"][..]] {
             assert!(matches!(
                 logging.logging(include, &[]),
                 Err(LoggingError::Unavailable)
             ));
         }
-        Ok(())
     }
 }

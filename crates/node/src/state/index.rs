@@ -152,7 +152,7 @@ impl DerivedIndexHost {
             }
             return Ok(());
         }
-        tracing::warn!("derived-index worker still blocked; abandoning join");
+        log::warn!("derived-index worker still blocked; abandoning join");
         worker.generation.revoke();
         enabled.lifecycle.store(Arc::new(
             bitcoin_rs_index::runtime::DerivedIndexLifecycle::ShutdownAbandoned,
