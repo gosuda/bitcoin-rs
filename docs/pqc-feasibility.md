@@ -499,12 +499,26 @@ failure selection. They do not isolate the cost of one opcode.
 | Mixed | 1 | 9459 (8139–9963) | 5218 (5146–6915) | 9130 (6780–9247) |
 | Mixed | 4 | 6485 (4982–8095) | 6068 (5622–7857) | 5392 (5048–6320) |
 
-Use the command above with `rounds=5 max-checks=4`. Set
-`RAYON_NUM_THREADS` to the worker count. Use `max-inputs=1` with
-`ml-dsa-44`, `slh-dsa-sha2-128s`, `falcon-512` or `schnorr` separately.
-Use `max-inputs=4 mixed` for 16 checks. Each post-quantum input repeats
-one signature four times. These runs do not justify a change to validation
-weights or predict full-block throughput.
+Run each case from the repository root. For example, this command runs
+one ML-DSA-44 input with four checks on one worker:
+
+```sh
+PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=1 \
+  cargo bench --locked -p bitcoin-rs-consensus --no-default-features \
+  --features p2mr-pqsig --bench pq_block_validation --profile test \
+  -- rounds=5 max-inputs=1 max-checks=4 ml-dsa-44
+```
+
+Run `ml-dsa-44`, `slh-dsa-sha2-128s`, `falcon-512`, `schnorr` and `mixed`
+separately, in that order. For `mixed`, set `max-inputs=4` for 16 checks.
+For each case, set `RAYON_NUM_THREADS` first to `1`, then to `4`.
+Repeat the sequence five times. Reverse both the case order and the
+worker order on the second and fourth passes. The table shows both
+worker counts for `mixed` and only the single-worker results for the
+other cases.
+
+Each post-quantum input repeats one signature four times. These runs do
+not justify a change to validation weights or predict full-block throughput.
 
 For a separate stack measurement, use the `measure` mode of the same
 benchmark executable. Read each row by ID from the `vectors` array in
