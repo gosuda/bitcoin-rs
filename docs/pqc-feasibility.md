@@ -983,8 +983,14 @@ and signing in external processes.
      the original output stays unspent.
    - The default profile and Core refuse the valid ML-DSA-44 spend with the
      same reply, `bad-txns-nonstandard-inputs`.
+   - A loopback peer sends a changed signature for each scheme. After the
+     node admits a separate valid spend from that peer, only that spend is
+     in the mempool. The peer then sends the original three spends. Each
+     keeps the same transaction ID as its changed version. The test reads
+     back the full transaction, including the witness, and compares it
+     with the signed bytes.
 
-   No process test sends a spend over the peer-to-peer network. The
+   The peer test covers admission, not forwarding to a second peer. The
    wallet path is not covered.
 6. Partly established. One host measured the script validation time and the
    peak memory of full blocks

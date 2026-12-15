@@ -601,6 +601,57 @@ fn the_profile_admits_and_mines_post_quantum_spends_into_a_block_core_accepts_an
     Ok(())
 }
 
+// MPL-04, POL-07, SCR-07
+#[cfg(feature = "p2mr-pqsig")]
+#[test]
+fn peer_admission_keeps_the_valid_witness_after_a_changed_p2mr_signature() -> Result {
+    use std::time::Duration;
+
+    use bitcoin_rs_consensus::primitives::unix_time_secs;
+    use bitcoin_rs_e2e::helpers::{mempool_txids, wait_for_mempool_tx};
+    use bitcoin_rs_e2e::process_peer::ProcessPeer;
+
+    let mut core = ProcessNode::spawn(Kind::Core)?;
+    let mut node = ProcessNode::spawn_with(Kind::BitcoinRs, &node_options(true))?;
+    core.rpc("setmocktime", &json!([unix_time_secs()]))?;
+    let mut chain = p2mr_chain(&mut core, &mut [&mut node])?;
+    assert_eq!(
+        node.rpc("getblockchaininfo", &json!([]))?["initialblockdownload"],
+        json!(false)
+    );
+    assert!(mempool_txids(&mut node)?.is_empty());
+
+    let dest = funding_address()?.script_pubkey();
+    let spends = [
+        (chain.ml_dsa_spend(4, &dest)?, 1_000),
+        (chain.slh_dsa_spend(5, &dest)?, 1_000),
+        (chain.falcon_spend(7, &dest)?, 111),
+    ];
+    let mut peer = ProcessPeer::connect(&node)?;
+    for (spend, offset) in &spends {
+        let changed = forge(spend, *offset);
+        assert_eq!(changed.compute_txid(), spend.compute_txid());
+        assert_ne!(changed.compute_wtxid(), spend.compute_wtxid());
+        peer.send_transaction(&changed)?;
+    }
+
+    let marker = chain.ml_dsa_spend(2, &dest)?;
+    let marker_id = marker.compute_txid().to_string();
+    peer.send_transaction(&marker)?;
+    wait_for_mempool_tx(&mut node, &marker_id, Duration::from_secs(10))?;
+    assert_eq!(mempool_txids(&mut node)?, [marker_id]);
+
+    for (spend, _) in spends {
+        let txid = spend.compute_txid().to_string();
+        peer.send_transaction(&spend)?;
+        wait_for_mempool_tx(&mut node, &txid, Duration::from_secs(10))?;
+        let raw = node.rpc("getrawtransaction", &json!([txid, false]))?;
+        let expected = tx_hex(&spend);
+        assert!(raw.as_str() == Some(&expected), "wrong witness for {txid}");
+    }
+    Ok(())
+}
+
 // SCR-07
 #[cfg(not(feature = "p2mr-pqsig"))]
 #[test]
