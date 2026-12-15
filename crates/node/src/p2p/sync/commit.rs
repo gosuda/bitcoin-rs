@@ -200,16 +200,11 @@ impl BlockSync {
             open.blocks.len()
         );
         let payloads: Vec<&BlockImage> = open.blocks.iter().map(DrainedBlock::payload).collect();
-        match self.chain.close_epoch(&payloads) {
-            Ok(committed) => {
-                self.credit_committed_blocks(&open.blocks[..committed]);
-                open.blocks.clear();
-                true
-            }
+        let (committed, settled) = match self.chain.close_epoch(&payloads) {
+            Ok(committed) => (committed, true),
             Err(error) if error.disposition == WindowApplyDisposition::Fatal => {
                 self.note_fatal_settlement(error.applied, &error.source);
-                open.blocks.clear();
-                false
+                (error.applied, false)
             }
             Err(error) => {
                 open.last_connect = Some(Instant::now());
@@ -218,9 +213,12 @@ impl BlockSync {
                     open.blocks.len(),
                     error.source
                 );
-                false
+                return false;
             }
-        }
+        };
+        self.credit_committed_blocks(&open.blocks[..committed]);
+        open.blocks.clear();
+        settled
     }
 
     fn drain_blocks_for_apply(&self, staged_count: usize) -> (Vec<DrainedBlock>, usize) {
