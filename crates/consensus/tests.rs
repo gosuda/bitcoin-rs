@@ -7688,6 +7688,73 @@ mod script_p2mr_spend_rules {
         );
     }
 
+    // SCR-06, SCR-07
+    #[test]
+    fn cached_success_without_either_p2mr_rule_cannot_validate_a_forged_signature() {
+        use bitcoin_rs_consensus::kernel::BlockScriptSource;
+        use bitcoin_rs_consensus::primitives::{BlockImage, Network};
+        use bitcoin_rs_consensus::verify_tx::BlockScriptCache;
+        use bitcoin_rs_consensus::{
+            BlockFacts, BlockView, ConsensusError, ScriptEngine, ScriptExecutionCache,
+            ScriptStageTimings, verify_block_input_scripts,
+        };
+
+        let active = P2MR_ACTIVE.union(VerifyFlags::P2MR_PQSIG);
+        let failure = if cfg!(feature = "p2mr-pqsig") {
+            script_error(ScriptErrCode::PqSig)
+        } else {
+            ScriptError::PqVerifiersNotBuilt
+        };
+        let expected = Err(ConsensusError::Script {
+            input_index: 0,
+            reason: failure.to_string(),
+            engine: ScriptEngine::Native,
+        });
+        for id in ["ml_bitflip_sig", "slh_bitflip_sig", "falcon_bitflip_sig"] {
+            let spend = &draft_vectors()
+                .iter()
+                .find(|case| case.id == id)
+                .expect("pinned forged signature")
+                .spend;
+            let mut block = Network::Regtest.genesis_block();
+            block.txs = vec![spend.tx.clone()];
+            let image = BlockImage::from_local(block);
+            let verify = |flags, cache: BlockScriptCache<'_>| {
+                let mut view = BlockView::from_image(&image, BlockFacts::from_image(&image));
+                view.set_resolved(vec![vec![Some(spend.prevouts[0].1.clone())]]);
+                verify_block_input_scripts(
+                    &mut view,
+                    0,
+                    0,
+                    flags,
+                    &mut ScriptStageTimings::default(),
+                    &BlockScriptSource::Native,
+                    cache,
+                )
+            };
+            let wtxid = spend.tx.wtxid();
+            for weaker in [
+                P2MR_ACTIVE,
+                VerifyFlags::MANDATORY.union(VerifyFlags::P2MR_PQSIG),
+            ] {
+                assert_eq!(verify(weaker, BlockScriptCache::Uncached), Ok(()), "{id}");
+                let cache = ScriptExecutionCache::new();
+                cache.insert(wtxid, weaker);
+                assert_eq!(
+                    verify(active, BlockScriptCache::ReadForMining(&cache)),
+                    expected,
+                    "mining {id} after {weaker:?}"
+                );
+                assert_eq!(
+                    verify(active, BlockScriptCache::Consume(&cache)),
+                    expected,
+                    "block validation {id} after {weaker:?}"
+                );
+                assert!(cache.take(wtxid, weaker), "{id} lost the earlier result");
+            }
+        }
+    }
+
     #[cfg(feature = "p2mr-pqsig")]
     mod post_quantum_leaves {
         use super::*;
