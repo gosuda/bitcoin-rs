@@ -1968,15 +1968,15 @@ PYEOF
 }
 
 evaluate_cln() {
-  echo "--- Evaluating target: cln (v26.06.9: single scenario with independent version and getblockfrompeer prerequisites) ---"
+  echo "--- Evaluating target: cln (${CLN_VERSION_TAG}: startup version gate and block retrieval fallback) ---"
   local decision
-  decision="Unmodified bcli / bitcoin-cli plugin. Records version >= 220000 gate and missing getblockfrompeer independently without version spoofing."
+  decision="Unmodified bcli / bitcoin-cli plugin. Startup requires getnetworkinfo.version >= ${CLN_BCLI_MIN_VERSION}. When getblock cannot serve a block, bcli can use getblockfrompeer. A live run probes that RPC separately with an unknown header."
 
   if [[ -z "${CLN_BIN}" ]]; then
     local reason_startup
     reason_startup="Missing binary prerequisite: lightningd binary matching pinned release ${PIN_CLN} not provisioned, and a provisioned build also needs --cln-release-archive (the official release archive, digest-checked against the official SHA256SUMS) because lightningd --version prints only the release tag; bcli requires getnetworkinfo.version >= ${CLN_BCLI_MIN_VERSION}; the backend version was not probed for this scenario"
     local reason_sync
-    reason_sync="Missing binary prerequisite: lightningd binary matching pinned release ${PIN_CLN} not provisioned, and a provisioned build also needs --cln-release-archive because lightningd --version prints only the release tag; bcli block retrieval requires getblockfrompeer RPC (unimplemented in bitcoin-rs)"
+    reason_sync="Missing binary prerequisite: lightningd ${PIN_CLN} and its --cln-release-archive are required. Chain sync did not run. The runner did not probe getblockfrompeer."
     local reason_detect
     reason_detect="Missing binary prerequisite: lightningd binary matching pinned release ${PIN_CLN} not provisioned, and a provisioned build also needs --cln-release-archive because lightningd --version prints only the release tag; relies on bcli block/tx polling"
     local reason_broadcast
@@ -2096,9 +2096,6 @@ evaluate_cln() {
       "--grpc-port=${grpc_port}"
     )
 
-    # Independent prerequisites, probed against the live bitcoin-rs node before lightningd spawns:
-    # getnetworkinfo.version (the bcli >= CLN_BCLI_MIN_VERSION gate input) and getblockfrompeer
-    # (bcli's fallback when getblock cannot serve a block; independently missing in bitcoin-rs).
     local cln_probe_artifact
     cln_probe_artifact="${WORKDIR}/cln-bcli-probes.json"
     cln_probe_backend "${RS_RPC_PORT}" "${cln_probe_artifact}"
