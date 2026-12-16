@@ -36,7 +36,7 @@ pub use memory_kv::MemoryKvStore;
 #[cfg(any(test, feature = "test-seam"))]
 pub use trait_::PersistFault;
 pub use trait_::{
-    KvIter, KvPair, KvSnapshot, KvStore, PrefixScan, PrefixScanLimit, WriteCondition,
+    KvIter, KvPair, KvSnapshot, KvStore, PrefixScan, PrefixScanLimit, StagedIngest, WriteCondition,
 };
 
 pub use undo::{

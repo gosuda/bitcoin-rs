@@ -122,7 +122,7 @@ For `rebuild-index` and snapshot import, the reader must be able to list the arc
 
 Each `blk*.dat` entry must use the unsigned 32-bit file number in decimal. Pad numbers shorter than five digits with leading zeros. For example, `blk00007.dat` and `blk100000.dat` are valid. The reader rejects extra leading zeros such as `blk000007.dat` even on an empty file. This prevents two names from selecting the same file number.
 
-`rebuild-index` stages index rows in memory and in `txindex_rebuild_scratch` before it resets the existing index. Reserve space for the old index and the scratch files at the same time. A failure during staging leaves the existing index intact. A failure during reset, ingestion or publication can require another rebuild.
+`rebuild-index` stages rows in memory and in `txindex_rebuild_scratch`. It builds the script dictionary, postings and statistics and completes each sorted merge before it resets the index. RocksDB also writes its table files before the reset. Reserve space for the old index and the scratch files at the same time. If staging fails, the existing index stays intact. After reset, ingestion installs the RocksDB tables or reads the sorted rows into the other backends. A failure during reset, ingestion or publication can require another rebuild.
 
 [`IDX-05`](../contracts/indexing.md#idx-05-restart-reconciliation-and-schema-version-refusal) owns the `rebuild-index` rules for a pruned datadir: the coverage start at the executed prune frontier, the refusals, and the compact-filter rule.
 ## Current persisted formats

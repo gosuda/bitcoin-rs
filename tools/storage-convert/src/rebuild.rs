@@ -9,9 +9,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
-use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::segment::Coverage;
-use bitcoin_rs_index::segment::bulk_builder::BulkSegmentBuilder;
+use bitcoin_rs_index::segment::bulk_builder::{BulkSegmentBuilder, StreamingSegmentBuilder};
+use bitcoin_rs_index::{IndexCapabilities, IndexResetReport};
 use bitcoin_rs_storage::budget::{BudgetCharge, BudgetError, BudgetOwner};
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
@@ -244,14 +244,7 @@ pub(crate) fn run_rebuild_index(
     }
     drop(reader);
     drop(archive);
-    let reset = bitcoin_rs_index::reset_offline(store.as_ref())
-        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
-    clear_generations(store.as_ref())?;
-    let coverage = if blocks == 0 {
-        Coverage::new(0, 0, [0u8; 32])
-    } else {
-        stream.finish(store.as_ref())?
-    };
+    let (reset, coverage) = replace_index(store.as_ref(), (blocks != 0).then_some(&mut stream))?;
     let next_ordinal = u32::try_from(tx_total).unwrap_or(u32::MAX);
     bitcoin_rs_index::segment::publish_bulk_generation(
         store.as_ref(),
@@ -278,6 +271,23 @@ pub(crate) fn run_rebuild_index(
             })
             .collect(),
     })
+}
+
+fn replace_index(
+    store: &dyn KvStore,
+    stream: Option<&mut StreamingSegmentBuilder>,
+) -> Result<(IndexResetReport, Coverage), ConvertError> {
+    let prepared = stream
+        .map(|builder| builder.prepare_ingest(store))
+        .transpose()?;
+    let reset = bitcoin_rs_index::reset_offline(store)
+        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+    clear_generations(store)?;
+    let coverage = match prepared {
+        Some(rows) => rows.ingest()?,
+        None => Coverage::new(0, 0, [0u8; 32]),
+    };
+    Ok((reset, coverage))
 }
 
 pub(crate) fn detect_engine(
@@ -780,6 +790,85 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // IDX-05, PRJ-09
+    #[test]
+    fn failed_script_staging_preserves_the_existing_index() -> Result<(), ConvertError> {
+        failed_staging_preserves_index(1 << 20, io::ErrorKind::NotFound, |dir| {
+            std::fs::remove_dir(dir)
+        })
+    }
+
+    // IDX-05, PRJ-09
+    #[test]
+    fn truncated_transaction_run_preserves_the_existing_index() -> Result<(), ConvertError> {
+        for length in [0, 3] {
+            failed_staging_preserves_index(0, io::ErrorKind::UnexpectedEof, |dir| {
+                let files = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(files.len(), 1);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(files[0].path())?
+                    .set_len(length)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn failed_staging_preserves_index(
+        budget: u64,
+        expected: io::ErrorKind,
+        fail: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), ConvertError> {
+        use bitcoin_rs_index::segment::bulk_builder::BulkBuilderError;
+        use bitcoin_rs_storage::RocksDbStore;
+
+        let root = tempfile::tempdir()?;
+        let namespace = root.path().join("txindex");
+        let store = RocksDbStore::open(&namespace)?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Funding, b"key", b"old");
+        store.write_durable(batch)?;
+
+        let scratch = root.path().join("runs");
+        std::fs::create_dir(&scratch)?;
+        let builder = BulkSegmentBuilder::new(
+            std::sync::Arc::new(RebuildBudget::new(budget)),
+            None,
+            scratch.clone(),
+        );
+        let mut stream = builder.stream(1);
+        stream.push_block(&CommittedBlock {
+            height: 0,
+            hash: [1; 32],
+            parent_hash: ZERO_HASH,
+            header: [0; 80],
+            txs: vec![TxFacts {
+                txid: [2; 32],
+                offset: 81,
+                len: 90,
+                inputs: Vec::new(),
+                outputs: vec![CreatedOutput {
+                    vout: 0,
+                    value: 1,
+                    script: FactsScript::copy_from_slice(b"\x51"),
+                }],
+            }],
+        })?;
+        fail(&scratch)?;
+        assert!(matches!(
+            replace_index(&store, Some(&mut stream)),
+            Err(ConvertError::BulkBuild(BulkBuilderError::Io(cause)))
+                if cause.kind() == expected
+        ));
+        drop(store);
+        let reopened = RocksDbStore::open(&namespace)?;
+        assert_eq!(
+            reopened.get(ColumnFamily::Funding, b"key")?.as_deref(),
+            Some(b"old".as_slice())
+        );
+        Ok(())
+    }
 
     #[test]
     fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails()
