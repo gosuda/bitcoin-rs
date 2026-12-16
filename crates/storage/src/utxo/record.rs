@@ -225,7 +225,6 @@ impl UtxoRecord {
         decode_record(Hash256::from_le_bytes(key.as_bytes()), buf)
     }
 
-    /// Validates a borrowed coin value without materializing its scripts.
     pub fn validate_encoded(bytes: &[u8]) -> Result<(), UtxoError> {
         CoinRow::decode(bytes).map(|_| ())
     }
@@ -2319,6 +2318,10 @@ mod tests {
         let end = start + PACKED_HEIGHT_JUST_ABOVE_U32.len();
         let slot = bytes.get_mut(start..end).ok_or(UtxoError::CorruptRecord)?;
         slot.copy_from_slice(&PACKED_HEIGHT_JUST_ABOVE_U32);
+        assert!(matches!(
+            UtxoRecord::validate_encoded(&bytes),
+            Err(UtxoError::CorruptRecord)
+        ));
         let decoded = UtxoRecord::from_encoded(&ZERO_KEY, bytes.into_boxed_slice());
         assert!(matches!(decoded, Err(UtxoError::CorruptRecord)));
         Ok(())
