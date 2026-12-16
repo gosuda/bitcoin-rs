@@ -108,18 +108,21 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 ### `MPL-04`: Generation-validated admission and chain-change fencing
 
 - `MempoolGateway` carries a `chain_generation` atomic counter.
-- Even values mean that the chain is stable and admission is open.
+- Even values mean that the chain is stable.
 - Odd values mean that a chain change is in progress and admission is closed.
 - Chain changes include connect, disconnect, or reorg.
 - `stable_generation()` returns `Some(even)` when the chain is stable.
 - It returns `None` when a chain change is active.
+- If teardown abandons a commit producer, the gateway MUST stop ordinary admission for the rest of its lifetime. It MUST wake blocked delivery waiters.
+- The writer MUST reject a single transaction or a package if admission has stopped before its final check. It MUST NOT discard committed events.
+- The stop MUST NOT change the generation or prevent the owner of a chain change from completing settlement.
 - `begin_chain_change` takes the pool write lock.
 - It stores the next odd value.
 - It returns a `ChainChangeGuard` owning the reservation.
 - The guard has no `Drop` implementation that changes the generation.
 - Dropping or unwinding without an explicit `finish` leaves the generation odd.
 - Admission therefore stays closed.
-- Only `finish` can compare-exchange the odd value to the reserved even value to reopen admission.
+- Only `finish` can compare-exchange the odd value to the reserved even value. This operation does not override a stop.
 - One `ChainChangeGuard` covers one externally coherent chain operation.
 - Ordinary reconnect and reorganization recovery do not use a wholesale reset.
 - The reorg owner settles both sync branch switches and RPC invalidation.

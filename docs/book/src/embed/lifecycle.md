@@ -57,6 +57,8 @@ The P2P listener logs its configured address, not the bound one. A run with `--p
 
 The shutdown forwarder waits for the injected receiver or a stop signal from teardown. It can exit even when the caller keeps its sender open (`EMB-09`). A timed-out index worker can still hold a store handle. The node reports an error and refuses to publish a clean checkpoint.
 
+If an embedded request misses the drain deadline, shutdown returns an error. The node skips the checkpoint, fee history, and mempool snapshot. A running callback can still hold the data directory lock. Let the callback finish before you reopen the directory. Once teardown closes admission, the node refuses any broadcast that has not passed its final check. Dropping a broadcast future does not undo a transaction the node has already accepted.
+
 After a clean shutdown, the log ends with:
 
 ```text

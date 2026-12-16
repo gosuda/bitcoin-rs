@@ -60,8 +60,11 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - A proven-absent transaction is `NodeError::NotFound`.
 - **EMB-07: Shutdown consumes.**
   - `Node::shutdown(self)` runs the ordered sequence exactly once.
-  - It publishes the clean checkpoint.
-  - A node reopened on the same data dir resumes from it.
+  - It publishes a clean checkpoint only if all shutdown stages succeed.
+  - A node that reopens the same data directory resumes from that checkpoint.
+  - An embedded request that misses the drain deadline MUST cause a shutdown error. Teardown MUST NOT wait for it again or save fee history or a mempool snapshot.
+  - The request worker MUST retain its context and the data directory lock until it exits. It MUST NOT start queued requests after it observes cancellation.
+  - If teardown abandons a commit producer, the node MUST stop new mempool admissions. The writer MUST recheck admission before commit ([MPL-04](mempool-mutations.md#mpl-04-generation-validated-admission-and-chain-change-fencing)).
   - Dropping without `shutdown` runs the same teardown in `StartupAbort` mode with no checkpoint.
   - The data dir stays locked until the last store handle drops.
   - Each store carries the `.lock` guard.
@@ -75,7 +78,7 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - The forwarder waits on that receiver and on the node shutdown latch, so the latch ends it too.
   - Teardown raises the authoritative shutdown flag first.
   - Teardown then triggers the forwarder latch and joins the forwarder.
-  - No store handle outlives shutdown, even while the caller keeps its sender open.
+  - No store handle outlives a successful shutdown, even if the caller keeps its sender open.
   - Owner: `lifecycle.rs::NodeServices::teardown`.
 
 ## Startup failure and cancellation

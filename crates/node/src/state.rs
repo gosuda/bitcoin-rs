@@ -499,6 +499,7 @@ impl NodeState {
     }
 
     pub(crate) fn mark_commit_producer_abandoned(&mut self) {
+        self.mempool_gateway.stop_admission();
         self.commit_producer_abandoned = true;
     }
 

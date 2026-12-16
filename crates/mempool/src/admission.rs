@@ -28,7 +28,7 @@ impl AdmissionFence<'_> {
     pub(crate) fn current(self, gateway: &MempoolGateway) -> Option<u64> {
         match self {
             Self::Import(budget) if Instant::now() >= budget.deadline => None,
-            Self::Stable | Self::Import(_) => gateway.stable_generation(),
+            Self::Stable | Self::Import(_) => gateway.admission_generation(),
             Self::ChainChange(odd) => (gateway.chain_generation() == odd).then_some(odd),
         }
     }
@@ -357,7 +357,7 @@ impl MempoolGateway {
             AdmissionMode::PackageTest
         };
         'attempt: for _ in 0..MAX_ADMISSION_RETRIES {
-            let Some(generation) = self.stable_generation() else {
+            let Some(generation) = AdmissionFence::Stable.current(self) else {
                 continue;
             };
             let (sequence, stamp, mempool_inputs) = {
@@ -3435,6 +3435,42 @@ mod tests {
         assert!(
             floor_after > min_relay,
             "the rolling floor must survive block settlement within the decay grace, got {floor_after}"
+        );
+        Ok(())
+    }
+
+    // MPL-04
+    #[test]
+    fn chain_settlement_finishes_without_reopening_stopped_admission()
+    -> Result<(), crate::test_error::TestError> {
+        let observer = Arc::new(ReorgRecording::default());
+        let gateway = observed_gateway(&observer);
+        let (tx, chain) = witness_spend();
+        let change = gateway.begin_chain_change()?;
+        gateway.stop_admission();
+        let committed = gateway.reconsider_disconnected(&change, &chain, 1, [Arc::clone(&tx)]);
+        assert_eq!(committed.len(), 1);
+        change.finish()?;
+        assert!(gateway.stable_generation().is_some());
+        assert!(gateway.read().contains_txid(&tx.txid()));
+
+        let next = standard_spend(
+            OutPoint::new(Txid(Hash256::from_le_bytes(&[60; 32])), 0),
+            12,
+        );
+        let next_chain = funded_chain(next.inputs[0].previous_output, 20_000);
+        let result = gateway.submit_local_transaction(
+            Arc::new(next),
+            LocalOrigin::Rpc,
+            None,
+            1,
+            &next_chain,
+        );
+        assert_eq!(result, Err(SubmitError::RetryExhausted));
+        assert_eq!(gateway.read().sequence_number(), 1);
+        assert_eq!(
+            *observer.0.lock(),
+            vec![(tx.txid(), AdmissionOrigin::Reorg)]
         );
         Ok(())
     }

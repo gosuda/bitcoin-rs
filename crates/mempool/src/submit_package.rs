@@ -473,7 +473,7 @@ impl MempoolGateway {
             _ => AdmissionMode::PackageRpcSubmit(max_rate.filter(|rate| *rate != 0)),
         };
         'attempt: for _ in 0..MAX_ADMISSION_RETRIES {
-            let Some(generation) = self.stable_generation() else {
+            let Some(generation) = AdmissionFence::Stable.current(self) else {
                 continue;
             };
             let (pending, sequence, stamp, inputs, mut results) = {
@@ -852,6 +852,46 @@ mod tests {
 
     fn ids(txs: &[Tx]) -> Vec<Hash256> {
         txs.iter().map(|tx| Hash256::from(tx.txid())).collect()
+    }
+
+    // MPL-04
+    #[test]
+    fn stopped_admission_cannot_install_a_package_from_in_flight_chain_facts() -> TestResult {
+        struct ClosingView<'a> {
+            gateway: &'a MempoolGateway,
+            coins: Coins,
+        }
+        impl AdmissionChain for ClosingView<'_> {
+            fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+                let snapshot = self.coins.snapshot(tx);
+                self.gateway.stop_admission();
+                snapshot
+            }
+
+            fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+                self.coins.is_confirmed(txid)
+            }
+        }
+
+        let observer = Arc::new(Seen::default());
+        let stopped = gateway(1_000, Some(observer.clone()));
+        let chain = ClosingView {
+            gateway: &stopped,
+            coins: funded(&[1]),
+        };
+        let now = unix_time_secs();
+        let package = chain_of(2);
+        let open = gateway(1_000, None);
+        let accepted =
+            open.submit_local_package(package.clone(), LocalOrigin::Rpc, None, now, &chain.coins)?;
+        assert_eq!(txids(&accepted), ids(&package));
+        let sequence = stopped.read().sequence_number();
+        let result = stopped.submit_local_package(package, LocalOrigin::Rpc, None, now, &chain);
+        assert_eq!(result, Err(SubmitError::RetryExhausted));
+        assert!(stopped.read().is_empty());
+        assert_eq!(stopped.read().sequence_number(), sequence);
+        assert!(observer.0.lock().is_empty());
+        Ok(())
     }
 
     #[test]

@@ -572,6 +572,11 @@ std::thread_local! {
     static IN_DRAIN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+enum DeliverySlot {
+    Reserved,
+    Stopped,
+}
+
 struct PublishState {
     queue: VecDeque<MutationEnvelope>,
     draining: bool,
@@ -618,6 +623,7 @@ pub struct MempoolGateway {
     publish_ready: Condvar,
     pub(crate) extra_txn: Mutex<ExtraTxnRing>,
     chain_generation: AtomicU64,
+    admission_stopped: AtomicBool,
     engine: ValidationEngine,
     script_cache: Option<Arc<ScriptExecutionCache>>,
     #[cfg(any(test, feature = "test-seam"))]
@@ -661,6 +667,7 @@ impl MempoolGateway {
             publish_ready: Condvar::new(),
             extra_txn: Mutex::new(ExtraTxnRing::default()),
             chain_generation: AtomicU64::new(0),
+            admission_stopped: AtomicBool::new(false),
             engine,
             script_cache,
             #[cfg(any(test, feature = "test-seam"))]
@@ -715,6 +722,20 @@ impl MempoolGateway {
     pub fn stable_generation(&self) -> Option<u64> {
         let value = self.chain_generation.load(Ordering::Acquire);
         value.is_multiple_of(2).then_some(value)
+    }
+
+    pub fn stop_admission(&self) {
+        let publish = self.publish.lock();
+        self.admission_stopped.store(true, Ordering::Release);
+        drop(publish);
+        self.publish_ready.notify_all();
+    }
+
+    pub(crate) fn admission_generation(&self) -> Option<u64> {
+        if self.admission_stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        self.stable_generation()
     }
 
     pub(crate) fn chain_generation(&self) -> u64 {
@@ -1457,14 +1478,23 @@ impl MempoolGateway {
         IN_DRAIN.with(|active| active.get())
     }
 
-    fn reserve_delivery(&self, deadline: Option<Instant>) -> Option<()> {
+    fn reserve_delivery(
+        &self,
+        origin: AdmissionOrigin,
+        deadline: Option<Instant>,
+    ) -> Option<DeliverySlot> {
         let mut publish = match deadline {
             Some(end) => self.publish.try_lock_until(end)?,
             None => self.publish.lock(),
         };
         publish.waiters += 1;
         while publish.queue.len() + publish.reserved >= DELIVERY_QUEUE_CAPACITY {
-            if let Some(end) = deadline {
+            if !matches!(origin, AdmissionOrigin::Reorg | AdmissionOrigin::Block)
+                && self.admission_stopped.load(Ordering::Acquire)
+            {
+                publish.waiters -= 1;
+                return Some(DeliverySlot::Stopped);
+            } else if let Some(end) = deadline {
                 if self.publish_ready.wait_until(&mut publish, end).timed_out() {
                     publish.waiters -= 1;
                     return None;
@@ -1475,7 +1505,7 @@ impl MempoolGateway {
         }
         publish.waiters -= 1;
         publish.reserved += 1;
-        Some(())
+        Some(DeliverySlot::Reserved)
     }
 
     fn release_reservation(&self) {
@@ -1523,10 +1553,10 @@ impl MempoolGateway {
         let reserved = self.observer.is_some() && !Self::in_drain();
         if reserved {
             let slot = match budget {
-                Some(budget) => budget.wait(|end| self.reserve_delivery(Some(end))),
-                None => self.reserve_delivery(None),
+                Some(budget) => budget.wait(|end| self.reserve_delivery(origin, Some(end))),
+                None => self.reserve_delivery(origin, None),
             };
-            if slot.is_none() {
+            if !matches!(slot, Some(DeliverySlot::Reserved)) {
                 return Err(refused());
             }
         }
@@ -2975,6 +3005,75 @@ mod tests {
             );
             std::thread::yield_now();
         }
+        Ok(())
+    }
+
+    // MPL-01, MPL-04
+    #[test]
+    fn stopping_admission_releases_a_full_queue_waiter_without_losing_commits()
+    -> Result<(), crate::test_error::TestError> {
+        use std::time::{Duration, Instant};
+
+        let bound = Duration::from_secs(5);
+        let (entered, stalled) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let observer = Arc::new(BackpressureObserver {
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(Some(resume)),
+            stream: Mutex::new(Vec::new()),
+        });
+        let gateway = gateway_with(Some(dyn_observer(&observer)));
+        let first = Arc::clone(&gateway);
+        let drainer =
+            std::thread::spawn(move || insert_contended(&first, &backpressure_tx(200, 0)));
+        stalled.recv_timeout(bound)?;
+        for index in 0..u32::try_from(DELIVERY_QUEUE_CAPACITY)? {
+            insert_contended(&gateway, &backpressure_tx(10, index));
+        }
+        let before = gateway.read().sequence_number();
+        let candidate = standard_tx(83);
+        let request = admit_request(&gateway, &candidate, AdmissionOrigin::Rpc);
+        let waiting = Arc::clone(&gateway);
+        let (finished, done) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _ = finished.send(waiting.admit_transaction(request));
+        });
+        let import = admit_request(&gateway, &standard_tx(84), AdmissionOrigin::Snapshot);
+        let imported_id = import.tx.txid();
+        let importing = Arc::clone(&gateway);
+        let (submitted, imported) = mpsc::channel();
+        let importer = std::thread::spawn(move || {
+            let budget = crate::snapshot::SnapshotBudget {
+                deadline: Instant::now() + Duration::from_secs(30),
+                cancelled: &|| false,
+            };
+            let _ = submitted.send(importing.admit_transaction_claimed(
+                &import,
+                None,
+                crate::admission::AdmissionFence::Import(budget),
+            ));
+        });
+        let deadline = Instant::now() + bound;
+        while gateway.publish_waiters() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "both writers must wait for publication"
+            );
+            std::thread::yield_now();
+        }
+        gateway.stop_admission();
+        let outcome = done.recv_timeout(bound);
+        let import_outcome = imported.recv_timeout(bound);
+        drop(release);
+        drainer.join().expect("drain committed batches");
+        writer.join().expect("stopped writer");
+        importer.join().expect("stopped importer");
+        assert_eq!(outcome?, Err(AdmitError::DeliveryQueueFull));
+        assert_eq!(import_outcome?, Err(AdmitError::DeliveryQueueFull));
+        assert_eq!(gateway.read().sequence_number(), before);
+        assert!(!gateway.read().contains_txid(&candidate.txid()));
+        assert!(!gateway.read().contains_txid(&imported_id));
+        assert_eq!(*observer.stream.lock(), (1..=before).collect::<Vec<_>>());
         Ok(())
     }
 
