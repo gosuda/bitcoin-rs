@@ -314,34 +314,55 @@ def execute_process(
             unregister_session(process.pid)
 
 
+_TLC_COMPLETE = "Model checking completed. No error has been found."
+_TLC_TOTALS = re.compile(
+    r"([0-9]{1,19}) states generated, ([0-9]{1,19}) distinct states found, "
+    r"([0-9]{1,19}) states left on queue\."
+)
+_TLC_NUMBER = r"(?:[0-9]{1,19}|[0-9]{1,3}(?:,[0-9]{3}){1,6})"
+_TLC_PROGRESS = re.compile(
+    rf"Progress\([0-9]+\) at [0-9: -]+: ({_TLC_NUMBER}) states generated"
+    rf"(?: \({_TLC_NUMBER} s/min\))?, ({_TLC_NUMBER}) distinct states found"
+    rf"(?: \({_TLC_NUMBER} ds/min\))?, ({_TLC_NUMBER}) states left on queue\."
+)
+
+
+@dataclass(frozen=True)
+class TlcCounts:
+    states_generated: int
+    distinct_states: int
+    queue_left: int
+
+
 @dataclass(frozen=True)
 class TlcLogReport:
-    log_text: str
-    state_match: re.Match[str] | None
-    queue_left: int | None
-    distinct_states: int | None
-    states_gen: int | None
+    totals: TlcCounts | None
+    last_progress: TlcCounts | None
+    complete: bool
 
 
 def parse_tlc_log(log_path: Path) -> TlcLogReport:
-    log_text = log_path.read_text(encoding="utf-8", errors="replace")
-    state_matches = list(
-        re.finditer(
-            r"(\d+)\s+states generated,\s+(\d+)\s+distinct states found,\s+(\d+)\s+states left on queue",
-            log_text,
-        )
-    )
-    state_match = state_matches[-1] if state_matches else None
-    states_gen = int(state_match.group(1)) if state_match else None
-    distinct_states = int(state_match.group(2)) if state_match else None
-    queue_left = int(state_match.group(3)) if state_match else None
-    return TlcLogReport(
-        log_text=log_text,
-        state_match=state_match,
-        queue_left=queue_left,
-        distinct_states=distinct_states,
-        states_gen=states_gen,
-    )
+    totals = progress = None
+    marked = invalid = False
+    with log_path.open(encoding="utf-8", errors="replace") as stream:
+        for raw in stream:
+            line = raw.strip()
+            if line.startswith("Error:"):
+                invalid = True
+            elif line == _TLC_COMPLETE:
+                invalid |= marked or totals is not None
+                marked = True
+            elif line.startswith("Progress("):
+                invalid |= marked
+                if match := _TLC_PROGRESS.fullmatch(line):
+                    progress = TlcCounts(*(int(n.replace(",", "")) for n in match.groups()))
+            elif "states generated," in line:
+                match = _TLC_TOTALS.fullmatch(line)
+                if not match or totals is not None:
+                    invalid = True
+                else:
+                    totals = TlcCounts(*(int(n) for n in match.groups()))
+    return TlcLogReport(totals, progress, marked and not invalid and totals is not None)
 
 
 TLC_STATE_BUDGETS: dict[str, int] = {
@@ -363,23 +384,14 @@ def map_tlc_return_codes(
         return 14, 13
     if native in (150, 151):
         return 12, 12
-    if native != 0 or re.search(r"^Error:", report.log_text, re.MULTILINE):
+    totals = report.totals
+    if native != 0 or not report.complete or totals is None:
         return 14, 14
-
-    complete_graph = "Model checking completed. No error has been found." in report.log_text
-    complete_stats = (
-        report.state_match is not None
-        and report.queue_left == 0
-        and report.distinct_states is not None
-        and report.distinct_states > 0
-        and report.states_gen is not None
-        and report.states_gen >= report.distinct_states
-    )
-    if state_budget is not None and report.distinct_states is not None and report.distinct_states > state_budget:
+    if totals.queue_left or not 0 < totals.distinct_states <= totals.states_generated:
         return 14, 14
-    if complete_graph and complete_stats:
-        return 0, 0
-    return 14, 14
+    if state_budget is not None and totals.distinct_states > state_budget:
+        return 14, 14
+    return 0, 0
 
 def run_tlc_module(
     root: Path,
@@ -439,6 +451,7 @@ def run_tlc_module(
         "argv": argv,
         "checker": "tlc",
         "tool_name": "tlc2.TLC",
+        "timeout_seconds": timeout,
         "jar_sha256": jar_hash,
         "tla_sha256": module.tla_sha256,
         "input_cfg_sha256": module.cfg_sha256,
@@ -460,11 +473,11 @@ def run_tlc_module(
     report = parse_tlc_log(log)
     state_budget = TLC_STATE_BUDGETS.get(module.name)
     safety_rc, temporal_rc = map_tlc_return_codes(native, report, state_budget=state_budget)
-    distinct_states = report.distinct_states
-    states_gen = report.states_gen
-
-    metadata["states_generated"] = states_gen
+    totals = report.totals
+    distinct_states = totals.distinct_states if totals else None
+    metadata["states_generated"] = totals.states_generated if totals else None
     metadata["distinct_states"] = distinct_states
+    metadata["queue_left"] = totals.queue_left if totals else None
     (run_dir / "identity.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
@@ -477,7 +490,9 @@ def run_tlc_module(
             "evidence_rc": result_code,
             "checker": "tlc",
             "distinct_states": distinct_states,
-            "states_generated": states_gen,
+            "states_generated": metadata["states_generated"],
+            "queue_left": metadata["queue_left"],
+            "last_progress": dataclasses.asdict(report.last_progress) if report.last_progress else None,
         })
         + "\n",
         encoding="utf-8",

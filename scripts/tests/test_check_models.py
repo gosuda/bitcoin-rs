@@ -6,7 +6,6 @@ import dataclasses
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -946,32 +945,72 @@ class ModelEvidenceTests(unittest.TestCase):
 
 
     def test_tlc_performance_guard_fails_when_state_budget_exceeded(self) -> None:
-        log_text = "Model checking completed. No error has been found.\n"
-        match_pass = re.search(
-            r"(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.",
-            "53 states generated, 26 distinct states found, 0 states left on queue.",
-        )
-        report_pass = check_models.TlcLogReport(
-            log_text=log_text,
-            state_match=match_pass,
-            queue_left=0,
-            distinct_states=26,
-            states_gen=53,
-        )
-        self.assertEqual(check_models.map_tlc_return_codes(0, report_pass, state_budget=26), (0, 0))
+        log = self.root / "output.log"
+        for count, expected in ((26, 0), (27, 14)):
+            with self.subTest(count=count):
+                log.write_text(
+                    "Model checking completed. No error has been found.\n"
+                    f"60 states generated, {count} distinct states found, 0 states left on queue.\n",
+                    encoding="utf-8",
+                )
+                report = check_models.parse_tlc_log(log)
+                self.assertEqual(
+                    check_models.map_tlc_return_codes(0, report, state_budget=26),
+                    (expected, expected),
+                )
 
-        match_fail = re.search(
-            r"(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.",
-            "60 states generated, 27 distinct states found, 0 states left on queue.",
+    def test_tlc_progress_cannot_replace_a_final_summary(self) -> None:
+        log = self.root / "output.log"
+        marker = "Model checking completed. No error has been found.\n"
+        counts = "11 states generated, 10 distinct states found, 0 states left on queue."
+        progress = f"Progress(4) at 2026-12-14 18:37:20: {counts}\n"
+        for body in (
+            marker + progress,
+            progress + marker,
+            marker + counts[:-1],
+            marker + "-" + counts,
+            marker + "1," + counts,
+            "Missing: " + marker + counts,
+            counts + "\n" + marker,
+            marker + counts + "\n  Error: Invariant Safety is violated.",
+            marker + counts + "\n" + counts,
+            marker + counts + "\n" + progress,
+            marker + marker + counts,
+        ):
+            with self.subTest(body=body):
+                log.write_text(body, encoding="utf-8")
+                report = check_models.parse_tlc_log(log)
+                self.assertEqual(check_models.map_tlc_return_codes(0, report), (14, 14))
+        log.write_text(progress + marker + counts, encoding="utf-8")
+        report = check_models.parse_tlc_log(log)
+        self.assertEqual(check_models.map_tlc_return_codes(0, report), (0, 0))
+        self.assertEqual(check_models.map_tlc_return_codes(None, report), (14, 14))
+
+    def test_tlc_incomplete_run_keeps_only_the_last_complete_progress_sample(self) -> None:
+        prefix = "Progress(9) at 2026-12-14 18:39:20: "
+        first = prefix + "120 states generated, 51 distinct states found, 17 states left on queue."
+        latest = (
+            prefix + "5,428,123 states generated (2,642,239 s/min), "
+            "834,324 distinct states found (370,564 ds/min), 516,212 states left on queue."
         )
-        report_fail = check_models.TlcLogReport(
-            log_text=log_text,
-            state_match=match_fail,
-            queue_left=0,
-            distinct_states=27,
-            states_gen=60,
+        body = "\n".join((first, latest, first[:-4]))
+        java = self.write_tlc_tool(f"print({body!r})")
+        module = dataclasses.replace(self.module(0), checker="tlc")
+        with patch.dict(os.environ, {"JAVA": str(java)}):
+            records = check_models.run_tlc_module(self.root, self.toolchain, module, 5)
+        for lane in records.values():
+            self.assertEqual(lane["evidence_rc"], 14)
+            self.assertIsNone(lane["distinct_states"])
+        run = Path(str(records["safety"]["run"]))
+        identity = json.loads((run / "identity.json").read_text(encoding="utf-8"))
+        self.assertEqual(identity["timeout_seconds"], 5)
+        result = json.loads((run / "result.json").read_text(encoding="utf-8"))
+        self.assertIsNone(result["states_generated"])
+        self.assertIsNone(result["queue_left"])
+        self.assertEqual(
+            result["last_progress"],
+            {"states_generated": 5_428_123, "distinct_states": 834_324, "queue_left": 516_212},
         )
-        self.assertEqual(check_models.map_tlc_return_codes(0, report_fail, state_budget=26), (14, 14))
 
 
 class FormalRuntimeIdentityTests(unittest.TestCase):
