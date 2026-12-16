@@ -3,12 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "pool-sv2")]
+use bitcoin_rs_consensus::primitives::hex::hex_nibble;
 use bitcoin_rs_storage::KvStore;
 use bitcoin_rs_wire::mining::pool::ledger as pool_ledger;
 use bitcoin_rs_wire::mining::pool::stratum::sv1::{
     AccountResolver, AuthDenied, ConnectionLimiter, DifficultyPolicy, Password, Server,
     ServerConfig, ServerDeps,
 };
+#[cfg(feature = "pool-sv2")]
+use bitcoin_rs_wire::mining::pool::stratum::sv2::AuthorityKeypair;
 use bitcoin_rs_wire::mining::pool::{
     ExtranonceLayout, JobBookConfig, PoolCore, RefreshError, WorkerIdentity,
 };

@@ -97,7 +97,9 @@ The loader checks the opened file before reading it. Protect the containing dire
 - On Windows, the node process user must own the regular disk file. Its protected discretionary access control list (DACL) must contain exactly one explicit allow entry for that user. Grant exactly `FILE_GENERIC_READ | FILE_GENERIC_WRITE`. Do not use a reparse point as the final path component.
 - Other platforms do not support secure authority-file loading.
 
-The input buffer, decoded secret, and stored authority secret use `Zeroizing`. The authority object's debug output redacts the secret. Parse errors do not include file contents. These protections cover the owned buffers in this implementation. They do not cover every internal copy in a cryptographic dependency or operating-system memory. See [`authority.rs`](../crates/node/src/pool/authority.rs) and [`AuthorityKeypair`](../crates/wire/src/mining/pool/stratum/sv2.rs).
+The input buffer, decoded secret, and stored authority secret use `Zeroizing`. The authority object's debug output redacts the secret. Parse errors do not include file contents. These protections cover the owned buffers in this implementation. They do not cover every internal copy in a cryptographic dependency or operating-system memory. See [`authority.rs`](../crates/node/src/pool/authority.rs) and [`AuthorityKeypair`](../crates/wire/src/mining/pool/stratum/sv2/authority_keypair.rs).
+
+The manual [Windows authority check](../.github/workflows/windows-authority-manual.yml) runs the loader's DACL and symlink tests on Windows Server 2025. It compiles the production sources without the database backends. It requires permission to create symlinks and fails if either test does not run.
 
 ## Register miners and inspect accounting
 Use the authenticated management JSON-RPC listener. The dispatcher and its shipped-method inventory include pool methods only when the `pool` feature is compiled. The `pool-sv2` feature also enables `pool`. With the feature compiled, these methods require PPLNS. In solo mode or with both modes off, they report `MethodDisabled`. Parameters are positional arrays.

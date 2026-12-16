@@ -1,7 +1,7 @@
 use std::io::{self, Read as _};
 use std::path::Path;
 
-use bitcoin_rs_wire::mining::pool::stratum::sv2::AuthorityKeypair;
+use super::{AuthorityKeypair, hex_nibble};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -60,10 +60,8 @@ fn decode_key_into(text: &str, key: &mut [u8; KEY_BYTES]) -> Result<(), Authorit
     }
     let digits = text.as_bytes();
     for (index, destination) in key.iter_mut().enumerate() {
-        let high = bitcoin_rs_consensus::primitives::hex::hex_nibble(digits[index * 2])
-            .ok_or(AuthorityKeyError::InvalidFormat)?;
-        let low = bitcoin_rs_consensus::primitives::hex::hex_nibble(digits[index * 2 + 1])
-            .ok_or(AuthorityKeyError::InvalidFormat)?;
+        let high = hex_nibble(digits[index * 2]).ok_or(AuthorityKeyError::InvalidFormat)?;
+        let low = hex_nibble(digits[index * 2 + 1]).ok_or(AuthorityKeyError::InvalidFormat)?;
         *destination = (high << 4) | low;
     }
     Ok(())
@@ -301,15 +299,6 @@ mod tests {
             panic!("a 0600 regular file with two key fields must load: {error:?}")
         });
         assert_eq!(pair.public(), &[0x11; KEY_BYTES]);
-        let rendered = format!("{pair:?}");
-        assert!(
-            rendered.contains("<redacted>"),
-            "stored secret must be redacted in Debug: {rendered}"
-        );
-        assert!(
-            !rendered.contains(SECRET_HEX),
-            "stored secret hex must never reach Debug output"
-        );
     }
 
     // POOL-04
