@@ -24,17 +24,6 @@ fn encode(psbt: &Psbt) -> Value {
     sonic_rs::json!(base64::encode(&psbt.serialize()))
 }
 
-fn encode_bounded(psbt: &Psbt) -> Result<Value, RpcError> {
-    let bytes = psbt.serialize();
-    let encoded_len = bytes.len().div_ceil(3).checked_mul(4);
-    if encoded_len.is_none_or(|len| len > crate::server::MAX_BODY_BYTES) {
-        return Err(RpcError::InvalidParameter(
-            "PSBT update exceeds size limit".into(),
-        ));
-    }
-    Ok(sonic_rs::json!(base64::encode(&bytes)))
-}
-
 fn parse(raw: &str) -> Result<Psbt, RpcError> {
     let invalid = || RpcError::Deserialization("TX decode failed: invalid PSBT".into());
     if raw.len() > crate::server::MAX_BODY_BYTES {
@@ -1097,6 +1086,44 @@ mod tests {
                 .code(),
             -5
         );
+    }
+
+    // API-02
+    #[test]
+    fn updater_counts_multipath_branches_and_derives_the_matching_input_origin() {
+        let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+        let desc = format!("wpkh({xpub}/<0;1>/*)");
+        let root = xpub.parse::<bitcoin::bip32::Xpub>().expect("mainnet xpub");
+        let path: bitcoin::bip32::DerivationPath = "m/1/2".parse().expect("path");
+        let child = root
+            .derive_pub(&bitcoin::secp256k1::Secp256k1::verification_only(), &path)
+            .expect("public child");
+        let coin = TxOut {
+            value: Amount::from_sat(35),
+            script_pubkey: ScriptBuf::new_p2wpkh(
+                &bitcoin::PublicKey::new(child.public_key)
+                    .wpubkey_hash()
+                    .expect("compressed"),
+            ),
+        };
+        let rpc = live_coin_handler(&coin);
+        let psbt = encoded(&fixture(6));
+        let update = |end: u32| {
+            rpc.dispatch(
+                "utxoupdatepsbt",
+                &json!([psbt, [{"desc": desc, "range": [0, end]}]]),
+            )
+        };
+        assert_eq!(update(512).expect_err("1026 scripts").code(), -8);
+        let origin = (root.fingerprint(), path);
+        for end in [2, 511] {
+            let updated = decoded(&update(end).expect("within script limit"));
+            assert_eq!(updated.inputs[0].witness_utxo.as_ref(), Some(&coin));
+            assert_eq!(
+                updated.inputs[0].bip32_derivation[&child.public_key],
+                origin
+            );
+        }
     }
 
     fn padded_updater_pair(target_bytes: usize, coin: TxOut) -> (String, Psbt) {

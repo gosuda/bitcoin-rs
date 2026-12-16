@@ -535,24 +535,32 @@ pub(crate) enum ScanDescriptor {
     },
 }
 
+pub(super) fn descriptor_script_count(
+    descriptor: &MiniscriptDescriptor<DescriptorPublicKey>,
+    (begin, end): (u32, u32),
+) -> Option<usize> {
+    let mut paths = None;
+    let complete = descriptor.for_each_key(|key| {
+        let DescriptorPublicKey::MultiXPub(key) = key else {
+            return true;
+        };
+        let width = key.derivation_paths.paths().len();
+        width >= *paths.get_or_insert(width)
+    });
+    complete.then(|| {
+        paths
+            .unwrap_or(1)
+            .saturating_mul(usize::try_from(end - begin + 1).unwrap_or(usize::MAX))
+    })
+}
+
 impl ScanDescriptor {
     pub(crate) fn script_count(&self) -> usize {
         match self {
             Self::Fixed(_) => 1,
             Self::Keys {
-                descriptor,
-                range: (begin, end),
-                ..
-            } => {
-                let mut paths = 1;
-                descriptor.for_each_key(|key| {
-                    if let DescriptorPublicKey::MultiXPub(key) = key {
-                        paths = key.derivation_paths.paths().len();
-                    }
-                    true
-                });
-                paths.saturating_mul(usize::try_from(end - begin + 1).unwrap_or(usize::MAX))
-            }
+                descriptor, range, ..
+            } => descriptor_script_count(descriptor, *range).unwrap_or(usize::MAX),
         }
     }
 

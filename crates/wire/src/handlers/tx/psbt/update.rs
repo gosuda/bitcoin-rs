@@ -12,7 +12,8 @@ use miniscript::descriptor::{DefiniteDescriptorKey, Descriptor, DescriptorPublic
 use miniscript::psbt::PsbtExt as _;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
-use super::{encode_bounded, funding_output, psbt_param, txout};
+use super::{funding_output, psbt_param, txout};
+use crate::base64;
 use crate::context::{Context, TxQueryError, TxUnavailableCause};
 use crate::error::RpcError;
 use crate::handlers::{params_array, util, wrong_type_plain};
@@ -77,17 +78,16 @@ fn descriptors(
         } else {
             (0, 0)
         };
-        let paths = parsed
-            .into_single_descriptors()
-            .map_err(|_| invalid_descriptor())?;
-        let count = paths
-            .len()
-            .saturating_mul(usize::try_from(end - begin + 1).map_err(|_| descriptor_limit())?);
+        let count =
+            util::descriptor_script_count(&parsed, (begin, end)).ok_or_else(invalid_descriptor)?;
         expansions = expansions.saturating_add(count);
         bytes = bytes.saturating_add(text.len().saturating_mul(count));
         if expansions > MAX_SCAN_SCRIPTS || bytes > MAX_SCAN_SCRIPT_BYTES {
             return Err(descriptor_limit());
         }
+        let paths = parsed
+            .into_single_descriptors()
+            .map_err(|_| invalid_descriptor())?;
         for path in paths {
             let expected = bitcoin::NetworkKind::from(crate::convert::bitcoin_network(network));
             if path.iter_pk().any(|key| matches!(key, DescriptorPublicKey::XPub(xpub) if xpub.xkey.network != expected)) {
@@ -120,10 +120,12 @@ fn descriptor_limit() -> RpcError {
     RpcError::InvalidParameter("PSBT descriptor expansion limit exceeded".into())
 }
 
+fn update_limit() -> RpcError {
+    RpcError::InvalidParameter("PSBT update exceeds size limit".into())
+}
+
 fn charge(remaining: &mut usize, size: usize) -> Result<(), RpcError> {
-    *remaining = remaining
-        .checked_sub(size)
-        .ok_or_else(|| RpcError::InvalidParameter("PSBT update exceeds size limit".into()))?;
+    *remaining = remaining.checked_sub(size).ok_or_else(update_limit)?;
     Ok(())
 }
 
@@ -285,5 +287,9 @@ pub(crate) fn utxoupdatepsbt(
         }
     }
     remove_redundant_transactions(&mut psbt);
-    encode_bounded(&psbt)
+    let bytes = psbt.serialize();
+    if bytes.len() > crate::server::MAX_BODY_BYTES / 4 * 3 {
+        return Err(update_limit());
+    }
+    Ok(sonic_rs::json!(base64::encode(&bytes)))
 }
