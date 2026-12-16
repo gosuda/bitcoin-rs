@@ -5,6 +5,10 @@ use std::path::Path;
 
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
+/// Installs one sorted family into the store that staged it. Dropping the
+/// operation before installation discards its private files.
+pub type StagedIngest<'a> = Box<dyn FnOnce() -> Result<u64, StorageError> + 'a>;
+
 pub type KvIter<'a> = Box<dyn Iterator<Item = Result<KvPair, StorageError>> + 'a>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,6 +256,17 @@ pub trait KvStore: Send + Sync + 'static {
             }
         }
         records
+    }
+
+    /// A supported store consumes the entire stream without changing the
+    /// visible rows. A store that returns `None` leaves the iterator untouched.
+    fn stage_sorted(
+        &self,
+        _cf: ColumnFamily,
+        _rows: &mut dyn Iterator<Item = KvPair>,
+        _scratch: &Path,
+    ) -> Result<Option<StagedIngest<'_>>, StorageError> {
+        Ok(None)
     }
 
     fn ingest_sorted(
