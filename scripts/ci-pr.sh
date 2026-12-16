@@ -152,6 +152,11 @@ test_crates_consensus_chain() {
     cargo_test -p bitcoin-rs-consensus
   profile "test: bitcoin-rs-consensus (p2mr-pqsig)" \
     cargo_test -p bitcoin-rs-consensus --features p2mr-pqsig -- p2mr script::pq
+  profile "test: bitcoin-rs-consensus (p2mr-pqsig, scalar Falcon)" \
+    cargo_test -p bitcoin-rs-consensus --no-default-features \
+      --features p2mr-pqsig,fn-dsa-vrfy/no_avx2 -- \
+      a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails \
+      one_changed_key_message_or_signature_bit_fails_each_valid_signature
   profile "test: P2MR benchmark acceptance and rejection" \
     env PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=4 \
     cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
