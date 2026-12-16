@@ -272,6 +272,56 @@ fn parse_for_network(text: &str, network: Network) -> Result<[UserConfig; 2], Bi
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum CoreConfError {
+    #[error("{key}={value:?} is not a valid fee in BTC/kvB")]
+    InvalidFee {
+        key: String,
+        value: String,
+        #[source]
+        source: bitcoin_rs_node::options::OptionParseError,
+    },
+    #[error("{key} cannot negate a fee in BTC/kvB")]
+    NegateFee { key: String },
+    #[error("{key}={value:?} is not a valid nonnegative integer")]
+    InvalidNonnegativeInteger {
+        key: String,
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("{key}={value:?} is not a valid nonnegative entry limit")]
+    InvalidEntryLimit {
+        key: String,
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("{key}={value:?} is not a valid socket address")]
+    InvalidSocketAddress {
+        key: String,
+        value: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    #[error("bind conflicts with listen=0")]
+    BindConflictsWithListenZero,
+    #[error("{key}={value:?} must be IP:PORT or IP:PORT=onion")]
+    InvalidBind {
+        key: String,
+        value: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    #[error("{key}={value:?} names an unknown network")]
+    UnknownNetwork {
+        key: String,
+        value: String,
+        #[source]
+        source: bitcoin_rs_node::options::OptionParseError,
+    },
+}
+
 macro_rules! emit_core_conf {
     (
         fields {
@@ -303,7 +353,7 @@ macro_rules! emit_core_conf {
             )*
         }
     ) => {
-        fn apply_core_key(layer: &mut UserConfig, key: &str, value: &str, network: Network) -> Result<(), String> {
+        fn apply_core_key(layer: &mut UserConfig, key: &str, value: &str, network: Network) -> Result<(), CoreConfError> {
             if apply_core_exception(layer, key, value, network)? {
                 return Ok(());
             }
@@ -330,7 +380,7 @@ macro_rules! emit_core_conf {
             key: &str,
             stripped: &str,
             value: &str,
-        ) -> Result<bool, String> {
+        ) -> Result<bool, CoreConfError> {
             let stored = !parse_core_bool(value);
             match stripped {
                 $(
@@ -356,118 +406,131 @@ macro_rules! emit_core_conf {
 bitcoin_rs_node::option_rows!(emit_core_conf);
 
 trait CoreValue {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String>;
-    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), String>;
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError>;
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError>;
 }
 
 impl CoreValue for Option<bool> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(parse_core_bool(value));
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(stored);
         Ok(())
     }
 }
 
 impl CoreValue for Option<bitcoin_rs_node::options::RelayFee> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
-        *slot = Some(
-            value
-                .parse()
-                .map_err(|_| format!("{key}={value:?} is not a valid fee in BTC/kvB"))?,
-        );
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
+        *slot = Some(value.parse().map_err(|source| CoreConfError::InvalidFee {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            source,
+        })?);
         Ok(())
     }
 
-    fn negate(key: &str, _stored: bool, _slot: &mut Self) -> Result<(), String> {
-        Err(format!("{key} cannot negate a fee in BTC/kvB"))
+    fn negate(key: &str, _stored: bool, _slot: &mut Self) -> Result<(), CoreConfError> {
+        Err(CoreConfError::NegateFee {
+            key: key.to_owned(),
+        })
     }
 }
 
 impl CoreValue for Option<u64> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(
             value
                 .parse()
-                .map_err(|_| format!("{key}={value:?} is not a valid nonnegative integer"))?,
+                .map_err(|source| CoreConfError::InvalidNonnegativeInteger {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })?,
         );
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(u64::from(stored));
         Ok(())
     }
 }
 
 impl CoreValue for Option<usize> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(
             value
                 .parse()
-                .map_err(|_| format!("{key}={value:?} is not a valid nonnegative entry limit"))?,
+                .map_err(|source| CoreConfError::InvalidEntryLimit {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })?,
         );
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(usize::from(stored));
         Ok(())
     }
 }
 
 impl CoreValue for Option<String> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(value.to_owned());
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(if stored { "1" } else { "0" }.to_owned());
         Ok(())
     }
 }
 
 impl CoreValue for Option<Vec<String>> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let entries = slot.get_or_insert_with(Vec::new);
         entries.push(value.to_owned());
         Ok(())
     }
 
-    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(Vec::new());
         Ok(())
     }
 }
 
 impl CoreValue for Option<PathBuf> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(PathBuf::from(value));
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = stored.then(|| PathBuf::from("1"));
         Ok(())
     }
 }
 
 impl CoreValue for Option<SocketAddr> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
-        match value.parse() {
-            Ok(addr) => {
-                *slot = Some(addr);
-                Ok(())
-            }
-            Err(_) => Err(format!("{key}={value:?} is not a valid socket address")),
-        }
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
+        *slot = Some(
+            value
+                .parse()
+                .map_err(|source| CoreConfError::InvalidSocketAddress {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })?,
+        );
+        Ok(())
     }
 
-    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         if stored {
             return Self::apply(key, "1", slot);
         }
@@ -477,18 +540,20 @@ impl CoreValue for Option<SocketAddr> {
 }
 
 impl CoreValue for Option<Vec<bitcoin_rs_node::options::P2pBind>> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         if matches!(slot.as_deref(), Some([])) {
-            return Err("bind conflicts with listen=0".to_owned());
+            return Err(CoreConfError::BindConflictsWithListenZero);
         }
-        let bind = value
-            .parse()
-            .map_err(|_| format!("{key}={value:?} must be IP:PORT or IP:PORT=onion"))?;
+        let bind = value.parse().map_err(|source| CoreConfError::InvalidBind {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            source,
+        })?;
         slot.get_or_insert_default().push(bind);
         Ok(())
     }
 
-    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         if stored {
             return Self::apply(key, "1", slot);
         }
@@ -500,15 +565,19 @@ impl CoreValue for Option<Vec<bitcoin_rs_node::options::P2pBind>> {
 }
 
 impl CoreValue for Option<Vec<SocketAddr>> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let address = value
             .parse()
-            .map_err(|_| format!("{key}={value:?} is not a valid socket address"))?;
+            .map_err(|source| CoreConfError::InvalidSocketAddress {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                source,
+            })?;
         slot.get_or_insert_default().push(address);
         Ok(())
     }
 
-    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         if stored {
             return Self::apply(key, "1", slot);
         }
@@ -518,7 +587,7 @@ impl CoreValue for Option<Vec<SocketAddr>> {
 }
 
 impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let mut parsed = Vec::new();
         for item in value.split(',') {
             match bitcoin_rs_node::options::parse_network_label(item.trim()) {
@@ -527,8 +596,12 @@ impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
                         parsed.push(label);
                     }
                 }
-                Err(_) => {
-                    return Err(format!("{key}={value:?} names an unknown network"));
+                Err(source) => {
+                    return Err(CoreConfError::UnknownNetwork {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        source,
+                    });
                 }
             }
         }
@@ -541,14 +614,14 @@ impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
         Ok(())
     }
 
-    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(Vec::new());
         Ok(())
     }
 }
 
 impl CoreValue for Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let mut parsed = Vec::new();
         for item in value.split(',') {
             match bitcoin_rs_node::options::parse_peer_network(item.trim()) {
@@ -557,8 +630,12 @@ impl CoreValue for Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
                         parsed.push(label);
                     }
                 }
-                Err(_) => {
-                    return Err(format!("{key}={value:?} names an unknown network"));
+                Err(source) => {
+                    return Err(CoreConfError::UnknownNetwork {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        source,
+                    });
                 }
             }
         }
@@ -571,7 +648,7 @@ impl CoreValue for Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
         Ok(())
     }
 
-    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(Vec::new());
         Ok(())
     }
@@ -582,7 +659,7 @@ fn apply_core_exception(
     key: &str,
     value: &str,
     network: Network,
-) -> Result<bool, String> {
+) -> Result<bool, CoreConfError> {
     if key == "rpcbind" {
         let ip = value
             .strip_prefix('[')
@@ -616,7 +693,7 @@ fn apply_core_exception(
             .as_ref()
             .is_some_and(|binds| !binds.is_empty())
         {
-            return Err("bind conflicts with listen=0".to_owned());
+            return Err(CoreConfError::BindConflictsWithListenZero);
         }
         layer.p2p.listen = Some(Vec::new());
     }
