@@ -118,6 +118,10 @@ Authoritative startup never fails because of an owner-local version. The consens
 
 `rebuild-index` MUST refuse any `.txindex.reset` entry before it opens the backend. Complete node startup recovery before an offline rebuild. Unknown intents require operator inspection and are not removed by the converter.
 
+For `rebuild-index` and snapshot import, the reader must be able to list the archive directory if it exists. For `rebuild-index`, the same rule applies to `chainstate`. A file or a broken link in place of the directory causes an error.
+
+Each `blk*.dat` entry must use the unsigned 32-bit file number in decimal. Pad numbers shorter than five digits with leading zeros. For example, `blk00007.dat` and `blk100000.dat` are valid. The reader rejects extra leading zeros such as `blk000007.dat` even on an empty file. This prevents two names from selecting the same file number.
+
 `rebuild-index` stages index rows in memory and in `txindex_rebuild_scratch` before it resets the existing index. Reserve space for the old index and the scratch files at the same time. A failure during staging leaves the existing index intact. A failure during reset, ingestion or publication can require another rebuild.
 
 [`IDX-05`](../contracts/indexing.md#idx-05-restart-reconciliation-and-schema-version-refusal) owns the `rebuild-index` rules for a pruned datadir: the coverage start at the executed prune frontier, the refusals, and the compact-filter rule.
