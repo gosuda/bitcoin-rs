@@ -118,7 +118,7 @@ Authoritative startup never fails because of an owner-local version. The consens
 
 `rebuild-index` MUST refuse any `.txindex.reset` entry before it opens the backend. Complete node startup recovery before an offline rebuild. Unknown intents require operator inspection and are not removed by the converter.
 
-`rebuild-index` stages index rows in memory and in `txindex_rebuild_scratch` before it resets the existing index. Reserve space for the old index and the scratch files at the same time. A failure during staging leaves the existing index intact. A failure during reset, ingestion or publication can require another rebuild.
+`rebuild-index` stages rows in memory and in `txindex_rebuild_scratch`. It builds the script dictionary, postings and statistics and completes each sorted merge before it resets the index. RocksDB also writes its table files before the reset. Reserve space for the old index and the scratch files at the same time. If staging fails, the existing index stays intact. After reset, ingestion installs the RocksDB tables or reads the sorted rows into the other backends. A failure during reset, ingestion or publication can require another rebuild.
 
 [`IDX-05`](../contracts/indexing.md#idx-05-restart-reconciliation-and-schema-version-refusal) owns the `rebuild-index` rules for a pruned datadir: the coverage start at the executed prune frontier, the refusals, and the compact-filter rule.
 ## Current persisted formats
