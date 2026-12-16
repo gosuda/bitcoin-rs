@@ -37,7 +37,9 @@ impl PinnedPeers {
                 next: now,
                 delay: INITIAL_RETRY,
             });
-            if peers.ready_source(endpoint).is_some() {
+            if !matches!(active.get(&endpoint), Some(ActiveOutbound::OneTry))
+                && peers.ready_source(endpoint).is_some()
+            {
                 retry.delay = INITIAL_RETRY;
             }
             if now >= retry.next
@@ -86,7 +88,7 @@ mod tests {
         );
         assert_eq!(pins.retries.len(), 3);
         for endpoint in [ip, onion, i2p] {
-            active.insert(endpoint, ActiveOutbound::Manual);
+            active.insert(endpoint, ActiveOutbound::Pinned);
         }
         assert_eq!(
             pins.due(
@@ -134,25 +136,8 @@ mod tests {
         assert_eq!(pins.retries[&ip].delay, INITIAL_RETRY);
     }
 
-    #[test]
-    fn only_a_ready_connection_resets_backoff() {
-        let peers = crate::PeerTable::new();
-        let mut pins = PinnedPeers::default();
-        let active = HashMap::new();
-        let endpoint: PeerEndpoint = "8.8.8.8:8333".parse().expect("IP");
-        let now = Instant::now();
-        let _ = pins.due(&[], &[endpoint], &active, &peers, now);
-        pins.finished(endpoint, now);
-        assert_eq!(pins.retries[&endpoint].delay, Duration::from_secs(2));
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let lease = crate::PeerLease::new_manual(tx, crate::PeerRole::FullRelay);
-        peers.register(endpoint, lease.clone());
-        assert_eq!(
-            pins.due(&[], &[endpoint], &active, &peers, now + MAX_RETRY),
-            []
-        );
-        assert_eq!(pins.retries[&endpoint].delay, Duration::from_secs(2));
-        let info = crate::PeerInfo {
+    fn ready_info(endpoint: PeerEndpoint) -> crate::PeerInfo {
+        crate::PeerInfo {
             addr: endpoint.into(),
             endpoint: Some(endpoint),
             network: endpoint.net(),
@@ -171,8 +156,28 @@ mod tests {
             time_offset: 0,
             counters: std::sync::Arc::new(crate::PeerCounters::default()),
             transport: crate::TransportProtocol::V1,
-        };
-        assert!(peers.publish_info(endpoint, &lease, info));
+        }
+    }
+
+    #[test]
+    fn only_a_ready_connection_resets_backoff() {
+        let peers = crate::PeerTable::new();
+        let mut pins = PinnedPeers::default();
+        let active = HashMap::new();
+        let endpoint: PeerEndpoint = "8.8.8.8:8333".parse().expect("IP");
+        let now = Instant::now();
+        let _ = pins.due(&[], &[endpoint], &active, &peers, now);
+        pins.finished(endpoint, now);
+        assert_eq!(pins.retries[&endpoint].delay, Duration::from_secs(2));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let lease = crate::PeerLease::new_manual(tx, crate::PeerRole::FullRelay);
+        peers.register(endpoint, lease.clone());
+        assert_eq!(
+            pins.due(&[], &[endpoint], &active, &peers, now + MAX_RETRY),
+            []
+        );
+        assert_eq!(pins.retries[&endpoint].delay, Duration::from_secs(2));
+        assert!(peers.publish_info(endpoint, &lease, ready_info(endpoint)));
         assert_eq!(
             pins.due(&[], &[endpoint], &active, &peers, now + MAX_RETRY),
             []
@@ -192,6 +197,105 @@ mod tests {
                 &peers,
                 now + MAX_RETRY + INITIAL_RETRY
             ),
+            [OutboundDial::pinned(endpoint)]
+        );
+    }
+
+    // P2P-11
+    #[test]
+    fn ready_onetry_leaves_automatic_capacity_and_the_original_pin_deadline_intact() {
+        use super::super::{
+            DEFAULT_MAX_PEER_CONNECTIONS, JOIN_POLL_INTERVAL, P2pService, P2pServiceConfig,
+            has_automatic_outbound_capacity, reap_finished_outbound_connections,
+            spawn_outbound_dial,
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let endpoint = PeerEndpoint::from(listener.local_addr().expect("endpoint"));
+        let service = P2pService::new(
+            P2pServiceConfig::default(),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let peers = &service.peer_table;
+        let mut pins = PinnedPeers::default();
+        let mut active = HashMap::new();
+        let now = Instant::now();
+        let fixed = [endpoint];
+        assert_eq!(
+            pins.due(&[], &fixed, &active, peers, now),
+            [OutboundDial::pinned(endpoint)]
+        );
+        pins.finished(endpoint, now);
+        service
+            .add_node_onetry_with_transport(endpoint, "once", Some(false))
+            .expect("one-shot request");
+        let queued = service.outbound_rx.lock().try_recv().expect("queued dial");
+        let mut shared = crate::listener::test_shared(
+            service.table(),
+            service.inbound_headers_tx.clone(),
+            service.inbound_blocks_tx.clone(),
+        );
+        service.config.apply_to(&mut shared);
+        let mut handles = Vec::new();
+        spawn_outbound_dial(
+            queued,
+            &shared,
+            &mut active,
+            &mut handles,
+            1,
+            0,
+            false,
+            DEFAULT_MAX_PEER_CONNECTIONS,
+        );
+        let capacity = has_automatic_outbound_capacity(&active, 1, false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while peers.lease(endpoint).is_none() && Instant::now() < deadline {
+            std::thread::sleep(JOIN_POLL_INTERVAL);
+        }
+        let ready = peers
+            .lease(endpoint)
+            .is_some_and(|lease| peers.publish_info(endpoint, &lease, ready_info(endpoint)));
+        let midway = now + Duration::from_millis(500);
+        let during = pins.due(&[], &fixed, &active, peers, midway);
+        let _ = peers.disconnect(endpoint);
+        drop(listener);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !handles.is_empty() && Instant::now() < deadline {
+            for addr in
+                reap_finished_outbound_connections(&mut active, &mut handles, &service.address_book)
+            {
+                pins.finished(addr, midway);
+            }
+            if !handles.is_empty() {
+                std::thread::sleep(JOIN_POLL_INTERVAL);
+            }
+        }
+        service.shutdown();
+        assert!(handles.is_empty(), "one-shot worker did not exit");
+        assert!(ready, "one-shot connection did not become ready");
+        assert!(capacity, "one-shot consumed the automatic slot");
+        assert!(during.is_empty());
+        assert_eq!(
+            pins.due(
+                &[],
+                &fixed,
+                &active,
+                peers,
+                now + Duration::from_millis(999)
+            ),
+            []
+        );
+        assert_eq!(
+            pins.due(&[], &fixed, &active, peers, now + Duration::from_secs(1)),
+            [OutboundDial::pinned(endpoint)]
+        );
+        pins.finished(endpoint, now + Duration::from_secs(1));
+        assert!(
+            pins.due(&[], &fixed, &active, peers, now + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert_eq!(
+            pins.due(&[], &fixed, &active, peers, now + Duration::from_secs(3)),
             [OutboundDial::pinned(endpoint)]
         );
     }

@@ -558,7 +558,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - Nothing is sent before v1 is ruled out.
 - Outbound by default: with v2 enabled, manual dials and automatic dials to `NODE_P2P_V2` addresses start v2. `--v2only` forces v2 on every dial, even without a service hint.
 - `addnode` accepts an optional `v2transport` value. Omission or `null` uses node policy. `false` forces v1. `true` prefers v2, not v2-only. `P2pService::validate_dial_transport` rejects a disabled transport before queue or pin changes (RPC `-8`). `remove` validates but never dials.
-- `OutboundDial::v2_transport` applies to one request. An `add` pin retains its choice across retries until removal. `onetry` creates no pin. Neither changes the node's service flags or another dial's policy.
+- `OutboundDial::v2_transport` applies to one request. An `add` pin retains its choice across retries until removal. If the requested transport differs from the permanent pin, `onetry` can try the requested policy. It does not change the pin or its retry schedule. It cannot start a second connection to the same destination. A queued notification for a removed pin MUST NOT initiate a connection. Neither changes the node's service flags or another dial's policy.
 - A failed v2 handshake can retry once over v1 only if the peer sent no bytes, the dial is still active and node policy permits v1. The retry counts as neither a failure nor misbehavior.
 - Local checks in `service.rs`: `queued_manual_dials_retry_an_unanswered_v2_handshake_only_when_permitted`, `add_node_transport_conflicts_never_create_a_pin_or_queue_a_dial` and `add_node_transport_is_scoped_to_each_request_and_survives_a_full_queue`.
 - The transport and version handshakes share one 60 s deadline.
