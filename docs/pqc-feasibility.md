@@ -348,8 +348,8 @@ The current node uses parallel iteration for 16 or more prepared input checks
 (`MIN_PARALLEL_SCRIPT_CHECKS`). It counts prepared checks, not block inputs.
 The measurements do not establish the threshold in the measured binary.
 
-For the same 41-input Schnorr block, peak RSS was 41.9 MiB higher with an
-80-thread pool than with a one-thread pool (12.1 MiB). The pool started before
+The displayed peak RSS for the 41-input Schnorr block was 53.9 MiB with
+an 80-thread pool and 12.1 MiB with a one-thread pool. The pool started before
 the reset, so the difference excludes pool startup. The harness does not
 divide the difference between thread stacks and allocator state. The table
 gives the peak over seven validations. In diagnostic runs with one validation,
