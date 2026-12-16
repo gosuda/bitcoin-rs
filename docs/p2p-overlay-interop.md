@@ -41,7 +41,7 @@ The test harness requires exact, reproducible external daemons. Any version or m
 ### i2pd pin: official release 3.0.0
 - Requirement: official i2pd 3.0.0 release (tag commit `137dde2f`).
 - Release artifact: `i2pd_3.0.0-1resolute1_amd64.deb`, sha256 `75365744e1347a6f1ee1d29eca3a6ee41dcd0c7e14c2f015401b283220b2e993`.
-- Payload check: `usr/bin/i2pd` sha256 `2c77b7af098d385a14e0f19b47dde7f97c046ea8c712ac8521650eafe4cf8dc7`.
+- Documented payload digest (not enforced): `usr/bin/i2pd` sha256 `2c77b7af098d385a14e0f19b47dde7f97c046ea8c712ac8521650eafe4cf8dc7`.
 - Version output must contain a whole line equal to `i2pd version 3.0.0`. The official release appends a parenthesized numeric protocol annotation, for example `i2pd version 3.0.0 (0.9.71)`, which is accepted. Output must also contain a whole line equal to `Boost version 1.90.0`. The match is on exact version tokens, not substrings, so `3.0.0.1`, `3x0x0`, or `1.90.01` are rejected.
 - Verification rule: the script requires the exact 3.0.0 version line. It records the actual binary sha256 in evidence (the payload sha256 above is documentation, not enforced by the script). It fails closed on unresolved `ldd` libraries. No Go toolchain dependency.
 
