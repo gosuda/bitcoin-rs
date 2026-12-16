@@ -117,8 +117,6 @@ pub struct FeeEstimator {
 }
 
 impl FeeEstimator {
-    /// Each row gives the horizon name, maximum block target, per-block decay
-    /// and period in blocks for raw fee estimates.
     pub const HORIZONS: [(&str, u32, f64, u32); 3] = [
         ("short", 12, 0.962, 1),
         ("medium", 48, 0.9952, 2),

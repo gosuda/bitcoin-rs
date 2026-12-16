@@ -256,7 +256,6 @@ impl BlockImage {
         &self.bytes
     }
 
-    /// SHA-256 of the complete wire image, including the header and all witnesses.
     #[must_use]
     pub fn wire_digest(&self) -> &[u8; 32] {
         self.wire_digest
