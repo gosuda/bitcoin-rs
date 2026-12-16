@@ -690,11 +690,16 @@ impl MempoolGateway {
                         }
                     }
                     let admitted: Vec<_> = pending.iter().map(Tx::txid).collect();
-                    self.check_admitted_residency(origin, AdmissionFence::Stable, &admitted)?;
+                    let error = self
+                        .check_admitted_residency(origin, AdmissionFence::Stable, &admitted)
+                        .err();
+                    if let Some(error) = error {
+                        results.fill(PackageTxResult::Rejected(error));
+                    }
                     return Ok(PackageAttempt {
                         mutation: result,
                         results,
-                        error: None,
+                        error,
                         package_error: None,
                     });
                 }
@@ -1071,6 +1076,68 @@ mod tests {
         let accepted = gateway.submit_rpc_package(&[parent, child], None, now, &chain)?;
         assert_eq!(accepted.package_error, None);
         assert_eq!(gateway.read().len(), 2);
+        Ok(())
+    }
+
+    // API-10, POL-02
+    #[test]
+    fn rpc_replacement_receipts_survive_reentrant_clear() -> TestResult {
+        use crate::mutation::{MutationOutcome, RemovalReason};
+        use alloc::sync::Weak;
+        use std::sync::OnceLock;
+
+        #[derive(Default)]
+        struct ClearOnReplacement(OnceLock<Weak<MempoolGateway>>);
+
+        impl MempoolObserver for ClearOnReplacement {
+            fn on_mutation(&self, envelope: &MutationEnvelope) {
+                if envelope.result.changes.iter().any(|change| {
+                    change.outcome == MutationOutcome::Removed(RemovalReason::Replaced)
+                }) && let Some(gateway) = self.0.get().and_then(Weak::upgrade)
+                {
+                    let _ = gateway.clear(AdmissionOrigin::Rpc);
+                }
+            }
+        }
+
+        let chain = funded(&[1]);
+        let now = unix_time_secs();
+        let old = chain_of(2);
+        let single = spend_coins(&[coin(1)], &[90_000]);
+        let parent = spend_coins(&[coin(1)], &[100_000]);
+        let child = spend_outputs(&[OutPoint::new(parent.txid(), 0)], &[88_000]);
+        let full = SubmitError::Policy(AcceptanceRejectReason::Mempool(crate::MempoolError::Full));
+        for incoming in [vec![single], vec![parent, child]] {
+            let observer = Arc::new(ClearOnReplacement::default());
+            let gateway = Arc::new(gateway(1_000, Some(observer.clone())));
+            assert!(observer.0.set(Arc::downgrade(&gateway)).is_ok());
+            let submit_victims = || -> TestResult {
+                gateway.submit_rpc_package(&old, None, now, &chain)?;
+                let pool = gateway.read();
+                assert!(old.iter().all(|tx| pool.contains_txid(&tx.txid())));
+                Ok(())
+            };
+            submit_victims()?;
+
+            let result = gateway.submit_rpc_package(&incoming, None, now, &chain)?;
+            assert!(gateway.read().is_empty());
+            assert_eq!(result.package_error, None);
+            assert_eq!(
+                result.tx_results,
+                vec![PackageTxResult::Rejected(full); incoming.len()]
+            );
+            assert_eq!(
+                result.replaced_transactions,
+                vec![old[0].txid(), old[1].txid()]
+            );
+
+            submit_victims()?;
+            assert_eq!(
+                gateway.submit_local_package(incoming, LocalOrigin::Rpc, None, now, &chain),
+                Err(full)
+            );
+            assert!(gateway.read().is_empty());
+        }
         Ok(())
     }
 
