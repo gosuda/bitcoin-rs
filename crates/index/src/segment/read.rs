@@ -250,6 +250,9 @@ impl<'a> OccurrenceStream<'a> {
         scope: Scope,
         start: u32,
     ) -> Result<Option<Self>, IndexError> {
+        if scope.first_height() > start {
+            return Ok(None);
+        }
         let dict_key =
             format::encode_script_dict_key(scope.segment_id(), &scripthash.to_byte_array());
         let Some(value) = snapshot.kv.get(ColumnFamily::ScriptDict, &dict_key)? else {
@@ -259,7 +262,7 @@ impl<'a> OccurrenceStream<'a> {
             .ok_or_else(|| malformed("script_dict value"))?;
         let bound = match scope {
             Scope::Sealed { .. } => {
-                let Some(bound) = snapshot.last_ordinal_at_or_below(scope, start)? else {
+                let Some(bound) = snapshot.posting_seek_bound(scope, start)? else {
                     return Ok(None);
                 };
                 Some(bound)
@@ -721,7 +724,7 @@ impl<'a> SegmentSnapshot<'a> {
         window: &mut HistoryWindow,
     ) -> Result<(), IndexError> {
         let segment = query.scope.segment_id();
-        let Some(bound) = self.last_ordinal_at_or_below(query.scope, query.start)? else {
+        let Some(bound) = self.posting_seek_bound(query.scope, query.start)? else {
             return Ok(());
         };
         let first = format::encode_script_post_chunk_key(segment, query.script_id, bound);
@@ -784,23 +787,23 @@ impl<'a> SegmentSnapshot<'a> {
         )
     }
 
-    fn last_ordinal_at_or_below(
-        &self,
-        scope: Scope,
-        start: u32,
-    ) -> Result<Option<u32>, IndexError> {
+    fn posting_seek_bound(&self, scope: Scope, start: u32) -> Result<Option<u32>, IndexError> {
+        if let Scope::Sealed { coverage, .. } = scope
+            && start >= coverage.last_height
+        {
+            return Ok(Some(u32::MAX));
+        }
         let within = |ordinal: u32| -> Result<bool, IndexError> {
             Ok(self
                 .resolve_ordinal(scope, ordinal)?
                 .is_some_and(|tx| tx.height <= start))
         };
-        let Some(first) = self.first_stored_ordinal(scope)? else {
+        let Some((mut low, mut high)) = self.stored_ordinal_range(scope)? else {
             return Ok(None);
         };
-        if !within(first)? {
+        if !within(low)? {
             return Ok(None);
         }
-        let (mut low, mut high) = (first, u32::MAX);
         while low < high {
             let middle = low + (high - low).div_ceil(2);
             if within(middle)? {
@@ -812,25 +815,33 @@ impl<'a> SegmentSnapshot<'a> {
         Ok(Some(low))
     }
 
-    fn first_stored_ordinal(&self, scope: Scope) -> Result<Option<u32>, IndexError> {
-        let prefix = format::tx_dir_kind_prefix(scope.segment_id(), format::TX_KIND_ORDINAL);
-        let Some((key, _)) = self
+    fn stored_ordinal_range(&self, scope: Scope) -> Result<Option<(u32, u32)>, IndexError> {
+        let segment = scope.segment_id();
+        let prefix = format::tx_dir_kind_prefix(segment, format::TX_KIND_ORDINAL);
+        let Some((first, _)) = self
             .kv
-            .first_prefix_from_bounded(
-                ColumnFamily::TxDir,
-                &prefix,
-                &prefix,
-                format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN,
-            )
+            .first_prefix_from_bounded(ColumnFamily::TxDir, &prefix, &prefix, TX_ORDINAL_ROW_BYTES)
             .map_err(bounded_history_error)?
         else {
             return Ok(None);
         };
-        let ordinal: [u8; 4] = key
-            .get(format::TX_ORDINAL_KEY_LEN - 4..)
-            .and_then(|slice| slice.try_into().ok())
-            .ok_or_else(|| malformed("tx ordinal key"))?;
-        Ok(Some(u32::from_be_bytes(ordinal)))
+        let low =
+            format::decode_tx_ordinal_key(&first).ok_or_else(|| malformed("tx ordinal key"))?;
+        let end = format::encode_tx_ordinal_key(segment, u32::MAX);
+        let high = match self.kv.last_prefix_from_bounded(
+            ColumnFamily::TxDir,
+            &prefix,
+            &end,
+            TX_ORDINAL_ROW_BYTES,
+        ) {
+            Ok(Some((last, _))) => format::decode_tx_ordinal_key(&last)
+                .filter(|last| *last >= low)
+                .ok_or_else(|| malformed("tx ordinal key"))?,
+            Ok(None) => return Err(malformed("tx ordinal range")),
+            Err(bitcoin_rs_storage::BoundedReadError::Unsupported) => u32::MAX,
+            Err(error) => return Err(bounded_history_error(error)),
+        };
+        Ok(Some((low, high)))
     }
 
     fn history_rows(
@@ -1651,6 +1662,10 @@ mod tests {
             key: &[u8],
             max_bytes: usize,
         ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.reads
+                .lock()
+                .expect("read log")
+                .push((cf.index(), key.to_vec()));
             let value = self.rows.get(&cf.index()).and_then(|rows| rows.get(key));
             if let Some(value) = value.filter(|value| value.len() > max_bytes) {
                 return Err(bitcoin_rs_storage::BoundedReadError::Limit {
@@ -2352,6 +2367,111 @@ mod tests {
             byte_paged, expected,
             "byte-budget pages must rebuild the full sequence"
         );
+    }
+
+    fn sealed_script(last_ordinal: u32) -> (SegmentSnapshot<'static>, ScriptHash, CapturedReads) {
+        let script = ScriptHash::from_byte_array([0x51; 32]);
+        let dict = BTreeMap::from([(
+            format::encode_script_dict_key(1, &script.to_byte_array()).to_vec(),
+            format::encode_script_dict_value(5).to_vec(),
+        )]);
+        let directory = (7..=last_ordinal)
+            .map(|ordinal| {
+                (
+                    format::encode_tx_ordinal_key(1, ordinal).to_vec(),
+                    ordinal_value(&txid(ordinal), 34 + ordinal, 80, 120),
+                )
+            })
+            .collect();
+        let postings = [7, 9].map(|base| {
+            (
+                format::encode_script_post_chunk_key(1, 5, base).to_vec(),
+                format::encode_posting_items(&[format::PostingItem {
+                    delta_ordinal: 0,
+                    flags: ScriptHistoryOccurrence::FUNDING,
+                }]),
+            )
+        });
+        let reads = CapturedReads::default();
+        let kv = Box::new(CountingSnapshot {
+            rows: BTreeMap::from([
+                (ColumnFamily::ScriptDict.index(), dict),
+                (ColumnFamily::TxDir.index(), directory),
+                (ColumnFamily::ScriptPost.index(), BTreeMap::from(postings)),
+            ]),
+            scans: Arc::default(),
+            reads: Arc::clone(&reads),
+        });
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(vec![Scope::Sealed {
+            segment_id: 1,
+            coverage: Coverage {
+                first_height: 41,
+                last_height: 43,
+                last_hash: [0; 32],
+            },
+        }]);
+        (SegmentSnapshot { kv, published }, script, reads)
+    }
+
+    // PRJ-07
+    #[test]
+    fn full_script_history_reads_only_referenced_ordinals() {
+        let (snapshot, script, reads) = sealed_script(9);
+        let ordinal_reads = || {
+            std::mem::take(&mut *reads.lock().expect("read log"))
+                .into_iter()
+                .filter_map(|(cf, key)| (cf == ColumnFamily::TxDir.index()).then_some(key))
+                .collect::<Vec<_>>()
+        };
+        let expected = [9, 7].map(|ordinal| format::encode_tx_ordinal_key(1, ordinal).to_vec());
+        let full = snapshot
+            .funding_rows_from(script, 43, unlimited_scan())
+            .expect("full history");
+        assert!(full.complete);
+        assert_eq!(
+            full.rows
+                .iter()
+                .map(|row| crate::types::decode_height(row.row.height))
+                .collect::<Vec<_>>(),
+            [43, 41]
+        );
+        assert_eq!(ordinal_reads(), expected);
+        let page = snapshot
+            .funding_record_page(None, unlimited_scan())
+            .expect("first page");
+        assert!(page.complete);
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(ordinal_reads(), expected);
+        let older = snapshot
+            .funding_rows_from(script, 42, unlimited_scan())
+            .expect("partial history");
+        assert!(older.complete);
+        assert_eq!(older.rows.len(), 1);
+        assert_eq!(older.rows[0].value, full.rows[1].value);
+        let probes = ordinal_reads();
+        assert!(
+            probes.len() <= 4,
+            "{} ordinal reads for three rows",
+            probes.len()
+        );
+        assert!(probes.iter().all(|key| {
+            format::decode_tx_ordinal_key(key).is_some_and(|ordinal| (7..=9).contains(&ordinal))
+        }));
+    }
+
+    // PRJ-07
+    #[test]
+    fn full_script_history_rejects_a_posting_above_the_last_stored_ordinal() {
+        let (snapshot, script, _) = sealed_script(8);
+        assert!(matches!(
+            snapshot.funding_rows(script, unlimited_scan()),
+            Err(IndexError::Storage(StorageError::IncompatibleData(_)))
+        ));
+        assert!(matches!(
+            snapshot.funding_record_page(None, unlimited_scan()),
+            Err(IndexError::Storage(StorageError::IncompatibleData(_)))
+        ));
     }
 
     // PRJ-07
