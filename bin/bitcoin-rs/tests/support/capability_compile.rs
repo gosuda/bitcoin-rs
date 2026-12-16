@@ -5,6 +5,8 @@ use crate::support::TestError;
 type Result<T = ()> = std::result::Result<T, TestError>;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
+const CONSUMER: &str = "capability-consumer";
+
 pub(super) struct ProductionConsumer {
     directory: tempfile::TempDir,
 }
@@ -25,7 +27,7 @@ impl ProductionConsumer {
             directory.path().join("Cargo.toml"),
             format!(
                 r#"[package]
-name = "capability-consumer"
+name = "{CONSUMER}"
 version = "0.0.0"
 edition = "2024"
 
@@ -59,24 +61,23 @@ bitcoin-rs-node = {{ path = {node}, default-features = false }}
         Ok(consumer)
     }
 
-    fn check(&self, source: &str, locked: bool) -> Result<Output> {
-        std::fs::write(self.directory.path().join("src/lib.rs"), source)?;
+    fn cargo(&self, action: &str) -> Command {
         let target = self.directory.path().join("target");
         let mut command = Command::new(env!("CARGO"));
         command
             .current_dir(self.directory.path())
             .env("CARGO_BUILD_BUILD_DIR", &target)
-            .args([
-                "check",
-                "--offline",
-                "--no-default-features",
-                "--lib",
-                "--message-format=json",
-                "--manifest-path",
-            ])
+            .args([action, "--offline", "--manifest-path"])
             .arg(self.directory.path().join("Cargo.toml"))
             .arg("--target-dir")
-            .arg(&target);
+            .arg(target);
+        command
+    }
+
+    fn check(&self, source: &str, locked: bool) -> Result<Output> {
+        std::fs::write(self.directory.path().join("src/lib.rs"), source)?;
+        let mut command = self.cargo("check");
+        command.args(["--no-default-features", "--lib", "--message-format=json"]);
         if locked {
             command.arg("--locked");
         }
@@ -90,6 +91,15 @@ bitcoin-rs-node = {{ path = {node}, default-features = false }}
             "production read control did not compile:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+        let cleaned = self
+            .cargo("clean")
+            .args(["--locked", "--package", CONSUMER])
+            .output()?;
+        assert!(
+            cleaned.status.success(),
+            "cannot remove the read control before testing denied access:\n{}",
+            String::from_utf8_lossy(&cleaned.stderr)
         );
         Ok(())
     }
