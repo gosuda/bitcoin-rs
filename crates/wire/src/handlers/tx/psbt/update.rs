@@ -12,7 +12,7 @@ use miniscript::descriptor::{DefiniteDescriptorKey, Descriptor, DescriptorPublic
 use miniscript::psbt::PsbtExt as _;
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
-use super::{encode, funding_output, psbt_param, txout};
+use super::{encode_bounded, funding_output, psbt_param, txout};
 use crate::context::{Context, TxQueryError, TxUnavailableCause};
 use crate::error::RpcError;
 use crate::handlers::{params_array, util, wrong_type_plain};
@@ -285,5 +285,5 @@ pub(crate) fn utxoupdatepsbt(
         }
     }
     remove_redundant_transactions(&mut psbt);
-    Ok(encode(&psbt))
+    encode_bounded(&psbt)
 }

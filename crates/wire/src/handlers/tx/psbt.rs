@@ -24,6 +24,17 @@ fn encode(psbt: &Psbt) -> Value {
     sonic_rs::json!(base64::encode(&psbt.serialize()))
 }
 
+fn encode_bounded(psbt: &Psbt) -> Result<Value, RpcError> {
+    let bytes = psbt.serialize();
+    let encoded_len = bytes.len().div_ceil(3).checked_mul(4);
+    if encoded_len.is_none_or(|len| len > crate::server::MAX_BODY_BYTES) {
+        return Err(RpcError::InvalidParameter(
+            "PSBT update exceeds size limit".into(),
+        ));
+    }
+    Ok(sonic_rs::json!(base64::encode(&bytes)))
+}
+
 fn parse(raw: &str) -> Result<Psbt, RpcError> {
     let invalid = || RpcError::Deserialization("TX decode failed: invalid PSBT".into());
     if raw.len() > crate::server::MAX_BODY_BYTES {
@@ -1029,6 +1040,118 @@ mod tests {
                 .expect_err("bad descriptor")
                 .code(),
             -5
+        );
+    }
+
+    fn padded_updater_pair(target_bytes: usize, coin: TxOut) -> (String, Psbt) {
+        let mut expected = fixture(6);
+        expected.inputs[0].witness_utxo = Some(coin);
+        let base_len = expected.serialize().len();
+        let chunk = |index: usize, len: usize| {
+            (
+                raw::Key {
+                    type_value: 0xaa,
+                    key: u32::try_from(index)
+                        .expect("chunk index")
+                        .to_be_bytes()
+                        .to_vec(),
+                },
+                vec![0x5a; len],
+            )
+        };
+        let mut probe = expected.clone();
+        let (key, value) = chunk(0, 4096);
+        probe.inputs[0].unknown.insert(key, value);
+        let chunk_wire = probe.serialize().len() - base_len;
+        assert!(target_bytes > base_len + chunk_wire + 512);
+        let deficit = target_bytes - base_len;
+        let mut full_chunks = deficit / chunk_wire;
+        let mut remainder = deficit % chunk_wire;
+        if remainder < 512 {
+            full_chunks -= 1;
+            remainder += chunk_wire;
+        }
+        let final_len = remainder - 9;
+        assert!((253usize..=65_535usize).contains(&final_len));
+        for index in 0..full_chunks {
+            let (key, value) = chunk(index, 4096);
+            expected.inputs[0].unknown.insert(key, value);
+        }
+        let (key, _) = chunk(full_chunks, 0);
+        expected.inputs[0]
+            .unknown
+            .insert(key, vec![0xa5; final_len]);
+        assert_eq!(expected.serialize().len(), target_bytes);
+        let witness_utxo = expected.inputs[0].witness_utxo.take();
+        let input_text = encoded(&expected);
+        expected.inputs[0].witness_utxo = witness_utxo;
+        (input_text, expected)
+    }
+
+    fn live_coin_handler(coin: &TxOut) -> Handler {
+        let ctx = Arc::new(Context::new());
+        let mut changes = BlockChanges::default();
+        changes.add(UtxoAdd::new(
+            native::OutPoint::new(native::Txid(native::Hash256::from_le_bytes(&[6; 32])), 0),
+            native::TxOut {
+                value: native::Amount::from_sat(coin.value.to_sat()),
+                script_pubkey: native::Script::from_bytes(coin.script_pubkey.as_bytes().to_vec()),
+            },
+            false,
+            1,
+        ));
+        ctx.populate_fixture_coins(&changes).expect("seed");
+        Handler::new(ctx)
+    }
+
+    // API-02
+    #[test]
+    fn updater_returns_reusable_output_exactly_at_the_body_limit() {
+        let coin = TxOut {
+            value: Amount::from_sat(35),
+            script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
+        };
+        let limit = crate::server::MAX_BODY_BYTES;
+        let rpc = live_coin_handler(&coin);
+        let (input_text, expected) = padded_updater_pair(limit / 4 * 3, coin);
+        assert!(input_text.len() < limit);
+        let updated = rpc
+            .dispatch("utxoupdatepsbt", &json!([input_text]))
+            .expect("at limit");
+        let text = updated.as_str().expect("string");
+        assert_eq!(text.len(), limit);
+        assert_eq!(decoded(&updated), expected);
+        let again = rpc
+            .dispatch("utxoupdatepsbt", &json!([text]))
+            .expect("reuse at limit");
+        assert_eq!(again.as_str().expect("string").len(), limit);
+        assert_eq!(decoded(&again), expected);
+    }
+
+    // API-02
+    #[test]
+    fn updater_rejects_output_one_base64_quantum_over_the_body_limit() {
+        let coin = TxOut {
+            value: Amount::from_sat(35),
+            script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
+        };
+        let limit = crate::server::MAX_BODY_BYTES;
+        let rpc = live_coin_handler(&coin);
+        let (input_text, expected) = padded_updater_pair(limit / 4 * 3 + 1, coin);
+        let over_text = encoded(&expected);
+        assert_eq!(over_text.len(), limit + 4);
+        assert_eq!(
+            rpc.dispatch("decodepsbt", &json!([over_text]))
+                .expect_err("over limit parse")
+                .code(),
+            -22
+        );
+        assert!(input_text.len() < limit);
+        assert_eq!(
+            rpc.dispatch("utxoupdatepsbt", &json!([input_text]))
+                .expect_err("over limit update")
+                .code(),
+            -8
         );
     }
 }
