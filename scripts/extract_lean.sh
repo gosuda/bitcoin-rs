@@ -15,6 +15,7 @@ cleanup() {
 }
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/scripts/proof-rustflags.sh"
 CHARON=${CHARON_BIN:-charon}
 AENEAS=${AENEAS_BIN:-aeneas}
 WORK=${EXTRACT_WORKDIR:-"$ROOT/target/aeneas"}
