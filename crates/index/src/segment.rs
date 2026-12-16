@@ -942,6 +942,59 @@ mod tests {
         }
     }
 
+    // PRJ-07
+    #[test]
+    fn reload_keeps_the_latest_full_txid_without_allocating_per_ordinal()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let mut batch = store.new_batch();
+        batch.put(
+            ColumnFamily::TxDir,
+            &tx_dir_kind_prefix(0, TX_KIND_ORDINAL),
+            &[1; TX_ORDINAL_VALUE_LEN],
+        );
+        batch.put(
+            ColumnFamily::TxDir,
+            &encode_tx_ordinal_key(0, 257),
+            &[1; TX_ORDINAL_VALUE_LEN - 1],
+        );
+        for ordinal in 0..=256_u32 {
+            let mut txid = [0; 32];
+            txid[28..].copy_from_slice(&(ordinal % 128).to_be_bytes());
+            let row = TxOrdinalRow {
+                txid,
+                block_hash: [1; 32],
+                height: 1,
+                offset: ordinal,
+                len: 1,
+            };
+            batch.put(
+                ColumnFamily::TxDir,
+                &encode_tx_ordinal_key(0, ordinal),
+                &encode_tx_ordinal_value(&row),
+            );
+        }
+        store.write(batch)?;
+        let snapshot = store.snapshot()?;
+        let (state, allocations) =
+            crate::allocation_witness::count_at_least(TX_ORDINAL_KEY_LEN, || {
+                super::tail::load(snapshot.as_ref())
+            });
+        let state = state?;
+        assert_eq!(state.next_ordinal, 257);
+        assert_eq!(state.txid_to_ordinal.len(), 127);
+        for id in 1..128_u32 {
+            let mut txid = [0; 32];
+            txid[28..].copy_from_slice(&id.to_be_bytes());
+            assert_eq!(state.txid_to_ordinal.get(&txid), Some(&(128 + id)));
+        }
+        assert!(allocations < 257, "{allocations} allocations for 257 rows");
+        Ok(())
+    }
+
     #[expect(clippy::expect_used)]
     fn tail_state<S: bitcoin_rs_storage::KvStore>(
         store: &S,
