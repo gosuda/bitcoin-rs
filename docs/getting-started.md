@@ -71,10 +71,13 @@ Human-readable `.i2p` names from `--connect` or `addnode` use IVNP's SAM naming
 resolver when available; Bitcoin peer identity is the resulting Destination
 hash. Removal matches the name given at add time (or the same numeric endpoint under another spelling).
 
+For an onion `--connect` target or `--onlynet onion`, set `--onion-proxy` even if you already use `--proxy` for IP peers. The node rejects either configuration without an explicit onion route.
+
 For Tor-only outbound operation, start external Tor with a SOCKS port and run:
 
 ```sh
 bitcoin-rs --onion-proxy 127.0.0.1:9050 --onlynet onion \
+  --dns-seeds-enabled=false \
   --connect VALID_V3_SERVICE.onion:8333
 ```
 
@@ -93,6 +96,7 @@ git -C IVNP checkout "$(python3 scripts/overlay-interop.py --ivnp-revision)"
 (cd IVNP && go build -o ivnpd ./cmd/ivnpd)
 ./IVNP/ivnpd -config /path/to/ivnp.conf
 bitcoin-rs --i2p-sam 127.0.0.1:7656 --i2p-accept --onlynet i2p \
+  --dns-seeds-enabled=false \
   --connect PEER.b32.i2p:8333
 ```
 

@@ -202,7 +202,7 @@ pub enum ConfigError {
         "proxy/overlay routing requires --dns-seeds-enabled=false; DNS seeds resolve via local DNS and would bypass the privacy route"
     )]
     PrivacyRequiresDnsOff,
-    #[error("--onlynet=onion requires an onion route (--onion-proxy or --proxy)")]
+    #[error("--onlynet=onion requires --onion-proxy")]
     OnlynetOnion,
     #[error("--onlynet=i2p requires an I2P SAM bridge (--i2p-sam)")]
     OnlynetI2p,
@@ -210,7 +210,7 @@ pub enum ConfigError {
     I2pAcceptRequiresSam,
     #[error("--connect target `{target}` is an invalid overlay endpoint")]
     ConnectInvalidOverlay { target: String },
-    #[error("--connect onion target requires an onion route (--onion-proxy or --proxy)")]
+    #[error("--connect onion target requires --onion-proxy")]
     ConnectOnionRequiresRoute,
     #[error("--connect I2P target requires an I2P SAM bridge (--i2p-sam)")]
     ConnectI2pRequiresSam,
@@ -1037,8 +1037,8 @@ impl NodeConfig {
 
     fn validate_overlay(&self) -> Result<(), ConfigError> {
         let overlay = &self.p2p.overlay;
-        let onion_route = overlay.onion_proxy.is_some() || overlay.proxy.is_some();
-        let privacy_route = onion_route || overlay.i2p_sam.is_some();
+        let onion_route = overlay.configured(PeerNetwork::Onion);
+        let privacy_route = overlay.proxy.is_some() || onion_route || overlay.i2p_sam.is_some();
         if privacy_route && self.p2p.dns_seeds_enabled {
             return Err(ConfigError::PrivacyRequiresDnsOff);
         }
@@ -2524,13 +2524,20 @@ pool_share_difficulty = "1"
             p2p: P2pOverrides {
                 dns_seeds: Some(false),
                 proxy: Some(SocketAddr::from(([127, 0, 0, 1], 9050))),
-                connect: Some(vec![good_tor.clone()]),
+                connect: Some(vec![good_tor]),
                 ..P2pOverrides::default()
             },
             ..UserConfig::default()
         };
-        let proxy_config = super::resolve(&[&proxy_routed])?;
-        assert_eq!(proxy_config.p2p.connect, vec![good_tor]);
+        assert!(matches!(
+            super::resolve(&[&proxy_routed]),
+            Err(ConfigError::ConnectOnionRequiresRoute)
+        ));
+        let only_onion: UserConfig = toml::from_str("onlynet = ['onion']")?;
+        assert!(matches!(
+            super::resolve(&[&proxy_routed, &only_onion]),
+            Err(ConfigError::OnlynetOnion)
+        ));
 
         Ok(())
     }
@@ -2645,19 +2652,11 @@ pool_share_difficulty = "1"
             vec![good_tor.clone()]
         );
 
-        let proxy_routed = UserConfig {
-            p2p: P2pOverrides {
-                dns_seeds: Some(false),
-                proxy: Some(proxy),
-                connect: Some(vec![good_tor.clone()]),
-                ..P2pOverrides::default()
-            },
-            ..UserConfig::default()
-        };
-        assert_eq!(
-            super::resolve(&[&proxy_routed])?.p2p.connect,
-            vec![good_tor]
-        );
+        let general: UserConfig = toml::from_str("proxy = '127.0.0.1:9052'")?;
+        let combined = super::resolve(&[&onion_routed, &general])?;
+        assert_eq!(combined.p2p.connect, vec![good_tor]);
+        assert_eq!(combined.p2p.overlay.onion_proxy, Some(proxy));
+        assert_eq!(combined.p2p.overlay.proxy, general.p2p.proxy);
 
         let i2p_routed = UserConfig {
             p2p: P2pOverrides {
