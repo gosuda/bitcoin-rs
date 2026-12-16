@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value, json};
-use tracing::{debug, error, warn};
 
 use crate::auth::Auth;
 use crate::error::RpcError;
@@ -307,7 +306,7 @@ impl RpcServer {
                         .set_nonblocking(false)
                         .and_then(|()| self.handle_accept(&context, stream, addr.ip()))
                     {
-                        debug!(%error, "rpc connection setup failed");
+                        log::debug!("rpc connection setup failed: {error}");
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -322,14 +321,14 @@ impl RpcServer {
                     io::ErrorKind::Interrupted
                     | io::ErrorKind::ConnectionAborted
                     | io::ErrorKind::ConnectionReset => {
-                        debug!(%error, "rpc accept interrupted or peer disconnected");
+                        log::debug!("rpc accept interrupted or peer disconnected: {error}");
                     }
                     io::ErrorKind::InvalidInput | io::ErrorKind::NotConnected => {
                         outcome = Err(error);
                         break;
                     }
                     _ => {
-                        warn!(%error, "rpc accept failed; retrying after backoff");
+                        log::warn!("rpc accept failed; retrying after backoff: {error}");
                         if !wait_accept_backoff(shutdown) {
                             break;
                         }
@@ -353,7 +352,7 @@ impl RpcServer {
         let mut stream = match prepare_http_socket(stream) {
             Ok(stream) => stream,
             Err(error) => {
-                debug!(%error, "rpc connection dropped: nodelay");
+                log::debug!("rpc connection dropped: nodelay: {error}");
                 return Ok(());
             }
         };
@@ -429,7 +428,7 @@ impl RpcServer {
                         shutdown.clone(),
                         MAX_CONNECTION_LIFETIME,
                     ) {
-                        debug!(%error, "rpc connection closed with error");
+                        log::debug!("rpc connection closed with error: {error}");
                     }
                     current.slot.tracker.idle.lock().push(ready.clone());
                     drop(current.permit);
@@ -590,7 +589,7 @@ impl ConnectionTracker {
         }
         for handle in finished {
             if handle.join().is_err() {
-                error!("rpc connection panicked");
+                log::error!("rpc connection panicked");
             }
         }
     }
@@ -650,15 +649,15 @@ fn drain_connections(connections: &ConnectionTracker) {
     let deadline = Instant::now() + CONNECTION_DRAIN_DEADLINE;
     let all_drained = connections.wait_for_drain(deadline);
     if !all_drained {
-        warn!(
-            pending = connections.live_count(),
-            "rpc connections exceeded the drain deadline"
+        log::warn!(
+            "rpc connections exceeded the drain deadline pending={}",
+            connections.live_count()
         );
     }
     connections.reap_finished();
     for handle in connections.take_threads() {
         if (all_drained || handle.is_finished()) && handle.join().is_err() {
-            error!("rpc connection panicked");
+            log::error!("rpc connection panicked");
         }
     }
 }
@@ -1961,7 +1960,7 @@ fn write_json(
     keep_alive: bool,
 ) -> io::Result<()> {
     let body = sonic_rs::to_string(value).map_err(|error| {
-        warn!(%error, "failed to serialize rpc response");
+        log::warn!("failed to serialize rpc response: {error}");
         io::Error::other("json serialization failed")
     })?;
     write_status(stream, status, reason, body.as_bytes(), keep_alive)

@@ -96,3 +96,7 @@ path = "tests.rs"
 [[test]]
 name = "tx_decode_heap"
 path = "tx_decode_heap_tests.rs"
+
+[[test]]
+name = "rpc_diagnostics"
+path = "rpc_diagnostics_tests.rs"

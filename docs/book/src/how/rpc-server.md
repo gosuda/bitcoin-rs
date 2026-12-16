@@ -83,7 +83,7 @@ The registry tags each dispatchable row with an `Execution` class (`crates/wire/
 
 The `Immediate` class means the handler uses no blocking slot. It does not guarantee that an external operation has finished.
 
-- `logging` reads or updates the running process's tracing filter. The node checks both category lists before applying `include` and then `exclude`. A restart discards the changes.
+- `logging` reads or changes the running node's log categories. The `http` category controls connection diagnostics. The node checks both category lists before applying `include` and then `exclude`. A restart discards the changes.
 - `addnode` passes the optional `v2transport` choice to the P2P service for `add` and `onetry`. An omitted or null value uses node policy. `false` selects v1. `true` tries v2 and permits v1 fallback unless policy requires v2. The service rejects conflicting choices with `-8`, even for `remove`, which never dials.
 - `getblockfrompeer` names a missing block on the pending header chain and a specific peer. The reply `{}` confirms queue admission, not delivery. This method cannot restore pruned history.
 - With the `silent-payments` feature and option enabled, `getblocktweaks` reads one indexed row. The index must match the applied tip, even for an older block. The handler checks the tip again before replying. It needs no full-block render permit and has no fallback to undo data.
@@ -102,13 +102,13 @@ The `Supported` status is gated by `reference.differential_harness` in `crates/w
 
 ## Connection tracking and the shutdown drain
 
-The accept loop tracks every live connection in `ConnectionTracker` (`server.rs`): a map from connection id to a cloned socket plus the connection thread handles. Shutdown is a latch, and three cancel hooks fire off it (`serve_accept_loop`): the handler stops (`Handler::stop`), the mio waker wakes the accept loop, and the tracker calls `shutdown(Read)` on every tracked socket (`wake_readers`). A reader parked on an idle keep-alive socket gets EOF and exits; a reader parked inside a cancellable handler gets the request latch. The loop then joins with a bounded drain: `drain_connections` waits at most `CONNECTION_DRAIN_DEADLINE` (5 seconds) for the exit counter, warns with exact counts if it is not satisfied,
+The accept loop tracks every live connection in `ConnectionTracker` (`server.rs`): a map from connection id to a cloned socket plus the connection thread handles. Shutdown is a latch, and three cancel hooks fire off it (`serve_accept_loop`): the handler stops (`Handler::stop`), the mio waker wakes the accept loop, and the tracker calls `shutdown(Read)` on every tracked socket (`wake_readers`). A reader parked on an idle keep-alive socket gets EOF and exits; a reader parked inside a cancellable handler gets the request latch. The loop waits up to 5 seconds for active connections to close. If the deadline expires, the warning shows how many connections are still open:
 
 ```text
-rpc connections exceeded the drain deadline drained=N pending=M
+rpc connections exceeded the drain deadline pending=M
 ```
 
-and joins whatever finished. The warning exists for handler threads that ignore both wakes; in the trace below an idle keep-alive connection drained immediately and the deadline was never reached. Idle-accept behavior, including prompt cancellation with a connected idle socket, is pinned by `serve_accept_loop_cancels_promptly_on_idle_socket` (`crates/wire/src/server.rs`).
+After a timeout the listener joins only workers that have finished. In the trace below, the idle keep-alive connection closed before the deadline. Idle-accept behavior, including prompt cancellation with a connected idle socket, is pinned by `serve_accept_loop_cancels_promptly_on_idle_socket` (`crates/wire/src/server.rs`).
 
 ## Worked trace
 
