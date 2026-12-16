@@ -105,7 +105,15 @@ fn add_amount(sum: i64, output: &TxOut) -> Option<i64> {
     (total <= native::Amount::MAX_MONEY.to_sat().cast_signed()).then_some(total)
 }
 
-fn fee(psbt: &Psbt) -> Result<Option<i64>, String> {
+#[derive(Debug, thiserror::Error)]
+enum FeeError {
+    #[error("PSBT is not valid. Input {index} has invalid value")]
+    InvalidInput { index: usize },
+    #[error("PSBT is not valid. Output amount invalid")]
+    InvalidOutput,
+}
+
+fn fee(psbt: &Psbt) -> Result<Option<i64>, FeeError> {
     let mut total = 0;
     let mut complete = true;
     for (index, (txin, input)) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs).enumerate() {
@@ -113,8 +121,7 @@ fn fee(psbt: &Psbt) -> Result<Option<i64>, String> {
             complete = false;
             continue;
         };
-        total = add_amount(total, output)
-            .ok_or_else(|| format!("PSBT is not valid. Input {index} has invalid value"))?;
+        total = add_amount(total, output).ok_or(FeeError::InvalidInput { index })?;
     }
     if !complete {
         return Ok(None);
@@ -124,7 +131,7 @@ fn fee(psbt: &Psbt) -> Result<Option<i64>, String> {
         .output
         .iter()
         .try_fold(0, add_amount)
-        .ok_or_else(|| "PSBT is not valid. Output amount invalid".to_owned())?;
+        .ok_or(FeeError::InvalidOutput)?;
     Ok(Some(total - outputs))
 }
 
@@ -553,6 +560,39 @@ mod tests {
                 -22
             );
         }
+    }
+
+    // API-02
+    #[test]
+    fn totals_above_the_money_limit_return_to_creator_and_never_quote_a_fee() {
+        let rpc = Handler::new(Arc::new(Context::new()));
+        let mut tx = fixture(1).unsigned_tx;
+        tx.input.push(fixture(2).unsigned_tx.input.remove(0));
+        tx.output.push(tx.output[0].clone());
+        let mut psbt = Psbt::from_unsigned_tx(tx).expect("unsigned transaction");
+        let mut coin = psbt.unsigned_tx.output[0].clone();
+        coin.value = Amount::MAX_MONEY;
+        psbt.inputs[0].witness_utxo = Some(coin.clone());
+        psbt.inputs[1].witness_utxo = Some(psbt.unsigned_tx.output[0].clone());
+
+        let invalid = |psbt: &Psbt, cause: &str| {
+            let params = json!([encoded(psbt)]);
+            let analysis = rpc.dispatch("analyzepsbt", &params).expect("analysis");
+            assert_eq!(analysis["next"].as_str(), Some("creator"));
+            assert!(
+                analysis["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(cause))
+            );
+            assert!(analysis.get("fee").is_none());
+            let decoded = rpc.dispatch("decodepsbt", &params).expect("decode");
+            assert!(decoded.get("fee").is_none());
+            assert!(decoded.get("error").is_none());
+        };
+        invalid(&psbt, "Input 1");
+        psbt.inputs[0].witness_utxo = Some(psbt.unsigned_tx.output[0].clone());
+        psbt.unsigned_tx.output[1] = coin;
+        invalid(&psbt, "Output");
     }
 
     // API-02

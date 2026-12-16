@@ -42,7 +42,7 @@ pub(crate) fn analyzepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, 
     super::check_input_budget(&psbt)?;
     let fee = match fee(&psbt) {
         Ok(value) => value,
-        Err(error) => return Ok(json!({"next":"creator", "error":error})),
+        Err(error) => return Ok(json!({"next":"creator", "error":error.to_string()})),
     };
     let secp = Secp256k1::verification_only();
     let verified = verified_inputs(&psbt, &secp);
