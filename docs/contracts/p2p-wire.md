@@ -328,7 +328,7 @@ Queue accounting:
 - **Outbound announcements**: `BlockAnnouncer` (`crates/node/src/p2p/block_announce.rs`) reconsiders the current committed tip when a connection becomes ready, even if the tip did not change. No proactive announcement runs during IBD.
 - For an unchanged tip, a successful enqueue suppresses repeat announcements only for that connection ID. A disconnect removes that ID. A replacement starts without the previous connection's enqueue record, anchor or high-bandwidth selection. A refused enqueue leaves the latest committed tip eligible for retry.
 - Sending a single-block `inv` does not establish a header anchor. Without a usable anchor, even a `sendheaders` peer gets `inv`. With an anchor, a header announcement must reach the tip in at most eight headers. `--blocksonly` prevents the node from requesting high bandwidth or fetching a compact block. It does not prevent a peer from requesting compact blocks from the node.
-- Local checks: `rejoining_sessions_get_the_unchanged_tip_once_without_replaying_inventory` and `failed_sends_retry_latest_committed_tip_after_reconnect` in `block_announce.rs` distinguish a replacement from a surviving connection and a retry from replay.
+- Local checks distinguish a replacement connection from a surviving connection. Only the replacement receives the unchanged tip again. After a failed send, the retry announces the latest committed tip.
 
 - **Owner**: block branch of `dispatch_inbound_full` (`dispatch.rs`), `BlockSync::announce_block` (`sync.rs`), and `BlockSync::drain_block_announcements` (`sync/headers.rs`).
 - `MSG_BLOCK`/`MSG_WITNESS_BLOCK` invs indicate availability, never body requests.
@@ -338,17 +338,10 @@ Queue accounting:
 - Bodies come only from header admission plus the download window (Core 31.1 `net_processing.cpp`).
 - Transaction vectors keep relay gate, have-filter, and witness upgrade.
 - The queue holds one entry per connection. A new entry keeps the first hash for peer credit. After the drain credits a known hash, the next unprocessed hash can earn credit even if a header request is pending.
-
-  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` finds one entry after three announcements. The peer gets credit for the first hash. `deferred_headers_preserve_later_known_tip_credit_with_or_without_another_unknown` in `sync/headers.rs` verifies the later credit and the pending request.
-
 - If no request is pending and the entry contains only copies of one known hash, the drain sends no request. A different hash before the drain sets a pending header request. Repeats cannot cancel it.
-
-  Proof: In `sync/headers.rs`, `duplicate_known_block_only_credits_the_peer` finds no request and an empty queue. `known_block_does_not_hide_a_new_announcement_before_the_drain` observes one `getheaders` for two distinct hashes.
-
 - While another request owns the frontier, the drain still credits a known first hash. The pending request waits for the owner to release the frontier.
-
-  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` repeats the first hash before and after the drain. The owner stays the same. The peer receives one `getheaders` after the owner releases the frontier. `unknown_announcers_take_turns_after_header_request_release` in `sync/headers.rs` checks that the second announcer waits for the first request to clear.
 - The owner never changes mid-flight.
+- Local checks cover repeated and distinct hashes from one connection and credit for a later known hash while another connection owns the request. When two peers announce unknown blocks, one receives `getheaders`. The other waits until the first request clears. These checks do not establish a bound on wait time or fairness under sustained arrivals. The [evidence index](evidence-index.md) lists the tests for `P2P-07`.
 - Near-tip direct fetch: `direct_fetch_announced_tip` asks the proving connection for the body inside the admitting drain (Core `HeadersDirectFetchBlocks` and `CanDirectFetch`).
 - The call proceeds via `send_getdata_for_pending_blocks`.
 - Window budget, per-peer inflight cap, pending ownership, and compact flavor for a single near-tip BIP152 fetch apply unchanged.
@@ -408,7 +401,7 @@ Proof for header ingress:
 - It covers bounded queue occupancy, body application, full-queue ordering, cancellation, and disconnection.
 - `crates/node/src/p2p/sync.rs` covers message and header work limits.
 - It also covers block application and request scheduling while headers remain queued.
-- `crates/node/src/p2p/sync.rs` test `sufficient_work_chain_syncs_presync_then_redownload` defers a continuation across the batch budget before completing both passes.
+- During presync, a queued continuation waits across a tick without counting as peer silence. The check then completes the redownload without a backlog.
 - These are local behavioral proofs, not a live-network throughput or multi-peer fairness campaign.
 
 ### `P2P-08`: Inbound admission and the outbound service gate
