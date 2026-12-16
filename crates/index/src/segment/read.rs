@@ -15,6 +15,7 @@ use crate::{
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_storage::{ColumnFamily, KvSnapshot, PrefixScan, PrefixScanLimit, StorageError};
 use std::cmp::Reverse;
+use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use zerocopy::IntoBytes as _;
 
@@ -91,15 +92,23 @@ fn refill_txid_rows(kv: &dyn KvSnapshot, stream: &mut TxidRowStream) -> Result<(
     Ok(())
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct SpendHead {
+    identity: [u8; SPENDING_RECORD_KEY_LEN],
+    stream: usize,
+    row: bitcoin_rs_storage::KvPair,
+}
+
 struct SpendRowStream {
     scope: Scope,
     from: Vec<u8>,
-    rows: VecDeque<(Vec<u8>, Vec<u8>)>,
+    rows: std::vec::IntoIter<bitcoin_rs_storage::KvPair>,
+    prefetch: usize,
     exhausted: bool,
 }
 
 impl SpendRowStream {
-    fn new(scope: Scope, after: Option<&[u8]>) -> Self {
+    fn new(scope: Scope, after: Option<&[u8]>, prefetch: usize) -> Self {
         let mut from = scope.prefix().to_vec();
         if let Some(after) = after {
             from.extend_from_slice(after);
@@ -108,37 +117,47 @@ impl SpendRowStream {
         Self {
             scope,
             from,
-            rows: VecDeque::new(),
+            rows: Default::default(),
+            prefetch,
             exhausted: false,
         }
     }
 
-    fn refill(&mut self, kv: &dyn KvSnapshot) -> Result<(), IndexError> {
-        while self.rows.is_empty() && !self.exhausted {
+    fn next(
+        &mut self,
+        kv: &dyn KvSnapshot,
+        stream: usize,
+    ) -> Result<Option<SpendHead>, IndexError> {
+        if self.rows.len() == 0 && !self.exhausted {
             let scan = kv.scan_prefix_from_bounded(
                 ColumnFamily::SpendDir,
                 &self.scope.prefix(),
                 &self.from,
                 PrefixScanLimit {
-                    max_rows: TX_DIR_CHUNK_ROWS,
+                    max_rows: self.prefetch,
                     max_bytes: 64 * 1024,
                 },
             )?;
             self.exhausted = scan.complete;
-            let Some((last, _)) = scan.rows.last() else {
-                if !scan.complete {
-                    return Err(malformed("spend_dir scan made no progress"));
-                }
-                break;
-            };
-            self.from = last.clone();
-            self.from.push(0);
-            for (key, value) in scan.rows {
-                spend_identity(&key)?;
-                self.rows.push_back((key, value));
+            if !scan.complete {
+                let (last, _) = scan
+                    .rows
+                    .last()
+                    .ok_or_else(|| malformed("spend_dir scan made no progress"))?;
+                self.from.clone_from(last);
+                self.from.push(0);
+                self.prefetch = (self.prefetch * 2).min(TX_DIR_CHUNK_ROWS);
             }
+            self.rows = scan.rows.into_iter();
         }
-        Ok(())
+        let Some(row) = self.rows.next() else {
+            return Ok(None);
+        };
+        Ok(Some(SpendHead {
+            identity: spend_identity(&row.0)?,
+            stream,
+            row,
+        }))
     }
 }
 
@@ -1435,44 +1454,41 @@ impl SegmentSnapshot<'_> {
         if after.is_some_and(|cursor| cursor.len() != SPENDING_RECORD_KEY_LEN) {
             return Err(malformed("spending record cursor"));
         }
+        let row_bytes = SPENDING_RECORD_KEY_LEN + size_of::<TxPosition>();
+        let prefetch = limit
+            .max_rows
+            .min(limit.max_bytes.div_ceil(row_bytes))
+            .div_ceil(scopes.len().max(1))
+            .clamp(1, TX_DIR_CHUNK_ROWS);
         let mut streams: Vec<SpendRowStream> = scopes
             .iter()
-            .map(|&scope| SpendRowStream::new(scope, after))
+            .map(|&scope| SpendRowStream::new(scope, after, prefetch))
             .collect();
+        let mut heads = BinaryHeap::with_capacity(streams.len());
+        for (index, stream) in streams.iter_mut().enumerate() {
+            if let Some(head) = stream.next(self.kv.as_ref(), index)? {
+                heads.push(Reverse(head));
+            }
+        }
         let mut page = RecordPage::default();
         let mut bytes = 0_usize;
-        loop {
-            for stream in &mut streams {
-                stream.refill(self.kv.as_ref())?;
-            }
-            let mut next: Option<[u8; SPENDING_RECORD_KEY_LEN]> = None;
-            for stream in &streams {
-                if let Some((key, _)) = stream.rows.front() {
-                    let identity = spend_identity(key)?;
-                    next = Some(next.map_or(identity, |current| current.min(identity)));
-                }
-            }
-            let Some(identity) = next else {
-                page.complete = true;
-                return Ok(page);
-            };
+        while let Some(Reverse(first)) = heads.peek() {
+            let identity = first.identity;
             let mut positions = Vec::new();
-            for stream in &mut streams {
-                loop {
-                    stream.refill(self.kv.as_ref())?;
-                    let same = match stream.rows.front() {
-                        Some((key, _)) => spend_identity(key)? == identity,
-                        None => false,
-                    };
-                    if !same {
-                        break;
-                    }
-                    let Some((key, value)) = stream.rows.pop_front() else {
-                        break;
-                    };
-                    if let Some(position) = self.spend_position(stream.scope, &key, &value)? {
-                        positions.push(position);
-                    }
+            while let Some(mut top) = heads.peek_mut() {
+                let Reverse(head) = &*top;
+                if head.identity != identity {
+                    break;
+                }
+                let stream = &mut streams[head.stream];
+                let (key, value) = &head.row;
+                if let Some(position) = self.spend_position(stream.scope, key, value)? {
+                    positions.push(position);
+                }
+                if let Some(next) = stream.next(self.kv.as_ref(), head.stream)? {
+                    *top = Reverse(next);
+                } else {
+                    PeekMut::pop(top);
                 }
             }
             if positions.is_empty() || after.is_some_and(|cursor| identity.as_slice() <= cursor) {
@@ -1487,6 +1503,8 @@ impl SegmentSnapshot<'_> {
                 return Ok(page);
             }
         }
+        page.complete = true;
+        Ok(page)
     }
 
     fn script_head(
@@ -1735,6 +1753,12 @@ mod tests {
                         complete: false,
                     });
                 }
+                if cf == ColumnFamily::SpendDir {
+                    self.reads
+                        .lock()
+                        .expect("read log")
+                        .push((cf.index(), key.clone()));
+                }
                 rows.push((key.clone(), value.clone()));
             }
             Ok(PrefixScan {
@@ -1978,6 +2002,99 @@ mod tests {
             .expect("spending record page after the cursor");
         assert!(rest.complete);
         assert!(rest.rows.is_empty());
+    }
+
+    // PRJ-07
+    #[test]
+    fn spending_page_bounds_prefetch_without_splitting_one_identity() {
+        let mut scopes = Vec::new();
+        let mut directory = BTreeMap::new();
+        let mut spends = BTreeMap::new();
+        let mut expected = Vec::new();
+        for height in 0..8_u32 {
+            let segment_id = u64::from(height) + 1;
+            scopes.push(Scope::Sealed {
+                segment_id,
+                coverage: Coverage {
+                    first_height: height,
+                    last_height: height,
+                    last_hash: [0; 32],
+                },
+            });
+            let prefix = u64::from(height).to_be_bytes();
+            let mut positions = Vec::new();
+            for ordinal in 0..4 {
+                let offset = 80 + ordinal * 120;
+                directory.insert(
+                    format::encode_tx_ordinal_key(segment_id, ordinal).to_vec(),
+                    ordinal_value(&txid(height * 4 + ordinal), height, offset, 120),
+                );
+                positions.push(TxPosition::new(offset, 120));
+            }
+            for vout in 0..4_u32 {
+                let count: u8 = if vout == 0 { 4 } else { 1 };
+                for ordinal in 0..count {
+                    spends.insert(
+                        format::encode_spend_dir_key(&format::SpendDirKey {
+                            gen_id: segment_id,
+                            txid_prefix: prefix,
+                            vout,
+                            spending_height: height,
+                            spending_ordinal: u32::from(ordinal),
+                        })
+                        .to_vec(),
+                        Vec::new(),
+                    );
+                }
+                let mut key = prefix.to_vec();
+                key.extend_from_slice(&vout.to_be_bytes());
+                key.extend_from_slice(&height.to_be_bytes());
+                expected.push((
+                    key,
+                    TxPositionValue::encode(&positions[..usize::from(count)]),
+                ));
+            }
+        }
+        let reads = CapturedReads::default();
+        let kv = Box::new(CountingSnapshot {
+            rows: BTreeMap::from([
+                (ColumnFamily::TxDir.index(), directory),
+                (ColumnFamily::SpendDir.index(), spends),
+            ]),
+            scans: Arc::default(),
+            reads: Arc::clone(&reads),
+        });
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(scopes);
+        let snapshot = SegmentSnapshot { kv, published };
+        let limit = PrefixScanLimit {
+            max_rows: 1,
+            max_bytes: usize::MAX,
+        };
+        let mut cursor = None;
+        for row in expected {
+            let page = snapshot
+                .spending_record_page(cursor.as_deref(), limit)
+                .expect("one spend group");
+            assert_eq!(page.rows, std::slice::from_ref(&row));
+            if cursor.is_none() {
+                let fetched = reads
+                    .lock()
+                    .expect("read log")
+                    .iter()
+                    .filter(|(cf, key)| {
+                        *cf == ColumnFamily::SpendDir.index()
+                            && key.len() == format::SPEND_DIR_KEY_LEN
+                    })
+                    .count();
+                assert!(fetched <= 16, "{fetched} spend rows for one group");
+            }
+            cursor = Some(row.0);
+        }
+        let end = snapshot
+            .spending_record_page(cursor.as_deref(), limit)
+            .expect("exhausted");
+        assert!(end.complete && end.rows.is_empty());
     }
 
     // IDX-02, IDX-12
