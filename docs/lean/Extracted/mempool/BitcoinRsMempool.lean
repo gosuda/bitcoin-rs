@@ -31,13 +31,13 @@ namespace bitcoin_rs_mempool
 axiom I128.Insts.CoreConvertFromU32.from : Std.U32 → Result Std.I128
 
 /-- [bitcoin_rs_mempool::fee_diagram::FeeWeight]
-    Source: 'crates/mempool/src/fee_diagram.rs', lines 17:0-20:1 -/
+    Source: 'crates/mempool/src/fee_diagram.rs', lines 19:0-22:1 -/
 structure fee_diagram.FeeWeight where
   fee : Std.I128
   weight : Std.U32
 
 /-- [bitcoin_rs_mempool::fee_diagram::{bitcoin_rs_mempool::fee_diagram::FeeWeight}::rate_cmp]:
-    Source: 'crates/mempool/src/fee_diagram.rs', lines 40:4-42:5 -/
+    Source: 'crates/mempool/src/fee_diagram.rs', lines 42:4-44:5 -/
 def fee_diagram.FeeWeight.rate_cmp
   (self : fee_diagram.FeeWeight) (other : fee_diagram.FeeWeight) :
   Result Ordering
