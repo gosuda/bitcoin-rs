@@ -4,7 +4,8 @@
 mod error;
 
 use bitcoin_rs_storage::{
-    BoundedReadError, ColumnFamily, KvPair, KvStore, MdbxStore, RocksDbStore, StorageError,
+    BoundedReadError, ColumnFamily, KvPair, KvStore, MAX_KEY_SIZE, MdbxStore, RocksDbStore,
+    StorageError,
 };
 use error::TestResult;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -99,7 +100,7 @@ fn bounded_snapshot_locator_and_prefix_reads_reject_before_rust_copy() -> TestRe
         store.put(cf, key, &value)?;
         let snapshot = store.snapshot()?;
         for limit in [0, value.len() - 1] {
-            for read in 0..4 {
+            for read in 0..5 {
                 LARGE_ALLOCATIONS.with(|count| count.set(Some(0)));
                 let (result, expected_size) = match read {
                     0 => (
@@ -118,10 +119,16 @@ fn bounded_snapshot_locator_and_prefix_reads_reject_before_rust_copy() -> TestRe
                             .map(|_| ()),
                         value.len() + key.len(),
                     ),
-                    _ => (
+                    3 => (
                         snapshot
                             .last_prefix_from_bounded(cf, b"\x54", key, limit)
                             .map(|_| ()),
+                        value.len() + key.len(),
+                    ),
+                    _ => (
+                        snapshot.visit_prefix_bounded(cf, b"\x54", limit, &mut |_, _| {
+                            panic!("oversized row reached the visitor")
+                        }),
                         value.len() + key.len(),
                     ),
                 };
@@ -136,6 +143,50 @@ fn bounded_snapshot_locator_and_prefix_reads_reject_before_rust_copy() -> TestRe
                 assert_eq!(allocations, Some(0), "read {read} copied a row it refused");
             }
         }
+    }
+    Ok(())
+}
+
+// BUD-01
+#[test]
+fn mdbx_bounded_visit_continues_after_a_maximum_length_key() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = MdbxStore::open(dir.path())?;
+    let cf = ColumnFamily::TxConfirmed;
+    let key = [b'p'; MAX_KEY_SIZE];
+    let data: &[(&[u8], &[u8])] = &[
+        (b"p", b"first"),
+        (&key, b"x"),
+        (b"pz", b"y"),
+        (b"q", b"outside"),
+    ];
+    for &(key, value) in data {
+        store.put(cf, key, value)?;
+    }
+    let snapshot = store.snapshot()?;
+    store.put(cf, b"pz", b"new")?;
+    let mut visited = 0;
+    assert_eq!(
+        snapshot.visit_prefix_bounded(cf, b"p", MAX_KEY_SIZE, &mut |_, _| visited += 1),
+        Err(BoundedReadError::Limit {
+            size: MAX_KEY_SIZE + 1,
+            limit: MAX_KEY_SIZE,
+        })
+    );
+    assert_eq!(visited, 1);
+    for prefix in [b"p".as_slice(), &key, b"", b"z"] {
+        let mut rows = Vec::new();
+        snapshot.visit_prefix_bounded(cf, prefix, MAX_KEY_SIZE + 1, &mut |key, value| {
+            rows.push((key.to_vec(), value.to_vec()));
+        })?;
+        assert!(
+            rows.iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .eq(data
+                    .iter()
+                    .copied()
+                    .filter(|(key, _)| key.starts_with(prefix)))
+        );
     }
     Ok(())
 }
