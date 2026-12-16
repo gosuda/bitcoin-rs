@@ -17,6 +17,7 @@ use bitcoin_rs_storage::{ColumnFamily, KvSnapshot, PrefixScan, PrefixScanLimit, 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::ops::ControlFlow;
 use zerocopy::IntoBytes as _;
 
 const HISTORY_POST_ROW_BYTES: usize =
@@ -146,7 +147,6 @@ impl SpendRowStream {
                     .ok_or_else(|| malformed("spend_dir scan made no progress"))?;
                 self.from.clone_from(last);
                 self.from.push(0);
-                self.prefetch = (self.prefetch * 2).min(TX_DIR_CHUNK_ROWS);
             }
             self.rows = scan.rows.into_iter();
         }
@@ -1364,7 +1364,7 @@ fn encoded_bytes(scan: &PrefixScan) -> usize {
     })
 }
 
-// PRJ-07
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct RecordPage {
     pub(crate) rows: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1384,12 +1384,11 @@ fn increment_be(bytes: &mut [u8]) -> bool {
 
 impl SegmentSnapshot<'_> {
     // PRJ-07
-    pub(crate) fn funding_record_page(
+    pub(crate) fn visit_funding_records<E: From<IndexError>>(
         &self,
         after: Option<&[u8]>,
-        limit: PrefixScanLimit,
-    ) -> Result<RecordPage, IndexError> {
-        let mut page = RecordPage::default();
+        mut emit: impl FnMut(&[u8], Vec<u8>) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
         let mut start = [0_u8; 32];
         let mut bound = u32::MAX;
         if let Some(cursor) = after {
@@ -1405,8 +1404,7 @@ impl SegmentSnapshot<'_> {
             if let Some(older) = height.checked_sub(1) {
                 bound = older;
             } else if !increment_be(&mut start[..8]) {
-                page.complete = true;
-                return Ok(page);
+                return Ok(());
             }
         }
         let scopes = self.scopes(IndexCapability::ScriptHistory);
@@ -1416,7 +1414,6 @@ impl SegmentSnapshot<'_> {
                 heads.push(Reverse(head));
             }
         }
-        let mut bytes = 0_usize;
         while let Some(Reverse(first)) = heads.peek() {
             let prefix: [u8; 8] = std::array::from_fn(|i| first.hash[i]);
             let stream_start = if prefix == start[..8] {
@@ -1426,38 +1423,32 @@ impl SegmentSnapshot<'_> {
             };
             let mut merger = FundingPrefix::new(self, &mut heads, prefix, stream_start)?;
             while let Some((height, occurrences)) = merger.next_height()? {
-                let mut key = prefix.to_vec();
-                key.extend_from_slice(&crate::types::encode_history_height(height));
-                let value = ScriptHistoryOccurrence::encode_all(&occurrences);
-                let row_bytes = key.len().saturating_add(value.len());
-                if !page.rows.is_empty()
-                    && (page.rows.len() >= limit.max_rows
-                        || bytes.saturating_add(row_bytes) > limit.max_bytes)
-                {
-                    return Ok(page);
+                let mut key = [0; crate::HASH_PREFIX_ROW_SIZE];
+                key[..prefix.len()].copy_from_slice(&prefix);
+                key[prefix.len()..].copy_from_slice(&crate::types::encode_history_height(height));
+                if emit(&key, ScriptHistoryOccurrence::encode_all(&occurrences))?.is_break() {
+                    return Ok(());
                 }
-                bytes = bytes.saturating_add(row_bytes);
-                page.rows.push((key, value));
             }
         }
-        page.complete = true;
-        Ok(page)
+        Ok(())
     }
 
     // PRJ-07
-    pub(crate) fn spending_record_page(
+    pub(crate) fn visit_spending_records<E: From<IndexError>>(
         &self,
         after: Option<&[u8]>,
-        limit: PrefixScanLimit,
-    ) -> Result<RecordPage, IndexError> {
+        budget: PrefixScanLimit,
+        mut emit: impl FnMut(&[u8], Vec<u8>) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
         let scopes = self.scopes(IndexCapability::ScriptHistory);
         if after.is_some_and(|cursor| cursor.len() != SPENDING_RECORD_KEY_LEN) {
-            return Err(malformed("spending record cursor"));
+            return Err(malformed("spending record cursor").into());
         }
         let row_bytes = SPENDING_RECORD_KEY_LEN + size_of::<TxPosition>();
-        let prefetch = limit
+        let prefetch = budget
             .max_rows
-            .min(limit.max_bytes.div_ceil(row_bytes))
+            .min(budget.max_bytes.div_ceil(row_bytes))
             .div_ceil(scopes.len().max(1))
             .clamp(1, TX_DIR_CHUNK_ROWS);
         let mut streams: Vec<SpendRowStream> = scopes
@@ -1470,8 +1461,6 @@ impl SegmentSnapshot<'_> {
                 heads.push(Reverse(head));
             }
         }
-        let mut page = RecordPage::default();
-        let mut bytes = 0_usize;
         while let Some(Reverse(first)) = heads.peek() {
             let identity = first.identity;
             let mut positions = Vec::new();
@@ -1496,15 +1485,11 @@ impl SegmentSnapshot<'_> {
             }
             positions.sort_unstable();
             positions.dedup();
-            let value = TxPositionValue::encode(&positions);
-            bytes = bytes.saturating_add(identity.len().saturating_add(value.len()));
-            page.rows.push((identity.to_vec(), value));
-            if page.rows.len() >= limit.max_rows || bytes >= limit.max_bytes {
-                return Ok(page);
+            if emit(&identity, TxPositionValue::encode(&positions))?.is_break() {
+                break;
             }
         }
-        page.complete = true;
-        Ok(page)
+        Ok(())
     }
 
     fn script_head(
@@ -1566,6 +1551,53 @@ impl SegmentSnapshot<'_> {
 
 #[cfg(test)]
 impl SegmentSnapshot<'_> {
+    pub(crate) fn funding_record_page(
+        &self,
+        after: Option<&[u8]>,
+        limit: PrefixScanLimit,
+    ) -> Result<RecordPage, IndexError> {
+        let mut page = RecordPage {
+            complete: true,
+            ..Default::default()
+        };
+        let mut bytes = 0_usize;
+        self.visit_funding_records::<IndexError>(after, |key, value| {
+            let next = bytes.saturating_add(key.len()).saturating_add(value.len());
+            if !page.rows.is_empty()
+                && (page.rows.len() >= limit.max_rows || next > limit.max_bytes)
+            {
+                page.complete = false;
+                return Ok(ControlFlow::Break(()));
+            }
+            bytes = next;
+            page.rows.push((key.to_vec(), value));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(page)
+    }
+
+    pub(crate) fn spending_record_page(
+        &self,
+        after: Option<&[u8]>,
+        limit: PrefixScanLimit,
+    ) -> Result<RecordPage, IndexError> {
+        let mut page = RecordPage {
+            complete: true,
+            ..Default::default()
+        };
+        let mut bytes = 0_usize;
+        self.visit_spending_records::<IndexError>(after, limit, |key, value| {
+            bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
+            page.rows.push((key.to_vec(), value));
+            if page.rows.len() >= limit.max_rows || bytes >= limit.max_bytes {
+                page.complete = false;
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(page)
+    }
+
     pub(crate) fn tx_answer_for_test(
         &self,
         txid: &Txid,

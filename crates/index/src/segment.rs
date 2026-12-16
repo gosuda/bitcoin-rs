@@ -4,7 +4,9 @@ pub mod import;
 mod read;
 pub mod spill;
 pub mod tail;
-pub(crate) use read::{HISTORY_POSTING_SCRATCH_BYTES, RecordPage, SegmentSnapshot};
+#[cfg(test)]
+pub(crate) use read::RecordPage;
+pub(crate) use read::{HISTORY_POSTING_SCRATCH_BYTES, SegmentSnapshot};
 pub use tail::{TailWriterState, append_tail_block};
 #[cfg(test)]
 mod tests {
