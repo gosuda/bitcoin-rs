@@ -106,7 +106,9 @@ impl Entry {
 #[derive(Debug, Default)]
 struct TableView {
     map: HashMap<PeerRemote, Entry>,
-    explicit: OutboundCounts,
+    reserved: OutboundCounts,
+    automatic: HashMap<PeerEndpoint, Option<ConnectionId>>,
+    automatic_probes: usize,
     retired: Vec<Arc<PeerCounters>>,
     settled_recv: u64,
     settled_sent: u64,
@@ -139,18 +141,43 @@ impl OutboundCounts {
     }
 }
 
-pub(crate) struct ExplicitDialSlot {
+#[must_use]
+pub(crate) struct OutboundDialSlot {
     table: Arc<PeerTable>,
     kind: AddConnectionKind,
+    automatic: Option<PeerEndpoint>,
 }
 
-impl Drop for ExplicitDialSlot {
+impl OutboundDialSlot {
+    pub(crate) fn role(&self) -> PeerRole {
+        self.kind.role()
+    }
+
+    pub(crate) fn bind(&self, lease: &PeerLease) {
+        if let Some(addr) = self.automatic {
+            self.table
+                .entries
+                .write()
+                .automatic
+                .insert(addr, Some(lease.connection_id()));
+        }
+    }
+}
+
+impl Drop for OutboundDialSlot {
     fn drop(&mut self) {
         let mut entries = self.table.entries.write();
-        entries.explicit.total -= 1;
+        if let Some(addr) = self.automatic {
+            entries.automatic.remove(&addr);
+            if self.kind == AddConnectionKind::Feeler {
+                entries.automatic_probes -= 1;
+                return;
+            }
+        }
+        entries.reserved.total -= 1;
         match self.kind {
-            AddConnectionKind::OutboundFullRelay => entries.explicit.full -= 1,
-            AddConnectionKind::BlockRelayOnly => entries.explicit.block -= 1,
+            AddConnectionKind::OutboundFullRelay => entries.reserved.full -= 1,
+            AddConnectionKind::BlockRelayOnly => entries.reserved.block -= 1,
             AddConnectionKind::AddrFetch | AddConnectionKind::Feeler => {}
         }
     }
@@ -217,6 +244,8 @@ impl Drop for OutboundHandshakeNonce {
 #[derive(Debug, Default)]
 pub struct PeerTable {
     entries: RwLock<TableView>,
+    #[cfg(test)]
+    pub(crate) dial_starts: std::sync::OnceLock<crossbeam_channel::Sender<PeerEndpoint>>,
     next_useful_block_sequence: AtomicU64,
     next_useful_tx_sequence: AtomicU64,
     netgroup_key: RandomState,
@@ -234,30 +263,63 @@ impl PeerTable {
         kind: AddConnectionKind,
         full: usize,
         block: usize,
-    ) -> Option<ExplicitDialSlot> {
+    ) -> Option<OutboundDialSlot> {
+        self.reserve_outbound(kind, None, full, block)
+    }
+
+    pub(crate) fn reserve_outbound(
+        self: &Arc<Self>,
+        mut kind: AddConnectionKind,
+        automatic: Option<PeerEndpoint>,
+        full: usize,
+        block: usize,
+    ) -> Option<OutboundDialSlot> {
         let mut entries = self.entries.write();
-        let mut used = entries.explicit;
-        for entry in entries.values() {
-            let lease = &entry.lease;
-            if lease.is_inbound()
-                || lease.is_cancelled()
-                || lease.is_manual()
-                || lease.addconnection_kind().is_some()
-            {
-                continue;
-            }
-            used.hold(match lease.role() {
-                PeerRole::FullRelay => AddConnectionKind::OutboundFullRelay,
-                PeerRole::BlockRelayOnly => AddConnectionKind::BlockRelayOnly,
-            });
-        }
-        if !used.permits(kind, full, block) {
+        if automatic.is_some_and(|addr| entries.automatic.contains_key(&addr)) {
             return None;
         }
-        entries.explicit.hold(kind);
-        Some(ExplicitDialSlot {
+        if automatic.is_some() && kind == AddConnectionKind::Feeler {
+            entries.automatic_probes += 1;
+        } else {
+            let mut used = entries.reserved;
+            if automatic.is_none() {
+                used.total += entries.automatic_probes;
+            }
+            for (addr, entry) in entries.iter() {
+                let lease = &entry.lease;
+                if lease.is_inbound()
+                    || lease.is_cancelled()
+                    || lease.is_manual()
+                    || lease.addconnection_kind().is_some()
+                    || addr.endpoint().is_some_and(|endpoint| {
+                        entries.automatic.get(&endpoint) == Some(&Some(lease.connection_id()))
+                    })
+                {
+                    continue;
+                }
+                used.hold(match lease.role() {
+                    PeerRole::FullRelay => AddConnectionKind::OutboundFullRelay,
+                    PeerRole::BlockRelayOnly => AddConnectionKind::BlockRelayOnly,
+                });
+            }
+            if automatic.is_some()
+                && kind == AddConnectionKind::OutboundFullRelay
+                && used.full >= full
+            {
+                kind = AddConnectionKind::BlockRelayOnly;
+            }
+            if !used.permits(kind, full, block) {
+                return None;
+            }
+            entries.reserved.hold(kind);
+        }
+        if let Some(addr) = automatic {
+            entries.automatic.insert(addr, None);
+        }
+        Some(OutboundDialSlot {
             table: Arc::clone(self),
             kind,
+            automatic,
         })
     }
 
@@ -1251,6 +1313,59 @@ impl PeerTable {
 mod tests {
     use super::*;
     use bitcoin_rs_consensus::primitives::PeerEndpoint;
+
+    // P2P-12
+    #[test]
+    fn automatic_feeler_limits_explicit_admission_but_leaves_steady_slots_free()
+    -> crate::test_support::TestResult {
+        use AddConnectionKind::{AddrFetch, BlockRelayOnly, Feeler, OutboundFullRelay};
+
+        let table = Arc::new(PeerTable::new());
+        let endpoint = addr(1);
+        let probe = table
+            .reserve_outbound(Feeler, Some(endpoint), 0, 0)
+            .ok_or("automatic feeler rejected")?;
+        let explicit = |kind| table.reserve_explicit(kind, 1, 1);
+        let check_probe = || -> crate::test_support::TestResult {
+            assert!(
+                table
+                    .reserve_outbound(Feeler, Some(endpoint), 0, 0)
+                    .is_none()
+            );
+            drop(explicit(BlockRelayOnly).ok_or("feeler consumed block relay")?);
+            let _full = explicit(OutboundFullRelay).ok_or("feeler consumed full relay")?;
+            for kind in [AddrFetch, Feeler, BlockRelayOnly] {
+                assert!(explicit(kind).is_none(), "overbooked {kind:?}");
+            }
+            let steady = table
+                .reserve_outbound(OutboundFullRelay, Some(addr(2)), 1, 1)
+                .ok_or("feeler blocked automatic block relay")?;
+            assert_eq!(steady.role(), PeerRole::BlockRelayOnly);
+            Ok(())
+        };
+
+        check_probe()?;
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let lease = PeerLease::new_block_relay(tx);
+        probe.bind(&lease);
+        check_probe()?;
+        assert!(!table.register(endpoint, lease.clone()));
+        check_probe()?;
+        assert!(table.remove_current(endpoint, &lease));
+        check_probe()?;
+        drop(probe);
+        drop(
+            table
+                .reserve_outbound(Feeler, Some(endpoint), 0, 0)
+                .ok_or("probe endpoint stayed reserved")?,
+        );
+
+        let _full = explicit(OutboundFullRelay).ok_or("full relay unavailable")?;
+        for kind in [AddrFetch, Feeler, BlockRelayOnly] {
+            assert!(explicit(kind).is_some(), "feeler did not release {kind:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn request_publication_precedes_receipt_callbacks() -> crate::test_support::TestResult {

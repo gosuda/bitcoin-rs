@@ -392,7 +392,7 @@ impl OutboundDial {
 
 struct QueuedDial {
     dial: OutboundDial,
-    slot: Option<crate::peer_table::ExplicitDialSlot>,
+    slot: Option<crate::peer_table::OutboundDialSlot>,
 }
 
 impl From<OutboundDial> for QueuedDial {
@@ -1813,9 +1813,6 @@ fn spawn_outbound_dial(
         );
         return;
     }
-    if !address_book_allows_dispatch(&dial, shared.address_book.as_deref()) {
-        return;
-    }
     let role = dial_outbound_role(
         &dial,
         peer_table,
@@ -1824,6 +1821,32 @@ fn spawn_outbound_dial(
         block_relay_slots,
         extra_dial,
     );
+    let (role, slot) = if dial.manual || dial.kind.is_some() {
+        (role, queued.slot)
+    } else {
+        let kind = if dial.purpose == DialPurpose::Feeler {
+            crate::AddConnectionKind::Feeler
+        } else if role == crate::PeerRole::BlockRelayOnly {
+            crate::AddConnectionKind::BlockRelayOnly
+        } else {
+            crate::AddConnectionKind::OutboundFullRelay
+        };
+        let Some(slot) = shared.peer_table.reserve_outbound(
+            kind,
+            Some(dial.addr),
+            full_relay_slots.saturating_add(usize::from(extra_dial)),
+            block_relay_slots,
+        ) else {
+            if let Some(book) = &shared.address_book {
+                defer_rejected_dial(&dial, book, active);
+            }
+            return;
+        };
+        (slot.role(), Some(slot))
+    };
+    if !address_book_allows_dispatch(&dial, shared.address_book.as_deref()) {
+        return;
+    }
     let count_failure = !dial.manual
         && dial.kind.is_none()
         && shared
@@ -1833,7 +1856,11 @@ fn spawn_outbound_dial(
     let mut shared = shared.clone();
     shared.v2_transport = dial.v2_transport.unwrap_or(shared.v2_transport);
     shared.feeler = dial.purpose == DialPurpose::Feeler;
-    shared.explicit_slot = queued.slot.map(Arc::new);
+    shared.outbound_slot = slot.map(Arc::new);
+    #[cfg(test)]
+    if let Some(starts) = peer_table.dial_starts.get() {
+        assert!(starts.try_send(dial.addr).is_ok());
+    }
     let handle = if dial.manual {
         crate::listener::spawn_pinned_outbound_connection(dial.addr, shared, role)
     } else if let Some(kind) = dial.kind {
@@ -3072,6 +3099,97 @@ mod tests {
             crate::PeerRemote::Endpoint(addr(4)),
             "a real automatic excess still retires its newest aged peer"
         );
+    }
+
+    fn paused_opening<const N: usize>(listener: &TcpListener) -> (std::net::TcpStream, [u8; N]) {
+        use std::io::Read as _;
+
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking reader");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("read timeout");
+                    let mut opening = [0; N];
+                    stream.read_exact(&mut opening).expect("opening bytes");
+                    return (stream, opening);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "missing loopback dial");
+                    thread::sleep(JOIN_POLL_INTERVAL);
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+    }
+
+    // P2P-12
+    #[test]
+    fn automatic_full_relay_reserves_its_class_before_registration_until_worker_exit() {
+        use crate::AddConnectionKind::{BlockRelayOnly, OutboundFullRelay};
+
+        let proxy = TcpListener::bind("127.0.0.1:0").expect("loopback proxy");
+        let service = P2pService::new(
+            P2pServiceConfig {
+                magic: Magic::REGTEST,
+                allow_local_addresses: true,
+                outbound_full_relay_slots: 1,
+                outbound_block_relay_slots: 1,
+                overlay: crate::overlay::OverlayConfig {
+                    proxy: Some(proxy.local_addr().expect("proxy address")),
+                    randomize_credentials: false,
+                    ..crate::overlay::OverlayConfig::default()
+                },
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let endpoint = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        let other = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8334));
+        let block = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8335));
+        service
+            .address_book
+            .learn_dns("loopback", &[endpoint], crate::addrman::now());
+        service.address_book.set_services(endpoint, 9);
+        let mut shared = crate::listener::test_shared(
+            service.table(),
+            service.inbound_headers_tx.clone(),
+            service.inbound_blocks_tx.clone(),
+        );
+        service.config.apply_to(&mut shared);
+        shared.overlay = Arc::clone(&service.overlay);
+        shared.address_book = Some(Arc::clone(&service.address_book));
+        let mut handles = Vec::new();
+        spawn_outbound_dial(
+            OutboundDial::auto(endpoint).into(),
+            &shared,
+            &mut HashMap::new(),
+            &mut handles,
+            1,
+            1,
+            false,
+            DEFAULT_MAX_PEER_CONNECTIONS,
+        );
+        let (_, worker) = handles.pop().expect("automatic dial worker");
+        let (stream, hello) = paused_opening::<3>(&proxy);
+        assert_eq!(hello, [5, 1, 0]);
+        assert!(service.peer_table.sessions().is_empty());
+        assert!(service.address_book.is_pending(endpoint));
+        let competing = service.add_connection(other, OutboundFullRelay, false);
+        let independent = service.add_connection(block, BlockRelayOnly, false);
+        drop(stream);
+        assert!(matches!(
+            join_with_deadline(worker, Instant::now() + Duration::from_secs(3), "automatic"),
+            JoinOutcome::Joined(Ok(Err(_)))
+        ));
+        assert_eq!(competing, Err(P2pControlError::Capacity));
+        independent.expect("block slot stays available");
+        service
+            .add_connection(other, OutboundFullRelay, false)
+            .expect("failed automatic worker released the full-relay slot");
     }
 
     // P2P-11

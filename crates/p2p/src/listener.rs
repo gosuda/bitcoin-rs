@@ -200,7 +200,7 @@ pub struct ConnectionShared {
     pub banned: crate::BannedReader,
     pub(crate) address_book: Option<Arc<crate::addrman::AddressBook>>,
     pub(crate) feeler: bool,
-    pub(crate) explicit_slot: Option<Arc<crate::peer_table::ExplicitDialSlot>>,
+    pub(crate) outbound_slot: Option<Arc<crate::peer_table::OutboundDialSlot>>,
     pub activity: Arc<crate::NetworkActivity>,
     pub session_cancel: bitcoin_rs_consensus::latch::LatchReader,
     pub peer_ready: PeerReadyHandle,
@@ -233,6 +233,8 @@ pub struct ConnectionShared {
     pub(crate) test_keepalive_intervals: std::sync::OnceLock<(Duration, Duration)>,
     #[cfg(test)]
     fail_cancel_setup: bool,
+    #[cfg(test)]
+    fail_local_addr: bool,
     #[cfg(test)]
     fail_first_accept: bool,
 }
@@ -329,7 +331,7 @@ impl ConnectionShared {
             banned: banned.into(),
             address_book: None,
             feeler: false,
-            explicit_slot: None,
+            outbound_slot: None,
             activity,
             session_cancel,
             peer_ready,
@@ -361,6 +363,8 @@ impl ConnectionShared {
             test_keepalive_intervals: std::sync::OnceLock::new(),
             #[cfg(test)]
             fail_cancel_setup: false,
+            #[cfg(test)]
+            fail_local_addr: false,
             #[cfg(test)]
             fail_first_accept: false,
         }
@@ -1213,6 +1217,9 @@ fn dial(
     .with_shared_budget(&shared.shared_outbound)
     .with_no_ban(shared.banned.is_noban(addr.address()))
     .with_transport_alive(connected.alive);
+    if let Some(slot) = &shared.outbound_slot {
+        slot.bind(&lease);
+    }
     let Some(lease) = shared
         .peer_table
         .try_register_outbound(addr, lease, &shared.activity)
@@ -1222,16 +1229,13 @@ fn dial(
             "transport or network unavailable",
         ));
     };
-    let stream = match shared
-        .bind_session_stream(stream, &lease, &connection_cancel.reader())
-        .map_err(crate::wire::PeerError::Io)
-    {
-        Ok(stream) => stream,
-        Err(error) => {
-            shared.peer_table.remove_current(addr, &lease);
-            return Err(error);
-        }
+    let setup_error = |error| {
+        shared.peer_table.remove_current(addr, &lease);
+        crate::wire::PeerError::Io(error)
     };
+    let stream = shared
+        .bind_session_stream(stream, &lease, &connection_cancel.reader())
+        .map_err(setup_error)?;
     let check = match origin {
         ConnectionOrigin::Manual | ConnectionOrigin::AddConnection(_) => {
             shared.check_manual_destination(addr)
@@ -1257,7 +1261,9 @@ fn dial(
             shared.magic,
             &mut bitcoin::secp256k1::rand::thread_rng(),
         );
-        handshake.bind_memory(&shared.block_memory)?;
+        handshake
+            .bind_memory(&shared.block_memory)
+            .map_err(setup_error)?;
         match crate::transport::establish(
             &mut stream,
             &mut handshake,
@@ -1287,12 +1293,22 @@ fn dial(
     } else {
         crate::transport::Negotiated::v1(shared.magic)
     };
-    negotiated.recv.bind_memory(&shared.block_memory)?;
+    negotiated
+        .recv
+        .bind_memory(&shared.block_memory)
+        .map_err(setup_error)?;
 
     let nonce = generate_nonce(addr);
     let nonce_guard = shared.peer_table.begin_outbound_handshake_nonce(nonce);
 
-    let addr_bind = stream.local_addr().map_err(crate::wire::PeerError::Io)?;
+    let addr_bind = stream.local_addr();
+    #[cfg(test)]
+    let addr_bind = if shared.fail_local_addr {
+        Err(io::Error::from(io::ErrorKind::AddrNotAvailable))
+    } else {
+        addr_bind
+    };
+    let addr_bind = addr_bind.map_err(setup_error)?;
     let counters = std::sync::Arc::clone(stream.counters());
     let mut peer = Peer::with_transport(stream, shared.magic, negotiated);
     peer.account_message_bytes(std::sync::Arc::clone(&counters));
@@ -6693,6 +6709,7 @@ mod dial_cleanup_tests {
     use super::{ConnectionOrigin, FailureAccounting, TransportChoice, dial, test_shared};
     use crate::PeerRole;
 
+    // P2P-02, P2P-12
     #[test]
     fn a_failed_cancel_guard_removes_the_registered_outbound_lease() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
@@ -6702,28 +6719,45 @@ mod dial_cleanup_tests {
             crossbeam_channel::unbounded().0,
             crossbeam_channel::unbounded().0,
         );
-        shared.fail_cancel_setup = true;
-
-        let outcome = dial(
-            address.into(),
-            &shared,
-            PeerRole::FullRelay,
-            ConnectionOrigin::Manual,
-            FailureAccounting::Ignore,
-            TransportChoice::ForceV1,
-        );
-
-        assert!(
-            matches!(
-                &outcome,
-                Err(crate::PeerError::Io(error)) if error.kind() == std::io::ErrorKind::Other
-            ),
-            "the injected cancel-guard failure must fail the dial: {outcome:?}"
-        );
-        assert!(
-            !shared.peer_table.is_connected(address),
-            "the dial must not leave the registered lease in the peer table"
-        );
+        for failure in [
+            std::io::ErrorKind::Other,
+            std::io::ErrorKind::AddrNotAvailable,
+        ] {
+            shared.fail_cancel_setup = failure == std::io::ErrorKind::Other;
+            shared.fail_local_addr = failure == std::io::ErrorKind::AddrNotAvailable;
+            for origin in [ConnectionOrigin::Manual, ConnectionOrigin::Automatic] {
+                let kind = crate::AddConnectionKind::OutboundFullRelay;
+                if origin == ConnectionOrigin::Automatic {
+                    shared.outbound_slot = Some(Arc::new(
+                        shared
+                            .peer_table
+                            .reserve_outbound(kind, Some(address.into()), 1, 0)
+                            .expect("automatic reservation"),
+                    ));
+                }
+                let outcome = dial(
+                    address.into(),
+                    &shared,
+                    PeerRole::FullRelay,
+                    origin,
+                    FailureAccounting::Ignore,
+                    TransportChoice::ForceV1,
+                );
+                assert!(
+                    matches!(
+                        &outcome,
+                        Err(crate::PeerError::Io(error)) if error.kind() == failure
+                    ),
+                    "the injected setup failure must fail the dial: {outcome:?}"
+                );
+                assert!(
+                    !shared.peer_table.is_connected(address),
+                    "the dial must not leave the registered lease in the peer table"
+                );
+                drop(shared.outbound_slot.take());
+                assert!(shared.peer_table.reserve_explicit(kind, 1, 0).is_some());
+            }
+        }
     }
 }
 
