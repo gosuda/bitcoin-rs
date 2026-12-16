@@ -311,6 +311,9 @@ impl<R: Read> Read for CountingReader<'_, R> {
     }
 }
 
+#[cfg(all(test, unix, feature = "hybrid-research"))]
+mod hybrid;
+
 #[cfg(test)]
 mod tests {
     #![expect(clippy::expect_used)]

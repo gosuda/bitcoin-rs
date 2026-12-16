@@ -732,6 +732,25 @@ and signing in external processes.
 The next implementation milestone is the isolated commitment and verifier
 experiment. Legacy sunsets and any hard fork require their own decisions.
 
+## Local hybrid transport experiment
+
+On Unix, run `forge test --locked -p bitcoin-rs-p2p --features hybrid-research --lib handshake::hybrid::`.
+The tests use two in-memory peers and the installed OpenSSL CLI with ML-KEM-768.
+The node does not link OpenSSL, offer the experiment, or change its wire format.
+
+Both peers exchange `version`, an opt-in [BIP434](https://bips.dev/434/)
+offer, and `verack` over a regtest BIP324 session. Only the capability goes in
+the offer. The lab exchanges the public key and encapsulation separately.
+Each side binds the ElligatorSwift and ML-KEM secrets to its session and
+transcript. Both directions must confirm before the lab replaces the packet
+keys. This is not an authenticated peer identity or a proposed standard.
+
+For local timings, append `-- --ignored --nocapture` to the command.
+Each sample measures the ordinary handshake and a ping exchange, then the
+corresponding experiment with the same messages. The KEM time includes
+process startup and file I/O in a private temporary directory. It is not a
+measurement of the ML-KEM primitive or a network performance claim.
+
 [baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
 [bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89
 [interpreter]: https://github.com/gosuda/bitcoin-rs/blob/8ac057ac9935615080b028c166a4a38328b9cf91/crates/consensus/src/script/interpreter.rs
