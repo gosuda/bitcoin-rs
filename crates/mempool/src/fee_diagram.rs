@@ -190,28 +190,44 @@ pub(crate) fn topological(
     Ok(ordered)
 }
 
-/// When every consecutive pair is an edge, every closed set is a prefix.
-/// A strict rate increase rules out that boundary: dropping the left group
-/// or including the right group gives a better prefix. Keep equal rates
-/// separate so the shortest optimal prefix wins.
+/// In a chain, each closed set is a prefix. If the chain ends in
+/// independent children, every non-prefix choice must include the stem.
+/// The shortest maximum-rate choice then includes exactly the children
+/// above that rate: adding a missing one improves it, and dropping one
+/// at or below it improves the rate or shortens a tie. Sorting the
+/// children by decreasing rate makes this choice a prefix too.
+///
+/// A strict increase between adjacent groups rules out their boundary.
+/// Keep equal rates separate so the shortest optimal prefix wins.
 ///
 /// Positive weights bound the member count by i32::MAX. Limiting fee
 /// magnitudes to u64 keeps every partial sum below 2^95 and its weighted
 /// products below 2^126. Wider inputs retain the original overflow checks.
-fn chain_chunks(
-    order: &[usize],
+fn prefix_chunks(
+    mut order: Vec<usize>,
     fees: &[FeeWeight],
     parents: &[Vec<usize>],
 ) -> Result<Option<Vec<Chunk>>, FeeDiagramError> {
-    if !order
+    let stem = order
         .windows(2)
-        .all(|pair| parents[pair[1]].contains(&pair[0]))
-        || fees
-            .iter()
-            .any(|fee| fee.fee.unsigned_abs() > u128::from(u64::MAX))
+        .position(|pair| !parents[pair[1]].contains(&pair[0]))
+        .unwrap_or(order.len());
+    if stem < order.len()
+        && (stem == 0
+            || order[stem..]
+                .iter()
+                .any(|&i| parents[i].as_slice() != [order[stem - 1]]))
     {
         return Ok(None);
     }
+    if fees
+        .iter()
+        .any(|fee| fee.fee.unsigned_abs() > u128::from(u64::MAX))
+    {
+        return Ok(None);
+    }
+    order[stem..].sort_unstable_by(|&a, &b| fees[b].rate_cmp(fees[a]).then(a.cmp(&b)));
+
     let mut ends: Vec<(usize, FeeWeight)> = Vec::with_capacity(order.len());
     for (position, &member) in order.iter().enumerate() {
         let mut total = fees[member];
@@ -228,6 +244,9 @@ fn chain_chunks(
     let mut chunks = Vec::with_capacity(ends.len());
     let mut start = 0;
     for (end, total) in ends {
+        if start < stem && stem < end {
+            order[stem..end].sort_unstable();
+        }
         chunks.push(Chunk {
             members: order[start..end].to_vec(),
             total,
@@ -242,10 +261,9 @@ pub(crate) fn linearize(
     parents: &[Vec<usize>],
 ) -> Result<Vec<Chunk>, FeeDiagramError> {
     let order = validate(fees, parents)?;
-    if let Some(chunks) = chain_chunks(&order, fees, parents)? {
+    if let Some(chunks) = prefix_chunks(order, fees, parents)? {
         return Ok(chunks);
     }
-    drop(order);
     let mut remaining = vec![true; fees.len()];
     let mut chunks = Vec::new();
     while remaining.iter().any(|&live| live) {
@@ -611,6 +629,35 @@ mod tests {
             },
         ];
         assert_eq!(linearize(&fees, &parents)?, expected);
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn terminal_children_keep_dependency_order_and_break_ties_by_index()
+    -> Result<(), FeeDiagramError> {
+        let fees = values(&[(6, 1), (9, 1), (0, 1), (10, 2), (5, 1), (-1, 1), (8, 1)]);
+        let parents = [vec![2], vec![2], vec![6], vec![2], vec![2], vec![2], vec![]];
+        let chunks = linearize(&fees, &parents)?;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.members.as_slice())
+                .collect::<Vec<_>>(),
+            [&[6][..], &[2, 0, 1], &[3], &[4], &[5]]
+        );
+        assert_eq!(chunks[1].total, FeeWeight { fee: 15, weight: 3 });
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn a_second_branch_can_pay_for_its_own_parent() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(0, 1), (1, 1), (0, 1), (20, 1)]);
+        let parents = [vec![], vec![0], vec![0], vec![2]];
+        let chunks = linearize(&fees, &parents)?;
+        assert_eq!(chunks[0].members, [0, 2, 3]);
+        assert_eq!(chunks[1].members, [1]);
         Ok(())
     }
 

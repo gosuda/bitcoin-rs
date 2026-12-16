@@ -122,9 +122,11 @@ theorem rateCmp_total_preorder (a b c : FeeWeight) :
 
 namespace Chain
 
+/-- The total fee and weight of two consecutive groups. -/
 private def combine (a b : FeeWeight) : FeeWeight :=
   ⟨a.fee + b.fee, a.weight + b.weight, Int.add_pos a.weight_pos b.weight_pos⟩
 
+/-- A positive gain means that the group's rate exceeds the rate of `p`. -/
 def gain (p : FeeWeight) (xs : List FeeWeight) : Int :=
   (xs.map fun x => cross x p - cross p x).sum
 
@@ -132,6 +134,8 @@ private theorem append_gain (p : FeeWeight) (xs ys : List FeeWeight) :
     gain p (xs ++ ys) = gain p xs + gain p ys := by
   simp [gain, List.sum_append]
 
+/-- Every proper nonempty prefix scores strictly below at least one endpoint.
+The empty prefix scores zero. The full prefix scores `gain p members`. -/
 structure Chunk where
   members : List FeeWeight
   total : FeeWeight
@@ -301,6 +305,105 @@ theorem shortest_best_prefix (xs : List FeeWeight) :
       simp [lhs, hw] at shorter
     have := a.inside a.total us ws lhs ne ne'
     omega
+
+private theorem nonpositive_gain (p : FeeWeight) (xs : List FeeWeight)
+    (le : ∀ x ∈ xs, rateLe x p) : gain p xs ≤ 0 := by
+  induction xs with
+  | nil => exact Int.le_refl _
+  | cons x xs ih =>
+    have hx : cross x p ≤ cross p x := le x (by simp)
+    have h := ih (fun y hy => le y (List.mem_cons_of_mem x hy))
+    simp only [gain, List.map_cons, List.sum_cons] at h ⊢
+    omega
+
+/-- In descending rate order, a prefix always matches or improves the gain
+of a selection. If the gains tie, the prefix is identical or shorter. -/
+private theorem better_prefix (p : FeeWeight) {picked leaves : List FeeWeight}
+    (sub : picked.Sublist leaves)
+    (sorted : leaves.Pairwise (fun x y => rateLe y x)) :
+    ∃ front back, leaves = front ++ back ∧ gain p picked ≤ gain p front ∧
+      (gain p picked = gain p front → front = picked ∨ front.length < picked.length) := by
+  induction sub with
+  | slnil => exact ⟨[], [], rfl, Int.le_refl _, fun _ => Or.inl rfl⟩
+  | @cons xs ys x sub ih =>
+    obtain ⟨head, tail⟩ := List.pairwise_cons.mp sorted
+    by_cases le : rateLe x p
+    · have h := nonpositive_gain p xs (fun y hy => rateLe_trans (head y (sub.mem hy)) le)
+      exact ⟨[], x :: ys, rfl, h, by cases xs <;> simp⟩
+    · obtain ⟨pre, post, eq, bound, _⟩ := ih tail
+      have strict : gain p xs < gain p (x :: pre) := by
+        unfold rateLe at le
+        simp only [gain, List.map_cons, List.sum_cons] at bound ⊢
+        omega
+      exact ⟨x :: pre, post, by simp [eq], Int.le_of_lt strict, by omega⟩
+  | @cons_cons xs ys x _ ih =>
+    obtain ⟨pre, post, eq, bound, tie⟩ := ih (List.pairwise_cons.mp sorted).2
+    refine ⟨x :: pre, post, by simp [eq], ?_⟩
+    simp only [gain, List.map_cons, List.sum_cons, List.length_cons] at bound tie ⊢
+    refine ⟨by omega, ?_⟩
+    intro same
+    rcases tie (by omega) with rfl | lt
+    · exact Or.inl rfl
+    · exact Or.inr (by omega)
+
+-- POL-05
+theorem shortest_best_with_children (xs stem leaves : List FeeWeight)
+    (ne : stem ≠ []) (sorted : leaves.Pairwise (fun x y => rateLe y x))
+    (before : List Chunk) (a : Chunk) (rest : List Chunk)
+    (eq : linearize xs = before ++ a :: rest)
+    (live : (a :: rest).flatMap Chunk.members = stem ++ leaves)
+    (picked : List FeeWeight) (sub : picked.Sublist leaves) :
+    gain a.total (stem ++ picked) ≤ 0 ∧
+    (gain a.total (stem ++ picked) = 0 →
+      a.members = stem ++ picked ∨ a.members.length < (stem ++ picked).length) := by
+  obtain ⟨pre, post, hs, le, tie⟩ := better_prefix a.total sub sorted
+  have optimal := (shortest_best_prefix xs).2 before a rest eq
+  have split : (a :: rest).flatMap Chunk.members = (stem ++ pre) ++ post := by
+    rw [live, hs, List.append_assoc]
+  obtain ⟨bound, shorter⟩ := optimal.2 _ _ split (by simp [ne])
+  simp only [append_gain] at bound shorter ⊢
+  refine ⟨by omega, ?_⟩
+  intro same
+  have len : a.members.length ≤ (stem ++ pre).length := by omega
+  rcases tie (by omega) with rfl | lt
+  · rcases Nat.eq_or_lt_of_le len with eqLen | lt
+    · rw [List.flatMap_cons] at split
+      exact Or.inl (List.append_inj_left split eqLen)
+    · exact Or.inr lt
+  · simp only [List.length_append] at len ⊢
+    exact Or.inr (by omega)
+
+-- POL-05
+theorem independent_tail_singleton (xs : List FeeWeight) (x : FeeWeight) (ys : List FeeWeight)
+    (sorted : (x :: ys).Pairwise (fun u v => rateLe v u))
+    (before : List Chunk) (a : Chunk) (rest : List Chunk)
+    (eq : linearize xs = before ++ a :: rest)
+    (live : (a :: rest).flatMap Chunk.members = x :: ys) :
+    a.members = [x] := by
+  have h : ∀ y ∈ a.members, rateLe y x := by
+    intro y hy
+    have mem : y ∈ x :: ys := by
+      rw [← live, List.flatMap_cons]
+      exact List.mem_append_left _ hy
+    rcases List.mem_cons.mp mem with rfl | mem
+    · exact rateLe_refl _
+    · exact (List.pairwise_cons.mp sorted).1 _ mem
+  have le := nonpositive_gain x a.members h
+  rw [a.value] at le
+  have opt := (shortest_best_prefix xs).2 before a rest eq
+  have bound := (opt.2 [x] ys live (by simp)).2
+  have short : a.members.length ≤ 1 := by
+    simp [gain] at bound
+    omega
+  rw [List.flatMap_cons] at live
+  have ne := a.nonempty
+  cases h : a.members with
+  | nil => contradiction
+  | cons y zs =>
+    rw [h] at short live
+    simp at short
+    simp [short] at live ⊢
+    exact live.1
 
 end Chain
 
