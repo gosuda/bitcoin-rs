@@ -31,7 +31,7 @@ The committed `Cargo.lock` is one point inside that range, not the contract.
 - Check both lanes under `deny.toml` `[graph]` with `all-features = true`, not each lane's own feature set.
 - Scope covers `bitcoin`, `bitcoin_hashes`, `secp256k1`, and `secp256k1-sys`.
 - Each of those crates MUST resolve to exactly one version per graph, except the exact-version splits listed here.
-- The Bitcoin 0.32.102 reference dependency retains `bitcoin_hashes 0.14.101` alongside direct `bitcoin_hashes 1.2.0`.
+- The Bitcoin 0.32.103 reference dependency retains `bitcoin_hashes 0.14.101` alongside direct `bitcoin_hashes 1.2.0`.
 - The direct `secp256k1 0.33.1` line coexists with Bitcoin's exact `secp256k1 0.29.100` and `secp256k1-sys 0.10.1` reference line; versioned native links keep the two libraries distinct.
 - The pool-only exception below remains approved.
 - The pinned SRI release family is `noise_sv2 2.1.0`.
