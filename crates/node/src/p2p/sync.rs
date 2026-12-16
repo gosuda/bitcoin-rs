@@ -117,9 +117,7 @@ type ExpectedBlockHashes = SmallVec<[Hash256; RECEIVED_BLOCK_BUDGET]>;
 #[derive(Clone, Copy)]
 enum BlockAnnouncement {
     Single(Hash256),
-    // Keep the first hash for peer credit. A distinct hash also calls for headers.
     Multiple(Hash256),
-    // The drain credited the first hash while another peer owned the request.
     HeadersOnly,
 }
 

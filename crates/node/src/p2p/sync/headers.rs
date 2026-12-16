@@ -287,7 +287,6 @@ impl BlockSync {
         }
         if !deferred.is_empty() {
             let mut announcements = self.block_announcements.lock();
-            // New invs can arrive while the drain processes the detached map.
             for (source, earlier) in deferred {
                 announcements
                     .entry(source)
