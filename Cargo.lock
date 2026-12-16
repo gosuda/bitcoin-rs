@@ -397,6 +397,7 @@ dependencies = [
  "fn-dsa-sign",
  "fn-dsa-vrfy",
  "hashbrown 0.17.2",
+ "libc",
  "ml-dsa",
  "parking_lot 0.13.0",
  "proptest",

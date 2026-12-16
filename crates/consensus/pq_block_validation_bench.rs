@@ -65,8 +65,12 @@ enum BenchError {
     },
     #[error("a benchmark count is out of range")]
     Count(#[source] std::num::TryFromIntError),
+    #[cfg(target_os = "linux")]
     #[error("/proc/self/status has no readable {0} line")]
     ProcStatus(&'static str),
+    #[cfg(target_os = "macos")]
+    #[error("cannot read peak memory use with getrusage")]
+    ResourceUsage(#[source] std::io::Error),
     #[error("the measurement process failed: {0}")]
     Child(std::process::ExitStatus),
     #[error("mixed needs at least four inputs, one per signature scheme")]
@@ -446,6 +450,7 @@ fn count(value: usize) -> Result<u32, BenchError> {
     u32::try_from(value).map_err(BenchError::Count)
 }
 
+#[cfg(target_os = "linux")]
 fn status_kib(field: &'static str) -> Result<u64, BenchError> {
     let path = Path::new("/proc/self/status");
     let status = std::fs::read_to_string(path).map_err(|source| BenchError::Io {
@@ -459,12 +464,26 @@ fn status_kib(field: &'static str) -> Result<u64, BenchError> {
         .ok_or(BenchError::ProcStatus(field))
 }
 
+#[cfg(target_os = "linux")]
 fn reset_peak_rss() -> Result<(), BenchError> {
     let path = Path::new("/proc/self/clear_refs");
     std::fs::write(path, "5").map_err(|source| BenchError::Io {
         path: path.to_owned(),
         source,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn peak_rss_kib() -> Result<i64, BenchError> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: The pointer is writable and getrusage initializes the structure on success.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return Err(BenchError::ResourceUsage(std::io::Error::last_os_error()));
+        }
+        usage.assume_init()
+    };
+    Ok(usage.ru_maxrss / 1024)
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
@@ -559,22 +578,34 @@ fn measure(args: &[String]) -> Result<(), BenchError> {
         return Err(BenchError::Usage("inconsistent benchmark inputs".into()));
     }
     rayon::broadcast(|_| ());
+    #[cfg(target_os = "linux")]
     let interval = if std::env::var_os("PQ_BENCH_PROCESS_RSS").is_some() {
         "since process start, including setup"
     } else {
         reset_peak_rss()?;
         "while parsing and validating"
     };
+    #[cfg(target_os = "linux")]
     let start_rss = status_kib("VmRSS")?;
     let mut samples = timing_samples(rounds)?;
     for _ in 0..rounds.get() {
         let run = verify_block(&block, &holder.outputs, BlockScriptCache::Uncached)?;
         samples.push(run.valid_duration()?);
     }
-    let peak_rss = status_kib("VmHWM")?;
+    #[cfg(target_os = "linux")]
+    {
+        let peak_rss = status_kib("VmHWM")?;
+        println!(
+            "  memory: peak RSS {peak_rss} KiB {interval}, RSS {start_rss} KiB after loading the serialized block and prevouts"
+        );
+    }
+    #[cfg(target_os = "macos")]
     println!(
-        "  memory: peak RSS {peak_rss} KiB {interval}, RSS {start_rss} KiB after loading the serialized block and prevouts"
+        "  memory: peak RSS {} KiB since process start, including setup",
+        peak_rss_kib()?
     );
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    println!("  memory: peak RSS unavailable on this platform");
     let fastest = samples.iter().min().copied().unwrap_or_default();
     let slowest = samples.iter().max().copied().unwrap_or_default();
     println!(
@@ -716,7 +747,7 @@ fn run(
             elapsed.as_micros()
         );
         println!(
-            "  invalid {position} check, scripts only: median {} us over {rounds} runs",
+            "  invalid {position} check, script validation only: median {} us over {rounds} runs",
             scripts.as_micros()
         );
     }
