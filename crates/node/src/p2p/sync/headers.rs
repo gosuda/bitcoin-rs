@@ -16,7 +16,7 @@ use super::peers::outranks;
 use super::peers::shared_active_height;
 use super::peers::sync_peer_candidate;
 use super::requests::COMPACT_RELAY_NEAR_TIP_BLOCKS;
-use super::{BlockSync, SchedulerState};
+use super::{BlockAnnouncement, BlockSync, SchedulerState};
 use crate::p2p::download_window::SyncPeer;
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message_blockdata::GetHeadersMessage;
@@ -253,53 +253,67 @@ impl BlockSync {
         }
     }
 
+    fn credit_known_block(&self, source: PeerSource, hash: Hash256) -> bool {
+        let active_height = {
+            let tree = self.chain.block_tree();
+            if tree.lookup(hash).is_none() {
+                return false;
+            }
+            tree.tip()
+                .and_then(|tip| shared_active_height(&tree, tip.tip_id, hash))
+                .and_then(|height| i32::try_from(height).ok())
+        };
+        self.peer_table
+            .note_announced_tip(source, hash, active_height);
+        true
+    }
+
     fn drain_block_announcements(&self) {
         let pending = std::mem::take(&mut *self.block_announcements.lock());
         if pending.is_empty() {
             return;
         }
         let mut credit_refresh_needed = false;
-        let mut deferred: Vec<(PeerSource, Hash256)> = Vec::new();
-        for (source, hash) in pending {
+        let mut deferred = Vec::new();
+        for (source, mut announcement) in pending {
             if !self.peer_table.is_current(source) {
                 continue;
             }
-            let (known, active_height) = {
-                let tree = self.chain.block_tree();
-                let height = tree
-                    .tip()
-                    .and_then(|tip| shared_active_height(&tree, tip.tip_id, hash))
-                    .and_then(|height| i32::try_from(height).ok());
-                (tree.lookup(hash).is_some(), height)
-            };
-            if !known {
-                let pending = {
-                    let scheduler = self.scheduler.lock();
-                    let now = Instant::now();
-                    scheduler
-                        .header_request()
-                        .is_some_and(|request| request.is_live(now))
-                        || scheduler
-                            .headers_sync
-                            .get(&source)
-                            .and_then(|owned| owned.request)
-                            .is_some_and(|request| request.is_live(now))
-                };
-                if pending {
-                    deferred.push((source, hash));
-                } else {
-                    self.request_headers_from(Some(source));
+            if let BlockAnnouncement::Single(hash) | BlockAnnouncement::Multiple(hash) =
+                announcement
+                && self.credit_known_block(source, hash)
+            {
+                credit_refresh_needed = true;
+                if matches!(announcement, BlockAnnouncement::Single(_)) {
+                    continue;
                 }
-                continue;
+                announcement = BlockAnnouncement::HeadersOnly;
             }
-            self.peer_table
-                .note_announced_tip(source, hash, active_height);
-            credit_refresh_needed = true;
+            let pending = {
+                let scheduler = self.scheduler.lock();
+                let now = Instant::now();
+                scheduler
+                    .header_request()
+                    .is_some_and(|request| request.is_live(now))
+                    || scheduler
+                        .headers_sync
+                        .get(&source)
+                        .and_then(|owned| owned.request)
+                        .is_some_and(|request| request.is_live(now))
+            };
+            if pending {
+                deferred.push((source, announcement));
+            } else {
+                self.request_headers_from(Some(source));
+            }
         }
         if !deferred.is_empty() {
             let mut announcements = self.block_announcements.lock();
-            for (source, hash) in deferred {
-                announcements.insert(source, hash);
+            for (source, earlier) in deferred {
+                announcements
+                    .entry(source)
+                    .and_modify(|later| *later = earlier.followed_by(*later))
+                    .or_insert(earlier);
             }
         }
         if credit_refresh_needed {
@@ -1597,6 +1611,108 @@ mod stale_tip_routing_tests {
         sync.tick();
         assert!(rx.is_empty());
         Ok(())
+    }
+
+    // P2P-07
+    #[test]
+    fn known_block_does_not_hide_a_new_announcement_before_the_drain() {
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let (source, rx) = connected_peer(&peers, 18448, 2);
+        let known = Hash256::from(Network::Regtest.genesis_block().block_hash());
+        let next = Hash256::from_le_bytes(&[42; 32]);
+
+        sync.announce_block(source, known);
+        sync.announce_block(source, next);
+        sync.drain_block_announcements();
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    // P2P-07
+    #[test]
+    fn duplicate_known_block_only_credits_the_peer() {
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let (source, rx) = connected_peer(&peers, 18448, 2);
+        let known = Hash256::from(Network::Regtest.genesis_block().block_hash());
+        sync.announce_block(source, known);
+        sync.announce_block(source, known);
+        sync.drain_block_announcements();
+
+        assert!(rx.try_recv().is_err());
+        assert!(
+            peers
+                .sessions()
+                .iter()
+                .any(|p| p.all_demonstrated_tips().contains(&known))
+        );
+        assert!(sync.block_announcements.lock().is_empty());
+    }
+
+    // P2P-07
+    #[test]
+    fn mixed_block_announcements_wait_for_the_existing_header_request() {
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let (owner, owner_rx) = connected_peer(&peers, 18448, 2);
+        let (source, rx) = connected_peer(&peers, 18449, 2);
+        sync.request_headers_from(Some(owner));
+        assert!(matches!(
+            owner_rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        let known = Hash256::from(Network::Regtest.genesis_block().block_hash());
+        sync.announce_block(source, known);
+        sync.announce_block(source, Hash256::from_le_bytes(&[42; 32]));
+        sync.announce_block(source, known);
+        sync.drain_block_announcements();
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(owner));
+        assert_eq!(sync.block_announcements.lock().len(), 1);
+        assert!(
+            peers
+                .sessions()
+                .iter()
+                .any(|p| p.all_demonstrated_tips().contains(&known))
+        );
+        sync.announce_block(source, known);
+        sync.clear_header_request_for(owner);
+        sync.drain_block_announcements();
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(sync.block_announcements.lock().is_empty());
+    }
+
+    // P2P-07
+    #[test]
+    fn answered_empty_header_request_keeps_the_block_announcement_until_cleared() {
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let (source, rx) = connected_peer(&peers, 18448, 2);
+        sync.request_headers_from(Some(source));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        sync.consume_header_request(Some(source), true, true);
+        sync.announce_block(source, Hash256::from_le_bytes(&[42; 32]));
+        sync.drain_block_announcements();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sync.block_announcements.lock().len(), 1);
+
+        sync.clear_header_request_for(source);
+        sync.drain_block_announcements();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        assert!(sync.block_announcements.lock().is_empty());
     }
 
     // P2P-10

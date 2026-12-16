@@ -114,6 +114,23 @@ fn tip_may_be_stale(
 
 type ExpectedBlockHashes = SmallVec<[Hash256; PENDING_BUDGET]>;
 
+#[derive(Clone, Copy)]
+enum BlockAnnouncement {
+    Single(Hash256),
+    Multiple(Hash256),
+    HeadersOnly,
+}
+
+impl BlockAnnouncement {
+    fn followed_by(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Single(first), Self::Single(later)) if first == later => self,
+            (Self::Single(first), _) => Self::Multiple(first),
+            _ => self,
+        }
+    }
+}
+
 pub struct BlockSync {
     pub(crate) chain: Arc<SyncEndpoint>,
     peer_table: Arc<PeerTable>,
@@ -124,7 +141,7 @@ pub struct BlockSync {
     getdata_dispatch: Mutex<()>,
     scheduler: Mutex<SchedulerState>,
     refused_rerequest_at: Mutex<Option<Instant>>,
-    block_announcements: Mutex<hashbrown::HashMap<PeerSource, Hash256>>,
+    block_announcements: Mutex<hashbrown::HashMap<PeerSource, BlockAnnouncement>>,
     stale_tips: Arc<StaleTipRetainer>,
     open_epoch: Mutex<OpenEpoch>,
     epoch_close_wanted: core::sync::atomic::AtomicBool,
@@ -337,10 +354,12 @@ impl BlockSync {
     }
 
     pub(crate) fn announce_block(&self, source: PeerSource, hash: Hash256) {
+        let next = BlockAnnouncement::Single(hash);
         self.block_announcements
             .lock()
             .entry(source)
-            .or_insert(hash);
+            .and_modify(|queued| *queued = queued.followed_by(next))
+            .or_insert(next);
     }
 
     pub(crate) fn enqueue_owned_body_fetch(

@@ -336,8 +336,17 @@ Queue accounting:
 - The header drain asks headers for unknown ones.
 - Bodies come only from header admission plus the download window (Core 31.1 `net_processing.cpp`).
 - Transaction vectors keep relay gate, have-filter, and witness upgrade.
-- The queue holds one entry per connection (first unprocessed wins).
-- While the frontier-owned `getheaders` is outstanding, further unknown announcements wait.
+- The queue holds one entry per connection. A new entry keeps the first hash for peer credit.
+
+  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` finds one entry after three announcements. The peer gets credit for the first hash.
+
+- If the entry contains only copies of one known hash, the drain sends no request. A different hash before the drain sets a pending header request. Repeats cannot cancel it.
+
+  Proof: In `sync/headers.rs`, `duplicate_known_block_only_credits_the_peer` finds no request and an empty queue. `known_block_does_not_hide_a_new_announcement_before_the_drain` observes one `getheaders` for two distinct hashes.
+
+- While another request owns the frontier, the drain still credits a known first hash. The pending request waits for the owner to release the frontier.
+
+  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` repeats the first hash before and after the drain. The owner stays the same. The peer receives one `getheaders` after the owner releases the frontier.
 - The owner never changes mid-flight.
 - Near-tip direct fetch: `direct_fetch_announced_tip` asks the proving connection for the body inside the admitting drain (Core `HeadersDirectFetchBlocks` and `CanDirectFetch`).
 - The call proceeds via `send_getdata_for_pending_blocks`.
