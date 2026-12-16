@@ -869,6 +869,14 @@ impl ProcessNode {
         self.take_datadir()
     }
 
+    /// Force the child to exit and reap it before returning its data directory.
+    pub fn kill_keep_datadir(mut self) -> Result<TempDir> {
+        self.send_sigkill()?;
+        self.child.wait()?;
+        self.finish_output();
+        self.take_datadir()
+    }
+
     /// Waits for the child to exit on its own and returns its exit code.
     /// Lifecycle proofs use this to observe a graceful exit instead of
     /// forcing one.
@@ -894,7 +902,7 @@ impl ProcessNode {
                     eprintln!("core stop rpc: {error}");
                 }
             }
-            Kind::BitcoinRs => self.send_sigterm(),
+            Kind::BitcoinRs => self.send_sigterm()?,
         }
         let deadline = Instant::now() + STOP_TIMEOUT;
         while Instant::now() < deadline {
@@ -909,22 +917,12 @@ impl ProcessNode {
     }
 
     #[cfg(unix)]
-    fn signal_child(&self, signal: Signal) {
-        let pid = Pid::from_child(&self.child);
-        if let Err(error) = kill_process(pid, signal)
-            && error != rustix::io::Errno::SRCH
-        {
-            eprintln!("failed to send {signal:?} to child {pid}: {error}");
-        }
-    }
-
-    #[cfg(unix)]
-    fn send_sigterm(&self) {
-        self.signal_child(Signal::TERM);
+    fn send_sigterm(&self) -> Result<()> {
+        signal_result(kill_process(Pid::from_child(&self.child), Signal::TERM))
     }
 
     #[cfg(windows)]
-    fn send_sigterm(&mut self) {
+    fn send_sigterm(&mut self) -> Result<()> {
         use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
         // SAFETY: GenerateConsoleCtrlEvent is safe to call for any process
         let delivered = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid()) };
@@ -934,24 +932,34 @@ impl ProcessNode {
                 self.pid(),
                 std::io::Error::last_os_error()
             );
-            self.send_sigkill();
+            self.send_sigkill()?;
         }
+        Ok(())
     }
 
     #[cfg(unix)]
-    pub fn send_sigkill(&self) {
-        self.signal_child(Signal::KILL);
+    pub fn send_sigkill(&self) -> Result<()> {
+        signal_result(kill_process(Pid::from_child(&self.child), Signal::KILL))
     }
 
     #[cfg(windows)]
-    pub fn send_sigkill(&mut self) {
-        let _ = self.child.kill();
+    pub fn send_sigkill(&mut self) -> Result<()> {
+        self.child.kill()?;
+        Ok(())
     }
 
     fn finish_output(&mut self) {
         for reader in self.output.drain(..) {
             let _ = reader.join();
         }
+    }
+}
+
+#[cfg(unix)]
+fn signal_result(result: rustix::io::Result<()>) -> Result<()> {
+    match result {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(std::io::Error::from(error).into()),
     }
 }
 
@@ -1016,6 +1024,20 @@ fn publish_tail(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_result_ignores_only_an_absent_child() -> Result<()> {
+        use rustix::io::Errno;
+
+        signal_result(Ok(()))?;
+        signal_result(Err(Errno::SRCH))?;
+        assert!(matches!(
+            signal_result(Err(Errno::PERM)),
+            Err(Error::Io(error)) if error.raw_os_error() == Some(Errno::PERM.raw_os_error())
+        ));
+        Ok(())
+    }
 
     fn invalid_flag_runs() -> usize {
         let root = workspace().join("target/process-harness/e2e");
