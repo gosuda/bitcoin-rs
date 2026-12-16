@@ -45,7 +45,7 @@ R = (tip, height, CommitId, coins_version, coins, body_extent, undo_extent, refs
 - Undo and body references include the block hash, never `height` alone.
 - `historical_checkpoint` optionally names a complete historical checkpoint generation with its generation, `height`, and hash.
 
-`DurableHead` is the persisted form, landed in `crates/storage/src/durable_head.rs` as one versioned, CRC32C-framed row in the `UtxoMeta` family of the chainstate key-value store:
+`DurableHead` is the persisted form, defined in `crates/storage/src/durable_head.rs` as one versioned, CRC32C-framed row in the `UtxoMeta` family of the chainstate key-value store:
 
 ```rust
 struct DurableHead {

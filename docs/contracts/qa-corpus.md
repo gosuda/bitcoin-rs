@@ -3,7 +3,6 @@
 [fuzz/CORPUS_PROVENANCE.md](../../fuzz/CORPUS_PROVENANCE.md) owns fuzz seed provenance.
 It records the upstream corpus, the pinned commit, the license, the per-target mapping, and the refresh rule.
 This page places the document under the [contracts precedence rule](README.md).
-This page states the end-state evidence roles.
 
 ## Clauses
 

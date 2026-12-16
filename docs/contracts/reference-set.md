@@ -31,7 +31,7 @@ A version label alone is never custody: a reference MUST carry source and binary
 - Extra `[[reference.release.platforms]]` rows of the same shape (`arm64-apple-darwin`, `win64`) run the same release on other hosts.
 - Captures keep their own `core_source_commit`, `core_binary_sha256`, version, regtest inputs, and allowed differences.
 - `crates/wire/tests.rs` compares these fields.
-- Changing the reference stales old captures.
+- Changing the reference makes old captures stale.
 - The gate fails and never relabels.
 - The harness hashes the live executable.
 - The parser fingerprints the full tuple using NUL-separated UTF-8 fields with domain `bitcoin-rs/reference-release/v2`.
