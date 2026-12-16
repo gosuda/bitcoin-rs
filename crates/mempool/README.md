@@ -12,7 +12,7 @@ enforces the `MempoolLimits` (including min-relay fee) and returns
 `SubmitError` on admission failure. `enforce_size_limit` delegates to
 `evict_lowest_fee_packages` over the same dependency-closed chunks that mining and replacement consume;
 `prioritise` adjusts an entry's effective fee, and `remove_for_block` /
-`remove_for_reorg` handle chain-driven removal. The trusted-facts doors
+`remove_for_reorg` handle chain-driven removal. The trusted-facts entry points
 `insert_entry`, `clear`, and `evict_below_fee_rate` remain as `test-seam`
 fixture surfaces only. `MempoolStats` supplies the aggregate counters
 behind `getmempoolinfo`. The `rbf` module plans

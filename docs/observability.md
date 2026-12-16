@@ -109,8 +109,7 @@ requested; 30 s rounds 1-2 had no refusal). Synthetic regtest only
 (early/small and modern/large-OP_RETURN corpora, 3 runs per arm); no mainnet,
 p99, or whole-node claim.
 
-The call-site audit table below is a snapshot of its audited base. It has no
-row for `index.family_planned_write_bytes`. This clause describes it.
+This clause describes `index.family_planned_write_bytes`.
 
 `index.family_planned_write_bytes{family}` is a histogram in bytes with one
 label, `family`, in `{tx_lookup, script_history, script_live, headers,
