@@ -101,6 +101,8 @@ For a sliced archive that starts at height `N > 0`, pass `--seed-datadir` with a
 
 Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs. The loopback arm uses v1 transport because the corpus peer implements v1 framing.
 
+A replay must measure at least one block after genesis. For the in-process harness, the measured range starts after the seed height. For `run-binary`, the first archive entry counts unless it is genesis. A one-block archive above genesis is valid with its predecessor as the seed. The loopback peer must serve every measured block. A repeated delivery cannot replace a missing block.
+
 Before each timed run, the runner asks the benchmark-enabled executable for its build, hardware, and resolved configuration identities using the same arguments as that run. The configuration digest excludes the temporary data path and the loopback port numbers chosen for the harness. The SHA-256 of the probed executable must match the measured binary. The report records the source commit and whether the binary's build checkout had tracked changes. It does not read the commit of the runner's checkout. The runner excludes genesis from the block, transaction, and byte counts.
 
 Use a new report filename. The runner creates missing output directories and checks the destination before timing either arm.

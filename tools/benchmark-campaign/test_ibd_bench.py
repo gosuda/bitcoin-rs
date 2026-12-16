@@ -75,7 +75,7 @@ class Rpc(http.server.BaseHTTPRequestHandler):
             self.server.auth_rejected = True
             self.send_error(401, "private RPC challenge")
             return
-        body = json.dumps({"result": {"blocks": 0, "bestblockhash": TIP}, "error": None}).encode()
+        body = json.dumps({"result": {"blocks": globals().get("HEIGHT", 0), "bestblockhash": TIP}, "error": None}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -402,6 +402,68 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                             for mismatch in result["mismatches"]
                         )
                     )
+
+    def test_equal_reports_cannot_hide_an_empty_or_inconsistent_measured_range(self) -> None:
+        for start, stop, count in (
+            (0, 0, 0), (3, 3, 0), (3, 2, 1), (0, 3, 4), (1, 3, 1), (1, 2, True),
+        ):
+            with self.subTest(start=start, stop=stop, count=count):
+                wrapped = _sample_report()
+                raw = wrapped["harness_result"]
+                assert isinstance(raw, dict)
+                raw["workloads"][0]["corpus"].update(
+                    start_height=start, stop_height=stop, measured_blocks=count
+                )
+                with self.assertRaises(ContractError):
+                    compare_reports(raw, wrapped)
+                diagnostic, _ = compare_reports(raw, wrapped, allow_unmatched=True)
+                self.assertTrue(diagnostic["diagnostic_unmatched"])
+
+    def test_legacy_count_is_derived_from_each_producers_height_range(self) -> None:
+        legacy = _sample_report()
+        current = _sample_report()
+        harness = current["harness_result"]
+        assert isinstance(harness, dict)
+        harness["workloads"][0]["corpus"]["measured_blocks"] = 64
+        result, _ = compare_reports(legacy, current)
+        self.assertFalse(result["diagnostic_unmatched"])
+
+        raw = _sample_report()["harness_result"]
+        assert isinstance(raw, dict)
+        binary = {**raw, "schema": CAMPAIGN_SCHEMA, "binary_sha256": "78" * 32}
+        corpus = raw["workloads"][0]["corpus"]
+        corpus.update(start_height=100, stop_height=100, measured_blocks=1)
+        legacy_corpus = {k: v for k, v in corpus.items() if k != "measured_blocks"}
+        legacy = {**binary, "workloads": [{**raw["workloads"][0], "corpus": legacy_corpus}]}
+        result, _ = compare_reports(legacy, binary)
+        self.assertFalse(result["diagnostic_unmatched"])
+
+    def test_window_label_cannot_hide_an_empty_replay(self) -> None:
+        raw = _sample_report()["harness_result"]
+        assert isinstance(raw, dict)
+        workload = raw["workloads"][0]
+        workload.update(
+            schema="bitcoin-rs-window-attribution-v1",
+            revision=raw["revision"],
+            toolchain=raw["toolchain"],
+        )
+        workload["corpus"].update(start_height=64, measured_blocks=0)
+        with self.assertRaises(ContractError):
+            compare_reports(raw, raw)
+
+    def test_first_archive_block_counts_only_above_genesis(self) -> None:
+        raw = _sample_report()["harness_result"]
+        assert isinstance(raw, dict)
+        binary = {**raw, "schema": CAMPAIGN_SCHEMA, "binary_sha256": "78" * 32}
+        corpus = raw["workloads"][0]["corpus"]
+        corpus.update(start_height=100, stop_height=100, measured_blocks=1)
+        result, _ = compare_reports(binary, binary)
+        self.assertFalse(result["diagnostic_unmatched"])
+        for start, stop, count in ((0, 0, 0), (100, 100, 0), (100, 101, 1)):
+            with self.subTest(start=start, stop=stop, count=count):
+                corpus.update(start_height=start, stop_height=stop, measured_blocks=count)
+                with self.assertRaises(ContractError):
+                    compare_reports(binary, binary)
 
     def test_comparison_rejects_a_runner_revision_or_digest_in_place_of_the_harness(self) -> None:
         for field in ("revision", "harness_binary_sha256"):
@@ -1182,6 +1244,33 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             self.assertIsInstance(rejected.exception.__cause__, PermissionError)
             self.assertNotIn("private RPC challenge", str(rejected.exception))
 
+    def test_a_seed_already_at_the_stop_tip_cannot_claim_a_peer_download(self) -> None:
+        header = b"\x01" * 80
+        tip = double_sha256(header)
+        corpus = ArchiveCorpus(
+            network="regtest", magic=bytes.fromhex("fabfb5da"), genesis_hash_le=tip,
+            blocks_by_hash_le={tip: header}, ordered_hashes_le=[tip], headers_by_height={100: header},
+            ordered_hashes_by_height={100: tip}, heights_by_hash_le={tip: 100},
+            start_height=100, stop_height=100, stop_hash_hex=tip[::-1].hex(),
+            total_payload_bytes=len(header), total_txs=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = Path(tmp) / "seed"
+            seed.mkdir()
+            node = Path(tmp) / "already-synced"
+            node.write_text(
+                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\nHEIGHT = 100\n"
+                f"CHATTER_BYTES = 0\nREJECT_FIRST_AUTH = False\nSERVE_METRICS = True\n{_CHATTY_NODE}",
+                encoding="utf-8",
+            )
+            node.chmod(0o700)
+            with self.assertRaisesRegex(ContractError, "served"):
+                _run_binary_p2p_arm(
+                    node, corpus, dbcache_mb=16, backend="rocksdb", txindex=False,
+                    scriptindex="off", blockfilterindex=False, engine=None,
+                    seed_datadir=seed, timeout_s=5.0,
+                )
+
     def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
         genesis = b"\x00" * 80
         genesis_hash = double_sha256(genesis)
@@ -1298,7 +1387,7 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             harness.chmod(0o700)
             raw = _sample_report()["harness_result"]
             assert isinstance(raw, dict)
-            for case in ("original", "different executable", "missing revision", "window", "window drift"):
+            for case in ("original", "different executable", "missing revision", "window", "window drift", "empty suffix"):
                 with self.subTest(case=case):
                     payload = raw.copy()
                     if case == "different executable":
@@ -1306,6 +1395,10 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                         other = {**workload["identity"], "binary_sha256": "fe" * 32}
                         second = {**workload, "mode": "local-no-index", "identity": other}
                         payload["workloads"] = [workload, second]
+                    elif case == "empty suffix":
+                        workload = raw["workloads"][0]
+                        empty = {**workload["corpus"], "start_height": 64, "measured_blocks": 0}
+                        payload["workloads"] = [{**workload, "corpus": empty}]
                     elif case == "missing revision":
                         del payload["revision"]
                     elif case in ("window", "window drift"):

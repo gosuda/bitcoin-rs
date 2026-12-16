@@ -1396,7 +1396,7 @@ struct CorpusData {
     archive_sha256: Option<Sha256Hex>,
     start_height: u32,
     stop_height: u32,
-    stop_hash: String,
+    stop_hash: Hash256,
     genesis: Block,
     seed_blocks: Vec<Block>,
     measured_blocks: Vec<Block>,
@@ -1407,6 +1407,10 @@ fn build_synthetic_corpus(
     seed_count: u32,
     measured_count: u32,
 ) -> CorpusData {
+    if measured_count == 0 {
+        eprintln!("--blocks must be positive for a synthetic replay");
+        print_usage_and_exit(2);
+    }
     let genesis = Network::Regtest.genesis_block();
     let total = seed_count.saturating_add(measured_count);
     let mut all_blocks = Vec::with_capacity(total as usize + 1);
@@ -1455,10 +1459,7 @@ fn build_synthetic_corpus(
     let manifest_sha256 = Sha256Hex::digest(&digest_input);
     let start_height = u32::try_from(split).unwrap();
     let stop_height = u32::try_from(split.saturating_add(measured_blocks.len())).unwrap();
-    let stop_hash = measured_blocks.last().map_or_else(
-        || format!("{}", genesis.block_hash()),
-        |b| format!("{}", b.block_hash()),
-    );
+    let stop_hash = Hash256::from(measured_blocks.last().unwrap().block_hash());
     CorpusData {
         network: Network::Regtest,
         id: format!(
@@ -1654,7 +1655,7 @@ fn load_archive_corpus(archive_path: &Path, manifest_path: &Path, seed_count: u3
     let start_height = u32::try_from(seed_blocks.len()).unwrap();
     let stop_height =
         u32::try_from(seed_blocks.len().saturating_add(measured_blocks.len())).unwrap();
-    let stop_hash = format!("{}", measured_blocks.last().unwrap().block_hash());
+    let stop_hash = Hash256::from(measured_blocks.last().unwrap().block_hash());
     CorpusData {
         network,
         id: format!(
@@ -1966,8 +1967,7 @@ fn run_single_unit(
         .iter()
         .map(|img| u64::try_from(img.bytes().len()).unwrap_or(0))
         .sum();
-    let target_height =
-        u32::try_from(corpus.seed_blocks.len() + corpus.measured_blocks.len()).unwrap();
+    let target_height = corpus.stop_height;
 
     let peer_rxs = if matches!(kind, UnitKind::SchedulerReplay) {
         let best_h = i32::try_from(target_height + extra_headers).unwrap();
@@ -2102,6 +2102,10 @@ fn run_single_unit(
     assert_eq!(
         applied_tip.height, target_height,
         "applied tip height mismatch"
+    );
+    assert_eq!(
+        applied_tip.hash, corpus.stop_hash,
+        "applied tip hash mismatch"
     );
     drop(state);
     let storage_bytes = dir_apparent_bytes(&data_dir);
@@ -2276,7 +2280,7 @@ fn summarize_workload(kind: UnitKind, corpus: &CorpusData, args: &HarnessArgs) -
             "archive_sha256": corpus.archive_sha256,
             "start_height": corpus.start_height,
             "stop_height": corpus.stop_height,
-            "stop_hash": corpus.stop_hash,
+            "stop_hash": corpus.stop_hash.to_string_be(),
             "seed_blocks": corpus.seed_blocks.len(),
             "measured_blocks": corpus.measured_blocks.len(),
             "committed_txs": sample_txs,
@@ -2387,7 +2391,7 @@ fn run_window_attribution(
                     assume_valid_height: u.assume_valid_height,
                     start_height: corpus.start_height,
                     stop_height: corpus.stop_height,
-                    stop_hash: corpus.stop_hash.clone(),
+                    stop_hash: corpus.stop_hash.to_string_be(),
                     seed_blocks: u32::try_from(corpus.seed_blocks.len()).unwrap(),
                     dbcache_mb: u.dbcache_mb,
                     rustc_version: RUSTC_VERSION.into(),

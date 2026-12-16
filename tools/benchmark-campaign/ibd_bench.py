@@ -154,6 +154,10 @@ class ArchiveCorpus:
     total_payload_bytes: int
     total_txs: int
 
+    @property
+    def measured_blocks(self) -> int:
+        return len(self.ordered_hashes_le) - int(self.start_height == 0)
+
 
 def _count_block_txs(block_payload: bytes) -> int:
     if len(block_payload) <= 80:
@@ -531,6 +535,25 @@ def _workload_binary_sha256(workload: object) -> str:
     return digest
 
 
+def _measured_blocks(corpus: object, schema: str) -> int:
+    if not isinstance(corpus, dict):
+        raise ContractError("missing corpus.id")
+    start = corpus.get("start_height")
+    stop = corpus.get("stop_height")
+    if type(start) is not int or start < 0:
+        raise ContractError("missing or invalid corpus.start_height")
+    if type(stop) is not int or stop < 0:
+        raise ContractError("missing or invalid corpus.stop_height")
+    first = max(start, 1) if schema == CAMPAIGN_SCHEMA else start + 1
+    expected = stop - first + 1
+    count = corpus.get("measured_blocks", expected)
+    if expected <= 0 or type(count) is not int or count != expected:
+        raise ContractError(
+            f"invalid corpus.measured_blocks {count!r} for heights {start}..{stop}"
+        )
+    return expected
+
+
 def _harness_build_identity(report: object) -> tuple[_HarnessSourceRevision, str]:
     if (
         not isinstance(report, dict)
@@ -735,6 +758,13 @@ def _run_harness_command(args: argparse.Namespace) -> int:
         raw_out.unlink(missing_ok=True)
 
     revision, measured_sha256 = _harness_build_identity(harness_doc)
+    for workload in harness_doc["workloads"]:
+        if (
+            workload.get("schema") != "bitcoin-rs-window-attribution-v1"
+            or "mode" in workload
+            or "corpus" in workload
+        ):
+            _measured_blocks(workload.get("corpus"), HARNESS_SCHEMA)
     if binary_sha256 is not None and measured_sha256 != binary_sha256:
         raise ContractError("harness identity does not match binary SHA-256")
     campaign_doc: dict[str, Any] = {
@@ -1055,6 +1085,16 @@ def _run_binary_p2p_arm(
         unique_blocks = server.stats.unique_blocks_served
         blocks_served = server.stats.blocks_served
         duplicate_requests = server.stats.duplicate_block_requests
+        genesis_served = (
+            corpus.start_height == 0
+            and corpus.genesis_hash_le in server.stats.seen_block_hashes
+        )
+
+    delivered = unique_blocks - int(genesis_served)
+    if delivered != corpus.measured_blocks:
+        raise ContractError(
+            f"peer served {delivered} of {corpus.measured_blocks} measured blocks"
+        )
 
     return {
         "tip_wall_ns": tip_wall_ns,
@@ -1249,6 +1289,10 @@ def _run_binary_command(args: argparse.Namespace) -> int:
         )
         _require_genesis_corpus_work(corpus, floor_hex)
 
+    measured_blocks = corpus.measured_blocks
+    if measured_blocks <= 0:
+        raise ContractError("a replay requires at least one block after genesis")
+
     seed_dir = Path(args.seed_datadir).resolve() if args.seed_datadir else None
     seed_tip = _seed_boundary(seed_dir, corpus)
     temp_root = Path(tempfile.gettempdir()).resolve(strict=True)
@@ -1279,7 +1323,6 @@ def _run_binary_command(args: argparse.Namespace) -> int:
             raise ContractError(f"binary identity changed between runs of {mode}")
 
     seed_datadir_sha256 = _dir_tree_sha256(seed_dir) if seed_dir is not None else None
-    measured_blocks = len(corpus.ordered_hashes_le) - (1 if corpus.start_height == 0 else 0)
     measured_mib = corpus.total_payload_bytes / (1024.0 * 1024.0)
     seed_blocks_count = corpus.start_height if corpus.start_height > 0 else 0
     corpus_meta: dict[str, Any] = {
@@ -1536,6 +1579,8 @@ def compare_reports(
 
     if not base_modes or not cand_modes:
         raise ContractError("report contains no workloads")
+    base_schema = HARNESS_SCHEMA if "harness_result" in baseline_doc else baseline_doc["schema"]
+    cand_schema = HARNESS_SCHEMA if "harness_result" in candidate_doc else candidate_doc["schema"]
 
     mismatches: list[str] = []
 
@@ -1619,6 +1664,13 @@ def compare_reports(
 
         base_corpus = base_w.get("corpus") if isinstance(base_w.get("corpus"), dict) else base_meta["top_corpus"]
         cand_corpus = cand_w.get("corpus") if isinstance(cand_w.get("corpus"), dict) else cand_meta["top_corpus"]
+        try:
+            baseline_count = _measured_blocks(base_corpus, base_schema)
+            candidate_count = _measured_blocks(cand_corpus, cand_schema)
+        except ContractError as error:
+            _record_mismatch(f"{mode}: {error}")
+        else:
+            _match(f"corpus.measured_blocks for {mode}", baseline_count, candidate_count)
         for ckey in (
             "id",
             "archive_sha256",
@@ -1628,7 +1680,6 @@ def compare_reports(
             "stop_hash",
             "seed_blocks",
             "seed_datadir_sha256",
-            "measured_blocks",
         ):
             bv = base_corpus.get(ckey) if isinstance(base_corpus, dict) else None
             cv = cand_corpus.get(ckey) if isinstance(cand_corpus, dict) else None
@@ -1636,11 +1687,6 @@ def compare_reports(
             if ckey in ("manifest_sha256", "stop_hash"):
                 bv = bv if isinstance(bv, str) and re.fullmatch(r"[0-9a-f]{64}", bv) else None
                 cv = cv if isinstance(cv, str) and re.fullmatch(r"[0-9a-f]{64}", cv) else None
-            if ckey in ("start_height", "stop_height") and any(
-                type(value) is not int or value < 0 for value in (bv, cv)
-            ):
-                _record_mismatch(f"missing or invalid {label}: baseline={bv!r} vs candidate={cv!r}")
-                continue
             _match(label, bv, cv, required=ckey in ("id", "manifest_sha256", "stop_hash"))
 
         base_cfg = base_w.get("config") if isinstance(base_w.get("config"), dict) else {}
