@@ -407,26 +407,48 @@ mod tests {
     }
 
     #[test]
-    fn export_stops_on_a_write_error_before_reading_later_scripts() -> TestResult {
+    fn export_defers_dictionary_errors_until_their_prefix() -> TestResult {
         let blocks = synthetic_blocks(BLOCKS);
         let (_dir, store) = bulk_store(&blocks)?;
-        let last = crate::segment::format::encode_script_dict_key(1, &[u8::MAX; 32]);
-        store.put(ColumnFamily::ScriptDict, &last, &[0])?;
-        let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+        let rows = store
+            .iter_prefix(ColumnFamily::ScriptDict, &1_u64.to_be_bytes())?
+            .take(2)
+            .collect::<Result<Rows, _>>()?;
+        assert_eq!(rows.len(), 2);
+        let first = &rows[0].0;
+        let second = &rows[1].0;
+        assert_ne!(first[8..16], second[8..16]);
         let cut = Cut {
             base: base_of(&blocks),
             floor: 0,
             path: Path::new("export"),
         };
-        let mut full = &mut [][..];
-        assert!(matches!(
-            write_records(&snapshot, cut, &mut full),
-            Err(IndexBundleError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WriteZero
-        ));
-        assert!(matches!(
-            write_records(&snapshot, cut, &mut std::io::sink()),
-            Err(IndexBundleError::Index(_))
-        ));
+        let invalid: [&[u8]; 2] = [&[0], &[0; 5]];
+        for value in invalid {
+            store.put(ColumnFamily::ScriptDict, second, value)?;
+            let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+            let mut full = &mut [][..];
+            assert!(matches!(
+                write_records(&snapshot, cut, &mut full),
+                Err(IndexBundleError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WriteZero
+            ));
+            assert!(matches!(
+                write_records(&snapshot, cut, &mut std::io::sink()),
+                Err(IndexBundleError::Index(_))
+            ));
+        }
+        let mut collision = first.clone();
+        collision[16..].fill(u8::MAX);
+        assert_ne!(&collision, first);
+        for value in invalid {
+            store.put(ColumnFamily::ScriptDict, &collision, value)?;
+            let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+            let mut full = &mut [][..];
+            assert!(matches!(
+                write_records(&snapshot, cut, &mut full),
+                Err(IndexBundleError::Index(_))
+            ));
+        }
         Ok(())
     }
 

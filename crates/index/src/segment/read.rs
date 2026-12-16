@@ -335,7 +335,7 @@ impl<'a> OccurrenceStream<'a> {
 struct ScriptHead {
     hash: [u8; 32],
     scope_index: usize,
-    script_id: u32,
+    script_id: Option<u32>,
     prefix_rows: usize,
 }
 
@@ -343,6 +343,7 @@ struct ScriptHead {
 struct FundingPrefix<'a> {
     streams: Vec<OccurrenceStream<'a>>,
     heap: BinaryHeap<(u32, usize)>,
+    next_error: Option<IndexError>,
 }
 
 impl<'a> FundingPrefix<'a> {
@@ -354,33 +355,55 @@ impl<'a> FundingPrefix<'a> {
     ) -> Result<Self, IndexError> {
         let scopes = snapshot.scopes(IndexCapability::ScriptHistory);
         let mut streams = Vec::new();
+        let mut next_error = None;
         while let Some(&Reverse(head)) = heads.peek()
             && head.hash.starts_with(&prefix)
         {
             heads.pop();
+            let scope = scopes[head.scope_index];
             if let Some(stream) = OccurrenceStream::new(
                 snapshot,
                 ScriptHash::from_byte_array(head.hash),
-                scopes[head.scope_index],
-                head.script_id,
+                scope,
+                head.script_id
+                    .ok_or_else(|| malformed("script_dict value"))?,
                 stream_start,
             )? {
                 streams.push(stream);
             }
             let mut start = head.hash;
-            if increment_be(&mut start)
-                && let Some(mut next) = snapshot.script_head(head.scope_index, start)?
-            {
-                if next.hash.starts_with(&prefix) {
-                    if head.prefix_rows == RECORD_ROW_LIMIT {
-                        return Err(malformed(
-                            "script dictionary prefix exceeds the reader bound",
-                        ));
-                    }
-                    next.prefix_rows += head.prefix_rows;
-                }
-                heads.push(Reverse(next));
+            if !increment_be(&mut start) {
+                continue;
             }
+            let from = format::encode_script_dict_key(scope.segment_id(), &start);
+            let mut next = match snapshot.script_head(head.scope_index, &scope.prefix(), &from) {
+                Ok(Some(next)) => next,
+                Ok(None) => continue,
+                Err(error) => {
+                    // A failed bounded read can hide the key. Rule out another
+                    // script in this prefix before emitting any of its records.
+                    let current = &from[..scope.prefix().len() + prefix.len()];
+                    if start.starts_with(&prefix)
+                        && !matches!(
+                            snapshot.script_head(head.scope_index, current, &from),
+                            Ok(None)
+                        )
+                    {
+                        return Err(error);
+                    }
+                    next_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if next.hash.starts_with(&prefix) {
+                if head.prefix_rows == RECORD_ROW_LIMIT {
+                    return Err(malformed(
+                        "script dictionary prefix exceeds the reader bound",
+                    ));
+                }
+                next.prefix_rows += head.prefix_rows;
+            }
+            heads.push(Reverse(next));
         }
         let mut heap = BinaryHeap::new();
         for (index, stream) in streams.iter_mut().enumerate() {
@@ -388,12 +411,16 @@ impl<'a> FundingPrefix<'a> {
                 heap.push((height, index));
             }
         }
-        Ok(Self { streams, heap })
+        Ok(Self {
+            streams,
+            heap,
+            next_error,
+        })
     }
 
     fn next_height(&mut self) -> Result<Option<(u32, Vec<ScriptHistoryOccurrence>)>, IndexError> {
         let Some((height, first)) = self.heap.pop() else {
-            return Ok(None);
+            return self.next_error.take().map_or(Ok(None), Err);
         };
         let mut parked = vec![first];
         while self.heap.peek().is_some_and(|top| top.0 == height) {
@@ -1409,8 +1436,9 @@ impl SegmentSnapshot<'_> {
         }
         let scopes = self.scopes(IndexCapability::ScriptHistory);
         let mut heads = BinaryHeap::with_capacity(scopes.len());
-        for index in 0..scopes.len() {
-            if let Some(head) = self.script_head(index, start)? {
+        for (index, scope) in scopes.iter().enumerate() {
+            let from = format::encode_script_dict_key(scope.segment_id(), &start);
+            if let Some(head) = self.script_head(index, &scope.prefix(), &from)? {
                 heads.push(Reverse(head));
             }
         }
@@ -1495,16 +1523,15 @@ impl SegmentSnapshot<'_> {
     fn script_head(
         &self,
         scope_index: usize,
-        start: [u8; 32],
+        prefix: &[u8],
+        from: &[u8],
     ) -> Result<Option<ScriptHead>, IndexError> {
-        let scope = self.scopes(IndexCapability::ScriptHistory)[scope_index];
-        let from = format::encode_script_dict_key(scope.segment_id(), &start);
         let Some((key, value)) = self
             .kv
             .first_prefix_from_bounded(
                 ColumnFamily::ScriptDict,
-                &scope.prefix(),
-                &from,
+                prefix,
+                from,
                 format::SCRIPT_DICT_KEY_LEN + format::SCRIPT_DICT_VALUE_LEN,
             )
             .map_err(bounded_history_error)?
@@ -1513,12 +1540,10 @@ impl SegmentSnapshot<'_> {
         };
         let (_, hash) =
             format::decode_script_dict_key(&key).ok_or_else(|| malformed("script_dict key"))?;
-        let script_id = format::decode_script_dict_value(&value)
-            .ok_or_else(|| malformed("script_dict value"))?;
         Ok(Some(ScriptHead {
             hash,
             scope_index,
-            script_id,
+            script_id: format::decode_script_dict_value(&value),
             prefix_rows: 1,
         }))
     }
