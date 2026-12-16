@@ -9,6 +9,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hashes::{Hash as _, sha256};
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, kill_process};
 use sonic_rs::{JsonValueTrait as _, Value, json};
 use tempfile::TempDir;
 
@@ -907,9 +909,18 @@ impl ProcessNode {
     }
 
     #[cfg(unix)]
+    fn signal_child(&self, signal: Signal) {
+        let pid = Pid::from_child(&self.child);
+        if let Err(error) = kill_process(pid, signal)
+            && error != rustix::io::Errno::SRCH
+        {
+            eprintln!("failed to send {signal:?} to child {pid}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
     fn send_sigterm(&self) {
-        let pid = self.pid().to_string();
-        let _ = Command::new("kill").args(["-TERM", pid.as_str()]).status();
+        self.signal_child(Signal::TERM);
     }
 
     #[cfg(windows)]
@@ -929,8 +940,7 @@ impl ProcessNode {
 
     #[cfg(unix)]
     pub fn send_sigkill(&self) {
-        let pid = self.pid().to_string();
-        let _ = Command::new("kill").args(["-KILL", pid.as_str()]).status();
+        self.signal_child(Signal::KILL);
     }
 
     #[cfg(windows)]
