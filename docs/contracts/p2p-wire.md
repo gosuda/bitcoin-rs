@@ -200,6 +200,7 @@ Queue accounting:
 - A stale event runs none.
 - Every sweep releases window assignments, elections, probe racers, header requests, and deferred body fetches owned outside the live set.
 - A same-address replacement inherits nothing.
+- A start during shutdown or a worker join MUST return the already-started error. After shutdown, the service MUST release any remaining automatic address claims when it joins the bootstrap worker. A later session cannot inherit those claims.
 
 ### `P2P-03`: Demonstrated best-known-height credit and request eligibility
 

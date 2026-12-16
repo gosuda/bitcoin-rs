@@ -547,7 +547,7 @@ pub struct P2pService {
     overlay: Arc<crate::overlay::OverlayTransport>,
     config: P2pServiceConfig,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
-    worker_shutdown: Mutex<Arc<bitcoin_rs_consensus::latch::LatchWriter>>,
+    worker_shutdown: RwLock<Arc<bitcoin_rs_consensus::latch::LatchWriter>>,
     network_active: Arc<AtomicBool>,
     start_rollback_detached: AtomicBool,
     peer_table: Arc<crate::PeerTable>,
@@ -606,7 +606,7 @@ impl P2pService {
             config,
             address_book,
             shutdown,
-            worker_shutdown: Mutex::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
+            worker_shutdown: RwLock::new(Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new())),
             network_active: Arc::new(AtomicBool::new(true)),
             start_rollback_detached: AtomicBool::new(false),
             peer_table: Arc::new(crate::PeerTable::new()),
@@ -661,6 +661,10 @@ impl P2pService {
         peer_ready: &Arc<dyn Fn(crate::PeerSource) + Send + Sync>,
         extras: crate::listener::ListenerExtras,
     ) -> Result<(), P2pServiceError> {
+        let mut shutdown = self
+            .worker_shutdown
+            .try_write()
+            .ok_or(P2pServiceError::AlreadyStarted)?;
         let mut slot = self.workers.lock();
         if self.start_rollback_detached.load(Ordering::Acquire) {
             return Err(P2pServiceError::StartRollbackDetached);
@@ -675,7 +679,7 @@ impl P2pService {
         let overlay_shutdown = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
         let session_cancel = Arc::new(bitcoin_rs_consensus::latch::LatchWriter::new());
         *self.session_cancel.lock() = Arc::clone(&session_cancel);
-        *self.worker_shutdown.lock() = Arc::clone(&overlay_shutdown);
+        *shutdown = Arc::clone(&overlay_shutdown);
 
         let mut workers = Workers::new(
             bitcoin_rs_consensus::latch::LatchWriter::new(),
@@ -1001,20 +1005,25 @@ impl P2pService {
             .map(Some)
     }
 
+    fn drain_outbound_queue(&self) {
+        let receiver = self.outbound_rx.lock();
+        let active = HashMap::new();
+        for queued in receiver.try_iter().take(receiver.len()) {
+            defer_rejected_dial(&queued.dial, &self.address_book, &active);
+        }
+    }
+
     pub fn shutdown(&self) {
+        let shutdown = self.worker_shutdown.read();
         let demonstrated = anchor_peers(&self.peer_table, &self.address_book);
-        if let Some(workers) = self.workers.lock().as_mut() {
+        let workers = self.workers.lock();
+        if let Some(workers) = workers.as_ref() {
             workers.cancel(&self.peer_table, &self.overlay_addresses);
         }
-        self.worker_shutdown.lock().trigger();
+        shutdown.trigger();
         self.session_cancel.lock().trigger();
-        {
-            let receiver = self.outbound_rx.lock();
-            let active = HashMap::new();
-            for queued in receiver.try_iter().take(receiver.len()) {
-                defer_rejected_dial(&queued.dial, &self.address_book, &active);
-            }
-        }
+        self.drain_outbound_queue();
+        drop(workers);
         self.overlay_addresses.lock().clear();
         if !demonstrated.is_empty() {
             self.address_book
@@ -1034,6 +1043,11 @@ impl P2pService {
     }
 
     pub fn join_core_workers(&self, deadline: Instant) -> Result<(), P2pJoinError> {
+        let _session = self.worker_shutdown.read();
+        self.join_core(deadline)
+    }
+
+    fn join_core(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let (listeners, outbound, overlay_threads) = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -1119,6 +1133,11 @@ impl P2pService {
     }
 
     pub fn join_bootstrap_worker(&self, deadline: Instant) -> Result<(), P2pJoinError> {
+        let _session = self.worker_shutdown.read();
+        self.join_bootstrap(deadline)
+    }
+
+    fn join_bootstrap(&self, deadline: Instant) -> Result<(), P2pJoinError> {
         let bootstrap = {
             let mut slot = self.workers.lock();
             let Some(workers) = slot.as_mut() else {
@@ -1132,10 +1151,14 @@ impl P2pService {
         };
         if let Some(handle) = bootstrap {
             match join_with_deadline(handle, deadline, "p2p bootstrap worker") {
-                JoinOutcome::Joined(Ok(())) => {}
-                JoinOutcome::Joined(Err(_)) => {
-                    tracing::error!("p2p bootstrap worker panicked");
-                    return Err(P2pJoinError::BootstrapPanic);
+                JoinOutcome::Joined(result) => {
+                    if self.session_cancel.lock().reader().is_triggered() {
+                        self.drain_outbound_queue();
+                    }
+                    if result.is_err() {
+                        tracing::error!("p2p bootstrap worker panicked");
+                        return Err(P2pJoinError::BootstrapPanic);
+                    }
                 }
                 JoinOutcome::TimedOut => {
                     self.start_rollback_detached.store(true, Ordering::Release);
@@ -1150,8 +1173,9 @@ impl P2pService {
     }
 
     pub fn join(&self, deadline: Instant) -> Result<(), P2pJoinError> {
-        let core = self.join_core_workers(deadline);
-        let bootstrap = self.join_bootstrap_worker(deadline);
+        let _session = self.worker_shutdown.read();
+        let core = self.join_core(deadline);
+        let bootstrap = self.join_bootstrap(deadline);
         core.and(bootstrap)
     }
 
@@ -3190,6 +3214,156 @@ mod tests {
         service
             .add_connection(other, OutboundFullRelay, false)
             .expect("failed automatic worker released the full-relay slot");
+    }
+
+    // P2P-02
+    #[test]
+    fn bootstrap_join_releases_automatic_claim_enqueued_after_shutdown_drain() {
+        let service = P2pService::new(
+            P2pServiceConfig {
+                allow_local_addresses: true,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let endpoint = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        let book = Arc::clone(&service.address_book);
+        book.learn_dns("loopback", &[endpoint], crate::addrman::now());
+        let sender = service.outbound_tx.clone();
+        let (release, wait) = crossbeam_channel::bounded(1);
+        let (sent, received) = crossbeam_channel::bounded(1);
+        let bootstrap = thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(3)).expect("shutdown");
+            assert!(book.queued(endpoint));
+            sender
+                .try_send(OutboundDial::auto(endpoint).into())
+                .expect("late maintenance dial");
+            sent.try_send(()).expect("signal enqueue");
+        });
+        *service.workers.lock() = Some(Workers {
+            bootstrap: Some(bootstrap),
+            ..Workers::default()
+        });
+        service.shutdown();
+        release.try_send(()).expect("release maintenance");
+        received
+            .recv_timeout(Duration::from_secs(3))
+            .expect("maintenance enqueued after drain");
+        assert!(service.address_book.is_pending(endpoint));
+        service
+            .join(Instant::now() + Duration::from_secs(3))
+            .expect("join maintenance");
+        assert!(service.outbound_rx.lock().is_empty());
+        assert!(!service.address_book.is_pending(endpoint));
+    }
+
+    // P2P-02
+    #[test]
+    fn restart_waits_for_the_last_join_and_preserves_the_next_session() {
+        for (bootstrap, together) in [(false, false), (true, false), (false, true), (true, true)] {
+            let join = if together {
+                P2pService::join
+            } else if bootstrap {
+                P2pService::join_bootstrap_worker
+            } else {
+                P2pService::join_core_workers
+            };
+            let service = P2pService::new(
+                P2pServiceConfig {
+                    dns_seeds_enabled: false,
+                    outbound_full_relay_slots: 0,
+                    outbound_block_relay_slots: 0,
+                    ..P2pServiceConfig::default()
+                },
+                bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+            );
+            let (release, wait) = crossbeam_channel::bounded(1);
+            let blocked = thread::spawn(move || {
+                wait.recv_timeout(Duration::from_secs(5))
+                    .expect("release old worker");
+            });
+            let mut workers = Workers::default();
+            if bootstrap {
+                workers.bootstrap = Some(blocked);
+            } else {
+                workers.outbound = Some(blocked);
+            }
+            *service.workers.lock() = Some(workers);
+            service.shutdown();
+            let start =
+                || service.start(None, None, &idle_ready(), crate::ListenerExtras::default());
+            let (attempt, joined, took_handle) = thread::scope(|scope| {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let service = &service;
+                let joining = scope.spawn(move || join(service, deadline));
+                while service.test_workers_started() && Instant::now() < deadline {
+                    thread::sleep(JOIN_POLL_INTERVAL);
+                }
+                let took_handle = !service.test_workers_started();
+                let attempt = start();
+                if attempt.is_ok() {
+                    service.shutdown();
+                }
+                release.try_send(()).expect("release worker");
+                (attempt, joining.join().expect("join thread"), took_handle)
+            });
+            if attempt.is_ok() {
+                service
+                    .join(Instant::now() + Duration::from_secs(3))
+                    .expect("cleanup unexpected restart");
+            }
+            joined.expect("old worker joined");
+            assert!(took_handle, "the join did not take the worker");
+            assert!(matches!(attempt, Err(P2pServiceError::AlreadyStarted)));
+            start().expect("restart after join");
+            service.shutdown();
+            service
+                .join(Instant::now() + Duration::from_secs(3))
+                .expect("new session joined");
+        }
+    }
+
+    // P2P-02
+    #[test]
+    fn shutdown_excludes_restart_until_the_network_is_inactive() {
+        let service = P2pService::new(
+            P2pServiceConfig {
+                dns_seeds_enabled: false,
+                outbound_full_relay_slots: 0,
+                outbound_block_relay_slots: 0,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let cancelled = service.session_cancel.lock().reader();
+        let start = || service.start(None, None, &idle_ready(), crate::ListenerExtras::default());
+        let (paused, attempt) = thread::scope(|scope| {
+            let addresses = service.overlay_addresses.lock();
+            let stopping = scope.spawn(|| service.shutdown());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !cancelled.is_triggered() && Instant::now() < deadline {
+                thread::sleep(JOIN_POLL_INTERVAL);
+            }
+            let paused = cancelled.is_triggered() && service.network_active();
+            let attempt = start();
+            drop(addresses);
+            stopping.join().expect("shutdown");
+            (paused, attempt)
+        });
+        if attempt.is_ok() {
+            service.shutdown();
+            service
+                .join(Instant::now() + Duration::from_secs(3))
+                .expect("cleanup unexpected restart");
+        }
+        assert!(paused, "shutdown did not reach the deactivation boundary");
+        assert!(matches!(attempt, Err(P2pServiceError::AlreadyStarted)));
+        assert!(!service.network_active());
+        start().expect("restart after shutdown");
+        service.shutdown();
+        service
+            .join(Instant::now() + Duration::from_secs(3))
+            .expect("join");
     }
 
     // P2P-11
