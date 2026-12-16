@@ -4,8 +4,58 @@ use super::{
 };
 use crate::{BasicFilter, CompactFilterQuery};
 
+impl DerivedIndexQueryEngine {
+    pub(in crate::runtime) fn block_filter_until(
+        &self,
+        hash: Hash256,
+        deadline: std::time::Instant,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<Option<BasicFilter>, TxQueryError> {
+        use bitcoin_rs_consensus::latch::LatchReader;
+        let mut notice: Option<LatchReader> = None;
+        loop {
+            if cancel.is_triggered() {
+                return Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped));
+            }
+            let result = self.block_filter(hash);
+            if !matches!(
+                result,
+                Err(
+                    TxQueryError::Retry(crate::RetryReason::PendingCapabilityCoverage(
+                        crate::IndexCapability::CompactFilters
+                    )) | TxQueryError::Unavailable(TxUnavailableCause::CapabilityUnpublished(
+                        crate::IndexCapability::CompactFilters
+                    ))
+                )
+            ) || std::time::Instant::now() >= deadline
+            {
+                return result;
+            }
+            if let Some(changed) = notice {
+                crossbeam_channel::select_biased! {
+                    recv(cancel.closed()) -> _ => return Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped)),
+                    recv(changed.closed()) -> _ => {},
+                    default(deadline.saturating_duration_since(std::time::Instant::now())) => return result,
+                }
+            }
+            notice = Some(
+                self.runtime
+                    .filter_publication
+                    .lock()
+                    .get_or_insert_default()
+                    .reader(),
+            );
+        }
+    }
+}
+
 impl CompactFilterQuery for DerivedIndexQueryEngine {
     fn block_filter(&self, hash: Hash256) -> Result<Option<BasicFilter>, TxQueryError> {
+        let observed = self
+            .runtime
+            .disconnected_filters
+            .get()
+            .map_or(0, |queue| queue.revision());
         let (view, snapshot) = self.capture_view(IndexCapabilities::COMPACT_FILTERS)?;
         self.with_view(
             IndexCapabilities::COMPACT_FILTERS,
@@ -13,9 +63,22 @@ impl CompactFilterQuery for DerivedIndexQueryEngine {
             snapshot.as_ref(),
             |snapshot, view, _| {
                 Self::require_tip_coverage_on_view(view, IndexCapabilities::COMPACT_FILTERS)?;
-                let Some(height) = self.block_tree.read().active_height_of(view.tip_id, hash)
-                else {
-                    return Ok(None);
+                let height = self.block_tree.read().active_height_of(view.tip_id, hash);
+                let Some(height) = height else {
+                    let retained = snapshot
+                        .stale_compact_filter(&hash.to_le_bytes())
+                        .map_err(|error| TxQueryError::Storage(error.to_string().into()))?;
+                    if retained.is_none()
+                        && let Some(height) = self.block_tree.read().height_of_hash(hash)
+                        && self.runtime.filter_pending(height, hash, observed)
+                    {
+                        return Err(TxQueryError::Retry(
+                            crate::RetryReason::PendingCapabilityCoverage(
+                                crate::IndexCapability::CompactFilters,
+                            ),
+                        ));
+                    }
+                    return Ok(retained);
                 };
                 let filter = read_filter(snapshot, height, hash)?;
                 Ok(Some(filter))

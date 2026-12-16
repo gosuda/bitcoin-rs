@@ -121,7 +121,6 @@ pub trait TxIndexWriter: Send + Sync {
         cursor: ConsumerCursorUpdate<'_>,
         spent_scripts: &dyn SpentCoins,
     ) -> Result<(), IndexError>;
-
     fn reset_capabilities(&self, capabilities: IndexCapabilities) -> Result<(), IndexError>;
     fn reset_unpublished_script_live(&self) -> Result<bool, IndexError>;
     fn anchor_watermark(
@@ -140,6 +139,16 @@ pub trait TxIndexWriter: Send + Sync {
     fn restore_scratch(&self) -> Option<std::path::PathBuf> {
         None
     }
+}
+
+pub(crate) trait ReconcileWriter: TxIndexWriter {
+    fn filter_header_for(&self, block: IndexWatermark) -> Result<Option<[u8; 32]>, IndexError>;
+    fn retain_replayed_filter(
+        &self,
+        fence: IndexWriteFence,
+        block: PreparedBlock,
+        previous: [u8; 32],
+    ) -> Result<(), IndexError>;
 }
 
 impl<S> TxIndexWriter for RwLock<IndexWriter<S>>

@@ -1,5 +1,5 @@
 use super::prepared::PreparedFacts;
-use super::tail_writes::{RollbackStep, planned_tail_bytes};
+use super::tail_writes::{RollbackStep, RollbackTail, planned_tail_bytes};
 use super::{
     block::BodyFacts, block::NoSpentScripts, block::SpentCoins, block::committed_block_from_image,
     block::parse_body, block::pending_rows_for_facts, block::pending_rows_for_image,
@@ -1058,9 +1058,21 @@ impl<S: KvStore> IndexWriter<S> {
         let mut tail = self.tail_for(Some(current))?;
         let snapshot = self.indexer.store.snapshot()?;
         let tail_plan = Self::plan_rollback_tail(snapshot.as_ref(), capabilities, current)?;
-        drop(snapshot);
         let historical_prev = tail_plan.rewind(prev)?;
-        let mut store_batch = self.indexer.store.new_batch();
+        let mut fence = fence;
+        let mut store_batch = if capabilities.contains(IndexCapability::CompactFilters)
+            && let RollbackTail::Retire { retired, .. } = &tail_plan
+        {
+            self.retain_disconnected_filters(
+                snapshot.as_ref(),
+                retired,
+                &mut fence,
+                crate::segment::format::TAIL_MAX_BYTES,
+            )?
+        } else {
+            self.indexer.store.new_batch()
+        };
+        drop(snapshot);
         let unselected_keeps_identity = IndexCapability::ALL.into_iter().any(|capability| {
             !capabilities.contains(capability)
                 && fence

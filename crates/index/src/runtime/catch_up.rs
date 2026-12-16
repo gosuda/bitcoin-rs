@@ -236,7 +236,10 @@ fn replay_shape(
     Ok((layout, elements, undo_bytes, max_restores))
 }
 
-fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> AnchoredPreparation {
+pub(super) fn prepare_replay(
+    mut work: ReplayWork,
+    capabilities: IndexCapabilities,
+) -> AnchoredPreparation {
     let identity = work.identity;
     let image = match work.body {
         Ok(image) => image,

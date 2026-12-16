@@ -58,6 +58,12 @@ pub trait TxIndexSnapshot: Send + Sync {
     ) -> Result<Option<super::BasicFilter>, IndexError> {
         Ok(None)
     }
+    fn stale_compact_filter(
+        &self,
+        _hash: &[u8; 32],
+    ) -> Result<Option<super::BasicFilter>, IndexError> {
+        Ok(None)
+    }
     /// Whether the capability has a published descriptor in this view. Fixtures
     /// without a descriptor store answer `true`.
     fn capability_published(&self, _capability: IndexCapability) -> Result<bool, IndexError> {

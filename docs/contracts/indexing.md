@@ -1,6 +1,6 @@
 # Indexing contract
 
-**Contract version: 1.11** (2026-12-15)
+**Contract version: 1.12** (2026-12-16)
 
 The normative contract for node-owned indexing runtimes, capability gating, and asynchronous reconciliation across restarts, reorganizations, and selective rebuilds.
 
@@ -66,6 +66,7 @@ Owners:
 - These modes support Esplora and RPC routes without advertising Core `txindex` unless `--txindex` is set.
 - `getindexinfo` reports `synced: true` if and only if the advertised capability watermark matches the active chain tip height and hash.
 - Compact filters appear as `basic block filter index` in `getindexinfo`.
+- While the filter store opens, its status is `synced: false` with no published height above zero. A worker failure or abandoned open remains an error. The node MUST NOT advertise filter service while opening.
 - `NODE_COMPACT_FILTERS` is added to new P2P handshakes and `getnetworkinfo` only while this index is healthy and caught up.
 - Existing connections cannot change their version message.
 - Every filter request still checks query readiness.
@@ -711,24 +712,46 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - There is no second UTXO set or consensus-validation path.
 - Under the current format-11 index layout, compact-filter rows live in `ColumnFamily::Filters` alongside `UtxoMeta` metadata:
   - In `ColumnFamily::Filters`, `generation_BE8 || height_BE4` stores `block_hash || filter_hash || filter_header || serialized_filter` (96-byte prefix; hashes in wire byte order).
+  - In `IdxMeta`, `filter/stale/ || block_hash` stores that block's original filter row. Generation scans and range deletes operate on `Filters` only.
   - Watermark key `00 46` in `UtxoMeta` stores the usual height and hash.
 - Rows, header-chain advancement, cursor, and watermark commit atomically through the existing writer fence.
 - `attach_compact_filter_segment` refuses an existing watermark with `WatermarkMismatch`. Without a watermark, it returns `CompactFiltersPopulated` if it finds legacy `01 46` rows in `UtxoMeta` or any rows in `ColumnFamily::Filters`. It does not convert either layout in place. An unsupported format at startup follows `IDX-05`.
-- Selective reset deletes the `Filters` family rows, its `IdxMeta` segment metadata, the legacy `01 46` prefix in `UtxoMeta`, and the watermark.
+- Selective reset deletes the `Filters` family rows, its `IdxMeta` segment metadata, the retained filter prefix in `IdxMeta`, the legacy `01 46` prefix in `UtxoMeta`, and the watermark.
 - Rollback removes the disconnected block's row before reconnecting the active branch.
+- A tail unwind MUST copy the disconnected filter and rewind the watermark in one commit. If the write fails, the active row and watermark remain unchanged.
+- When a sealed generation retires, the writer reads exact keys after the fork through the old tip. If the fork is unknown, the writer starts at height zero. The writer MUST NOT scan the common prefix when the fork is known.
+- The writer stages hash-keyed copies in batches. It flushes at 32 MiB before reading the next row. A batch can exceed the threshold by at most one bounded record. Each flush checks the revision, reset state, and watermarks. Only the final batch retires the source and rewinds the watermark. An interruption can leave duplicate copies of previously connected blocks. The source stays published. A retry writes the same hash keys.
+- Each serialized filter MUST fit in 1,200,000 bytes. The BIP158 basic filter has at most one element per nine serialized block bytes. With P = 19 and M = 784931, the bit count is bounded by the element count times (20 + M / 2^19), plus the CompactSize prefix.
+- Proof: `crates/index/src/index/tail_writes.rs` (`filter_only_tail_rollback_retains_disconnected_filters`, `sealed_retirement_retains_only_disconnected_heights`, `corrupt_sealed_filter_refuses_rollback_without_retiring`); `crates/index/tests.rs` (`filter_rows_and_cursor_publish_atomically_and_reset_preserves_txindex`).
 - Activation after IBD backfills from genesis using existing bounded batches.
 - The node MUST retain all required block bodies and undo records.
 - Pruning and `blockfilterindex` are rejected together at configuration time.
 - An already pruned prefix or missing undo makes only filters unavailable.
 - A filter watermark is never anchored above missing history.
 - The operator MUST restore complete history before enabling filters.
-- `getblockfilter` serves only basic filters on the applied active chain.
-- Unlike Core, disconnected filters are not retained for stale-block RPC lookups.
-- A disabled index returns RPC -1, a malformed hash returns -8, and an unknown block or filter type returns -5, while catch-up/reconciliation returns RPC -1 with a retry reason.
+- `getblockfilter` serves basic filters for blocks on the applied active chain.
+- `getblockfilter` also serves a basic filter for a disconnected block when rollback retained that filter. The answer carries the filter bytes and the chained header that the block had while active.
+- Retention has no height cutoff and no time cutoff. Retention lasts until a selective reset or a rebuild clears the `Filters` family. A deep reorganization past the rollback rebuild cutover takes the rebuild path and clears the stale rows with the family.
+- A common-prefix block keeps no stale copy from a sealed retirement. The block receives a fresh active row when the index re-applies the active branch.
+- Core also indexes disconnected filters by hash. The local rebuild and history limits above still apply.
+- Blocks disconnected before this retention existed have no stale row. The query returns no filter for those blocks. No migration creates those rows. The RPC returns -5 for those blocks.
+- A header alone cannot authorize a retained row. A block that never connected has no stale filter. The RPC returns -5 with the Core message `Filter not found. Block was not connected to active chain.`
+- A committed disconnect that precedes index publication records the height, block hash, and parent hash. The chain observer MUST NOT perform index I/O. The worker processes these identities in height order after active coverage catches up. A known header or a stored body without a disconnect does not qualify.
+- Replay requires the exact parent filter header, retained body, and matching undo. The worker MUST use its ordinary history, CPU, and build limits. A replay write checks the ordinary fence and MUST NOT change a watermark or the consumer cursor. The RPC waits for a pending identity under the same publication deadline.
+- Pending identities are process-local. Their count is limited to the configured rollback cutover. Overflow drops a new hint and increments `index.filters.disconnects_dropped`. A restart before publication, unavailable history, or a rebuild can leave the filter absent. A committed copy survives restart. The node does not backfill older disconnects.
+- The worker MUST recheck the applied tip after it selects a disconnect. A missing read MUST check pending membership after snapshot capture. If replay completed across that capture, the reader must retry with a new snapshot.
+- Proof: `crates/index/src/runtime.rs` (`disconnect_before_publication_retains_only_committed_forks`, `missing_disconnected_history_never_substitutes_the_winning_branch`, `filter_status_reports_opening_but_preserves_terminal_failures`, `new_disconnect_is_not_consumed_against_an_older_covered_tip`, `disconnect_arriving_during_snapshot_capture_is_not_reported_absent`).
+- The query MUST reject a truncated row, a block hash mismatch, or a filter digest mismatch. It MUST NOT report a corrupt row as absent.
+- Range queries and P2P serving use only the captured active branch. Stale rows never enter a range answer.
+- A disabled index returns RPC -1, a malformed hash returns -8, and an unknown block or filter type returns -5.
+- For pending filter coverage only, the single-block RPC adapter waits up to one second for publication. It releases the old view, subscribes before the next read, and checks coverage again. A timeout returns RPC -1 with a retry reason. Shutdown and worker failure wake all waiters. Validation, status reads, and range queries MUST NOT wait for this adapter.
+- Proof: `crates/index/src/runtime.rs` (`single_filter_waits_for_durable_publication_without_holding_the_old_view`, `pending_filter_wait_ends_on_shutdown_or_worker_failure`, `cancelling_a_filter_read_leaves_other_readers_and_the_worker_live`).
 - The query engine captures immutable block identities and one index snapshot without acquiring chain-transition authority.
 - Single-filter and range queries require the filter watermark to match the captured applied tip (`IDX-03`).
 - If the watermark lags, the query returns `Retry` before it emits any filter.
 - Proof: `crates/index/src/runtime.rs` (`compact_filters_require_tip_coverage_before_serving_any_prefix`).
+- Single-filter queries keep the tip-coverage rule for stale rows. A lagging watermark returns `Retry` for active blocks and for retained disconnected blocks.
+- Proof: `crates/index/src/runtime.rs` (`disconnected_filters_survive_restart_and_reorg_back`).
 - P2P resolves filter stop hashes against the applied chain.
 - A competing headers-only branch does not change which filters are servable.
 - Proof: `crates/node/src/p2p/chain_query.rs` (`compact_filters_follow_applied_chain_when_competing_headers_lead`).

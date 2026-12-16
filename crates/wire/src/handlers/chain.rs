@@ -1243,7 +1243,11 @@ fn block_filter_index_message(error: TxQueryError) -> String {
     }
 }
 
-pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+pub(crate) fn getblockfilter(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &bitcoin_rs_consensus::latch::LatchReader,
+) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, 2)?;
     let hash =
         parse_hash(required_str(params, 0, "block hash is required")?).map_err(
@@ -1269,7 +1273,14 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
         .compact_filters
         .as_ref()
         .ok_or_else(|| RpcError::Misc("Index is not enabled for filtertype basic".into()))?;
-    let filter = index.block_filter(hash).map_err(|error| RpcError::Misc(block_filter_index_message(error)))?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
+    let filter = index
+        .block_filter_with_cancel(hash, cancellation)
+        .map_err(|error| RpcError::Misc(block_filter_index_message(error)))?
+        .ok_or_else(|| {
+            RpcError::InvalidAddressOrKey(
+                "Filter not found. Block was not connected to active chain.".into(),
+            )
+        })?;
     Ok(json!({
         "filter": filter.filter.to_lower_hex_string(),
         "header": Hash256::from_le_bytes(&filter.header).to_string_be(),
@@ -2750,6 +2761,11 @@ mod tests {
             matches!(&refused, Err(RpcError::Misc(message)) if message == "RPC blocking request limit reached"),
             "an exhausted blocking quota must refuse before the UTXO walk: {refused:?}"
         );
+        assert!(matches!(
+            handler.dispatch("getblockfilter", &json!(["00".repeat(32)])),
+            Err(RpcError::Misc(message)) if message == "RPC blocking request limit reached"
+        ));
+        assert!(handler.dispatch("getindexinfo", &json!([])).is_ok());
         drop(slot);
 
         let running = ctx

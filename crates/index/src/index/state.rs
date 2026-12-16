@@ -69,9 +69,21 @@ pub struct IndexWriteFence {
     state: IndexWriteFenceState,
     revision: Option<u64>,
     pub(super) watermarks: IndexWatermarks,
+    pub(super) first_disconnected: u32,
 }
 
 impl IndexWriteFence {
+    pub(crate) fn for_rollback(self, first_disconnected: u32) -> Self {
+        Self {
+            first_disconnected,
+            ..self
+        }
+    }
+    pub(crate) fn covers_filter_tip(&self, tip: &bitcoin_rs_chain::chain::TipSnapshot) -> bool {
+        self.watermarks
+            .compact_filters
+            .is_some_and(|mark| mark.height == tip.height && mark.hash == tip.hash.to_le_bytes())
+    }
     pub(super) fn committed(mut self) -> Self {
         self.revision = Some(self.revision.unwrap_or(0).saturating_add(1));
         self
@@ -301,6 +313,7 @@ pub(super) fn capture_write_fence<S: KvStore>(
         state,
         revision,
         watermarks,
+        first_disconnected: 0,
     })
 }
 
@@ -705,6 +718,13 @@ fn build_reset_batch<S: KvStore>(
         );
         let (sealed_start, sealed_end) = crate::segment::sealed_gen_range(capability);
         batch.delete_range(ColumnFamily::IdxMeta, &sealed_start, &sealed_end);
+    }
+    if capabilities.contains(IndexCapability::CompactFilters) {
+        batch.delete_range(
+            ColumnFamily::IdxMeta,
+            crate::segment::format::STALE_FILTER_PREFIX,
+            b"filter/stale0",
+        );
     }
     if clears_shared_tail_logs(store, capabilities)? {
         batch.delete_range(

@@ -30,7 +30,7 @@ BIP324 v2 transport is implemented and externally verified for the recorded bidi
 
 BIP152 compact-block relay is implemented and externally verified for request and response behavior. Reconstruction and `getblocktxn` recovery counts are log-derived diagnostics and stay outside the external claim. Proactive block announcements have their own row because the `CORE-05` live-reorg qualification is still pending.
 
-BIP157 and BIP158 compact filters are implemented and externally verified against a pinned Kyoto consumer on regtest. The scope is basic active-chain filters, and the node does not retain stale filters.
+BIP157 and BIP158 compact filters are implemented and externally verified against a pinned Kyoto consumer on regtest. Peers can request basic filters only on the active chain. The getblockfilter RPC can also retrieve a previously indexed filter by hash after a reorganization.
 
 BIP352 Silent Payments is experimental. A keyless scan codec and a public-tweak RPC extension exist behind a feature, and the matrix records a REST sidecar run. Native RPC consumer and funded wallet discovery remain unverified. Wallet secrets stay out of the node.
 

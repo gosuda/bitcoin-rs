@@ -511,16 +511,8 @@ impl StreamingSegmentBuilder {
         }
         let _ = writer.finish();
         let filter_hash = encode::double_sha256(&filter).to_le_bytes();
-        let header = self.filter_header(&filter_hash);
+        let header = filter_header(&filter_hash, &self.prev_filter_header);
         (filter, filter_hash, header)
-    }
-
-    fn filter_header(&self, filter_hash: &[u8; 32]) -> [u8; 32] {
-        use bitcoin_rs_consensus::primitives::encode;
-        let mut header_input = [0u8; 64];
-        header_input[..32].copy_from_slice(filter_hash);
-        header_input[32..].copy_from_slice(&self.prev_filter_header);
-        encode::double_sha256(&header_input).to_le_bytes()
     }
 
     // PRJ-09

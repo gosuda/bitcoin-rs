@@ -8,6 +8,16 @@ pub trait CompactFilterQuery: Send + Sync {
         &self,
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<Option<crate::BasicFilter>, TxQueryError>;
+    fn block_filter_with_cancel(
+        &self,
+        hash: Hash256,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<Option<crate::BasicFilter>, TxQueryError> {
+        if cancel.is_triggered() {
+            return Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped));
+        }
+        self.block_filter(hash)
+    }
     fn for_each_filter(
         &self,
         start: u32,

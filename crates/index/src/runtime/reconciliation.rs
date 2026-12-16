@@ -145,7 +145,7 @@ impl Worker {
         if !matches!(action, ReconcileAction::CaughtUp) {
             return Ok(action);
         }
-        let (target, _, watermarks) = self.capture_target_watermarks()?;
+        let (target, fence, watermarks) = self.capture_target_watermarks()?;
         if self
             .rollback_selection(watermarks, target.as_deref())
             .is_some()
@@ -157,6 +157,12 @@ impl Worker {
         }
         if undo_retry.is_break() {
             return Ok(ReconcileAction::Stalled);
+        }
+        if let Some(target) = target
+            && fence.covers_filter_tip(&target)
+            && let Some(action) = self.retain_next_disconnect(fence)?
+        {
+            return Ok(action);
         }
         self.runtime.publish_phase(ReconcilePhase::FORWARD);
         if self.has_facts_gap() {
@@ -455,7 +461,15 @@ impl Worker {
                     to_height: depth.map_or(0, |depth| watermark.height.saturating_sub(depth)),
                 },
             );
-            match self.handle_rollback_step(fence, watermarks, capabilities, watermark)? {
+            let retain_from = depth.map_or(0, |depth| {
+                watermark.height.saturating_sub(depth).saturating_add(1)
+            });
+            match self.handle_rollback_step(
+                fence.for_rollback(retain_from),
+                watermarks,
+                capabilities,
+                watermark,
+            )? {
                 ControlFlow::Break(action) => return Ok(ControlFlow::Break(action)),
                 ControlFlow::Continue((next_f, next_w)) => {
                     fence = next_f;

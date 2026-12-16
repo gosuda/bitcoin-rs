@@ -1320,6 +1320,28 @@ mod compact_filters {
             ),
             Err(IndexError::MissingSpentScripts)
         ));
+        let child_hash = child.block_hash().to_byte_array();
+        let child_filter = writer
+            .snapshot()?
+            .compact_filter(1, &child_hash)?
+            .ok_or("missing child filter")?;
+        store.fail_next_fenced_write.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+                fence,
+                IndexCapabilities::COMPACT_FILTERS,
+                mark,
+                &serialize(&child),
+                ConsumerCursorUpdate::Keep,
+                &NoSpends,
+            ),
+            Err(IndexError::Storage(_))
+        ));
+        assert_eq!(writer.snapshot()?.stale_compact_filter(&child_hash)?, None);
+        assert_eq!(
+            writer.snapshot()?.compact_filter(1, &child_hash)?,
+            Some(child_filter.clone())
+        );
         writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
             fence,
             IndexCapabilities::COMPACT_FILTERS,
@@ -1328,12 +1350,7 @@ mod compact_filters {
             ConsumerCursorUpdate::Keep,
             &NoSpends,
         )?;
-        assert!(
-            writer
-                .snapshot()?
-                .compact_filter(1, &child.block_hash().to_byte_array())?
-                .is_none()
-        );
+        assert!(writer.snapshot()?.compact_filter(1, &child_hash)?.is_none());
         assert_eq!(
             writer.snapshot()?.compact_filter(0, &hash)?,
             Some(original.clone())
@@ -1345,6 +1362,16 @@ mod compact_filters {
             reopened.snapshot()?.compact_filter(0, &hash)?,
             Some(original)
         );
+        assert_eq!(
+            reopened.snapshot()?.stale_compact_filter(&child_hash)?,
+            Some(child_filter)
+        );
+        reopened.reset_capabilities(IndexCapabilities::COMPACT_FILTERS)?;
+        assert_eq!(
+            reopened.snapshot()?.stale_compact_filter(&child_hash)?,
+            None
+        );
+        assert_eq!(reopened.watermarks()?.tx_lookup, mark);
         Ok(())
     }
 

@@ -807,7 +807,8 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Each binding owns its dispatcher latch and quota.
 - Rebinding the same `Context` creates a fresh dispatcher while old requests keep the old latch.
 - Registry execution metadata classifies the three waits, `scantxoutset` `start`, and template `getblocktemplate` with a string `longpollid` as `Blocking`.
-- The rows for `verifychain`, `dumptxoutset`, `gettxoutsetinfo`, `savemempool`, `importmempool`, `compressrawtransaction`, and `decompressrawtransaction` carry the same class.
+- The rows for `verifychain`, `dumptxoutset`, `gettxoutsetinfo`, `getblockfilter`, `savemempool`, `importmempool`, `compressrawtransaction`, and `decompressrawtransaction` carry the same class.
+- `getblockfilter` waits only for pending filter publication. A dispatcher stop or a one-second deadline ends the wait. Status and peer range requests do not wait.
 - `gettxoutproof` and `decoderawtransaction` take the request latch but stay ordinary: one block body or one body-bounded decode takes no blocking slot and closes no keep-alive.
 - Every `Handler::dispatch` of a classified call (direct, batch, notification) acquires its dispatcher bounded blocking quota.
 - A bound listener permits one fewer classified call than one source may hold.

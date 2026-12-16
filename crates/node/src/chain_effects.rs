@@ -184,9 +184,8 @@ impl ChainFollowers {
         Arc::clone(&self.zmq)
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub fn derived_index(&self) -> Option<&Arc<DerivedIndexRuntime>> {
+    pub(crate) fn derived_index(&self) -> Option<&Arc<DerivedIndexRuntime>> {
         self.derived_index.as_ref()
     }
 

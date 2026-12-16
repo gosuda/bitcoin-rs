@@ -18,7 +18,7 @@ use super::namespace::NAMESPACE_REGISTRY;
 use super::namespace::NamespaceRegistry;
 use crate::PreparedBatchLimits;
 use crate::portable::{BundleHost, BundleOutcome, IndexBundleError, Withheld};
-use crate::writer::TxIndexWriter;
+use crate::writer::ReconcileWriter;
 use crate::{IndexError, IndexWriter};
 use arc_swap::ArcSwap;
 use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader};
@@ -561,7 +561,7 @@ where
     writer
         .restore_tail_bounds()
         .map_err(DerivedIndexWorkerError::Index)?;
-    let writer: Arc<dyn TxIndexWriter> = Arc::new(parking_lot::RwLock::new(writer));
+    let writer: Arc<dyn ReconcileWriter> = Arc::new(parking_lot::RwLock::new(writer));
     let reader: Arc<dyn crate::IndexReader> = Arc::new(crate::Indexer::new(store));
     Ok(OpenDerivedIndex {
         writer,

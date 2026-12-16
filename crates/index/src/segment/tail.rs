@@ -760,10 +760,7 @@ fn append_filter(
     prepared: &PreparedTail,
     state: &mut TailWriterState,
 ) {
-    let mut hdr_in = [0u8; 64];
-    hdr_in[..32].copy_from_slice(&prepared.filter_hash);
-    hdr_in[32..].copy_from_slice(&state.prev_filter_header);
-    let header = bitcoin_rs_consensus::primitives::encode::double_sha256(&hdr_in).to_le_bytes();
+    let header = format::filter_header(&prepared.filter_hash, &state.prev_filter_header);
     state.prev_filter_header = header;
 
     let key = format::encode_filter_key(0, block.height);
