@@ -74,11 +74,11 @@ describes that revision, not the regtest experiment of issue #1896.
 | Taproot authorization | [`verify_taproot`][interpreter] accepts either a key path or a script path. | A PQ script leaf alone leaves an elliptic-curve authorization path. |
 | Deployment | [BIP9 code][bip9-code] computes activation states. [Deployment wiring][deployment] names only CSV and SegWit. Taproot uses a network height. | PQ activation, flags, RPC reporting, and mining signals need explicit wiring. |
 | Resource limits | [Ordinary script elements][eval] are limited to 520 bytes. [Standard tapscript arguments][standardness] are limited to 80 bytes. | Large PQ objects need new bounded semantics and matching relay policy. |
-| Engine selection | [Kernel dispatch][kernel] selects native or `libbitcoinkernel` verification. These are separate paths. | A native-only rule does not enforce PQ checks in the kernel path. |
+| Engine selection | [Kernel dispatch][kernel] selects native or `libbitcoinkernel` verification. | A native-only rule does not enforce PQ checks in the kernel path. |
 | Wallet boundary | [The wallet contract][wallet] keeps keys and signing in external processes. | Consensus support does not supply wallet migration or PQ signing. |
 | Existing quantum research | [The adoption decision for issue #1625][adoption] retains a read-only P2PK scan. | Enumeration is not PQ validation, a freeze, or a migration mechanism. |
 
-The native path is a credible experiment boundary because it owns script
+The native path is the boundary for the first experiment because it owns script
 validation. It is not evidence that a mainnet PQ deployment is ready.
 The [validation contract][validation] identifies the current engine and its
 existing reference evidence.
@@ -229,8 +229,8 @@ The first experiment should support native validation only.
 Reject unsupported engine and network combinations at startup.
 Do not silently route an enabled PQ experiment through an unchanged kernel.
 A later kernel configuration needs the same additional enforcement or an
-updated kernel implementation. The existing kernel remains an oracle for old
-Bitcoin validity, not for a PQ rule it does not implement.
+updated kernel implementation. The existing kernel checks only old Bitcoin
+validity. It does not implement a PQ rule.
 
 ### Relay, mining, and external wallets
 
@@ -336,22 +336,26 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The version
-measured here checked each input on one thread. It dispatched inputs in
-parallel only when the block had at least 32 inputs. Each post-quantum
-block above and the 31-input Schnorr block ran on one thread, although
-the pool had 80 threads.
-Compare the post-quantum rows with the Schnorr rows that run on one thread, not
-with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
-the block weight limit, because 31 inputs hold at most 31 × 999 checks.
+The stack limit allows at most 999 such checks in one input. The historical results
+show the size of each rayon pool, not which workers ran the checks.
+The 31-input Schnorr block is below the block weight limit because 31 inputs
+hold at most 31 × 999 checks.
 
-Only the 41-input Schnorr row on 80 threads validates in parallel. Its peak RSS
-is 41.9 MiB more than the peak of the same block on one thread (12.1 MiB). The
-worker pool started before the reset, so the start of the pool is not in this
-difference. The harness does not divide it between thread stacks and allocator
-state. This peak also depends on the number of validations: one diagnostic run
-of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
-validation had a peak of 12.0 MiB. The table gives the peak over seven
+Use the 41-input Schnorr row with a one-thread pool for the serial
+comparison. Do not use an 80-thread pool as a single-thread baseline.
+
+The current verifier uses a parallel dispatch threshold of 16 prepared
+input checks (`MIN_PARALLEL_SCRIPT_CHECKS`), not 16 block inputs.
+The PQ research candidate can also dispatch selected smaller PQ batches
+in parallel.
+
+For the 41-input Schnorr block, peak RSS with an 80-thread pool was
+41.9 MiB higher than with a one-thread pool (12.1 MiB). The worker pool
+started before the reset, so the difference excludes pool startup. The
+harness does not divide the difference between thread stacks and allocator
+state. The peak also depends on the number of validations. For one
+validation, diagnostic runs measured 36.2 MiB with an 80-thread pool and
+12.0 MiB with a one-thread pool. The table gives the peak over seven
 validations.
 
 Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
@@ -931,7 +935,7 @@ proof of theft.
 
 ## Evidence required before an experimental implementation claim
 
-Start with the existing evidence owners:
+The existing tests are:
 
 - [Taproot spend rules][taproot-tests] cover complete spends, activation,
   wrapped witness behavior, and `OP_SUCCESS` ordering.
@@ -1032,8 +1036,9 @@ and signing in external processes.
    other hardware.
 7. Not applicable. The experiment adds no legacy restriction.
 8. Not applicable. The experiment has no circuit breaker.
-The next implementation milestone is the isolated commitment and verifier
-experiment. Legacy sunsets and any hard fork require their own decisions.
+The isolated regtest experiment for issue #1896 checks draft PQ signatures
+in P2MR leaves. It is not a migration deployment.
+Legacy sunsets and any hard fork require their own decisions.
 
 [baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
 [bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89
