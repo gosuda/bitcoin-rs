@@ -290,6 +290,7 @@ mod tests {
         format!("{PUBLIC_HEX} {SECRET_HEX}\n").into_bytes()
     }
 
+    // POOL-04
     #[cfg(unix)]
     #[test]
     fn load_accepts_exactly_two_hex_fields_in_a_0600_regular_file() {
@@ -311,6 +312,7 @@ mod tests {
         );
     }
 
+    // POOL-04
     #[cfg(unix)]
     #[test]
     fn load_tolerates_surrounding_ascii_whitespace_but_nothing_else() {
@@ -362,6 +364,7 @@ mod tests {
         );
     }
 
+    // POOL-04
     #[cfg(unix)]
     #[test]
     fn parse_errors_carry_no_key_input() {
@@ -514,6 +517,7 @@ mod tests {
         assert_eq!(status, ERROR_SUCCESS);
     }
 
+    // POOL-04
     #[cfg(windows)]
     #[test]
     fn load_requires_a_private_read_write_dacl_before_parsing() {
@@ -552,6 +556,7 @@ mod tests {
         assert!(load(directory.path()).is_err());
     }
 
+    // POOL-04
     #[cfg(windows)]
     #[test]
     fn load_refuses_a_windows_symlink_even_if_the_target_is_private() {
@@ -571,6 +576,7 @@ mod tests {
         assert!(load(&link).is_err());
     }
 
+    // POOL-04
     #[cfg(not(any(unix, windows)))]
     #[test]
     fn load_fails_closed_without_platform_support() {
