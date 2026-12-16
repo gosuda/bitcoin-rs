@@ -120,4 +120,188 @@ theorem rateCmp_total_preorder (a b c : FeeWeight) :
     · exact Or.inr (Or.inl (rateCmp_eq_iff.mpr heq))
     · exact Or.inr (Or.inr (rateCmp_gt_iff.mpr hgt))
 
+namespace Chain
+
+private def combine (a b : FeeWeight) : FeeWeight :=
+  ⟨a.fee + b.fee, a.weight + b.weight, Int.add_pos a.weight_pos b.weight_pos⟩
+
+def gain (p : FeeWeight) (xs : List FeeWeight) : Int :=
+  (xs.map fun x => cross x p - cross p x).sum
+
+private theorem append_gain (p : FeeWeight) (xs ys : List FeeWeight) :
+    gain p (xs ++ ys) = gain p xs + gain p ys := by
+  simp [gain, List.sum_append]
+
+structure Chunk where
+  members : List FeeWeight
+  total : FeeWeight
+  nonempty : members ≠ []
+  value : ∀ p, gain p members = cross total p - cross p total
+  inside : ∀ p xs ys, members = xs ++ ys → xs ≠ [] → ys ≠ [] →
+    gain p xs < max 0 (gain p members)
+
+private def single (x : FeeWeight) : Chunk where
+  members := [x]
+  total := x
+  nonempty := by simp
+  value := by simp [gain]
+  inside := by
+    intro _ xs ys split hx hy
+    have h₁ := List.length_pos_iff.mpr hx
+    have h₂ := List.length_pos_iff.mpr hy
+    have := congrArg List.length split
+    simp only [List.length_singleton, List.length_append] at this
+    omega
+
+private def join (a b : Chunk) (h : rateCmp a.total b.total = .lt) : Chunk where
+  members := a.members ++ b.members
+  total := combine a.total b.total
+  nonempty := by simp [a.nonempty]
+  value := by
+    intro p
+    rw [append_gain, a.value, b.value]
+    simp only [combine, cross, Int.mul_add, Int.add_mul]
+    omega
+  inside := by
+    intro p xs ys split hx hy
+    have boundary : gain p a.members < 0 ∨ 0 < gain p b.members := by
+      rw [a.value, b.value]
+      rw [rateCmp_lt_iff] at h
+      by_cases ha : rateLe p a.total
+      · have hb : ¬ rateLe b.total p := fun h' => Int.not_le.mpr h (rateLe_trans h' ha)
+        unfold rateLe at hb
+        omega
+      · unfold rateLe at ha
+        omega
+    rw [append_gain]
+    rcases List.append_eq_append_iff.mp split with ⟨us, rfl, rhs⟩ | ⟨us, lhs, _⟩
+    · rw [append_gain]
+      by_cases hu : us = []
+      · rw [hu]
+        have : gain p [] = 0 := rfl
+        omega
+      · have := b.inside p us ys rhs hu hy
+        omega
+    · by_cases hu : us = []
+      · rw [hu, List.append_nil] at lhs
+        rw [← lhs]
+        omega
+      · have := a.inside p xs us lhs hx hu
+        omega
+
+private def push (b : Chunk) : List Chunk → List Chunk
+  | [] => [b]
+  | a :: rest =>
+    if h : rateCmp a.total b.total = .lt then push (join a b h) rest else b :: a :: rest
+
+private def ordered (a b : Chunk) := rateLe a.total b.total
+
+private theorem push_spec (b : Chunk) (stack : List Chunk) (h : stack.Pairwise ordered) :
+    (push b stack).reverse.flatMap Chunk.members =
+      stack.reverse.flatMap Chunk.members ++ b.members ∧
+    (push b stack).Pairwise ordered := by
+  induction stack generalizing b with
+  | nil => simp [push]
+  | cons a rest ih =>
+    obtain ⟨first, tail⟩ := List.pairwise_cons.mp h
+    rw [push]
+    split
+    · rename_i lt
+      obtain ⟨same, sorted⟩ := ih (join a b lt) tail
+      rw [same]
+      exact ⟨by simp [join], sorted⟩
+    · rename_i ge
+      refine ⟨by simp, List.pairwise_cons.mpr ⟨?_, h⟩⟩
+      rw [rateCmp_lt_iff] at ge
+      have le : rateLe b.total a.total := Int.not_lt.mp ge
+      intro c hc
+      rcases List.mem_cons.mp hc with rfl | hc
+      · exact le
+      · exact rateLe_trans le (first c hc)
+
+def linearize (xs : List FeeWeight) : List Chunk :=
+  (xs.foldl (fun stack x => push (single x) stack) []).reverse
+
+private theorem stack_spec (xs : List FeeWeight) :
+    (linearize xs).flatMap Chunk.members = xs ∧
+    (linearize xs).Pairwise (fun a b => ordered b a) := by
+  unfold linearize
+  rw [List.pairwise_reverse]
+  suffices aux : ∀ s : List Chunk, s.Pairwise ordered →
+      let out := xs.foldl (fun stack x => push (single x) stack) s
+      out.reverse.flatMap Chunk.members = s.reverse.flatMap Chunk.members ++ xs ∧
+        out.Pairwise ordered by
+    simpa using aux [] (by simp)
+  induction xs with
+  | nil =>
+    intro s h
+    simpa
+  | cons x xs ih =>
+    intro s h
+    obtain ⟨same, sorted⟩ := push_spec (single x) s h
+    obtain ⟨next, done⟩ := ih _ sorted
+    refine ⟨?_, done⟩
+    rw [List.foldl_cons, next, same, List.append_assoc]
+    rfl
+
+private theorem prefix_bound (p : FeeWeight) (cs : List Chunk)
+    (h : ∀ c ∈ cs, rateLe c.total p) (xs ys : List FeeWeight)
+    (split : cs.flatMap Chunk.members = xs ++ ys) : gain p xs ≤ 0 := by
+  induction cs generalizing xs with
+  | nil =>
+    simp at split
+    rw [split.1]
+    exact Int.le_refl 0
+  | cons c cs ih =>
+    have le : gain p c.members ≤ 0 := by
+      rw [c.value]
+      exact Int.sub_nonpos_of_le (h c (by simp))
+    rw [List.flatMap_cons] at split
+    rcases List.append_eq_append_iff.mp split with ⟨us, rfl, rhs⟩ | ⟨us, lhs, _⟩
+    · have := ih (fun d hd => h d (List.mem_cons_of_mem c hd)) us rhs
+      rw [append_gain]
+      omega
+    · by_cases hu : us = []
+      · rw [hu, List.append_nil] at lhs
+        exact lhs ▸ le
+      by_cases hx : xs = []
+      · rw [hx]
+        exact Int.le_refl 0
+      have := c.inside p xs us lhs hx hu
+      omega
+
+-- POL-05
+theorem shortest_best_prefix (xs : List FeeWeight) :
+    (linearize xs).flatMap Chunk.members = xs ∧
+    ∀ before a after, linearize xs = before ++ a :: after →
+      gain a.total a.members = 0 ∧
+      ∀ us vs, (a :: after).flatMap Chunk.members = us ++ vs → us ≠ [] →
+        gain a.total us ≤ 0 ∧ (us.length < a.members.length → gain a.total us < 0) := by
+  obtain ⟨same, sorted⟩ := stack_spec xs
+  refine ⟨same, ?_⟩
+  intro before a after split
+  rw [split] at sorted
+  have h := (List.pairwise_cons.mp (List.pairwise_append.mp sorted).2.1).1
+  have self : gain a.total a.members = 0 := by rw [a.value, Int.sub_self]
+  refine ⟨self, ?_⟩
+  intro us vs eq ne
+  have le : ∀ c ∈ a :: after, rateLe c.total a.total := by
+    intro c hc
+    rcases List.mem_cons.mp hc with rfl | hc
+    · exact rateLe_refl _
+    · exact h c hc
+  refine ⟨prefix_bound _ _ le _ _ eq, ?_⟩
+  intro shorter
+  rw [List.flatMap_cons] at eq
+  rcases List.append_eq_append_iff.mp eq with ⟨ws, rfl, _⟩ | ⟨ws, lhs, _⟩
+  · rw [List.length_append] at shorter
+    omega
+  · have ne' : ws ≠ [] := by
+      intro hw
+      simp [lhs, hw] at shorter
+    have := a.inside a.total us ws lhs ne ne'
+    omega
+
+end Chain
+
 end Mempool.FeeDiagram

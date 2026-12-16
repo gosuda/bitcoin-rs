@@ -125,7 +125,7 @@ fn sum_members(fees: &[FeeWeight], members: &[usize]) -> Result<FeeWeight, FeeDi
         })
 }
 
-fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<(), FeeDiagramError> {
+fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<Vec<usize>, FeeDiagramError> {
     if fees.len() != parents.len() {
         return Err(FeeDiagramError::Dependencies);
     }
@@ -143,8 +143,7 @@ fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<(), FeeDiagram
     }
     let members: Vec<_> = (0..fees.len()).collect();
     let _ = sum_members(fees, &members)?;
-    let _ = topological(parents, &members)?;
-    Ok(())
+    topological(parents, &members)
 }
 
 pub(crate) fn topological(
@@ -191,11 +190,62 @@ pub(crate) fn topological(
     Ok(ordered)
 }
 
+/// When every consecutive pair is an edge, every closed set is a prefix.
+/// A strict rate increase rules out that boundary: dropping the left group
+/// or including the right group gives a better prefix. Keep equal rates
+/// separate so the shortest optimal prefix wins.
+///
+/// Positive weights bound the member count by i32::MAX. Limiting fee
+/// magnitudes to u64 keeps every partial sum below 2^95 and its weighted
+/// products below 2^126. Wider inputs retain the original overflow checks.
+fn chain_chunks(
+    order: &[usize],
+    fees: &[FeeWeight],
+    parents: &[Vec<usize>],
+) -> Result<Option<Vec<Chunk>>, FeeDiagramError> {
+    if !order
+        .windows(2)
+        .all(|pair| parents[pair[1]].contains(&pair[0]))
+        || fees
+            .iter()
+            .any(|fee| fee.fee.unsigned_abs() > u128::from(u64::MAX))
+    {
+        return Ok(None);
+    }
+    let mut ends: Vec<(usize, FeeWeight)> = Vec::with_capacity(order.len());
+    for (position, &member) in order.iter().enumerate() {
+        let mut total = fees[member];
+        while let Some(&(_, left)) = ends.last() {
+            if left.rate_cmp(total) != Ordering::Less {
+                break;
+            }
+            ends.pop();
+            total = left.checked_add(total)?;
+        }
+        ends.push((position + 1, total));
+    }
+
+    let mut chunks = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for (end, total) in ends {
+        chunks.push(Chunk {
+            members: order[start..end].to_vec(),
+            total,
+        });
+        start = end;
+    }
+    Ok(Some(chunks))
+}
+
 pub(crate) fn linearize(
     fees: &[FeeWeight],
     parents: &[Vec<usize>],
 ) -> Result<Vec<Chunk>, FeeDiagramError> {
-    validate(fees, parents)?;
+    let order = validate(fees, parents)?;
+    if let Some(chunks) = chain_chunks(&order, fees, parents)? {
+        return Ok(chunks);
+    }
+    drop(order);
     let mut remaining = vec![true; fees.len()];
     let mut chunks = Vec::new();
     while remaining.iter().any(|&live| live) {
@@ -539,6 +589,38 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn forced_order_keeps_the_shortest_tied_prefix() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(-4, 2), (-7, 1), (1, 1), (15, 3), (4, 2)]);
+        let parents = [vec![2], vec![3], vec![4], vec![0, 4], vec![]];
+        let expected = vec![
+            Chunk {
+                members: vec![4],
+                total: FeeWeight { fee: 4, weight: 2 },
+            },
+            Chunk {
+                members: vec![2, 0, 3],
+                total: FeeWeight { fee: 12, weight: 6 },
+            },
+            Chunk {
+                members: vec![1],
+                total: FeeWeight { fee: -7, weight: 1 },
+            },
+        ];
+        assert_eq!(linearize(&fees, &parents)?, expected);
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn forced_order_preserves_overflow_after_removing_the_first_chunk() {
+        let max = i128::MAX / i128::from(i32::MAX);
+        let fees = values(&[(max, 1), (-max, 1), (-max, 1), (max, 1)]);
+        let parents = [vec![], vec![0], vec![1], vec![2]];
+        assert_eq!(linearize(&fees, &parents), Err(FeeDiagramError::Arithmetic));
     }
 
     #[test]
