@@ -482,6 +482,20 @@ mod tests {
         );
         assert_eq!(psbt.inputs.len(), 2);
         assert_eq!(psbt.outputs.len(), 1);
+        let replaceable = |sequence: u32| {
+            rpc.dispatch(
+                "createpsbt",
+                &json!([
+                    [{"txid": "12".repeat(32), "vout": 4, "sequence": u32::MAX},
+                     {"txid": "34".repeat(32), "vout": 5, "sequence": sequence}],
+                    [{"data":"01ff"}], 0, true
+                ]),
+            )
+        };
+        assert_eq!(replaceable(u32::MAX).expect_err("all final").code(), -8);
+        let mixed = decoded(&replaceable(17).expect("one input signals replacement"));
+        assert_eq!(mixed.unsigned_tx.input[0].sequence.0, u32::MAX);
+        assert_eq!(mixed.unsigned_tx.input[1].sequence.0, 17);
         for params in [
             json!([[], [{"data":"00"}, {"data":"11"}]]),
             json!([[], {}, 0, null, 4]),
@@ -614,6 +628,7 @@ mod tests {
         previous.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x6a]);
         let mut psbt = fixture(11);
         let previous_id = previous.compute_txid();
+        let coin = previous.output[0].clone();
         psbt.inputs[0].non_witness_utxo = Some(previous);
         for method in ["decodepsbt", "analyzepsbt", "utxoupdatepsbt"] {
             assert_eq!(
@@ -645,6 +660,19 @@ mod tests {
             value["inputs"][0]["non_witness_utxo"]["txid"].as_str(),
             Some(previous_id.to_string().as_str())
         );
+        psbt.inputs[0].witness_utxo = Some(coin);
+        let matching = json!([encoded(&psbt)]);
+        psbt.inputs[0].witness_utxo.as_mut().expect("coin").value = Amount::from_sat(8);
+        let conflicting = json!([encoded(&psbt)]);
+        for method in ["decodepsbt", "analyzepsbt", "utxoupdatepsbt"] {
+            rpc.dispatch(method, &matching).expect("matching coins");
+            assert_eq!(
+                rpc.dispatch(method, &conflicting)
+                    .expect_err("conflicting witness amount")
+                    .code(),
+                -22
+            );
+        }
     }
 
     // API-02
@@ -770,6 +798,29 @@ mod tests {
         let mut first = fixture(9);
         first.unsigned_tx.version = transaction::Version(3);
         first.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let (_, signatures) = super::super::finalizepsbt_tests::signed_p2wpkh_psbts();
+        let input = &mut first.inputs[0];
+        input.partial_sigs = decoded(&json!(signatures)).inputs.remove(0).partial_sigs;
+        let signer = input.partial_sigs.keys().next().expect("signer");
+        let tap_sig = bitcoin::taproot::Signature::from_slice(&[1; 64]).expect("tap signature");
+        input.tap_key_sig = Some(tap_sig);
+        input.tap_script_sigs.insert(
+            (
+                signer.inner.x_only_public_key().0,
+                bitcoin::taproot::TapLeafHash::from_byte_array([2; 32]),
+            ),
+            tap_sig,
+        );
+        input.final_script_witness = Some(Witness::from_slice(&[&[1_u8, 2]]));
+        for type_value in [0x1b, 0x1c] {
+            input.unknown.insert(
+                raw::Key {
+                    type_value,
+                    key: vec![1],
+                },
+                vec![2],
+            );
+        }
         let key = raw::Key {
             type_value: 0xdd,
             key: vec![],
@@ -791,6 +842,11 @@ mod tests {
         assert_eq!((joined.inputs.len(), joined.outputs.len()), (2, 2));
         for (txin, map) in joined.unsigned_tx.input.iter().zip(joined.inputs) {
             assert!(map.final_script_sig.is_none());
+            assert!(map.final_script_witness.is_none());
+            assert!(map.partial_sigs.is_empty());
+            assert!(map.tap_key_sig.is_none());
+            assert!(map.tap_script_sigs.is_empty());
+            assert_eq!(map.unknown.len(), 1);
             assert_eq!(
                 map.unknown[&key],
                 [txin.previous_output.txid.to_byte_array()[0]]
