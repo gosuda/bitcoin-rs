@@ -858,20 +858,33 @@ impl DownloadWindow {
             return None;
         }
         let front_id = tree.lookup(*front_hash)?;
-        let has_staged_successor = stager.staged_hashes().any(|hash| {
-            hash != *front_hash
-                && tree.lookup(hash).is_some_and(|id| {
-                    let mut remaining = self.budget.max_received_blocks;
-                    matches!(
-                        tree.node_at_height_from_bounded(id, front.height, &mut remaining),
-                        Ok(Some(ancestor)) if ancestor == front_id
-                    )
-                })
+        let blocked = stager.staged_hashes().any(|hash| {
+            if hash == *front_hash {
+                return false;
+            }
+            let Some(id) = tree.lookup(hash) else {
+                return false;
+            };
+            if let Ok(ancestor) = tree.node_at_height_from_bounded(id, front.height, &mut 0) {
+                return ancestor == Some(front_id);
+            }
+            if let Ok(node) = tree.node(id)
+                && let Some(parent_id) = node.parent
+                && parent_id != front_id
+                && let Ok(parent) = tree.node(parent_id)
+                && parent.height > front.height
+                && parent.height < node.height
+                && stager.contains(&parent.hash)
+            {
+                return false;
+            }
+            let mut remaining = self.budget.max_received_blocks;
+            matches!(
+                tree.node_at_height_from_bounded(id, front.height, &mut remaining),
+                Ok(Some(ancestor)) if ancestor == front_id
+            )
         });
-        if !has_staged_successor {
-            return None;
-        }
-        Some((front.owner, *front_hash))
+        blocked.then_some((front.owner, *front_hash))
     }
 
     pub(crate) fn stalling_peer(&self) -> Option<(Option<bitcoin_rs_p2p::PeerEndpoint>, Instant)> {
