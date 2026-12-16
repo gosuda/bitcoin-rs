@@ -3,6 +3,8 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use thiserror::Error;
 
+mod bounded;
+
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FeeDiagramError {
     #[error("fee diagram arithmetic overflow")]
@@ -95,20 +97,27 @@ fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<Vec<usize>, Fe
     if fees.len() != parents.len() {
         return Err(FeeDiagramError::Dependencies);
     }
+    let mut ordered = true;
     for (index, (fee, ancestors)) in fees.iter().zip(parents).enumerate() {
         if fee.weight == 0 || i32::try_from(fee.weight).is_err() {
             return Err(FeeDiagramError::Weight);
         }
         FeeWeight::default().checked_add(*fee)?;
-        if ancestors
-            .iter()
-            .any(|&parent| parent >= fees.len() || parent == index)
-        {
-            return Err(FeeDiagramError::Dependencies);
+        for &parent in ancestors {
+            if parent >= fees.len() || parent == index {
+                return Err(FeeDiagramError::Dependencies);
+            }
+            ordered &= parent < index;
         }
     }
     let members: Vec<_> = (0..fees.len()).collect();
     let _ = sum_members(fees, &members)?;
+    if ordered {
+        return Ok(members);
+    }
+    if fees.len() <= bounded::LIMIT {
+        return bounded::initial_order(parents, members);
+    }
     topological(parents, &members)
 }
 
@@ -156,6 +165,72 @@ pub(crate) fn topological(
     Ok(ordered)
 }
 
+/// In a chain, each closed set is a prefix. If the chain ends in
+/// independent children, every non-prefix choice must include the stem.
+/// The shortest maximum-rate choice then includes exactly the children
+/// above that rate: adding a missing one improves it, and dropping one
+/// at or below it improves the rate or shortens a tie. Sorting the
+/// children by decreasing rate makes this choice a prefix too.
+///
+/// A strict increase between adjacent groups rules out their boundary.
+/// Keep equal rates separate so the shortest optimal prefix wins.
+///
+/// Positive weights bound the member count by i32::MAX. Limiting fee
+/// magnitudes to u64 keeps every partial sum below 2^95 and its weighted
+/// products below 2^126. Wider inputs retain the original overflow checks.
+fn prefix_chunks(
+    mut order: Vec<usize>,
+    fees: &[FeeWeight],
+    parents: &[Vec<usize>],
+) -> Result<Option<Vec<Chunk>>, FeeDiagramError> {
+    let stem = order
+        .windows(2)
+        .position(|pair| !parents[pair[1]].contains(&pair[0]))
+        .unwrap_or(order.len());
+    if stem < order.len()
+        && (stem == 0
+            || order[stem..]
+                .iter()
+                .any(|&i| parents[i].as_slice() != [order[stem - 1]]))
+    {
+        return Ok(None);
+    }
+    if fees
+        .iter()
+        .any(|fee| fee.fee.unsigned_abs() > u128::from(u64::MAX))
+    {
+        return Ok(None);
+    }
+    order[stem..].sort_unstable_by(|&a, &b| fees[b].rate_cmp(fees[a]).then(a.cmp(&b)));
+
+    let mut ends: Vec<(usize, FeeWeight)> = Vec::with_capacity(order.len());
+    for (position, &member) in order.iter().enumerate() {
+        let mut total = fees[member];
+        while let Some(&(_, left)) = ends.last() {
+            if left.rate_cmp(total) != Ordering::Less {
+                break;
+            }
+            ends.pop();
+            total = left.checked_add(total)?;
+        }
+        ends.push((position + 1, total));
+    }
+
+    let mut chunks = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for (end, total) in ends {
+        if start < stem && stem < end {
+            order[stem..end].sort_unstable();
+        }
+        chunks.push(Chunk {
+            members: order[start..end].to_vec(),
+            total,
+        });
+        start = end;
+    }
+    Ok(Some(chunks))
+}
+
 pub(crate) fn linearize(
     fees: &[FeeWeight],
     parents: &[Vec<usize>],
@@ -173,6 +248,12 @@ pub(crate) fn linearize(
                 total: fees[i],
             })
             .collect());
+    }
+    if let Some(chunks) = prefix_chunks(order, fees, parents)? {
+        return Ok(chunks);
+    }
+    if let Some(chunks) = bounded::linearize(fees, parents)? {
+        return Ok(chunks);
     }
     let mut groups = vec![(0..fees.len()).collect::<Vec<_>>()];
     let mut flow = Flow::new(fees.len() + 2);
@@ -529,6 +610,112 @@ mod tests {
         assert_eq!(
             compare(&values(&[(100, 10)]), &values(&[(200, 100)]))?,
             None
+        );
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn forced_order_keeps_the_shortest_tied_prefix() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(-4, 2), (-7, 1), (1, 1), (15, 3), (4, 2)]);
+        let parents = [vec![2], vec![3], vec![4], vec![0, 4], vec![]];
+        let expected = vec![
+            Chunk {
+                members: vec![4],
+                total: FeeWeight { fee: 4, weight: 2 },
+            },
+            Chunk {
+                members: vec![2, 0, 3],
+                total: FeeWeight { fee: 12, weight: 6 },
+            },
+            Chunk {
+                members: vec![1],
+                total: FeeWeight { fee: -7, weight: 1 },
+            },
+        ];
+        assert_eq!(linearize(&fees, &parents)?, expected);
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn terminal_children_keep_dependency_order_and_break_ties_by_index()
+    -> Result<(), FeeDiagramError> {
+        let fees = values(&[(6, 1), (9, 1), (0, 1), (10, 2), (5, 1), (-1, 1), (8, 1)]);
+        let parents = [vec![2], vec![2], vec![6], vec![2], vec![2], vec![2], vec![]];
+        let chunks = linearize(&fees, &parents)?;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.members.as_slice())
+                .collect::<Vec<_>>(),
+            [&[6][..], &[2, 0, 1], &[3], &[4], &[5]]
+        );
+        assert_eq!(chunks[1].total, FeeWeight { fee: 15, weight: 3 });
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn a_second_branch_can_pay_for_its_own_parent() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(0, 1), (1, 1), (0, 1), (20, 1)]);
+        let parents = [vec![], vec![0], vec![0], vec![2]];
+        let chunks = linearize(&fees, &parents)?;
+        assert_eq!(chunks[0].members, [0, 2, 3]);
+        assert_eq!(chunks[1].members, [1]);
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn forced_order_preserves_overflow_after_removing_the_first_chunk() {
+        let max = i128::MAX / i128::from(i32::MAX);
+        let fees = values(&[(max, 1), (-max, 1), (-max, 1), (max, 1)]);
+        let parents = [vec![], vec![0], vec![1], vec![2]];
+        assert_eq!(linearize(&fees, &parents), Err(FeeDiagramError::Arithmetic));
+    }
+
+    // POL-05
+    #[test]
+    fn shared_parent_requires_rerouting_the_first_child() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(3, 1), (1, 1), (-3, 1), (-1, 1)]);
+        let parents = [vec![2, 3], vec![2], vec![], vec![]];
+        assert_eq!(
+            linearize(&fees, &parents)?,
+            [Chunk {
+                members: vec![2, 1, 3, 0],
+                total: FeeWeight { fee: 0, weight: 4 },
+            }]
+        );
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn tied_closures_prefer_size_then_sorted_members_before_dependency_order()
+    -> Result<(), FeeDiagramError> {
+        let high = i128::from(u64::MAX) + i128::from(i64::MAX);
+        let mut fees = vec![
+            FeeWeight {
+                fee: high,
+                weight: 1
+            };
+            64
+        ];
+        let mut parents = vec![Vec::new(); 64];
+        for (i, row) in parents.iter_mut().take(31).enumerate() {
+            *row = vec![63 - i, 63 - i];
+            fees[63 - i].fee = -high;
+        }
+        fees[31].fee = 0;
+        fees[32].fee = 0;
+        let chunks = linearize(&fees, &parents)?;
+        let mut expected = vec![vec![31], vec![32]];
+        expected.extend((0..31).map(|i| vec![63 - i, i]));
+        assert!(chunks.iter().all(|x| x.total.fee == 0));
+        assert_eq!(
+            chunks.into_iter().map(|x| x.members).collect::<Vec<_>>(),
+            expected
         );
         Ok(())
     }

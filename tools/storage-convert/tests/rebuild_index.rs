@@ -888,8 +888,15 @@ fn rebuild_index_refuses_a_body_not_bound_to_its_header() -> TestResult {
     write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
     write_block_records(&datadir, &refs)?;
 
-    let output = rebuild(&datadir)?;
+    let output = run_converter(&[
+        "rebuild-index",
+        "--datadir",
+        datadir.to_string_lossy().as_ref(),
+        "--budget-mb",
+        "0",
+    ])?;
     assert!(!output.status.success());
+    assert!(!datadir.join("txindex_rebuild_scratch").try_exists()?);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("invalid transaction commitment"),
@@ -983,6 +990,108 @@ fn rebuild_index_excludes_orphan_blocks() -> TestResult {
 
     let output = rebuild(&datadir)?;
     parse_rebuild_report(&output)?;
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    let reference = bulk_reference(&blocks)?;
+    assert_generation_matches(&store, &reference.store);
+    assert_descriptors(&store, &blocks)?;
+    Ok(())
+}
+
+fn assert_directory_error_preserves_index(datadir: &Path, name: &str) -> TestResult {
+    let output = rebuild(datadir)?;
+    assert_eq!(output.status.code(), Some(1), "ignored unreadable {name}");
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert_eq!(
+        store.get(ColumnFamily::Funding, &[0xAA; 10])?.as_deref(),
+        Some([0x01_u8, 0x02].as_slice())
+    );
+    drop(store);
+    fs::remove_file(datadir.join(name))?;
+    let report = parse_rebuild_report(&rebuild(datadir)?)?;
+    assert_eq!(family_removed(&report, "funding"), 1);
+    Ok(())
+}
+
+// IDX-05, PRJ-09
+#[test]
+fn rebuild_index_refuses_a_file_in_place_of_an_input_directory() -> TestResult {
+    for name in ["blocks", "chainstate"] {
+        let root = tempfile::tempdir()?;
+        let datadir = seeded_datadir(root.path())?;
+        fs::write(datadir.join(name), b"occupied")?;
+        assert_directory_error_preserves_index(&datadir, name)?;
+    }
+    Ok(())
+}
+
+// IDX-05, PRJ-09
+#[cfg(unix)]
+#[test]
+fn rebuild_index_refuses_a_dangling_link_to_an_input_directory() -> TestResult {
+    for name in ["blocks", "chainstate"] {
+        let root = tempfile::tempdir()?;
+        let datadir = seeded_datadir(root.path())?;
+        std::os::unix::fs::symlink("missing-volume", datadir.join(name))?;
+        assert_directory_error_preserves_index(&datadir, name)?;
+    }
+    Ok(())
+}
+
+// IDX-05, PRJ-09
+#[test]
+fn rebuild_index_rejects_ambiguous_block_file_names_before_reset() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = seeded_datadir(root.path())?;
+    let blocks = crossing_chain();
+    let refs = blocks.iter().collect::<Vec<_>>();
+    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
+    write_block_records(&datadir, &refs)?;
+    let dir = datadir.join("blocks");
+    let original = fs::read(dir.join("blk00000.dat"))?;
+    for (name, bytes) in [
+        ("blk000000.dat", original.as_slice()),
+        ("blk01.dat", original.as_slice()),
+        ("blk4294967296.dat", &[]),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, bytes)?;
+        let output = rebuild(&datadir)?;
+        assert_eq!(output.status.code(), Some(1), "accepted {name}");
+        fs::remove_file(path)?;
+    }
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert_eq!(
+        store.get(ColumnFamily::Funding, &[0xAA; 10])?.as_deref(),
+        Some([0x01_u8, 0x02].as_slice())
+    );
+    drop(store);
+    let report = parse_rebuild_report(&rebuild(&datadir)?)?;
+    assert_eq!(family_removed(&report, "funding"), 1);
+    Ok(())
+}
+
+// PRJ-05, PRJ-09
+#[test]
+fn rebuild_index_seeks_across_sparse_block_files_in_chain_order() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = prepare_datadir(root.path())?;
+    let blocks = crossing_chain();
+    let refs = blocks.iter().collect::<Vec<_>>();
+    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
+    for (name, order) in [("blk00007.dat", [0, 3]), ("blk100000.dat", [2, 1])] {
+        let mut file = Vec::new();
+        for index in order {
+            let block = refs[index];
+            file.extend(bitcoin_rs_storage::encode_block_record(
+                block.height,
+                block.hash,
+                &block.body,
+            )?);
+        }
+        fs::write(datadir.join("blocks").join(name), file)?;
+    }
+
+    parse_rebuild_report(&rebuild(&datadir)?)?;
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     let reference = bulk_reference(&blocks)?;
     assert_generation_matches(&store, &reference.store);
@@ -1426,7 +1535,7 @@ fn rebuild_index_spills_under_a_one_mib_budget_and_matches_unbounded() -> TestRe
     let blocks = wide_chain();
     let refs = blocks.iter().collect::<Vec<_>>();
     write_chainstate(&tight, &refs, refs.last().copied(), &refs)?;
-    write_block_records(&tight, &refs)?;
+    write_block_records(&tight, &[refs[1], refs[0]])?;
     let output = run_converter(&[
         "rebuild-index",
         "--datadir",

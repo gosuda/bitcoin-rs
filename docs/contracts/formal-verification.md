@@ -25,6 +25,10 @@ The moving `ghcr.io/apalache-mc/apalache:main` image is not accepted evidence. A
 
 ## Run rules
 
+The pinned Kani and Charon compilers report Rust 1.100.0 nightly and reject `allocator_api`.
+The locked `zerocopy` 0.8.66 selects that API by compiler version.
+For these tools, `scripts/proof-rustflags.sh` sets `no_zerocopy_allocator_api_1_100_0` to use the same fallback as Rust 1.99.
+
 `PROOFS_JOBS` sets the worker limit for each of the Kani and model schedulers. An explicit value MUST contain decimal digits and have a numeric value from 1 through 9223372036854775807. Leading zeroes are normalized as decimal. Empty, zero, malformed, and overflow values fail before proof workers start. When unset, the existing CPU and crate-count default applies. This limit applies to each scheduler separately; it does not bound the combined Kani, model, and Lean process count.
 
 Proof: `scripts/tests/proofs_crate_paths.py::test_decimal_limit_reaches_both_schedulers` checks decimal normalization and forwarding to both schedulers. `test_invalid_limit_refuses_before_launching_proof_jobs` checks fail-fast refusal before proof workers start. Both tests run in the manual proofs stage, not in CI.
@@ -129,7 +133,7 @@ This table shows the status of each Kani harness and each property that moved to
 | Module | Property | Status | Lean theorem path |
 | --- | --- | --- | --- |
 | primitives | 4 harnesses | Verified (under 1 s each) | None |
-| primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani bound MAX_SCRIPT_LEN = 253; SHA-256 stubbed with a recording model, so the harness proves the input stream, not the digest; BIP341 leaf digests pinned by `tapleaf_hash_matches_bip341_wallet_vectors` | None |
+| primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani covers script lengths 0 through 253. It compares the length and an arbitrary byte of each input stream with the BIP341 format. It checks the tag and substitutes a fixed digest for SHA-256. The wallet vectors in `tapleaf_hash_matches_bip341_wallet_vectors` check actual digests. | None |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |
 | mempool chunk_index | `chunk_key_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/ChunkIndex.lean::chunkKey_strict_total_order` |
 | mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder` |
@@ -144,7 +148,7 @@ This table shows the status of each Kani harness and each property that moved to
 | serving view | 7 lifecycle harnesses (`QRY-01..08`, `PRJ-11`) | Kani verified; independent Lean model compiled | `docs/lean/ServingView/Safety.lean::safety_inductive` |
 | node budget | 8 lifecycle harnesses (`BUD-01..07`) | Kani verified; independent Lean model compiled | `docs/lean/NodeBudget/Safety.lean::safety_inductive` |
 | mempool settlement | 8 lifecycle harnesses (`MPS-01`, `MPS-03`) | Kani verified; independent Lean model compiled | `docs/lean/MempoolSettlement/Safety.lean::safety_inductive` |
-| node download model | Pure helpers and the handoff step: the admission rule never lends the head pool, and `take` from any 2-height state hands off each height once and in order. Each property has a separate `should_panic` negative control; a cover shows a successful take. | Kani verified (design model only); whole-step harnesses on `plan` and `frame` exhaust memory | None |
+| node download model | The admission rule keeps the head pool in reserve. In the two-height model, `take` hands off each height once and in order. It advances by the requested count on success and keeps the front on refusal. Covers exercise counts 0, 1 and 2 and a refused request. Each property has a separate `should_panic` negative control. | Kani verified (design model only). Whole-step harnesses on `plan` and `frame` exhaust memory. | None |
 | storage coin view | 9 harnesses (`coins_model/proofs.rs`): a creation is fresh only over a confirmed miss and never over an existing entry, spending a fresh entry writes no row, spending any other coin leaves a dirty tombstone, a BIP30 overwrite is never fresh, an epoch commit emits exactly the dirty rows and leaves no dirty entry, and write, fill and evict keep the view consistent | Kani covers the reference model. Random traces compare `CoinStore` with that model. This comparison is not a refinement proof | None |
 
 The node accepts the exact Epoch 9 marker (`9\n`). For initialization, the marker must be absent. Only a regular `.lock` file and a stale `.CURRENT_SCHEMA.tmp` file may be present. The offline converter reads a numeric epoch. It converts Epochs 3 through 8 directly to Epoch 9. It also supports `9 -> 9` for an engine change. Epoch 2 requires two separate runs: `2 -> 3`, then `3 -> 9`. For an Epoch 8 input, the converter performs the key-derived coin rewrite for epoch 8 without rewriting block or undo records. The node refuses the intermediate Epoch 3 datadir. Instead of conversion, the operator can replay the chain in a separate empty datadir. See the [datadir format policy](../policies/db-migration.md#operator-resync-procedure).

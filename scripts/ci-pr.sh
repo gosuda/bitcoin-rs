@@ -444,6 +444,7 @@ proofs_stage() {
     echo "==> ${kani_label}"
     (
       set -euo pipefail
+      source scripts/proof-rustflags.sh
       local -a cmd=("${kani_cmd[@]}")
       if [[ -z "${PROOFS_KANI_CMD:-}" && -n "${kani_features[$crate]:-}" ]]; then
         cmd+=(--features "${kani_features[$crate]}")

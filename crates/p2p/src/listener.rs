@@ -4919,7 +4919,9 @@ mod writer_shutdown_tests {
         let reader_stream =
             crate::CountingStream::from_connected(server, Arc::new(crate::PeerCounters::default()))
                 .expect("stream");
-        client.set_nonblocking(true).expect("nonblocking client");
+        client
+            .set_read_timeout(Some(FAILSAFE))
+            .expect("client read timeout");
         let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new(outbound_tx);
         let writer = spawn_connection_writer(

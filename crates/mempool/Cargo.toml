@@ -44,3 +44,7 @@ bitcoin-rs-mempool = { workspace = true, features = ["test-seam"] }
 [[test]]
 name = "suite"
 path = "tests.rs"
+
+[[bench]]
+name = "cluster"
+harness = false
