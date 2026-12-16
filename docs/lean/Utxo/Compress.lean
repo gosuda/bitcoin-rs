@@ -75,4 +75,17 @@ theorem roundtrip (n e : Nat) (hn : 0 < n) (he : e ≤ 9) (hcanon : e < 9 → n 
     dec (enc n e) = n * 10 ^ e :=
   dec_enc n e hn he hcanon
 
+theorem decimal_form (a limit : Nat) (ha : 0 < a) :
+    ∃ n e : Nat, 0 < n ∧ e ≤ limit ∧ (e < limit → n % 10 ≠ 0) ∧ a = n * 10 ^ e := by
+  induction limit generalizing a with
+  | zero => exact ⟨a, 0, ha, Nat.le_refl 0, by omega, by simp⟩
+  | succ limit ih =>
+    by_cases h : a % 10 = 0
+    · have hd := Nat.dvd_of_mod_eq_zero h
+      obtain ⟨n, e, positive, bounded, last, repr⟩ :=
+        ih (a / 10) (Nat.div_pos (Nat.le_of_dvd ha hd) (by decide))
+      refine ⟨n, e + 1, positive, by omega, fun lt => last (by omega), ?_⟩
+      rw [Nat.pow_succ, ← Nat.mul_assoc, ← repr, Nat.div_mul_cancel hd]
+    · exact ⟨a, 0, ha, by omega, fun _ => h, by simp⟩
+
 end Utxo.Compress

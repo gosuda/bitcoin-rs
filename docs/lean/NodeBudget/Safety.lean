@@ -274,6 +274,31 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
       | exact hMdbx
       | (intro h1; exfalso; rename_i he; exact he.1 h1)
 
+-- BUD-01, BUD-02, BUD-03, BUD-05, BUD-06, BUD-07
+theorem safety_after_actions (actions : List Action) (s : State) (h : safety s) :
+    safety (actions.foldl step s) := by
+  induction actions generalizing s with
+  | nil => exact h
+  | cons a rest ih => exact ih (step s a) (safety_inductive s a h)
+
+-- BUD-05
+theorem staged_execution_restores_accounting (s : State) (amt : Nat)
+    (room : nonReceiveCommitted s + amt ≤ totalBudget - receiveCap)
+    (images : s.stagedImages + s.reservedStagedImages + amt ≤ imageCap)
+    (safe : safety s) :
+    let reserved := step s (.reserveStagedExecution amt)
+    let allocated := step reserved (.allocateStagedExecution amt)
+    reserved.reservedStagedImages = s.reservedStagedImages + amt ∧
+    allocated.stagedImages = s.stagedImages + amt ∧
+    allocated.reservedStagedImages = s.reservedStagedImages ∧
+    step allocated (.releaseStagedExecution amt) = s := by
+  have receive := safe.2.2.2.2.1
+  have total : totalCommitted s + amt ≤ totalBudget := by
+    dsimp [totalCommitted, totalCharges, totalReserved, nonReceiveCommitted, receiveCommitted,
+      totalBudget, receiveCap, stagedBudget] at *
+    omega
+  simp [step, total, room, images, Nat.le_add_left]
+
 -- BUD-05
 theorem background_capacity_is_independent_of_receive (s : State) (amt : Nat)
     (room : nonReceiveCommitted s + amt ≤ totalBudget - receiveCap) :

@@ -91,8 +91,29 @@ General rules:
 - The model-checker run belongs to the operator-invoked `model-check-manual` workflow and to the `proofs` stage.
 - Normal Cargo suites do not run the external checker.
 
-`env -C docs/lean lake build` builds every Lean module except `docs/lean/Extracted/`.
-Compiling the extracted tree needs the Aeneas Lean library as a lake dependency, and the contract pins only the Aeneas tool asset, so that wiring remains a recorded gap.
+`env -C docs/lean lake build` checks the independent models. If `AENEAS_LEAN_PATH` is set, the default build also checks the recorded extractions and their bridges. Without that variable, Lake reports the narrower scope.
+For the extraction gate, build the Lean backend from the recorded Aeneas revision with its own `lake-manifest.json` and matching Lean toolchain.
+Set `AENEAS_LEAN_PATH` to the absolute library search path from the backend's `lake env printenv LEAN_PATH`.
+Run `env -C docs/lean lake build extractedProofs`. This target MUST fail if the path is absent or the backend cannot load.
+`scripts/check_extracted_lean.sh` compiles the three domain modules, three generated modules and their bridges in an empty directory with warnings as errors. It replays each module with `leanchecker`.
+A bridge MUST state its input bounds and any required laws for external operations. The bridge MUST NOT assume the extracted algorithm's result.
+An external operation declared but not defined by the extraction remains a trust assumption. The proofs do not verify the compiler or the linked Rust executable.
+
+- `Bridges.Rate.rate_cmp` compares the extracted result with `Mempool.FeeDiagram.rateCmp` for positive weights and representable cross products. `Bridges.Rate.transitive` derives those bounds from the signed weight and fee checks in `fee_diagram.rs`. The external conversion from `u32` to `i128` must preserve the numeric value.
+- `Bridges.Encoding.encode_into_spec` covers every `u64` value and every initial nine-byte buffer. It checks the length and the selected bytes, not the unused suffix.
+- `Bridges.Decoding.decode_spec` checks all input slices, including truncated and noncanonical encodings. It compares a value and its consumed length or a rejection, not error text. It assumes that the external `split_first` operation returns the exact head and tail or reports an empty slice. `Bridges.Decoding.roundtrip` checks that the generated decoder reads back the value and the byte count from the generated encoder.
+- `Bridges.Decompress.roundtrip` covers all amounts from zero through `MAX_MONEY`. `Utxo.Compress.decimal_form` supplies the canonical form for each positive amount. `Bridges.Compress.compress_amount_reject` checks rejection above the limit. Both proofs derive the compression limit from the external `Amount.MAX_MONEY` and `Amount.to_sat` operations. The decoder assumes successful conversion and indexing for exponents below ten. It needs successful `Option` branches only through the money limit and `then_some` only for positive, in-range amounts. The round trip does not specify the decoder for out-of-range codes.
+
+`NodeBudget.Safety` proves safety for any finite action list from a safe state and exact restoration of the previous accounting after an admitted staged execution.
+`Storage.EpochCommit` projects each transition onto one coin key. The idle and pending phases distinguish an open epoch with no pending blocks from one with pending blocks.
+An atomic disconnect supplies the previous coin value. The model does not verify the undo source, block heights, or file durability.
+For every reachable state, committed reads MUST match the durable head. A public read MUST return the published value in the idle phase and MUST report unavailability in all other phases.
+A delayed fill MUST NOT install an old coin after the durable batch changes or disconnects. The model distinguishes an unavailable read from a successful read of an absent coin.
+`Storage.EpochCommit.conditional_progress` covers infinite traces of this projection, including repeated states and cache operations.
+If the trace remains in the synced, written, or flipped phase from some point onward, the corresponding write, flip, or publication transition MUST occur arbitrarily late.
+Under these fairness assumptions, each synced epoch eventually reaches an idle state where a public read returns the durable head.
+A crash can restore the previous head instead of publishing the pending write. The theorem does not bound the delay or guarantee that a specific pending write persists.
+These proofs supplement the registered TLC runs. They do not change the required constants or replace a timeout with a pass.
 `scripts/extract_lean.sh` runs Charon and Aeneas for the listed functions and writes `docs/lean/Extracted/`.
 With `--check` it writes to a temporary directory and fails when the output differs from `docs/lean/Extracted/`.
 It also fails with exit 67 on any crate whose status is not `extracted`, except the crates named in `EXTRACT_UNEXTRACTED_ALLOW` (unset by default), and it prints each allowed failure.
@@ -136,10 +157,11 @@ This table shows the status of each Kani harness and each property that moved to
 | --- | --- | --- | --- |
 | primitives | 4 harnesses | Verified (under 1 s each) | None |
 | primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani covers script lengths 0 through 253. It compares the length and an arbitrary byte of each input stream with the BIP341 format. It checks the tag and substitutes a fixed digest for SHA-256. The wallet vectors in `tapleaf_hash_matches_bip341_wallet_vectors` check actual digests. | None |
+| CompactSize | Canonical bytes, consumed length, and rejection | Lean model and extracted functions checked under the split law above | `docs/lean/Primitives/Varint.lean::decode_encode`, `docs/lean/Bridges/Encoding.lean::encode_into_spec`, `docs/lean/Bridges/Decoding.lean::decode_spec`, `roundtrip` |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |
 | mempool chunk_index | `chunk_key_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/ChunkIndex.lean::chunkKey_strict_total_order` |
-| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder` |
-| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s) | `docs/lean/Utxo/Compress.lean::dec_enc` |
+| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s); extracted proof under the widening law above | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`, `docs/lean/Bridges/Rate.lean::transitive` |
+| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s); extracted proofs under the external laws above | `docs/lean/Utxo/Compress.lean::dec_enc`, `decimal_form`, `docs/lean/Bridges/Decompress.lean::roundtrip`, `docs/lean/Bridges/Compress.lean::compress_amount_reject` |
 | storage lease | `refusal_line_never_passes_a_mandatory_floor` | Moved to Lean (>1800 s) | `docs/lean/Storage/Lease.lean::refusal_line_never_passes_floor` |
 | storage schema epoch 3 | retired lifecycle (`RCV-09`) | Independent Lean model compiled | `docs/lean/Storage/Schema.lean::invariant_step` |
 | storage schema epoch 4 | retired lifecycle (`RCV-09`, `RCV-10`) | Independent Lean model compiled | `docs/lean/Storage/SchemaEpoch4.lean::invariant_step` |
@@ -148,7 +170,8 @@ This table shows the status of each Kani harness and each property that moved to
 | projection handoff | 8 lifecycle harnesses (PRJ-01, PRJ-02, PRJ-04, PRJ-13, IDX-08) | Kani verified; independent Lean model compiled | docs/lean/ProjectionIndex/HandoffSafety.lean::safety_inductive |
 | projection generations | 7 lifecycle harnesses (PRJ-05, PRJ-07, PRJ-09, REO-04, REO-05) | Kani verified; independent Lean model compiled | docs/lean/ProjectionIndex/GenerationsSafety.lean::safety_inductive |
 | serving view | 7 lifecycle harnesses (`QRY-01..08`, `PRJ-11`) | Kani verified; independent Lean model compiled | `docs/lean/ServingView/Safety.lean::safety_inductive` |
-| node budget | 8 lifecycle harnesses (`BUD-01..07`) | Kani verified; independent Lean model compiled | `docs/lean/NodeBudget/Safety.lean::safety_inductive` |
+| node budget | 35 bounded Rust model harnesses (`BUD-01..07`) | Kani checked 33 properties and two expected-panic controls. Lean checks the independent accounting model. | `docs/lean/NodeBudget/Safety.lean::safety_inductive`, `safety_after_actions`, `staged_execution_restores_accounting` |
+| storage epoch commit | Per-key read visibility, recovery, and conditional progress (`CMT-03`, `SYNC-05`) | Lean checked the single-key projection. Progress requires the fairness assumptions above. No TLC or implementation refinement claim. | `docs/lean/Storage/EpochCommit.lean::committed_matches_head`, `public_matches_publication`, `recovery_restores_head`, `delayed_fill_after_disconnect`, `docs/lean/Storage/EpochProgress.lean::conditional_progress`, `stalled_writer`, `crash_before_write` |
 | mempool settlement | 8 lifecycle harnesses (`MPS-01`, `MPS-03`) | Kani verified; independent Lean model compiled | `docs/lean/MempoolSettlement/Safety.lean::safety_inductive` |
 | node download model | The admission rule keeps the head pool in reserve. In the two-height model, `take` hands off each height once and in order. It advances by the requested count on success and keeps the front on refusal. Covers exercise counts 0, 1 and 2 and a refused request. Each property has a separate `should_panic` negative control. | Kani verified (design model only). Whole-step harnesses on `plan` and `frame` exhaust memory. | None |
 | storage coin view | 9 harnesses (`coins_model/proofs.rs`): a creation is fresh only over a confirmed miss and never over an existing entry, spending a fresh entry writes no row, spending any other coin leaves a dirty tombstone, a BIP30 overwrite is never fresh, an epoch commit emits exactly the dirty rows and leaves no dirty entry, and write, fill and evict keep the view consistent | Kani covers the reference model. Random traces compare `CoinStore` with that model. This comparison is not a refinement proof | None |
