@@ -583,6 +583,32 @@ impl KvSnapshot for MdbxSnapshot<'_> {
             .transpose()
     }
 
+    fn visit_prefix_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        max_row_bytes: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<(), BoundedReadError> {
+        check_key(prefix)?;
+        let mut cursor = self
+            .tx
+            .cursor(self.store.db_for_cf(cf)?)
+            .map_err(StorageError::backend)?;
+        let mut row = cursor
+            .set_range::<Cow<'_, [u8]>, Cow<'_, [u8]>>(prefix)
+            .map_err(StorageError::backend)?;
+        while let Some((key, value)) = row {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            crate::error::check_row_size(&key, &value, max_row_bytes)?;
+            visit(&key, &value);
+            row = cursor.next().map_err(StorageError::backend)?;
+        }
+        Ok(())
+    }
+
     fn last_prefix_from_bounded(
         &self,
         cf: ColumnFamily,
