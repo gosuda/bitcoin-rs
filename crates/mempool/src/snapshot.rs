@@ -1561,6 +1561,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn import_and_restore_accept_exactly_fourteen_days_but_not_one_second_more() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, _) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        let txid = parent.txid();
+        source.submit_transaction(Arc::new(parent), AdmissionOrigin::Rpc, None, NOW, &chain)?;
+        save(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let cutoff = NOW + 14 * 86_400;
+        for (now, expected) in [(cutoff, true), (cutoff + 1, false)] {
+            let live = gateway(MempoolLimits::default(), None);
+            let options = ImportOptions {
+                now,
+                ..import_options()
+            };
+            let report = import(dir.path(), &live, &chain, options)?.ok_or("missing snapshot")?;
+            assert_eq!(report.imported, usize::from(expected));
+            assert_eq!(live.read().contains_txid(&txid), expected);
+
+            let restored = gateway(MempoolLimits::default(), None);
+            let report = restore(
+                dir.path(),
+                &restored,
+                Network::Regtest,
+                &chain,
+                now,
+                DEFAULT_MAX_BYTES,
+                deadline(),
+            )?
+            .ok_or("missing snapshot")?;
+            assert_eq!(report.restored, usize::from(expected));
+            assert_eq!(restored.read().contains_txid(&txid), expected);
+        }
+        Ok(())
+    }
+
     // POL-02, POL-03, POL-04
     #[test]
     fn live_import_rechecks_coins_scripts_fees_and_dates_without_saved_deltas() -> TestResult {
@@ -1954,6 +1996,18 @@ mod tests {
                 },
             },
         );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(std::fs::read(&live)?, original);
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+
+        let prepared = prepare(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let result = prepared.publish_with_sync(crate::fee_history::sync_dir, &|| true);
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
         assert_eq!(std::fs::read(live)?, original);
         assert_eq!(dir.path().read_dir()?.count(), 1);
