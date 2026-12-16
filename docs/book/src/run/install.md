@@ -51,7 +51,7 @@ $ ./target/release/bitcoin-rs --version
 bitcoin-rs daemon version 0.15.0
 ```
 
-The flag runs before any config or data-directory work, so it is safe on a machine with no datadir. The string is this node's own name and workspace version, not Bitcoin Core's version and not Core's license paragraph.
+The flag runs before any config or data-directory work, so it is safe on a machine with no data directory. The string is this node's own name and workspace version, not Bitcoin Core's version and not Core's license paragraph.
 
 ```sh
 $ ./target/release/bitcoin-rs --help

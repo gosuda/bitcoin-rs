@@ -31,7 +31,7 @@ At boot, `cap_global_thread_pool` (`lifecycle.rs`) initializes the global Rayon 
 
 The event loop waits for shutdown, the one-second sync timer, or a peer wake. It sends a coalesced wake to the chain writer, which runs `BlockSync::tick` and records its duration in `node.event_loop.tick_seconds`. The writer allows one pending wake. The event loop can continue while the writer applies blocks.
 
-`BlockSync::emit_sync_progress` (`crates/node/src/p2p/sync/telemetry.rs`) logs the applied height, header height, gap, live peers, and IBD state; it logs a `sync progress: frontier cannot advance` warning instead when the plan reports a stall reason other than being at the tip. The trace below shows both shapes of the line.
+`BlockSync::emit_sync_progress` (`crates/node/src/p2p/sync/telemetry.rs`) logs the applied height, header height, gap, live peers, and IBD state; it logs a `sync progress: frontier cannot advance` warning instead when the plan reports a stall reason other than being at the tip. The trace below shows normal progress during and after IBD, not the stall warning.
 
 ## Chain feed: stable hint and settled poll
 
@@ -159,7 +159,7 @@ From the same run, the lines that show the runtime working, with boot noise remo
 20:20:15.890213 INFO sync progress applied_height=101 header_height=101 peers=0 ibd=false
 ```
 
-The 101 blocks between the second and third progress lines came from one `generatetoaddress 101` call; the progress line carries `gap` only while in IBD, matching `emit_sync_progress` (`crates/node/src/p2p/sync/telemetry.rs`). No DNS seeds resolve in this sandbox (`DNS bootstrap unavailable`), so `peers=0` throughout; block sync itself, the window and staging machinery, is owned by [header-sync-and-block-download](header-sync-and-block-download.md).
+The 101 blocks between the first and second progress lines came from one `generatetoaddress 101` call; the progress line carries `gap` only while in IBD, matching `emit_sync_progress` (`crates/node/src/p2p/sync/telemetry.rs`). No DNS seeds resolve in this sandbox (`DNS bootstrap unavailable`), so `peers=0` throughout; block sync itself, the window and staging machinery, is owned by [header-sync-and-block-download](header-sync-and-block-download.md).
 
 ## Where it is proven
 

@@ -22,7 +22,7 @@ accept (mio poll, nonblocking listener)
        dispatch_http_request                    server.rs
 ```
 
-Framing limits are constants at the top of `server.rs`: a 16 KiB head budget with at most 100 headers, a 16 MiB body cap, a 10 second head timeout, and a 60 second body timeout. The deadlines ride on `RequestDeadlineStream`, a wrapper that adjusts the socket read timeout between the head and body phases, so an idle keep-alive gap never consumes the next request's budget. `POST` without `Content-Length` is a framing error, `Transfer-Encoding` is refused outright, and two conflicting `Content-Length` values abort the request. A partial request line is answered with `400 invalid request: malformed http request` when the 10 second budget expires; the trace below shows the measured 10.1 seconds.
+Framing limits are constants at the top of `server.rs`: a 16 KiB head budget with at most 100 headers, a 16 MiB body cap, a 10 second head timeout, and a 60 second body timeout. The deadlines ride on `RequestDeadlineStream`, a wrapper that adjusts the socket read timeout between the head and body phases, so an idle keep-alive gap never consumes the next request's budget. `POST` without `Content-Length` is a framing error, `Transfer-Encoding` is refused outright, and two conflicting `Content-Length` values abort the request. A partial request line is answered with `400 invalid request: malformed http request` when the 10 second budget expires.
 
 `classify` in `server.rs` recognizes `GET /healthz` and `GET /readyz` as readiness probes. Other methods on those paths return 404. The `/rest/` prefix routes to REST, and `/api` and `/esplora` select the two Esplora APIs. Other POST requests, including `POST /`, route to JSON-RPC.
 
@@ -108,7 +108,7 @@ The accept loop tracks every live connection in `ConnectionTracker` (`server.rs`
 rpc connections exceeded the drain deadline pending=M
 ```
 
-After a timeout the listener joins only workers that have finished. In the trace below, the idle keep-alive connection closed before the deadline. Idle-accept behavior, including prompt cancellation with a connected idle socket, is pinned by `serve_accept_loop_cancels_promptly_on_idle_socket` (`crates/wire/src/server.rs`).
+After a timeout the listener joins only workers that have finished. Idle-accept behavior, including prompt cancellation with a connected idle socket, is pinned by `serve_accept_loop_cancels_promptly_on_idle_socket` (`crates/wire/src/server.rs`).
 
 ## Worked trace
 

@@ -22,7 +22,7 @@ both sides reach Step::Established with the same 32-byte session id
 
 Both sides call `shared_secret` with their party role (`crates/p2p/src/bip324/keys.rs`), and `KeyMaterial::derive` expands seven outputs from HKDF-SHA256 salted with `bitcoin_v2_shared_secret` plus the 4-byte network magic: one length-cipher key and one packet-cipher key per direction, 32 bytes that split into the two 16-byte garbage terminators, and the session id. `Session::new` hands each side its own direction and keeps the peer's terminator for scanning.
 
-The garbage is not trusted by itself. The first sealed packet uses the sender's own garbage as its AEAD associated data, so a peer that fabricates garbage or sends none fails authentication on the version packet (`the_first_packet_must_authenticate_the_garbage_sent` in `crates/p2p/src/bip324/handshake.rs`). The terminator scan itself reads each inbound byte at most once: `partial_match` keeps only the longest suffix that could still complete the terminator (`handshake.rs`), and garbage longer than 4095 bytes fails with `BIP324 garbage terminator not found within the garbage limit` (`MAX_GARBAGE_LEN` at `handshake.rs`, `TransportError::TerminatorNotFound` at `crates/p2p/src/bip324.rs`).
+The first sealed packet uses the sender's own garbage as its AEAD associated data, so a peer that fabricates garbage or sends none fails authentication on the version packet (`the_first_packet_must_authenticate_the_garbage_sent` in `crates/p2p/src/bip324/handshake.rs`). The terminator scan itself reads each inbound byte at most once: `partial_match` keeps only the longest suffix that could still complete the terminator (`handshake.rs`), and garbage longer than 4095 bytes fails with `BIP324 garbage terminator not found within the garbage limit` (`MAX_GARBAGE_LEN` at `handshake.rs`, `TransportError::TerminatorNotFound` at `crates/p2p/src/bip324.rs`).
 
 The session id is the only man-in-the-middle check BIP324 has. Both sides derive the same 32 bytes (`keys.rs`), comparing them out of band is the only detection there is, and BIP324 authenticates no peer, so a failed handshake never becomes a misbehavior report (`crates/p2p/src/transport.rs`). `getpeerinfo` publishes the negotiated id in hex for exactly that comparison (`P2P-11`).
 
@@ -154,7 +154,7 @@ A peer that connects and closes before answering produces the inbound failure li
 {"level":"WARN","fields":{"message":"p2p inbound handshake failed","peer_addr":"127.0.0.1:52216","error":"io error: unexpected end of file"},"target":"bitcoin_rs_p2p::listener"}
 ```
 
-The decoder behind the v2 half runs under cargo. This test seals one decoy packet with the ignore bit, then a real packet, and asserts the reader yields `None` for the decoy and the payload for the real one:
+This test seals one decoy packet with the ignore bit, then a real packet, and asserts the reader yields `None` for the decoy and the payload for the real one:
 
 ```console
 $ cargo test -p bitcoin-rs-p2p a_decoy_packet_yields_none_and_the_next_packet_still_arrives -- --nocapture

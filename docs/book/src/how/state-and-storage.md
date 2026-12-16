@@ -18,7 +18,7 @@ data-dir/
   mempool-snapshot.dat      optional clean-shutdown pool snapshot
 ```
 
-`.lock` holds a POSIX record lock (`F_SETLK`), which does not conflict with the `flock` that binaries from before this change take. Stop the old process before starting the new one during an upgrade or downgrade; overlapping binaries can otherwise open the same data directory.
+Older binaries lock `.lock` with `flock`. That lock does not block this version's POSIX record lock (`F_SETLK`), so both versions can open the same data directory at once. When you upgrade or downgrade, stop the running process before you start the other version.
 
 The key-value layer is one trait, `KvStore`, with `get`, ordered `iter_prefix`, bounded prefix scans, point-in-time `snapshot`, and one buffered write batch applied by `write`, `write_deferred`, or `write_durable`. `bitcoin-rs-storage` is the only crate allowed to depend on an engine crate (`ARCH-02`). The engine is selected at runtime by `storage.backend`: `rocksdb` (the default, always compiled), `surrealkv` (when compiled with cargo feature `surrealkv`), and `mdbx` (when compiled with cargo feature `mdbx`); `fjall` or `redb` fail at startup with `unsupported storage backend <value>`. If a datadir was created by a different engine, the node refuses startup with `<namespace> was created by <found>; start with --storage-backend <found> or convert with bitcoin-rs-storage-convert`. Datadirs from retired engines convert offline with `bitcoin-rs-storage-convert --from <old> --to <new>`.
 

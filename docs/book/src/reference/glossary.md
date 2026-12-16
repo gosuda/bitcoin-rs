@@ -44,7 +44,7 @@ The project's shared vocabulary is [`CONCEPTS.md`](https://github.com/gosuda/bit
 
 **Paused getdata tail.** The unserved remainder of one `getdata` that stopped because the session could not reserve send credit. It stays in request order, misses go out in one `notfound` after a reservation, and reads stay held until the tail is served or the session ends at 20 minutes.
 
-**Peer socket.** A connected P2P TCP stream after accept or dial. `CountingStream` owns its posture: it disables Nagle once, then wraps the stream so handshake, reads, and writes all count into one `PeerCounters`.
+**Peer socket.** A connected P2P TCP stream after accept or dial. `CountingStream` disables Nagle once, then wraps the stream so handshake, reads, and writes all count into one `PeerCounters`.
 
 **Provably unspendable output.** An output whose `scriptPubKey` starts with `OP_RETURN` or exceeds `MAX_SCRIPT_SIZE`. The UTXO set never admits it, and the snapshot codec records that admission rule under the tag `bitcoin-rs-utxo-spendable-v1`.
 

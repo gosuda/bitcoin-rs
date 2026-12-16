@@ -14,8 +14,6 @@ The dependency column is the normal (non-dev) edge set from `cargo metadata --no
 0  core      consensus
 ```
 
-Dependencies point down. No crate may depend on a crate in a higher layer, and a cycle fails the gate even inside one layer.
-
 Layer 0 holds protocol types and validation with no storage, network, or filesystem I/O. Layer 1 is the only place an engine driver exists; everything above it reads and writes through `KvStore`. Layer 2 holds domain state and services, with `bitcoin-rs-chain` as the authoritative applied-chain owner. Layer 3 is the external protocol surface, and it reaches state only through capabilities passed in by the node. Layer 4 assembles the runtime or ships offline tooling; no other crate may depend on it.
 
 On the resolved graph, the gate checks that no edge points upward, that below Layer 4 the only same-layer edge is `index -> chain`, that forbidden cross-crate edges (such as `p2p -> storage`, `mempool -> storage`, and `e2e -> wire`) are absent, and that no cycle exists even inside one layer. `ARCH-06` requires a gate-table update, a contract update, and a passing `g17_dependency_direction` run for any new crate or edge.

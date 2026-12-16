@@ -29,7 +29,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 
 `all` deliberately omits `proofs`. CI runners carry no Kani, Lean, or Aeneas toolchain. Run `proofs` yourself when you change a module with a `proofs.rs` file, a `*_model.rs` model, or a Lean file.
 
-The clippy profiles are not one command. They can be run as a whole or split into lanes: `services` and `node-runtime`. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features, checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. A clippy run over only the workspace misses those per-crate feature sets.
+The Clippy checks split into lanes: `services` and `node-runtime`. Run both by default or select one by name. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features, checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. A clippy run over only the workspace misses those per-crate feature sets.
 
 CI passes the individual `test-crates` selectors `storage-engine`, `index`, `node`, and `wire` alongside `silent-payments` and `consensus-chain`; locally, `storage` still combines the `storage-engine` and `index` profiles, and `node-wire` still combines the `node` and `wire` profiles. The test lanes use `cargo nextest` when it is installed and fall back to `cargo test --no-fail-fast` without it. The two runners are not identical in coverage: `cargo nextest` does not run doctests, while the `cargo test` fallback in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
 
@@ -73,7 +73,7 @@ $ ./scripts/ci-pr.sh contracts
      Running `target/debug/contract-index --check`
 ```
 
-A nonzero exit names the failing profile. `deep` keeps going after a failure and reports every failing profile at the end. `all` runs every subcommand and reports the total at the end.
+A nonzero exit names the failing profile. `deep` keeps going after a failure and reports every failing profile at the end. `all` runs only `fmt`, `deep`, `deny`, and `contracts` and reports the total at the end.
 
 A skipped test is not a pass. A lane that cannot run for a host reason is reported as `BLOCKED` by its owner, and `BLOCKED` is never green.
 

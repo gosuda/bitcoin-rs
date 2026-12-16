@@ -40,7 +40,7 @@ BIP434 feature negotiation is experimental and draft-pinned at protocol `70017`.
 
 ## Out of scope by policy
 
-The wallet-only class excludes wallet secrets and per-user wallet state. Hosted remote scanners belong to the WIP BIP352 index-server design, not to the descriptor BIPs. PSBT signing roles beyond key-free combine and finalize helpers need a policy change before they become node features. Sidechain enforcement and mnemonic or seed handling stay outside this node.
+The wallet-only class excludes wallet secrets and per-user wallet state. Hosted remote scanners belong to the in-progress BIP352 index-server design, not to the descriptor BIPs. PSBT signing roles beyond key-free combine and finalize helpers need a policy change before they become node features. Sidechain enforcement and mnemonic or seed handling stay outside this node.
 
 ## Update the matrix with the code
 
