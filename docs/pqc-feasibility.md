@@ -498,8 +498,10 @@ Xeon Gold 6138 processors, rustc 1.100.1 and the optimized `test` profile.
 Each timing shows the median of five run medians and their range in
 microseconds. Each run used five uncached validations per case. The
 valid case ran in a separate child. The rejection cases ran in the
-parent. All columns time the script call, including preparation and
-failure selection. They do not isolate the cost of one opcode.
+parent. All columns time only `verify_block_input_scripts`, including
+failure selection. They exclude serialization, parsing and `BlockView`
+setup. The separate rejection interval labelled `including parsing`
+includes those costs. No column isolates the cost of one opcode.
 
 | Workload | Workers | Valid | First signature changed | Last signature changed |
 | --- | ---: | ---: | ---: | ---: |
@@ -521,7 +523,8 @@ PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=1 \
 ```
 
 Run `ml-dsa-44`, `slh-dsa-sha2-128s`, `falcon-512`, `schnorr` and `mixed`
-separately, in that order. For `mixed`, set `max-inputs=4` for 16 checks.
+separately, in that order. For `mixed`, set `max-inputs=4 max-checks=4`
+for a total of 16 checks.
 For each case, set `RAYON_NUM_THREADS` first to `1`, then to `4`.
 Repeat the sequence five times. Reverse both the case order and the
 worker order on the second and fourth passes. The table shows both
