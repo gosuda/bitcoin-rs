@@ -192,7 +192,7 @@ struct RecodedRecord {
     hash: [u8; 32],
 }
 
-fn block_file_number(name: &str) -> Option<u32> {
+pub(crate) fn block_file_number(name: &str) -> Option<u32> {
     let digits = name.strip_prefix("blk")?.strip_suffix(".dat")?;
     if digits.len() < 5 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
