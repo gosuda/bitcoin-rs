@@ -191,6 +191,67 @@ mod admission {
         Ok(())
     }
 
+    // MPL-01, MPL-04
+    #[test]
+    fn admission_reaches_install_gate_and_commits_once() -> Result<(), TestError> {
+        let pool = Arc::new(parking_lot::RwLock::new(Mempool::new(
+            MempoolLimits::default(),
+        )));
+        let gateway = Arc::new(MempoolGateway::new(
+            pool,
+            None,
+            ValidationEngine::Native,
+            None,
+        ));
+        let prev = outpoint(1, 0);
+        let tx = tx_one_input(
+            prev,
+            true_redeem_script_sig(),
+            Vec::new(),
+            99_000,
+            P2PKH_SCRIPT.to_vec(),
+        );
+        let txid = tx.txid();
+        let context = PackageTxContext {
+            fee: 1_000,
+            vsize: u32::try_from(tx.vsize())?,
+            sigop_cost: 0,
+            missing_inputs: false,
+        };
+        let prevouts = vec![(
+            prev,
+            TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: Script::from_bytes(p2sh_true_script()),
+            },
+        )];
+        let request = admission_request(&gateway, &tx, context, prevouts);
+        let gate = bitcoin_rs_consensus::test_gate::arm("mempool::before_install");
+        let controller =
+            thread::spawn(move || gate.wait_reached(std::time::Duration::from_secs(10)));
+        let result = gateway.admit_transaction(request);
+        controller
+            .join()
+            .map_err(|_| "install gate controller panicked")?
+            .map_err(|_| "admission did not reach the install gate")?;
+
+        let AdmitOutcome::Committed(committed) = result? else {
+            return Err("expected a new transaction".into());
+        };
+        assert!(
+            committed
+                .changes
+                .iter()
+                .map(|change| change.txid)
+                .eq([Hash256::from(txid)])
+        );
+        let pool = gateway.read();
+        assert_eq!(pool.sequence_number(), 1);
+        assert_eq!(pool.len(), 1);
+        assert!(pool.contains_txid(&txid));
+        Ok(())
+    }
+
     // POL-04
     #[test]
     fn p2sh_sigop_cost_exceeds_standard_limit() {

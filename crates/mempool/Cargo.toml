@@ -15,7 +15,7 @@ workspace = true
 [features]
 
 default = []
-test-seam = []
+test-seam = ["bitcoin-rs-consensus/test-seam"]
 
 [dependencies]
 bitcoin-rs-consensus.workspace = true
