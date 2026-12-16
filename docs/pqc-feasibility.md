@@ -336,23 +336,26 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The node checks
-the scripts of one input on one thread. It checks the inputs of a block in
-parallel only when the block has 32 or more inputs
-(`MIN_PARALLEL_SCRIPT_CHECKS`). Thus each post-quantum block above, and the
-31-input Schnorr block, runs on one thread, although the pool has 80 threads.
-Compare the post-quantum rows with the Schnorr rows that run on one thread, not
-with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
-the block weight limit, because 31 inputs hold at most 31 × 999 checks.
+The table reports historical measurements. It records the size of each
+thread pool, not which workers ran the checks. The stack limit allows at
+most 999 such checks in one input. The 31-input Schnorr block is below the
+block weight limit because 31 inputs hold at most 31 × 999 checks.
 
-Only the 41-input Schnorr row on 80 threads validates in parallel. Its peak RSS
-is 41.9 MiB more than the peak of the same block on one thread (12.1 MiB). The
-worker pool started before the reset, so the start of the pool is not in this
-difference. The harness does not divide it between thread stacks and allocator
-state. This peak also depends on the number of validations: one diagnostic run
-of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
-validation had a peak of 12.0 MiB. The table gives the peak over seven
-validations.
+Use the 41-input Schnorr row with a one-thread pool for the serial
+comparison. Do not use an 80-thread pool as a single-thread baseline.
+
+The current node counts prepared input checks, not inputs in the block.
+It uses a parallel iterator for 16 or more prepared input checks
+(`MIN_PARALLEL_SCRIPT_CHECKS`) and a sequential iterator for fewer checks.
+The table does not establish the threshold in the measured binary.
+
+For the same 41-input Schnorr block, peak RSS with an 80-thread pool was
+41.9 MiB higher than with a one-thread pool (12.1 MiB). The pool started
+before the reset, so startup did not contribute to the difference. The
+harness did not separate thread stacks from allocator state. The table
+reports the peak over seven validations. In diagnostic runs with one
+validation, peak RSS was 36.2 MiB with an 80-thread pool and 12.0 MiB with
+a one-thread pool.
 
 Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
 The Falcon-512 signatures come from `fn-dsa-sign` 0.3.0, a dev dependency.
@@ -738,8 +741,10 @@ and signing in external processes.
    other hardware.
 7. Not applicable. The experiment adds no legacy restriction.
 8. Not applicable. The experiment has no circuit breaker.
-The next implementation milestone is the isolated commitment and verifier
-experiment. Legacy sunsets and any hard fork require their own decisions.
+
+The isolated commitment and verifier experiment is implemented on regtest
+under #1896. It is not a migration deployment. Legacy sunsets and any hard
+fork require their own decisions.
 
 [baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
 [bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89
