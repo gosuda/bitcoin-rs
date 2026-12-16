@@ -3,6 +3,8 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use thiserror::Error;
 
+mod bounded;
+
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FeeDiagramError {
     #[error("fee diagram arithmetic overflow")]
@@ -129,20 +131,27 @@ fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<Vec<usize>, Fe
     if fees.len() != parents.len() {
         return Err(FeeDiagramError::Dependencies);
     }
+    let mut ordered = true;
     for (index, (fee, ancestors)) in fees.iter().zip(parents).enumerate() {
         if fee.weight == 0 || i32::try_from(fee.weight).is_err() {
             return Err(FeeDiagramError::Weight);
         }
         FeeWeight::default().checked_add(*fee)?;
-        if ancestors
-            .iter()
-            .any(|&parent| parent >= fees.len() || parent == index)
-        {
-            return Err(FeeDiagramError::Dependencies);
+        for &parent in ancestors {
+            if parent >= fees.len() || parent == index {
+                return Err(FeeDiagramError::Dependencies);
+            }
+            ordered &= parent < index;
         }
     }
     let members: Vec<_> = (0..fees.len()).collect();
     let _ = sum_members(fees, &members)?;
+    if ordered {
+        return Ok(members);
+    }
+    if fees.len() <= bounded::LIMIT {
+        return bounded::initial_order(parents, members);
+    }
     topological(parents, &members)
 }
 
@@ -262,6 +271,9 @@ pub(crate) fn linearize(
 ) -> Result<Vec<Chunk>, FeeDiagramError> {
     let order = validate(fees, parents)?;
     if let Some(chunks) = prefix_chunks(order, fees, parents)? {
+        return Ok(chunks);
+    }
+    if let Some(chunks) = bounded::linearize(fees, parents)? {
         return Ok(chunks);
     }
     let mut remaining = vec![true; fees.len()];
@@ -668,6 +680,51 @@ mod tests {
         let fees = values(&[(max, 1), (-max, 1), (-max, 1), (max, 1)]);
         let parents = [vec![], vec![0], vec![1], vec![2]];
         assert_eq!(linearize(&fees, &parents), Err(FeeDiagramError::Arithmetic));
+    }
+
+    // POL-05
+    #[test]
+    fn shared_parent_requires_rerouting_the_first_child() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(3, 1), (1, 1), (-3, 1), (-1, 1)]);
+        let parents = [vec![2, 3], vec![2], vec![], vec![]];
+        assert_eq!(
+            linearize(&fees, &parents)?,
+            [Chunk {
+                members: vec![2, 1, 3, 0],
+                total: FeeWeight { fee: 0, weight: 4 },
+            }]
+        );
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn tied_closures_prefer_size_then_sorted_members_before_dependency_order()
+    -> Result<(), FeeDiagramError> {
+        let high = i128::from(u64::MAX) + i128::from(i64::MAX);
+        let mut fees = vec![
+            FeeWeight {
+                fee: high,
+                weight: 1
+            };
+            64
+        ];
+        let mut parents = vec![Vec::new(); 64];
+        for (i, row) in parents.iter_mut().take(31).enumerate() {
+            *row = vec![63 - i, 63 - i];
+            fees[63 - i].fee = -high;
+        }
+        fees[31].fee = 0;
+        fees[32].fee = 0;
+        let chunks = linearize(&fees, &parents)?;
+        let mut expected = vec![vec![31], vec![32]];
+        expected.extend((0..31).map(|i| vec![63 - i, i]));
+        assert!(chunks.iter().all(|x| x.total.fee == 0));
+        assert_eq!(
+            chunks.into_iter().map(|x| x.members).collect::<Vec<_>>(),
+            expected
+        );
+        Ok(())
     }
 
     #[test]
