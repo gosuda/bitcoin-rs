@@ -124,7 +124,10 @@ impl Worker {
                     ..
                 })),
             ) => {
-                tracing::warn!(height, %error, "disconnected filter history unavailable");
+                log::warn!(
+                    target: "projection",
+                    "disconnected filter history unavailable at height {height}: {error}"
+                );
             }
             Err(error) => return Err(error),
         }
@@ -191,9 +194,10 @@ impl Worker {
             {
                 return Ok(ControlFlow::Break(()));
             }
-            tracing::warn!(
-                height = block.height,
-                "disconnected filter has no retained parent"
+            log::warn!(
+                target: "projection",
+                "disconnected filter at height {} has no retained parent",
+                block.height
             );
             return Ok(ControlFlow::Continue(()));
         };
