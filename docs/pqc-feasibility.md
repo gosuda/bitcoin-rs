@@ -571,6 +571,15 @@ It must also show that hard mode continues to accept valid protected spends
 while rejecting the specified unsupported legacy class.
 No such execution evidence is established by this documentation change.
 
+Run the isolated regtest experiment with
+`cargo test --locked -p bitcoin-rs-chain --lib deployment::tests::circuit_breaker`.
+It uses the header tree to compare the trigger hash on the candidate's parent
+branch. It checks both tip switches and replay in a different insertion order.
+The trigger block stays soft. Its descendants enter hard mode at the trigger
+height plus a nonzero delay. The bounded ancestry lookup fails if the ancestor
+is unavailable. The spend comparison takes signature validity as an input.
+It does not verify a signature, validate a block, or change production rules.
+
 ## What can be mandatory
 
 The classifications below follow from the validity-set test above.
