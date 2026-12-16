@@ -14,6 +14,9 @@ use crate::{
 
 pub(crate) const MAX_ADMISSION_RETRIES: usize = 4;
 
+#[cfg(test)]
+const ORPHAN_WAIT: &str = "mempool::import::orphan_wait";
+
 #[derive(Clone, Copy)]
 pub(crate) enum AdmissionFence<'a> {
     Stable,
@@ -635,6 +638,8 @@ impl MempoolGateway {
                             || Some((self.pool.try_read()?, self.lifecycle.try_lock()?)),
                             |end| {
                                 let pool = self.pool.try_read_until(end)?;
+                                #[cfg(test)]
+                                bitcoin_rs_consensus::test_gate::point(ORPHAN_WAIT);
                                 Some((pool, self.lifecycle.try_lock_until(end)?))
                             },
                         )
@@ -2277,18 +2282,6 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
 
-        struct ConfirmedAtHandoff(AtomicBool);
-        impl AdmissionChain for ConfirmedAtHandoff {
-            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
-                Some(ChainAdmissionSnapshot::default())
-            }
-
-            fn is_confirmed(&self, _: Txid) -> Option<bool> {
-                self.0.store(true, Ordering::Release);
-                Some(true)
-            }
-        }
-
         let gateway = gateway();
         let (parent, child) = parent_and_child();
         assert!(matches!(
@@ -2302,38 +2295,50 @@ mod tests {
             Ok(SubmitOutcome::Held { .. })
         ));
         gateway.chain_changed(&[parent.txid()]);
-        let chain = ConfirmedAtHandoff(AtomicBool::new(false));
         let cancelled = AtomicBool::new(false);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let lifecycle = gateway.lifecycle.lock();
+        let bound = Duration::from_secs(3);
         std::thread::scope(|scope| {
-            let admission = scope.spawn(|| {
+            let (armed, gate) = std::sync::mpsc::sync_channel(1);
+            let (gateway, child, cancelled) = (&gateway, &child, &cancelled);
+            let lifecycle = gateway.lifecycle.lock();
+            let admission = scope.spawn(move || {
+                assert!(
+                    armed
+                        .send(bitcoin_rs_consensus::test_gate::arm(ORPHAN_WAIT))
+                        .is_ok()
+                );
                 gateway.submit_import(
-                    Arc::clone(&child),
+                    Arc::clone(child),
                     1,
-                    &chain,
+                    &Confirmed(Coins(vec![])),
                     SnapshotBudget {
-                        deadline,
+                        deadline: Instant::now() + bound,
                         cancelled: &|| {
                             assert!(!gateway.pool.is_locked());
-                            cancelled.load(Ordering::Acquire)
+                            let stopped = cancelled.load(Ordering::Acquire);
+                            if stopped {
+                                assert!(gateway.lifecycle.try_lock().is_some());
+                            }
+                            stopped
                         },
                     },
                 )
             });
-            while !chain.0.load(Ordering::Acquire) || !gateway.pool.is_locked() {
-                assert!(
-                    Instant::now() < deadline,
-                    "import never waited for the orphan table"
-                );
-                std::thread::yield_now();
-            }
+            let Ok(gate) = gate.recv_timeout(bound) else {
+                panic!("import did not arm the orphan wait");
+            };
+            assert!(
+                gate.wait_reached(bound).is_ok(),
+                "import did not reach the contended orphan wait"
+            );
+            assert!(gateway.pool.try_write().is_none());
             cancelled.store(true, Ordering::Release);
             drop(lifecycle);
-            assert!(matches!(
-                admission.join(),
-                Ok(Err(SubmitError::RetryExhausted))
-            ));
+            drop(gate);
+            let Ok(result) = admission.join() else {
+                panic!("import worker panicked");
+            };
+            assert_eq!(result, Err(SubmitError::RetryExhausted));
         });
         let retried = gateway.retry_orphans(&Confirmed(Coins(vec![])), 2);
         assert_eq!(retried.len(), 1);

@@ -32,6 +32,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 bitcoin.workspace = true
+bitcoin-rs-consensus = { workspace = true, features = ["test-seam"] }
 proptest.workspace = true
 # Own integration tests are a separate crate: the lib compiles there without
 # `cfg(test)`, so the cross-crate admission park seam must arrive through the
