@@ -31,3 +31,7 @@ class ProofRustflagsTest(unittest.TestCase):
                 else:
                     expected = f"{encoded}\x1f{CFG}" if encoded else CFG
                     self.assertEqual(flags["CARGO_ENCODED_RUSTFLAGS"], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -49,7 +49,6 @@ fn stub_finish(_engine: Sha256) -> [u8; 32] {
     [0_u8; 32]
 }
 
-/// One arbitrary position covers every stream byte and the zero padding.
 fn observe_byte() -> usize {
     let index: usize = kani::any();
     kani::assume(index < RECORDER_CAP);
@@ -109,8 +108,6 @@ fn expected_stream_byte(index: usize, leaf_version: u8, script: &[u8]) -> u8 {
     }
 }
 
-/// The backing buffer has room for the longest script at either header width.
-/// Only the prefix ending at the actual script length enters the hash.
 fn concatenation(
     leaf_version: u8,
     script_buf: &[u8; MAX_SCRIPT_LEN],
