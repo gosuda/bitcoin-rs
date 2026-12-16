@@ -853,6 +853,28 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             .transpose()
     }
 
+    fn visit_prefix_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        max_row_bytes: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<(), crate::BoundedReadError> {
+        let mut options = ReadOptions::default();
+        options.set_iterate_range(PrefixRange(prefix));
+        let mut rows = self
+            .snapshot
+            .raw_iterator_cf_opt(self.db.cf_handle(cf)?, options);
+        rows.seek_to_first();
+        while let Some((key, value)) = rows.item() {
+            crate::error::check_row_size(key, value, max_row_bytes)?;
+            visit(key, value);
+            rows.next();
+        }
+        rows.status().map_err(StorageError::backend)?;
+        Ok(())
+    }
+
     fn last_prefix_from_bounded(
         &self,
         cf: ColumnFamily,
@@ -928,7 +950,7 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
         Ok(Box::new(
             iterator
                 .map(|item| {
-                    item.map(|(key, value)| (key.to_vec(), value.to_vec()))
+                    item.map(|(key, value)| (key.into_vec(), value.into_vec()))
                         .map_err(StorageError::backend)
                 })
                 .take_while(move |item| match item {
@@ -1080,6 +1102,65 @@ mod bounded_snapshot_tests {
                 .get_many_sorted_bounded(cf, &[b"c", b"a"], 5)
                 .is_err()
         );
+        Ok(())
+    }
+
+    // BUD-01
+    #[test]
+    fn bounded_visit_uses_snapshot_order_and_stops_before_an_oversized_row()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let disk = RocksDbStore::open(dir.path())?;
+        let memory = crate::memory_kv::MemoryKvStore::default();
+        let cf = ColumnFamily::TxDir;
+        let data: &[(&[u8], &[u8])] = &[
+            (b"a", b"outside"),
+            (b"p", b"one"),
+            (b"p\0", b"ok"),
+            (b"px", b"big"),
+            (b"py", b"ok"),
+            (b"q", b"outside"),
+            (b"\xff", b"end"),
+            (b"\xff\xff", b"last"),
+        ];
+        let stores: [&dyn KvStore; 2] = [&disk, &memory];
+        for store in stores {
+            for &(key, value) in data {
+                store.put(cf, key, value)?;
+            }
+            let snapshot = store.snapshot()?;
+            store.put(cf, b"px", b"x")?;
+            let mut rows = Vec::new();
+            let collect = |prefix: &[u8], limit, rows: &mut Vec<_>| {
+                snapshot.visit_prefix_bounded(cf, prefix, limit, &mut |key, value| {
+                    rows.push((key.to_vec(), value.to_vec()));
+                })
+            };
+            let first = collect(b"p", 3, &mut rows);
+            assert_eq!(first, Err(BoundedReadError::Limit { size: 4, limit: 3 }));
+            assert!(rows.is_empty());
+            let result = collect(b"p", 4, &mut rows);
+            assert_eq!(result, Err(BoundedReadError::Limit { size: 5, limit: 4 }));
+            assert_eq!(
+                rows,
+                [
+                    (b"p".to_vec(), b"one".to_vec()),
+                    (b"p\0".to_vec(), b"ok".to_vec())
+                ]
+            );
+            for (prefix, limit) in [(b"".as_slice(), 8), (b"p", 5), (b"z", 0), (b"\xff", 6)] {
+                rows.clear();
+                collect(prefix, limit, &mut rows)?;
+                assert!(
+                    rows.iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .eq(data
+                            .iter()
+                            .copied()
+                            .filter(|(key, _)| key.starts_with(prefix)))
+                );
+            }
+        }
         Ok(())
     }
 
