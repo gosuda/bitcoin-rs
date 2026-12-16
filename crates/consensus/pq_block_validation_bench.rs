@@ -513,7 +513,12 @@ fn input_checks(input: &TxIn, prevout: &TxOut) -> Option<usize> {
     let mut stack = input.witness.iter();
     let control = stack.next_back()?;
     let leaf = stack.next_back()?;
-    if program.len() != 32 || control.len() != 33 || control[0] & 0xfe != 0xc0 {
+    let siblings = control.len().checked_sub(1)?;
+    if program.len() != 32
+        || siblings > 32 * 128
+        || !siblings.is_multiple_of(32)
+        || control[0] != 0xc1
+    {
         return None;
     }
     let count = stack.len();
