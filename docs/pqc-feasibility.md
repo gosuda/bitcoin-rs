@@ -349,8 +349,8 @@ input checks (`MIN_PARALLEL_SCRIPT_CHECKS`), not 16 block inputs.
 The PQ research candidate can also dispatch selected smaller PQ batches
 in parallel.
 
-For the 41-input Schnorr block, peak RSS with an 80-thread pool was
-41.9 MiB higher than with a one-thread pool (12.1 MiB). The worker pool
+The displayed peak RSS for the 41-input Schnorr block was 53.9 MiB with
+an 80-thread pool and 12.1 MiB with a one-thread pool. The worker pool
 started before the reset, so the difference excludes pool startup. The
 harness does not divide the difference between thread stacks and allocator
 state. The peak also depends on the number of validations. For one
