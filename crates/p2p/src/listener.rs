@@ -10305,9 +10305,13 @@ mod aggregate_budget_tests {
     #[derive(Default)]
     pub(super) struct CompactAdmissionObserver {
         forwarding: Option<Arc<CompactForwarding>>,
+        ingress: Option<Arc<super::HeaderIngress>>,
     }
 
     impl super::BlockSyncObserver for CompactAdmissionObserver {
+        fn header_ingress(&self) -> Option<&super::HeaderIngress> {
+            self.ingress.as_deref()
+        }
         fn announce_block(
             &self,
             _: crate::PeerSource,
@@ -10359,6 +10363,79 @@ mod aggregate_budget_tests {
         }
     }
 
+    // P2P-07
+    #[test]
+    fn pong_waits_for_the_last_header_batch_unless_cancelled() -> TestResult {
+        for cancel in [false, true] {
+            let ingress = Arc::new(super::HeaderIngress::default());
+            let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
+            shared.block_sync = Some(Arc::new(CompactAdmissionObserver {
+                forwarding: None,
+                ingress: Some(Arc::clone(&ingress)),
+            }));
+            let (headers_tx, headers_rx) = crossbeam_channel::unbounded();
+            shared.headers_tx = headers_tx;
+            let (queue, replies) = crate::test_support::message_channel();
+            let lease = PeerLease::new(queue);
+            let addr = bitcoin_rs_consensus::primitives::PeerEndpoint::from(([127, 0, 0, 1], 8333));
+            let source = lease.source(Some(addr));
+            for _ in 0..2 {
+                shared.send_headers_response(&lease, source, Vec::new());
+                let batch = headers_rx.try_recv().map_err(|_| "missing header batch")?;
+                assert_eq!(batch.source, Some(source));
+            }
+
+            let (wake, waiting) = crossbeam_channel::bounded(1);
+            shared.wake_tx = Some(wake);
+            let mut input = Vec::new();
+            crate::wire::write_message(&mut input, MAGIC, &Message::Ping(73))?;
+            let mut peer = crate::Peer::new(std::io::Cursor::new(input), MAGIC);
+            peer.state = crate::PeerState::Ready;
+            let session = lease.clone();
+            let worker = std::thread::spawn(move || {
+                super::run_message_loop(&mut peer, addr, &session, &shared, None)
+            });
+            let waiting = waiting.recv_timeout(FAILSAFE);
+            let initial = replies.try_recv();
+            ingress.finish(&[source]);
+            let held = ingress
+                .pending
+                .lock()
+                .get(&source)
+                .map(|work| (work.batches, work.waiter.is_some()));
+            let no_early_pong = replies.is_empty();
+            if cancel || waiting.is_err() {
+                lease.cancel();
+            }
+            if !cancel || waiting.is_err() {
+                ingress.finish(&[source]);
+            }
+            let exit = wait_until("ingress worker exit", || worker.is_finished());
+            if exit.is_err() {
+                lease.cancel();
+                ingress.finish(&[source]);
+            }
+            let result = worker.join().map_err(|_| "ingress worker panicked")?;
+            waiting.map_err(|_| "ingress wait")?;
+            exit?;
+            assert!(matches!(initial, Ok(Message::Ping(_))));
+            assert_eq!(held, Some((1, true)));
+            assert!(no_early_pong);
+            if cancel {
+                result?;
+                assert!(replies.is_empty());
+                let remaining = ingress.completion(source).ok_or("cancel completed work")?;
+                ingress.finish(&[source]);
+                assert_eq!(remaining.try_recv(), Ok(()));
+            } else {
+                assert_eq!(replies.try_recv(), Ok(Message::Pong(73)));
+                assert!(replies.is_empty());
+                assert!(ingress.completion(source).is_none());
+            }
+        }
+        Ok(())
+    }
+
     struct NoCompactTransactions;
 
     impl crate::compact_blocks::CompactBlockHints for NoCompactTransactions {
@@ -10408,7 +10485,7 @@ mod aggregate_budget_tests {
         let item = Inventory::WitnessBlock(block.block_hash());
         let expected = Message::GetData(vec![item]);
         let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
-        shared.block_sync = Some(Arc::new(CompactAdmissionObserver { forwarding: None }));
+        shared.block_sync = Some(Arc::new(CompactAdmissionObserver::default()));
         let (headers_tx, _headers_rx) = crossbeam_channel::unbounded();
         shared.headers_tx = headers_tx;
         let (queue, receiver) = crate::test_support::message_channel();
@@ -10476,7 +10553,7 @@ mod aggregate_budget_tests {
             let expected = crate::compact_blocks::native_header(&block.header)
                 .ok_or(CompactIngressTestError::Missing("native header"))?;
             let mut shared = shared_with(ScriptedChain { blocks: Vec::new() });
-            shared.block_sync = Some(Arc::new(CompactAdmissionObserver { forwarding: None }));
+            shared.block_sync = Some(Arc::new(CompactAdmissionObserver::default()));
             let (headers_tx, headers_rx) = crossbeam_channel::unbounded();
             shared.headers_tx = headers_tx;
             let ledger = shared.block_memory.ledger();
@@ -10610,6 +10687,7 @@ mod aggregate_budget_tests {
             });
             shared.block_sync = Some(Arc::new(CompactAdmissionObserver {
                 forwarding: Some(Arc::clone(&forwarding)),
+                ingress: None,
             }));
             let (blocks_tx, blocks_rx) = crossbeam_channel::bounded(0);
             shared.blocks_tx = blocks_tx;

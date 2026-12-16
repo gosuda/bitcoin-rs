@@ -270,6 +270,13 @@ impl BlockSync {
 
     fn drain_block_announcements(&self) {
         let pending = std::mem::take(&mut *self.block_announcements.lock());
+        self.process_block_announcements(pending);
+    }
+
+    fn process_block_announcements(
+        &self,
+        pending: hashbrown::HashMap<PeerSource, BlockAnnouncement>,
+    ) {
         if pending.is_empty() {
             return;
         }
@@ -1687,6 +1694,99 @@ mod stale_tip_routing_tests {
             Ok(crate::p2p::Message::GetHeaders(_))
         ));
         assert!(rx.try_recv().is_err());
+        assert!(sync.block_announcements.lock().is_empty());
+    }
+
+    // P2P-07
+    #[test]
+    fn deferred_headers_preserve_later_known_tip_credit_with_or_without_another_unknown() {
+        for mixed in [false, true] {
+            let (sync, peers, _headers_tx) =
+                routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+            let (owner, owner_rx) = connected_peer(&peers, 18448, 2);
+            let (source, rx) = connected_peer(&peers, 18449, 2);
+            let genesis = Hash256::from(Network::Regtest.genesis_block().block_hash());
+            let tip = sync
+                .chain
+                .chain_tip()
+                .unwrap_or_else(|| panic!("tree has a tip"))
+                .hash;
+            let credited = |hash| {
+                peers.sessions().iter().any(|peer| {
+                    peer.lease.source(peer.endpoint) == source
+                        && peer.all_demonstrated_tips().contains(&hash)
+                })
+            };
+            sync.request_headers_from(Some(owner));
+            assert!(matches!(
+                owner_rx.try_recv(),
+                Ok(crate::p2p::Message::GetHeaders(_))
+            ));
+            sync.announce_block(source, genesis);
+            sync.announce_block(source, Hash256::from_le_bytes(&[42; 32]));
+            sync.drain_block_announcements();
+            assert!(credited(genesis));
+            assert!(!credited(tip));
+            assert_eq!(sync.scheduler.lock().header_request_owner, Some(owner));
+            assert!(rx.try_recv().is_err());
+
+            if mixed {
+                let earlier = std::mem::take(&mut *sync.block_announcements.lock());
+                sync.announce_block(source, tip);
+                sync.announce_block(source, Hash256::from_le_bytes(&[43; 32]));
+                sync.process_block_announcements(earlier);
+                assert!(!credited(tip));
+            } else {
+                sync.announce_block(source, tip);
+            }
+            sync.drain_block_announcements();
+            assert!(credited(tip));
+            assert_eq!(sync.scheduler.lock().header_request_owner, Some(owner));
+            assert!(rx.try_recv().is_err());
+            assert!(owner_rx.try_recv().is_err());
+
+            sync.clear_header_request_for(owner);
+            sync.drain_block_announcements();
+            assert_eq!(sync.scheduler.lock().header_request_owner, Some(source));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(crate::p2p::Message::GetHeaders(_))
+            ));
+            assert!(rx.try_recv().is_err());
+            assert!(sync.block_announcements.lock().is_empty());
+        }
+    }
+
+    // P2P-07
+    #[test]
+    fn unknown_announcers_take_turns_after_header_request_release() {
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let (a, a_rx) = connected_peer(&peers, 18448, 2);
+        let (b, b_rx) = connected_peer(&peers, 18449, 2);
+        sync.announce_block(a, Hash256::from_le_bytes(&[42; 32]));
+        sync.announce_block(b, Hash256::from_le_bytes(&[43; 32]));
+        sync.drain_block_announcements();
+
+        let (first, second, waiting_rx) = match (a_rx.try_recv(), b_rx.try_recv()) {
+            (Ok(crate::p2p::Message::GetHeaders(_)), Err(_)) => (a, b, &b_rx),
+            (Err(_), Ok(crate::p2p::Message::GetHeaders(_))) => (b, a, &a_rx),
+            _ => panic!("exactly one announcer must receive getheaders"),
+        };
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(first));
+        sync.drain_block_announcements();
+        assert!(a_rx.try_recv().is_err());
+        assert!(b_rx.try_recv().is_err());
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(first));
+
+        sync.clear_header_request_for(first);
+        sync.drain_block_announcements();
+        assert!(matches!(
+            waiting_rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(second));
+        assert!(a_rx.try_recv().is_err());
+        assert!(b_rx.try_recv().is_err());
         assert!(sync.block_announcements.lock().is_empty());
     }
 

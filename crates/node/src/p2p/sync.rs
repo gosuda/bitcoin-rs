@@ -126,6 +126,7 @@ impl BlockAnnouncement {
         match (self, next) {
             (Self::Single(first), Self::Single(later)) if first == later => self,
             (Self::Single(first), _) => Self::Multiple(first),
+            (Self::HeadersOnly, Self::Single(hash) | Self::Multiple(hash)) => Self::Multiple(hash),
             _ => self,
         }
     }

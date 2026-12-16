@@ -336,17 +336,17 @@ Queue accounting:
 - The header drain asks headers for unknown ones.
 - Bodies come only from header admission plus the download window (Core 31.1 `net_processing.cpp`).
 - Transaction vectors keep relay gate, have-filter, and witness upgrade.
-- The queue holds one entry per connection. A new entry keeps the first hash for peer credit.
+- The queue holds one entry per connection. A new entry keeps the first hash for peer credit. After the drain credits a known hash, the next unprocessed hash can earn credit even if a header request is pending.
 
-  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` finds one entry after three announcements. The peer gets credit for the first hash.
+  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` finds one entry after three announcements. The peer gets credit for the first hash. `deferred_headers_preserve_later_known_tip_credit_with_or_without_another_unknown` in `sync/headers.rs` verifies the later credit and the pending request.
 
-- If the entry contains only copies of one known hash, the drain sends no request. A different hash before the drain sets a pending header request. Repeats cannot cancel it.
+- If no request is pending and the entry contains only copies of one known hash, the drain sends no request. A different hash before the drain sets a pending header request. Repeats cannot cancel it.
 
   Proof: In `sync/headers.rs`, `duplicate_known_block_only_credits_the_peer` finds no request and an empty queue. `known_block_does_not_hide_a_new_announcement_before_the_drain` observes one `getheaders` for two distinct hashes.
 
 - While another request owns the frontier, the drain still credits a known first hash. The pending request waits for the owner to release the frontier.
 
-  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` repeats the first hash before and after the drain. The owner stays the same. The peer receives one `getheaders` after the owner releases the frontier.
+  Proof: `mixed_block_announcements_wait_for_the_existing_header_request` in `sync/headers.rs` repeats the first hash before and after the drain. The owner stays the same. The peer receives one `getheaders` after the owner releases the frontier. `unknown_announcers_take_turns_after_header_request_release` in `sync/headers.rs` checks that the second announcer waits for the first request to clear.
 - The owner never changes mid-flight.
 - Near-tip direct fetch: `direct_fetch_announced_tip` asks the proving connection for the body inside the admitting drain (Core `HeadersDirectFetchBlocks` and `CanDirectFetch`).
 - The call proceeds via `send_getdata_for_pending_blocks`.
@@ -402,6 +402,7 @@ Queue accounting:
 - Unresolved-body quota: hash-unresolvable staged bodies owe admission later (`gate_pending`), capped at `MAX_UNRESOLVED_STAGED_BODIES` (`sync/receive.rs`).
 
 Proof for header ingress:
+- A peer's pong waits for the last header batch from that connection. Cancelling the lease releases the waiter without sending a pong. The listener test checks both outcomes.
 - `crates/node/src/p2p.rs` covers sustained wire and body forwarding into real sync ticks.
 - It covers bounded queue occupancy, body application, full-queue ordering, cancellation, and disconnection.
 - `crates/node/src/p2p/sync.rs` covers message and header work limits.
