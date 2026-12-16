@@ -85,6 +85,8 @@ PPLNS stores the accounting policy when it creates the ledger and checks it on r
 
 Both protocols count against the same total and per-IP limits. These limits count sockets, not worker threads. Each SV1 worker has a 2 MiB stack by default.
 
+If you embed the SV1 server, the shared observer runs synchronously on the calling thread. The socket reactor reports accepted and refused connections and session ends. Protocol workers report subscriptions and shares. Callbacks can overlap and MUST NOT block or wait for a session. The node sets no observer. `Server::shutdown` closes sessions without waiting for a stalled host account resolver. Outstanding resolver calls can outlive the server. `Server::shutdown_until` waits for both the reactor and resolver threads until the deadline. You can retry it after a timeout.
+
 The SV2 listener sends admitted sockets to two shared workers. Each worker can queue 32 new sockets. Queued sockets still count against the limits. If both queues are full, the listener drops new connections. Each connection has an 8 KiB frame payload limit and a 1 MiB limit on the transport's encrypted output queue.
 
 ## Protect the SV2 authority key
