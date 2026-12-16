@@ -455,8 +455,8 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 ### `P2P-09`: Block-body service eligibility
 
-- **Owner**: `statically_fanout_eligible` (`download_window.rs`) is the sole block-body service predicate.
-- Request, fan-out, prefix-probe, and cold-front-hedge paths read it.
+- **Owner**: `statically_fanout_eligible` (`download_window.rs`) determines service eligibility for automatic block-body requests.
+- Automatic request, fan-out, prefix-probe, and cold-front-hedge paths read it.
 - None of these paths re-derives a witness rule.
 - It consumes a `BlockDownloadPolicy` (node IBD latch plus requested height).
 - During initial block download only `NODE_NETWORK` qualifies (`net_processing.cpp`).
@@ -467,6 +467,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - Fan-out, probe set, and counted threshold require both clauses.
 - A soft-blocked peer still serves as single-deep-peer last resort.
 - Header requests stay open to every peer above the applied height regardless of services.
+- For an operator-selected peer, `getblockfrompeer` uses the [API-02 rules](external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface). It requires a ready witness peer. It does not apply the automatic peer-selection rules.
 
 ### `P2P-10`: Header presync gates admission on committed work
 
