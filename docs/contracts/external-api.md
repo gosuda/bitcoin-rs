@@ -518,7 +518,7 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 - It retains only the consumed prefix and discards the remainder.
 - Invalid hex or an incomplete block returns Core `-22` (`Block decode failed`, Core `DecodeHexBlk`).
 - Extra bytes after a complete block are ignored.
-- This decoder is the cooked external boundary, and its bytes are not the exact request payload.
+- This decoder is the external decoding boundary, and its bytes are not the exact request payload.
 - A second dummy argument is accepted and ignored (BIP22).
 - A third argument returns Core `-1`.
 

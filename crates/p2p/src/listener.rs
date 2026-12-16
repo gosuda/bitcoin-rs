@@ -2256,9 +2256,6 @@ mod keepalive_tests {
         let t0 = Instant::now();
         let expired = t0 + TIMEOUT_INTERVAL + Duration::from_secs(1);
         let mut keepalive = Keepalive::starting_message_loop(t0, t0);
-        // The probe is admitted to the queue minutes after the last actual
-        // write; inbound traffic keeps the receive clock fresh the whole
-        // time. Expiry is still judged from the last actual write.
         keepalive.record_probe(NonZeroU64::MIN, t0 + PING_INTERVAL);
         keepalive.record_recv(expired);
         assert_eq!(
@@ -8775,8 +8772,6 @@ mod getdata_pause_tests {
         ]))?;
         served.client.send(&Message::Ping(11))?;
 
-        // The keepalive probe rides the control lane; the data lane fills with
-        // the three request hits.
         let ping_len = wire_len_of(&Message::Ping(0))?;
         let full = (3, 3 * tx_len);
         wait_until("the probe and three transactions to be queued", || {
@@ -9095,7 +9090,6 @@ mod getdata_pause_tests {
         }
     }
 
-    /// The socket a healthy writer owns: accepts every offered byte.
     struct AcceptsAll;
 
     impl io::Write for AcceptsAll {
@@ -9161,8 +9155,6 @@ mod getdata_pause_tests {
             ));
         });
 
-        // Below the threshold the session must stay up: inbound pings keep the
-        // receive clock fresh and the originated probe merely queues.
         std::thread::sleep(margin / 2);
         assert!(
             matches!(
@@ -9251,9 +9243,6 @@ mod getdata_pause_tests {
             ));
         });
 
-        // The writer's accepted bytes stamp the same send-activity clock the
-        // loop observes; without those stamps the backdated clock would
-        // expire the session `margin` after start.
         wait_until(
             "the writer's first accepted bytes to stamp the clock",
             || lease.last_send() > last_write,
@@ -9934,8 +9923,6 @@ mod aggregate_budget_tests {
             &WriterKind::Gated,
         )?;
         let ping_len = wire_len_of(&Message::Ping(1))?;
-        // The message loop's first-pass keepalive probe rides the bounded
-        // control lane; a data-path send fills the one slot the queue admits.
         wait_until(
             "the originated keepalive probe to take the control lane",
             || served.budget.control_pending() == (1, ping_len),
@@ -10976,8 +10963,6 @@ mod aggregate_filter_tests {
         assert!(!served.lease.is_cancelled());
 
         drop(hold);
-        // The first-pass keepalive probe was refused with the aggregate full; it
-        // drains first, then the parked filter request is served.
         let received = read_messages(&mut served.client, 2)?;
         assert!(
             matches!(&received[..], [Message::Ping(_), Message::CFilter(_)]),
