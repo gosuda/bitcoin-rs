@@ -69,6 +69,11 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - The data dir stays locked until the last store handle drops.
   - Each store carries the `.lock` guard.
   - That lock reports as typed `DataDirLockError::InUse`, mapped to `NodeError::Startup`.
+  - Proof: `crates/node/src/embed.rs::shutdown_times_out_but_keeps_the_directory_locked_during_broadcast` checks the timeout and directory lock.
+    It checks that the checkpoint stays unchanged and that no fee history or snapshot is written.
+    `crates/node/src/embed.rs::stopping_a_running_request_cancels_it_and_retains_an_overdue_worker` checks that the worker retains its context.
+    `crates/node/src/embed.rs::cancelled_queued_requests_never_run_and_overload_does_not_park` checks queued cancellation.
+    `crates/node/src/embed.rs::expired_broadcast_cannot_commit_after_shutdown_returns` checks the final admission fence.
 - **EMB-08: Mutations wake the template coordinator.**
   - The node-constructed `MiningGenerationSignal` (`crates/wire/src/mining/generation_signal.rs`) fires on every committed gateway mutation.
   - It fires on every applied-tip connect/disconnect to the attached coordinator.

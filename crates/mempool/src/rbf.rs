@@ -685,6 +685,8 @@ impl Mempool {
         if !prepared.stamp.matches(self) {
             return Err(RbfError::StalePlan);
         }
+        #[cfg(test)]
+        bitcoin_rs_consensus::test_gate::point("mempool::before_install");
         let mut changes = Vec::new();
         let (replacements, remaining): (Vec<_>, Vec<_>) =
             prepared.removals.into_iter().partition(|(_, reason)| {

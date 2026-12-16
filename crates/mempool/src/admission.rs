@@ -19,6 +19,7 @@ const ORPHAN_WAIT: &str = "mempool::import::orphan_wait";
 
 #[derive(Clone, Copy)]
 pub(crate) enum AdmissionFence<'a> {
+    Preview,
     Stable,
     Import(SnapshotBudget<'a>),
     ChainChange(u64),
@@ -27,6 +28,7 @@ pub(crate) enum AdmissionFence<'a> {
 impl AdmissionFence<'_> {
     pub(crate) fn current(self, gateway: &MempoolGateway) -> Option<u64> {
         match self {
+            Self::Preview => gateway.stable_generation(),
             Self::Import(budget) if Instant::now() >= budget.deadline => None,
             Self::Stable | Self::Import(_) => gateway.admission_generation(),
             Self::ChainChange(odd) => (gateway.chain_generation() == odd).then_some(odd),
@@ -357,7 +359,7 @@ impl MempoolGateway {
             AdmissionMode::PackageTest
         };
         'attempt: for _ in 0..MAX_ADMISSION_RETRIES {
-            let Some(generation) = AdmissionFence::Stable.current(self) else {
+            let Some(generation) = AdmissionFence::Preview.current(self) else {
                 continue;
             };
             let (sequence, stamp, mempool_inputs) = {
@@ -368,7 +370,7 @@ impl MempoolGateway {
                         &pool,
                         generation,
                         sequence,
-                        AdmissionFence::Stable,
+                        AdmissionFence::Preview,
                         None,
                     )
                     .is_err()
@@ -404,7 +406,7 @@ impl MempoolGateway {
                         &pool,
                         generation,
                         sequence,
-                        AdmissionFence::Stable,
+                        AdmissionFence::Preview,
                         Some(stamp),
                     )
                     .is_err()
@@ -418,7 +420,7 @@ impl MempoolGateway {
                             &pool,
                             request,
                             mode,
-                            AdmissionFence::Stable,
+                            AdmissionFence::Preview,
                             self.engine(),
                         )
                     })
@@ -435,7 +437,7 @@ impl MempoolGateway {
                 crate::package::finish_preview(txs, &requests, &mut prepared, package_checks);
             let pool = self.pool.read();
             if self
-                .check_admission_state(&pool, generation, sequence, AdmissionFence::Stable, None)
+                .check_admission_state(&pool, generation, sequence, AdmissionFence::Preview, None)
                 .is_err()
             {
                 continue;
@@ -446,7 +448,7 @@ impl MempoolGateway {
                         &pool,
                         generation,
                         sequence,
-                        AdmissionFence::Stable,
+                        AdmissionFence::Preview,
                         Some(row.stamp),
                     )
                     .is_err()
@@ -2884,6 +2886,38 @@ mod tests {
                 submitted
             );
         }
+        Ok(())
+    }
+
+    // MPL-04, POL-03
+    #[test]
+    fn stopped_admission_preserves_preview_facts_but_not_during_chain_change()
+    -> Result<(), crate::test_error::TestError> {
+        let gateway = gateway();
+        let (valid, chain) = witness_spend();
+        let mut invalid = (*valid).clone();
+        invalid.inputs[0].witness = Witness::from_stack(vec![vec![0x00]]);
+        gateway.stop_admission();
+        let change = gateway.begin_chain_change()?;
+        assert_eq!(
+            gateway.preview_transactions(core::slice::from_ref(valid.as_ref()), None, &chain),
+            Err(SubmitError::RetryExhausted)
+        );
+        change.finish()?;
+        let allowed =
+            gateway.preview_transactions(core::slice::from_ref(valid.as_ref()), None, &chain)?;
+        assert_eq!(allowed.results[0].allowed, Some(true));
+        let refused = gateway.preview_transactions(&[invalid], None, &chain)?;
+        assert_eq!(
+            refused.results[0].reject_reason,
+            Some(AcceptanceRejectReason::ScriptVerify)
+        );
+        assert_eq!(
+            gateway.submit_local_transaction(valid, LocalOrigin::Rpc, None, 1, &chain),
+            Err(SubmitError::RetryExhausted)
+        );
+        assert_eq!(gateway.read().sequence_number(), 0);
+        assert!(gateway.read().is_empty());
         Ok(())
     }
 

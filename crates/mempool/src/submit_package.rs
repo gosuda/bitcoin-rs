@@ -854,6 +854,121 @@ mod tests {
         txs.iter().map(|tx| Hash256::from(tx.txid())).collect()
     }
 
+    // MPL-01, MPL-04
+    #[test]
+    fn stop_waits_for_single_and_package_writers_past_the_final_check() -> TestResult {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let bound = Duration::from_secs(2);
+        for count in [1, 2] {
+            let observer = Arc::new(Seen::default());
+            let gateway = gateway(1_000, Some(observer.clone()));
+            let chain = funded(&[1]);
+            let mut txs = chain_of(count);
+            let expected = ids(&txs);
+            let committed =
+                std::thread::scope(|scope| -> Result<_, crate::test_error::TestError> {
+                    let (armed, gate) = mpsc::sync_channel(1);
+                    let (finished, done) = mpsc::sync_channel(1);
+                    let (gateway, chain) = (&gateway, &chain);
+                    let writer = scope.spawn(move || {
+                        let pause = bitcoin_rs_consensus::test_gate::arm("mempool::before_install");
+                        assert!(armed.send(pause).is_ok());
+                        let now = unix_time_secs();
+                        if count == 1 {
+                            gateway.submit_local_transaction(
+                                Arc::new(txs.remove(0)),
+                                LocalOrigin::Rpc,
+                                None,
+                                now,
+                                chain,
+                            )
+                        } else {
+                            gateway.submit_local_package(txs, LocalOrigin::Rpc, None, now, chain)
+                        }
+                    });
+                    let gate = gate.recv_timeout(bound)?;
+                    assert!(
+                        gate.wait_reached(bound).is_ok(),
+                        "writer missed the final check"
+                    );
+                    scope.spawn(move || {
+                        gateway.stop_admission();
+                        let _ = finished.send(());
+                    });
+                    let deadline = Instant::now() + bound;
+                    while gateway.admission_generation().is_some() {
+                        assert!(Instant::now() < deadline, "admission never closed");
+                        std::thread::yield_now();
+                    }
+                    let early = done.recv_timeout(Duration::from_millis(50));
+                    drop(gate);
+                    let committed = writer.join().map_err(|_| "writer panicked")??;
+                    assert_eq!(
+                        early,
+                        Err(mpsc::RecvTimeoutError::Timeout),
+                        "stop returned before the verified writer installed its transactions"
+                    );
+                    done.recv_timeout(bound)?;
+                    Ok(committed)
+                })?;
+            assert_eq!(txids(&committed), expected);
+            assert_eq!(gateway.read().sequence_number(), u64::try_from(count)?);
+            let seen = observer.0.lock();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].result, committed);
+        }
+        Ok(())
+    }
+
+    // MPL-04
+    #[test]
+    fn stop_does_not_wait_for_a_writer_queued_behind_a_pool_reader() -> TestResult {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let gateway = gateway(1_000, None);
+        let bound = Duration::from_secs(2);
+        std::thread::scope(|scope| -> TestResult {
+            let reader = gateway.read();
+            let writer = scope.spawn(|| {
+                gateway.submit_local_package(
+                    chain_of(2),
+                    LocalOrigin::Rpc,
+                    None,
+                    unix_time_secs(),
+                    &funded(&[1]),
+                )
+            });
+            let deadline = Instant::now() + bound;
+            while gateway.pool.try_read().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "writer did not wait for the pool"
+                );
+                std::thread::yield_now();
+            }
+            let (finished, done) = mpsc::sync_channel(1);
+            let gateway = &gateway;
+            scope.spawn(move || {
+                gateway.stop_admission();
+                let _ = finished.send(());
+            });
+            let stopped = done.recv_timeout(bound);
+            drop(reader);
+            stopped?;
+            assert_eq!(
+                writer.join().map_err(|_| "writer panicked")?,
+                Err(SubmitError::RetryExhausted)
+            );
+            Ok(())
+        })?;
+        assert!(gateway.read().is_empty());
+        assert_eq!(gateway.read().sequence_number(), 0);
+        Ok(())
+    }
+
     // MPL-04
     #[test]
     fn stopped_admission_cannot_install_a_package_from_in_flight_chain_facts() -> TestResult {

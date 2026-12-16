@@ -729,6 +729,7 @@ impl MempoolGateway {
         self.admission_stopped.store(true, Ordering::Release);
         drop(publish);
         self.publish_ready.notify_all();
+        drop(self.commit_order.lock());
     }
 
     pub(crate) fn admission_generation(&self) -> Option<u64> {
@@ -1562,15 +1563,15 @@ impl MempoolGateway {
         }
         let locks = match budget {
             Some(budget) => budget.lock_for_update(
-                || Some((self.commit_order.try_lock()?, self.pool.try_write()?)),
+                || Some((self.pool.try_write()?, self.commit_order.try_lock()?)),
                 |end| {
-                    let order = self.commit_order.try_lock_until(end)?;
-                    Some((order, self.pool.try_write_until(end)?))
+                    let pool = self.pool.try_write_until(end)?;
+                    Some((pool, self.commit_order.try_lock_until(end)?))
                 },
             ),
-            None => Some((self.commit_order.lock(), self.pool.write())),
+            None => Some((self.pool.write(), self.commit_order.lock())),
         };
-        let Some((order, pool)) = locks else {
+        let Some((pool, order)) = locks else {
             if reserved {
                 self.release_reservation();
             }

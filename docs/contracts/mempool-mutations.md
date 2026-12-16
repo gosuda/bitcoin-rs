@@ -19,6 +19,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Lookups MUST go through `MempoolGateway::read`.
 - Every publishing mutation MUST flow through `commit`.
 - The ordering guard of `commit` serializes mutation, sequence assignment, admission-state updates, and FIFO enqueue.
+- The writer MUST acquire the pool write guard before the ordering guard. A writer that waits for the pool MUST NOT delay an admission stop.
 - The pool write guard is released before joining accepted bodies and taking the publication mutex.
 - The elected drainer releases the publication lock before callbacks.
 - The elected drainer returns to idle only when the queue is empty.
@@ -115,6 +116,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - It returns `None` when a chain change is active.
 - If teardown abandons a commit producer, the gateway MUST stop ordinary admission for the rest of its lifetime. It MUST wake blocked delivery waiters.
 - The writer MUST reject a single transaction or a package if admission has stopped before its final check. It MUST NOT discard committed events.
+- Before the stop returns, a writer that passed the final check MUST finish its mutation and enqueue any required event. The stop MUST NOT wait for observer callbacks.
 - The stop MUST NOT change the generation or prevent the owner of a chain change from completing settlement.
 - `begin_chain_change` takes the pool write lock.
 - It stores the next odd value.
@@ -151,6 +153,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - There is no second policy owner or shadow counter.
 - Stale approvals and stale rejections both retry with newly resolved facts.
 - Preview rechecks generation, sequence, and policy before returning rows.
+- A stop MUST NOT disable read-only preview. An active chain change still prevents preview.
 - It changes no membership, mutation sequence, or fee-estimator history.
 - It changes no orphan state, reject state, or observer output.
 - It preserves documented independent row package behavior and earlier-offered output lookup.
@@ -352,6 +355,13 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - They include a locktime or BIP68 relative lock no longer final at the next block.
 - Each failure removes the entry and its descendants as `Removed(Reorg)` in commit order.
 - The commit re-checks the exact odd generation so a moved fence removes nothing.
+- Proof: `crates/node/src/embed.rs::expired_broadcast_cannot_commit_after_shutdown_returns` checks the final writer fence.
+  `crates/mempool/src/submit_package.rs::stop_waits_for_single_and_package_writers_past_the_final_check` checks both commit paths after that fence.
+  `crates/mempool/src/submit_package.rs::stop_does_not_wait_for_a_writer_queued_behind_a_pool_reader` checks the other side of the fence.
+  `crates/mempool/src/gateway.rs::stopping_admission_releases_a_full_queue_waiter_without_losing_commits` checks waiter wake-up and delivery of committed events.
+  `crates/mempool/src/submit_package.rs::stopped_admission_cannot_install_a_package_from_in_flight_chain_facts` checks rejection of a pending package.
+  `crates/mempool/src/admission.rs::chain_settlement_finishes_without_reopening_stopped_admission` checks settlement after a stop.
+  `crates/mempool/src/admission.rs::stopped_admission_preserves_preview_facts_but_not_during_chain_change` checks preview during and after settlement.
 
 ## Verification boundaries
 
