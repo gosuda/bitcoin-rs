@@ -336,17 +336,21 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The node checks
-the scripts of one input on one thread. It checks the inputs of a block in
-parallel only when the block has 32 or more inputs
-(`MIN_PARALLEL_SCRIPT_CHECKS`). Thus each post-quantum block above, and the
-31-input Schnorr block, runs on one thread, although the pool has 80 threads.
-Compare the post-quantum rows with the Schnorr rows that run on one thread, not
-with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
-the block weight limit, because 31 inputs hold at most 31 × 999 checks.
+The historical results show the size of each rayon pool. They do not show
+which workers ran the checks or which dispatch threshold the measured binary
+used. The stack limit allows at most 999 such checks in one input. The
+31-input Schnorr block is below the block weight limit because 31 inputs hold
+at most 31 × 999 checks.
 
-Only the 41-input Schnorr row on 80 threads validates in parallel. Its peak RSS
-is 41.9 MiB more than the peak of the same block on one thread (12.1 MiB). The
+Use the 41-input Schnorr row with a one-thread pool for the serial
+comparison. Do not use an 80-thread pool as a single-thread baseline.
+
+The current node counts prepared input checks, not inputs in the block.
+With fewer than 16 prepared input checks (`MIN_PARALLEL_SCRIPT_CHECKS`), it
+runs the checks in sequence. With 16 or more, it uses a parallel iterator.
+
+The displayed peak RSS for the 41-input Schnorr block was 53.9 MiB with
+an 80-thread pool and 12.1 MiB with a one-thread pool. The
 worker pool started before the reset, so the start of the pool is not in this
 difference. The harness does not divide it between thread stacks and allocator
 state. This peak also depends on the number of validations: one diagnostic run
