@@ -5506,8 +5506,6 @@ mod tests {
             );
         }
 
-        /// Reads an endpoint's advertised time, naming every stored record when the
-        /// endpoint is absent.
         fn last_seen(book: &AddressBook, endpoint: PeerEndpoint) -> u64 {
             let state = book.state.lock();
             state

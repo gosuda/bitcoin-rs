@@ -207,7 +207,6 @@ pub(super) fn open_and_run(
         .enabled
         .contains(crate::IndexCapability::ScriptLive)
     {
-        // Rows without a published watermark are not a base for ordinary replay.
         open.writer
             .reset_unpublished_script_live()
             .map_err(DerivedIndexWorkerError::Index)?;

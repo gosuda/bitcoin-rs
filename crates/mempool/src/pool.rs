@@ -3026,9 +3026,6 @@ impl Mempool {
         });
     }
 
-    /// Runs a broadcast-state transition on the live entry for `wtxid`,
-    /// then recomputes the effective `unbroadcast` flag. A missing entry —
-    /// evicted or replaced — is left alone.
     fn broadcast_transition(
         &mut self,
         wtxid: bitcoin_rs_consensus::primitives::Wtxid,
@@ -3043,8 +3040,6 @@ impl Mempool {
         self.sync_unbroadcast(id, wtxid);
     }
 
-    /// Recomputes `entry.unbroadcast` from pending intent, in-flight marks,
-    /// and the done latch, keeping the derived index in step.
     fn sync_unbroadcast(&mut self, id: EntryId, wtxid: bitcoin_rs_consensus::primitives::Wtxid) {
         let Some(unbroadcast) = self.entry_mut(id).map(|entry| {
             entry.unbroadcast =
@@ -4955,9 +4950,6 @@ mod tests {
 
     #[test]
     fn an_earlier_failure_cannot_overwrite_a_peer_success() -> Result<(), MempoolError> {
-        // Two peers' serves interleave on one entry: the second send commits
-        // between the first send's mark and its failure, so the first failure's
-        // rollback must not re-flag the transaction.
         let mut pool = Mempool::new(MempoolLimits::default());
         let tx = Arc::new(tx(1, Vec::new()));
         let wtxid = tx.wtxid();
@@ -5004,8 +4996,6 @@ mod tests {
 
     #[test]
     fn a_stale_rollback_cannot_revive_a_replaced_entry() -> Result<(), MempoolError> {
-        // The entry a failing send marked was evicted and re-admitted before
-        // the rollback arrived: the new entry keeps its own broadcast state.
         let mut pool = Mempool::new(MempoolLimits::default());
         let tx = Arc::new(tx(1, Vec::new()));
         let wtxid = tx.wtxid();

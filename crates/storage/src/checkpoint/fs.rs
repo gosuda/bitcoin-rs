@@ -397,8 +397,6 @@ fn check_confined_endpoint(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Name of the nested engine-image directory a staged checkpoint generation
-/// writes under itself (`CheckpointStage::checkpoint_store`).
 pub(crate) const STAGED_STORE_DIR: &str = "chainstate";
 
 fn remove_engine_dir_content(dir: &Dir) -> io::Result<()> {

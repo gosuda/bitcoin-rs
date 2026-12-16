@@ -578,8 +578,6 @@ fn load_payloads_inner(
     Ok((UtxoSet::new(), coin_stats, engine, scratch))
 }
 
-/// Opens the engine image stored inside a checkpoint generation, if any.
-///
 #[expect(clippy::type_complexity)]
 fn open_generation_store(
     store_dir: &Dir,

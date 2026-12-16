@@ -589,8 +589,6 @@ struct DecodedSpend {
     len: u32,
 }
 
-/// Decodes one spending record: an outpoint prefix, an output index, a spending
-/// height, and one position for each spending transaction with that identity.
 fn decode_spend_record(key: &[u8], value: &[u8]) -> Result<Vec<DecodedSpend>, IndexBundleError> {
     let mut height_bytes = [0_u8; 4];
     height_bytes.copy_from_slice(&key[key.len() - 4..]);

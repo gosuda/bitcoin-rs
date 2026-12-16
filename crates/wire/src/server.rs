@@ -3711,10 +3711,6 @@ mod tests {
         drop(held);
     }
 
-    /// A `scantxoutset start` refused because another scan holds the
-    /// reservation kept no worker, so its keep-alive slot stays open. A `start`
-    /// refused on its descriptors shares the -8 code but ran as a blocking
-    /// request, so it still closes.
     #[test]
     fn a_refused_scan_start_keeps_the_connection_alive() {
         let handler = Handler::new(Arc::new(Context::new()));
@@ -3762,9 +3758,6 @@ mod tests {
         );
     }
 
-    /// The batch branch applies the same rule per request: a batch whose only
-    /// blocking request was refused pre-reservation stays alive, while a batch
-    /// containing a blocking request that ran still closes.
     #[test]
     fn a_batch_scan_refusal_keeps_the_connection_alive() {
         let handler = Handler::new(Arc::new(Context::new()));

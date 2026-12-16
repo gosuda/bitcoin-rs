@@ -538,7 +538,6 @@ impl CommitAuthority {
         Ok(())
     }
 
-    /// Commit a chain disconnection durably.
     pub fn commit_disconnect(
         &self,
         expected_head: &DurableHead,
@@ -679,7 +678,6 @@ fn block_data_condition<'a, const N: usize>(
     }
 }
 
-/// The stored durable-head bytes held as a compare-and-write fence.
 struct HeadFence {
     expected: Option<Vec<u8>>,
 }

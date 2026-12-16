@@ -41,7 +41,6 @@ pub(super) enum RollbackTail {
     },
 }
 
-/// Everything one rollback step needs beyond the writer's own state.
 pub(super) struct RollbackStep<'a> {
     pub plan: RollbackTail,
     pub capabilities: IndexCapabilities,

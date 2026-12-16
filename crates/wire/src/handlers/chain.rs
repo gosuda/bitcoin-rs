@@ -3931,12 +3931,6 @@ mod tests {
         );
     }
 
-    /// Core's syncwithvalidationinterfacequeue waits for its asynchronous
-    /// validation-interface queue; this node answers after taking the
-    /// chain-transition barrier, so an in-flight transition's synchronous
-    /// followers have finished when the reply is written and the answer is
-    /// Core's null (ZMQ delivery and the derived-index reconcile stay queued —
-    /// see the handler's declared deviations).
     #[test]
     fn sync_with_validation_interface_queue_answers_null() {
         let ctx = Arc::new(Context::new());
@@ -3953,11 +3947,6 @@ mod tests {
         assert_eq!(error.to_string(), "method does not accept parameters");
     }
 
-    /// The call is a real barrier: while the exclusive chain transition is held (an
-    /// in-flight commit and its synchronous followers), the reply cannot be
-    /// written; once it is free the answer is Core's null. The wait honors the
-    /// cancellation latch: a triggered latch answers -1 while the transition is
-    /// still held, so a stopping node never parks the connection on the barrier.
     #[test]
     fn sync_with_validation_interface_queue_waits_out_a_held_transition() {
         let domain = bitcoin_rs_chain::chain::TransitionDomain::new();

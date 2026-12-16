@@ -36,9 +36,6 @@ pub(crate) use write::tail_rollback_group;
 
 #[cfg(test)]
 mod filter_build_tests {
-    //! The live commit path builds each block's compact filter exactly once: the
-    //! prepare step builds it, and the tail append consumes the prepared copy.
-
     use std::sync::Arc;
 
     use bitcoin_rs_storage::{CommittedBlock, CreatedOutput, FactsScript, RocksDbStore, TxFacts};

@@ -4879,9 +4879,6 @@ mod prune_then_reorg {
         Ok(())
     }
 
-    /// The executed frontier is a durable fact: it commits with its deletions,
-    /// a restart reconstructs exactly that boundary, and the restarted authority
-    /// refuses a lease over rows the previous process deleted.
     #[test]
     fn executed_frontier_survives_restart_and_refuses_deleted_heights() -> TestResult {
         let (store, _data_dir, block_files) = memory_store_with_block_files()?;

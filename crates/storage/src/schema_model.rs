@@ -62,7 +62,6 @@ impl MarkerClassification {
     }
 }
 
-/// Operational mode of the schema lifecycle machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     NodeAdmission,
@@ -97,7 +96,6 @@ impl ModelInputs {
         }
     }
 
-    /// Environment facts the converter and the node rely on.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
         self.durable_head <= HEIGHT_MAX
@@ -109,7 +107,6 @@ impl ModelInputs {
     }
 }
 
-/// Lifecycle progression phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Admission,
@@ -128,7 +125,6 @@ pub enum Phase {
     Terminal,
 }
 
-/// High-level outcome of lifecycle execution.
 #[derive(Clone, Copy, Debug)]
 pub enum Outcome {
     Pending,
@@ -156,7 +152,6 @@ impl PartialEq for Outcome {
 
 impl Eq for Outcome {}
 
-/// Discrete transition actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     RejectAdmission,
@@ -210,7 +205,6 @@ impl Action {
     ];
 }
 
-/// State of the lifecycle reference model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     pub inputs: ModelInputs,
@@ -268,7 +262,6 @@ impl State {
             && matches!(self.inputs.mode, Mode::OfflineConversion)
     }
 
-    /// Replay position attributed to the current state.
     #[must_use]
     pub const fn replay_position(&self) -> u8 {
         self.inputs.checkpoint_height + self.replay_applied

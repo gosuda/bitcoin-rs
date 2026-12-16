@@ -187,8 +187,6 @@ pub(super) fn disconnect_block_admitted(
     })
 }
 
-/// Builds a [`WindowDelta`] that reverses one block's coin effects using the
-/// undo record and the current engine state.
 pub(crate) fn build_disconnect_delta(
     coins: &bitcoin_rs_storage::CoinStore,
     undo: &UndoBatch,

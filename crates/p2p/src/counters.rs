@@ -66,8 +66,6 @@ macro_rules! message_accounts {
 
             const COUNT: usize = 0 $( + message_accounts!(@count $classification) )* + 1;
 
-            /// The bucket a frame under `command` lands in, or `None` when
-            /// no bucket carries that command name.
             fn from_command(command: &str) -> Option<Self> {
                 match command {
                     $( $command => Some(Self::$variant), )*
@@ -1159,8 +1157,6 @@ mod tests {
             "a socket write acceptance stamps the clock the loop observes"
         );
 
-        // The writer-thread clone of a connected stream carries the same
-        // clock, the way `run_connected_session` hands the writer its handle.
         use std::net::{TcpListener, TcpStream};
         let listener =
             TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| panic!("bind failed: {error}"));

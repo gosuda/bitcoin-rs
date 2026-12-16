@@ -493,8 +493,6 @@ mod bip30_rollback {
         }
     }
 
-    /// The chainstate view while the later block is disconnected: the coin that
-    /// the duplicate overwrote comes back at its original height and value.
     struct RestoredCoin;
 
     impl SpentCoins for RestoredCoin {
@@ -10602,8 +10600,6 @@ mod script_live {
     }
 
     impl FixtureCoin {
-        /// A coin the fixture chain paid to `script` at `height`; the canonical
-        /// value of fixture coinbase outputs is 50 sat.
         fn paying(script: &ScriptBuf, height: u32) -> Self {
             Self {
                 script: script.to_bytes(),
@@ -12953,10 +12949,6 @@ mod tail_group_rollback {
         coinbase_txids: Vec<[u8; 32]>,
     }
 
-    /// Each block is a coinbase plus, from height 1, a spend of the previous
-    /// coinbase's output. The committed facts mirror what the writer derives from
-    /// each body: the coinbase's null prevout, and the spent coin resolved from
-    /// `Coins`.
     fn build_chain() -> Result<Chain, TestError> {
         let mut chain = Chain {
             bodies: Vec::new(),

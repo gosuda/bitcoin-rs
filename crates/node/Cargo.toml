@@ -32,8 +32,6 @@ ibd-identity = []
 # selection: the engine a run uses is `validation.engine` at runtime. The
 # default is kernel-free so the bitcoinkernel C++ engine is opt-in.
 default = ["zmq"]
-# chainstate's kernel feature is the kernel-capability propagator for the
-# chain stack and already forwards to `bitcoin-rs-consensus/kernel`.
 kernel = ["bitcoin-rs-chain/kernel"]
 p2mr-pqsig = ["bitcoin-rs-consensus/p2mr-pqsig"]
 zmq = ["bitcoin-rs-wire/zmq"]

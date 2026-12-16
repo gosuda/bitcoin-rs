@@ -252,8 +252,6 @@ pub trait DerivedIndexQuery: Send + Sync {
         Ok(None)
     }
 
-    /// Read the indexed block at `expected` only if its independent watermark
-    /// matches the applied `tip`. An unavailable index is not an empty block.
     #[cfg(feature = "silent-payments")]
     fn block_tweaks(
         &self,

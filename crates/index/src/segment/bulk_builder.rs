@@ -1152,8 +1152,6 @@ mod tests {
         len: u32,
     }
 
-    /// A byte pool that refuses once drained and records the peak
-    /// outstanding charge so tests can assert the retained-memory bound.
     struct PoolBudget {
         capacity: u64,
         remaining: AtomicU64,
