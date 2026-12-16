@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -9,9 +9,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_consensus::verify_block::check_image_transaction_commitment;
-use bitcoin_rs_index::IndexCapabilities;
 use bitcoin_rs_index::segment::Coverage;
-use bitcoin_rs_index::segment::bulk_builder::BulkSegmentBuilder;
+use bitcoin_rs_index::segment::bulk_builder::{BulkSegmentBuilder, StreamingSegmentBuilder};
+use bitcoin_rs_index::{IndexCapabilities, IndexResetReport};
 use bitcoin_rs_storage::budget::{BudgetCharge, BudgetError, BudgetOwner};
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
@@ -19,10 +19,13 @@ use bitcoin_rs_storage::committed_facts::{
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
 use bitcoin_rs_storage::pruning::ExecutedFrontier;
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, StorageBackend, block_undo_key};
+use bitcoin_rs_storage::{
+    BlockFilePosition, BlockRecordReader, ColumnFamily, KvStore, StorageBackend, block_undo_key,
+};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use crate::block_recode::block_file_number;
 use crate::error::ConvertError;
 use crate::fs_util::check_symlink_final_component;
 use crate::report::{FamilyResetReport, RebuildIndexReport};
@@ -135,22 +138,12 @@ pub(crate) struct RecordRef {
     hash: [u8; 32],
     parent: [u8; 32],
     pub(crate) height: u32,
-    file: usize,
-    offset: u64,
-    len: u32,
+    position: BlockFilePosition,
 }
 
 pub(crate) struct BlockArchive {
-    files: Vec<PathBuf>,
+    blocks_dir: PathBuf,
     pub(crate) records: HashMap<[u8; 32], RecordRef>,
-}
-
-struct Frame {
-    len: u32,
-    height: u32,
-    hash: [u8; 32],
-    parent: [u8; 32],
-    record_end: u64,
 }
 
 type PrevoutMap = HashMap<([u8; 32], u32), (u64, FactsScript, u32, bool)>;
@@ -208,11 +201,12 @@ pub(crate) fn run_rebuild_index(
     let chainstate_dir = datadir.join("chainstate");
     let engine = detect_engine(&txindex_dir, &chainstate_dir, datadir)?;
     let store = open_destination_store(&txindex_dir, engine)?;
-    let chainstate_store: Option<Box<dyn KvStore>> = if chainstate_dir.is_dir() {
-        Some(open_destination_store(&chainstate_dir, engine)?)
-    } else {
-        None
-    };
+    let chainstate_store: Option<Box<dyn KvStore>> =
+        if read_optional_dir(&chainstate_dir)?.is_some() {
+            Some(open_destination_store(&chainstate_dir, engine)?)
+        } else {
+            None
+        };
     let head = load_durable_head(chainstate_store.as_deref())?;
     let floor = match chainstate_store.as_deref() {
         Some(store) => ExecutedFrontier::reconstruct(store)?.height(),
@@ -220,12 +214,6 @@ pub(crate) fn run_rebuild_index(
     };
     let archive = scan_archive(&datadir.join("blocks"))?;
     let canonical = canonical_chain(&archive, head, floor)?;
-    for hash in &canonical {
-        let _block = committed_block(chainstate_store.as_deref(), &archive, hash)?;
-    }
-    let reset = bitcoin_rs_index::reset_offline(store.as_ref())
-        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
-    clear_generations(store.as_ref())?;
     let gen_id = 1u64;
 
     let scratch_dir = datadir.join("txindex_rebuild_scratch");
@@ -247,17 +235,16 @@ pub(crate) fn run_rebuild_index(
     let mut stream = builder.stream(gen_id);
     let mut blocks = 0u64;
     let mut tx_total = 0usize;
-    for hash in &canonical {
-        let block = committed_block(chainstate_store.as_deref(), &archive, hash)?;
+    let mut reader = BlockRecordReader::new(&archive.blocks_dir);
+    for hash in canonical {
+        let block = committed_block(chainstate_store.as_deref(), &archive, &hash, &mut reader)?;
         tx_total = tx_total.saturating_add(block.txs.len());
         stream.push_block(&block)?;
         blocks = blocks.saturating_add(1);
     }
-    let coverage = if blocks == 0 {
-        Coverage::new(0, 0, [0u8; 32])
-    } else {
-        stream.finish(store.as_ref())?
-    };
+    drop(reader);
+    drop(archive);
+    let (reset, coverage) = replace_index(store.as_ref(), (blocks != 0).then_some(&mut stream))?;
     let next_ordinal = u32::try_from(tx_total).unwrap_or(u32::MAX);
     bitcoin_rs_index::segment::publish_bulk_generation(
         store.as_ref(),
@@ -284,6 +271,23 @@ pub(crate) fn run_rebuild_index(
             })
             .collect(),
     })
+}
+
+fn replace_index(
+    store: &dyn KvStore,
+    stream: Option<&mut StreamingSegmentBuilder>,
+) -> Result<(IndexResetReport, Coverage), ConvertError> {
+    let prepared = stream
+        .map(|builder| builder.prepare_ingest(store))
+        .transpose()?;
+    let reset = bitcoin_rs_index::reset_offline(store)
+        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+    clear_generations(store)?;
+    let coverage = match prepared {
+        Some(rows) => rows.ingest()?,
+        None => Coverage::new(0, 0, [0u8; 32]),
+    };
+    Ok((reset, coverage))
 }
 
 pub(crate) fn detect_engine(
@@ -340,45 +344,70 @@ fn load_durable_head(store: Option<&dyn KvStore>) -> Result<Option<DurableHead>,
     })
 }
 
+fn read_optional_dir(path: &Path) -> io::Result<Option<std::fs::ReadDir>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::read_dir(path).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn scan_archive(blocks_dir: &Path) -> Result<BlockArchive, ConvertError> {
     let mut files = Vec::new();
-    if blocks_dir.is_dir() {
-        let mut entries = std::fs::read_dir(blocks_dir)?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("blk") && name.ends_with(".dat")
-            })
-            .collect::<Vec<_>>();
-        entries.sort_by_key(|entry| entry.file_name());
-        files = entries
-            .into_iter()
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
+    if let Some(entries) = read_optional_dir(blocks_dir)? {
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("blk") && name.ends_with(".dat") {
+                files.push(entry.path());
+            }
+        }
+        files.sort_unstable();
     }
     let mut records = HashMap::new();
-    for (file_no, path) in files.iter().enumerate() {
-        scan_block_file(path, file_no, &mut records)?;
+    let mut blocks = BlockRecordReader::new(blocks_dir);
+    for path in &files {
+        scan_block_file(path, &mut blocks, &mut records)?;
     }
-    Ok(BlockArchive { files, records })
+    Ok(BlockArchive {
+        blocks_dir: blocks_dir.to_path_buf(),
+        records,
+    })
 }
 
 fn scan_block_file(
     path: &Path,
-    file_no: usize,
+    blocks: &mut BlockRecordReader,
     records: &mut HashMap<[u8; 32], RecordRef>,
 ) -> Result<(), ConvertError> {
     let file_name = path.display().to_string();
+    let file_no = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| {
+            block_file_number(name).filter(|number| name == format!("blk{number:05}.dat"))
+        })
+        .ok_or_else(|| {
+            ConvertError::IncompatibleData(format!("invalid block file name '{file_name}'"))
+        })?;
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
     let mut offset = 0u64;
     let mut index = 0u64;
     while offset < file_len {
-        let frame = read_frame(&mut reader, path, &file_name, index, offset, file_len)?;
-        index_record(records, file_no, offset, &frame)?;
-        offset = frame.record_end;
+        let (record, end) = read_frame(
+            &mut reader,
+            blocks,
+            file_no,
+            &file_name,
+            index,
+            offset,
+            file_len,
+        )?;
+        index_record(records, record)?;
+        offset = end;
         index += 1;
     }
     Ok(())
@@ -386,17 +415,19 @@ fn scan_block_file(
 
 fn read_frame(
     reader: &mut BufReader<File>,
-    path: &Path,
+    blocks: &mut BlockRecordReader,
+    file_no: u32,
     file_name: &str,
     index: u64,
     offset: u64,
     file_len: u64,
-) -> Result<Frame, ConvertError> {
+) -> Result<(RecordRef, u64), ConvertError> {
+    let truncated = || ConvertError::TruncatedBlockRecord {
+        file: file_name.to_owned(),
+        index,
+    };
     if file_len - offset < RECORD_HEADER_LEN_U64 {
-        return Err(ConvertError::TruncatedBlockRecord {
-            file: file_name.to_owned(),
-            index,
-        });
+        return Err(truncated());
     }
     let mut header = [0u8; RECORD_HEADER_LEN];
     reader.read_exact(&mut header)?;
@@ -436,17 +467,16 @@ fn read_frame(
         .checked_add(RECORD_HEADER_LEN_U64)
         .and_then(|header_end| header_end.checked_add(u64::from(stored_len)))
         .filter(|end| *end <= file_len)
-        .ok_or_else(|| ConvertError::TruncatedBlockRecord {
-            file: file_name.to_owned(),
-            index,
-        })?;
-    let body_header: [u8; BLOCK_HEADER_LEN] =
-        bitcoin_rs_storage::read_block_record(path, offset, len, height, hash, Some(80))?
-            .and_then(|prefix| prefix.try_into().ok())
-            .ok_or_else(|| ConvertError::TruncatedBlockRecord {
-                file: file_name.to_owned(),
-                index,
-            })?;
+        .ok_or_else(truncated)?;
+    let position = BlockFilePosition {
+        file_no,
+        offset,
+        len,
+    };
+    let body_header: [u8; BLOCK_HEADER_LEN] = blocks
+        .read(position, height, hash, Some(80))?
+        .and_then(|prefix| prefix.try_into().ok())
+        .ok_or_else(truncated)?;
     let computed = double_sha256(&body_header);
     if computed != hash {
         return Err(ConvertError::BlockHashMismatch {
@@ -457,48 +487,40 @@ fn read_frame(
     }
     let mut parent = [0u8; 32];
     parent.copy_from_slice(&body_header[4..36]);
-    reader.seek(SeekFrom::Start(record_end))?;
-    Ok(Frame {
-        len,
-        height,
-        hash,
-        parent,
+    reader.seek_relative(i64::from(stored_len))?;
+    Ok((
+        RecordRef {
+            hash,
+            parent,
+            height,
+            position,
+        },
         record_end,
-    })
+    ))
 }
 
 fn index_record(
     records: &mut HashMap<[u8; 32], RecordRef>,
-    file: usize,
-    offset: u64,
-    frame: &Frame,
+    record: RecordRef,
 ) -> Result<(), ConvertError> {
-    match records.entry(frame.hash) {
+    match records.entry(record.hash) {
         Entry::Occupied(existing) => {
             let existing = existing.get();
-            if existing.parent != frame.parent
-                || existing.height != frame.height
-                || existing.len != frame.len
+            if existing.parent != record.parent
+                || existing.height != record.height
+                || existing.position.len != record.position.len
             {
                 return Err(ConvertError::ConflictingBlockRecord {
-                    height: frame.height,
-                    hash: hex(&frame.hash),
+                    height: record.height,
+                    hash: hex(&record.hash),
                 });
             }
-            Ok(())
         }
         Entry::Vacant(slot) => {
-            slot.insert(RecordRef {
-                hash: frame.hash,
-                parent: frame.parent,
-                height: frame.height,
-                file,
-                offset,
-                len: frame.len,
-            });
-            Ok(())
+            slot.insert(record);
         }
     }
+    Ok(())
 }
 
 fn canonical_chain(
@@ -571,13 +593,14 @@ fn committed_block(
     store: Option<&dyn KvStore>,
     archive: &BlockArchive,
     hash: &[u8; 32],
+    reader: &mut BlockRecordReader,
 ) -> Result<CommittedBlock, ConvertError> {
     let record = archive.records.get(hash).ok_or_else(|| {
         ConvertError::IncompatibleData(
             "canonical block is absent from the archive index".to_owned(),
         )
     })?;
-    let body = read_record_body(archive, record)?;
+    let body = record.read_body(reader)?;
     let image = BlockImage::from_raw(Bytes::from(body)).map_err(|error| {
         ConvertError::UnparseableBlock {
             height: record.height,
@@ -699,18 +722,17 @@ pub(crate) fn read_record_body(
     archive: &BlockArchive,
     record: &RecordRef,
 ) -> Result<Vec<u8>, ConvertError> {
-    let path = archive.files.get(record.file).ok_or_else(|| {
-        ConvertError::IncompatibleData("archive record names an absent block file".to_owned())
-    })?;
-    bitcoin_rs_storage::read_block_record(
-        path,
-        record.offset,
-        record.len,
-        record.height,
-        record.hash,
-        None,
-    )?
-    .ok_or_else(|| ConvertError::IncompatibleData("archive block file is absent".to_owned()))
+    record.read_body(&mut BlockRecordReader::new(&archive.blocks_dir))
+}
+
+impl RecordRef {
+    fn read_body(&self, reader: &mut BlockRecordReader) -> Result<Vec<u8>, ConvertError> {
+        reader
+            .read(self.position, self.height, self.hash, None)?
+            .ok_or_else(|| {
+                ConvertError::IncompatibleData("archive block file is absent".to_owned())
+            })
+    }
 }
 
 fn load_undo_prevouts(
@@ -769,6 +791,130 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    // IDX-05, PRJ-09
+    #[test]
+    fn failed_script_staging_preserves_the_existing_index() -> Result<(), ConvertError> {
+        failed_staging_preserves_index(1 << 20, io::ErrorKind::NotFound, |dir| {
+            std::fs::remove_dir(dir)
+        })
+    }
+
+    // IDX-05, PRJ-09
+    #[test]
+    fn truncated_transaction_run_preserves_the_existing_index() -> Result<(), ConvertError> {
+        for length in [0, 3] {
+            failed_staging_preserves_index(0, io::ErrorKind::UnexpectedEof, |dir| {
+                let files = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(files.len(), 1);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(files[0].path())?
+                    .set_len(length)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn failed_staging_preserves_index(
+        budget: u64,
+        expected: io::ErrorKind,
+        fail: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), ConvertError> {
+        use bitcoin_rs_index::segment::bulk_builder::BulkBuilderError;
+        use bitcoin_rs_storage::RocksDbStore;
+
+        let root = tempfile::tempdir()?;
+        let namespace = root.path().join("txindex");
+        let store = RocksDbStore::open(&namespace)?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Funding, b"key", b"old");
+        store.write_durable(batch)?;
+
+        let scratch = root.path().join("runs");
+        std::fs::create_dir(&scratch)?;
+        let builder = BulkSegmentBuilder::new(
+            std::sync::Arc::new(RebuildBudget::new(budget)),
+            None,
+            scratch.clone(),
+        );
+        let mut stream = builder.stream(1);
+        stream.push_block(&CommittedBlock {
+            height: 0,
+            hash: [1; 32],
+            parent_hash: ZERO_HASH,
+            header: [0; 80],
+            txs: vec![TxFacts {
+                txid: [2; 32],
+                offset: 81,
+                len: 90,
+                inputs: Vec::new(),
+                outputs: vec![CreatedOutput {
+                    vout: 0,
+                    value: 1,
+                    script: FactsScript::copy_from_slice(b"\x51"),
+                }],
+            }],
+        })?;
+        fail(&scratch)?;
+        assert!(matches!(
+            replace_index(&store, Some(&mut stream)),
+            Err(ConvertError::BulkBuild(BulkBuilderError::Io(cause)))
+                if cause.kind() == expected
+        ));
+        drop(store);
+        let reopened = RocksDbStore::open(&namespace)?;
+        assert_eq!(
+            reopened.get(ColumnFamily::Funding, b"key")?.as_deref(),
+            Some(b"old".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails()
+    -> Result<(), ConvertError> {
+        use bitcoin_rs_storage::RocksDbStore;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let datadir = root.path();
+        fs::write(
+            datadir.join("CURRENT_SCHEMA"),
+            format!("{CURRENT_SCHEMA_VERSION}\n"),
+        )?;
+        let namespace = datadir.join("txindex");
+        let store = RocksDbStore::open(&namespace)?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Funding, b"key", b"old");
+        store.write_durable(batch)?;
+        drop(store);
+
+        let scratch = datadir.join("txindex_rebuild_scratch");
+        fs::write(&scratch, b"occupied")?;
+        let result = run_rebuild_index(datadir, 1 << 20);
+        assert!(
+            matches!(&result, Err(ConvertError::Io(cause)) if cause.kind() == io::ErrorKind::AlreadyExists),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&scratch)?, b"occupied");
+        let store = RocksDbStore::open(&namespace)?;
+        assert_eq!(
+            store.get(ColumnFamily::Funding, b"key")?.as_deref(),
+            Some(b"old".as_slice())
+        );
+        drop(store);
+
+        fs::remove_file(scratch)?;
+        let report = run_rebuild_index(datadir, 1 << 20)?;
+        assert!(
+            report
+                .families
+                .iter()
+                .any(|row| row.family == "funding" && row.rows_removed == 1)
+        );
+        Ok(())
+    }
+
     // IDX-05
     #[test]
     fn pending_startup_reset_refuses_offline_rebuild_without_mutation() -> Result<(), ConvertError>
@@ -809,7 +955,7 @@ mod tests {
             ([4; 32], [3; 32], 3),
         ];
         let archive_without = |missing: Option<u32>| BlockArchive {
-            files: Vec::new(),
+            blocks_dir: PathBuf::new(),
             records: chain
                 .iter()
                 .filter(|(_, _, height)| Some(*height) != missing)
@@ -820,9 +966,11 @@ mod tests {
                             hash,
                             parent,
                             height,
-                            file: 0,
-                            offset: 0,
-                            len: 0,
+                            position: BlockFilePosition {
+                                file_no: 0,
+                                offset: 0,
+                                len: 0,
+                            },
                         },
                     )
                 })

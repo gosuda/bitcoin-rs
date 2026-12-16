@@ -66,6 +66,7 @@ class ProofsCratePathsTest(unittest.TestCase):
                     '[package]\nname = "bitcoin-rs-storage"\nversion = "0.0.0"\n'
                     'edition = "2024"\nautotests = false\n'
                     "[features]\ndefault = []\nmdbx = []\n"
+                    '[dependencies]\nzerocopy = { version = "0.8", features = ["alloc"] }\n'
                     '[[test]]\nname = "mdbx_bounded_read_allocation"\n'
                     'path = "mdbx_bounded_read_allocation_tests.rs"\n'
                     'required-features = ["mdbx"]\n'
@@ -98,8 +99,9 @@ class ProofsCratePathsTest(unittest.TestCase):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
+            shutil.copy2(SCRIPTS.parent / "Cargo.lock", root / "Cargo.lock")
             (root / "scripts").mkdir()
-            for name in ("ci-pr.sh", "extract_lean.sh"):
+            for name in ("ci-pr.sh", "extract_lean.sh", "proof-rustflags.sh"):
                 shutil.copy2(SCRIPTS / name, root / "scripts" / name)
             shutil.copy2(
                 SCRIPTS.parent / "docs/lean/lean-toolchain",
@@ -242,7 +244,7 @@ class ProofsJobLimitsTest(unittest.TestCase):
             )
         scripts = root / "scripts"
         scripts.mkdir()
-        for name in ("ci-pr.sh", "extract_lean.sh"):
+        for name in ("ci-pr.sh", "extract_lean.sh", "proof-rustflags.sh"):
             shutil.copy2(SCRIPTS / name, scripts / name)
         (scripts / "check_models.py").write_text(WORKER_PROBE, encoding="utf-8")
         lean = root / "docs/lean"
