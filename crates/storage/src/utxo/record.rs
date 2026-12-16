@@ -220,7 +220,6 @@ impl<'a> Iterator for UtxoOutputIter<'a> {
 impl ExactSizeIterator for UtxoOutputIter<'_> {}
 
 impl UtxoRecord {
-    /// Decodes a coin value using the full little-endian transaction ID from its key.
     pub fn from_encoded(key: &CoinKey, buf: Box<[u8]>) -> Result<Self, UtxoError> {
         decode_record(Hash256::from_le_bytes(key.as_bytes()), buf)
     }

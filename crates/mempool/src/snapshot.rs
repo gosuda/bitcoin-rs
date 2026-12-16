@@ -657,9 +657,6 @@ pub fn save(
     prepare(data_dir, gateway, network, max_bytes, deadline)?.publish()
 }
 
-/// File and dependency errors precede all mutations. A cooperative timeout during
-/// admission keeps earlier commits, as does cancellation (Interrupted). Skipped
-/// candidates include retry-limited ones.
 pub fn import(
     data_dir: &Path,
     gateway: &MempoolGateway,

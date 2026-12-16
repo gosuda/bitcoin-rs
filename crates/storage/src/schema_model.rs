@@ -30,9 +30,7 @@ pub enum MarkerClassification {
     RetiredEpoch6,
     /// Datadir schema epoch 7 (retired epoch; undo format version 2, chunked zstd `BRSZ` block records).
     RetiredEpoch7,
-    /// Epoch 8 repeats the coin key's txid in the value.
     RetiredEpoch8,
-    /// Epoch 9 derives the txid from the key and keeps epoch 8 block and undo formats.
     CurrentEpoch9,
     /// Future schema epoch not recognized by this version.
     FutureEpoch,

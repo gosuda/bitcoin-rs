@@ -317,7 +317,6 @@ impl PoolCore {
     }
 
     /// The node must build templates with the network-checked address script.
-    /// A solo share has no accounting writes to wait for.
     pub fn solo(
         config: JobBookConfig,
         control: Arc<dyn MiningControl>,
