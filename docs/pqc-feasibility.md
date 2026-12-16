@@ -439,7 +439,8 @@ one scheduling threshold or measure full-chain validation.
 
 Both builds used rustc 1.100.1 and the optimized `test` profile on the
 shared dual Xeon Gold 6138 host. Use separate checkouts for parent A
-(`6920e93ae`) and candidate B (`f96d8aca6`). Copy only
+(`6920e93ae635f154c0d97f3a209df657c19c4690`) and candidate B
+(`f96d8aca606c202bda4fef31026bc1efb6f81e36`). Copy only
 `crates/consensus/pq_block_validation_bench.rs` from B into A.
 
 For each row, run three blocks in the order A, B, B, A. Run this command
@@ -493,8 +494,10 @@ signature checked in their respective inputs.
 
 #### Script time and stack use on small inputs
 
-These measurements use `038116b242` on a shared x86-64 host with two
-Xeon Gold 6138 processors, rustc 1.100.1 and the optimized `test` profile.
+These measurements use `038116b24243ac1385a012624d79a18db8f7bb4a`, a separate
+later small-input benchmark revision that is not candidate B, on a shared
+x86-64 host with two Xeon Gold 6138 processors, rustc 1.100.1 and the
+optimized `test` profile.
 Each timing shows the median of five run medians and their range in
 microseconds. Each run used five uncached validations per case. The
 valid case ran in a separate child. The rejection cases ran in the
