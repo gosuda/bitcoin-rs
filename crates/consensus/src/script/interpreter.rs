@@ -1059,8 +1059,8 @@ mod tests {
             .union(VerifyFlags::P2MR)
             .union(VerifyFlags::P2MR_PQSIG);
         let script: &[u8] = &[0xd1];
-        let tapleaf = crate::primitives::tapleaf_hash(taproot::TAPROOT_LEAF_TAPSCRIPT, script);
-        let committed_path = |siblings: usize| {
+        let committed_path = |script: &[u8], siblings: usize| {
+            let tapleaf = crate::primitives::tapleaf_hash(taproot::TAPROOT_LEAF_TAPSCRIPT, script);
             let mut control = vec![0xab; 1 + siblings * taproot::TAPROOT_CONTROL_NODE_SIZE];
             control[0] = taproot::TAPROOT_LEAF_TAPSCRIPT | 1;
             let root = taproot::compute_script_tree_root(
@@ -1092,7 +1092,7 @@ mod tests {
         };
 
         for (siblings, expected) in [(0, 1), (1, 1), (128, 1), (129, 0)] {
-            let (program, control) = committed_path(siblings);
+            let (program, control) = committed_path(script, siblings);
             assert_eq!(
                 estimate(&[], &program, &[script, &control])?,
                 expected,
@@ -1100,7 +1100,10 @@ mod tests {
             );
         }
 
-        let (program, control) = committed_path(1);
+        let (program, control) = committed_path(script, 1);
+        assert_eq!(estimate(&[], &program, &[])?, 0);
+        assert_eq!(estimate(&[], &program, &[script])?, 0);
+        assert_eq!(estimate(&[], &program, &[script, &[]])?, 0);
         let annex: &[u8] = &[0x50, 0x01];
         assert_eq!(estimate(&[], &program, &[script, &control, annex])?, 1);
 
@@ -1115,6 +1118,27 @@ mod tests {
         let mut misaligned_control = control;
         misaligned_control.push(0x00);
         assert_eq!(estimate(&[], &program, &[script, &misaligned_control])?, 0);
+
+        let two_checks = [0xd1; 2];
+        let (second_program, second_control) = committed_path(&two_checks, 0);
+        let mut tx = two_input_spend();
+        tx.inputs[1].previous_output = OutPoint::new(Txid::default(), 1);
+        tx.inputs[1].witness.push(&two_checks);
+        tx.inputs[1].witness.push(&second_control);
+        let prevouts = [program, second_program].map(|program| TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: program.to_vec().into(),
+        });
+        let [first, second] = prevouts;
+        let prepared = PreparedTransaction::new(
+            &tx,
+            &[
+                (tx.inputs[0].previous_output, first),
+                (tx.inputs[1].previous_output, second),
+            ],
+        )?;
+        assert_eq!(prepared.estimated_pq_checks(0, FLAGS), 0);
+        assert_eq!(prepared.estimated_pq_checks(1, FLAGS), 2);
         Ok(())
     }
 
