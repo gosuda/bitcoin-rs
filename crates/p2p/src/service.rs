@@ -251,6 +251,8 @@ pub enum P2pControlError {
     V2Disabled,
     #[error("v2 transport is required")]
     V2Required,
+    #[error("connection capacity reached")]
+    Capacity,
 }
 
 struct Workers {
@@ -353,6 +355,7 @@ pub struct OutboundDial {
     pub addr: PeerEndpoint,
     pub manual: bool,
     pub v2_transport: Option<bool>,
+    pub kind: Option<crate::peer_info::AddConnectionKind>,
     purpose: DialPurpose,
 }
 
@@ -370,6 +373,7 @@ impl OutboundDial {
             addr,
             manual: false,
             v2_transport: None,
+            kind: None,
             purpose: DialPurpose::Regular,
         }
     }
@@ -380,17 +384,46 @@ impl OutboundDial {
             addr,
             manual: true,
             v2_transport: None,
+            kind: None,
             purpose: DialPurpose::Regular,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct ActiveOutbound {
-    feeler: bool,
+struct QueuedDial {
+    dial: OutboundDial,
+    slot: Option<crate::peer_table::ExplicitDialSlot>,
+}
 
-    role: crate::peer_info::PeerRole,
-    manual: bool,
+impl From<OutboundDial> for QueuedDial {
+    fn from(dial: OutboundDial) -> Self {
+        Self { dial, slot: None }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActiveOutbound {
+    Manual,
+    Automatic(crate::PeerRole),
+    Probe,
+    Explicit(crate::AddConnectionKind),
+}
+
+impl ActiveOutbound {
+    fn steady_role(self) -> Option<crate::PeerRole> {
+        match self {
+            Self::Automatic(role) => Some(role),
+            Self::Explicit(
+                kind @ (crate::AddConnectionKind::OutboundFullRelay
+                | crate::AddConnectionKind::BlockRelayOnly),
+            ) => Some(kind.role()),
+            Self::Manual | Self::Probe | Self::Explicit(_) => None,
+        }
+    }
+
+    fn owns_address_claim(self) -> bool {
+        matches!(self, Self::Automatic(_) | Self::Probe)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -522,8 +555,8 @@ pub struct P2pService {
     address_book: Arc<crate::addrman::AddressBook>,
     added_nodes: Arc<RwLock<Vec<ManualNode>>>,
     fixed_destinations: Arc<RwLock<Vec<PeerEndpoint>>>,
-    outbound_tx: Sender<OutboundDial>,
-    outbound_rx: Arc<Mutex<Receiver<OutboundDial>>>,
+    outbound_tx: Sender<QueuedDial>,
+    outbound_rx: Arc<Mutex<Receiver<QueuedDial>>>,
     inbound_headers_tx: Sender<crate::InboundHeaders>,
     inbound_headers_rx: Mutex<Option<Receiver<crate::InboundHeaders>>>,
     inbound_blocks_tx: Sender<crate::InboundBlock>,
@@ -779,7 +812,7 @@ impl P2pService {
             .name("bitcoin-rs-p2p-outbound-drain".to_owned())
             .spawn(move || {
                 let mut active: HashMap<PeerEndpoint, ActiveOutbound> = HashMap::new();
-                let mut parked: VecDeque<OutboundDial> = VecDeque::new();
+                let mut parked: VecDeque<QueuedDial> = VecDeque::new();
                 let mut handles = Vec::new();
                 let mut pinned = pinned::PinnedPeers::default();
                 let mut next_extra_peer_check = Instant::now() + EXTRA_PEER_CHECK_INTERVAL;
@@ -832,35 +865,32 @@ impl P2pService {
                                 extra_dial,
                             )
                         };
-                    for _ in 0..parked.len() {
-                        let Some(dial) = parked.pop_front() else {
-                            break;
-                        };
-                        if waits_for_slot(&dial, &active) {
-                            parked.push_back(dial);
-                            continue;
-                        }
+                    let dispatch = |queued: QueuedDial,
+                                    active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
+                                    handles: &mut Vec<_>| {
+                        let dial = queued.dial;
                         let manual = manual_nodes.read();
-                        if dial.manual
-                            && (is_manual_endpoint(&manual, dial.addr)
-                                || is_manual_endpoint(&fixed_destinations.read(), dial.addr))
+                        if dial.manual && (is_manual_endpoint(&manual, dial.addr)
+                            || is_manual_endpoint(&fixed_destinations.read(), dial.addr))
                         {
-                            continue;
+                            return;
                         }
-                        if !dial.manual && is_manual_endpoint(&manual, dial.addr) {
-                            defer_rejected_dial(&dial, &address_book, &active);
-                            continue;
+                        if !dial.manual && dial.kind.is_none() && is_manual_endpoint(&manual, dial.addr) {
+                            defer_rejected_dial(&dial, &address_book, active);
+                            return;
                         }
                         spawn_outbound_dial(
-                            &dial,
-                            &shared,
-                            &mut active,
-                            &mut handles,
-                            full_relay_slots,
-                            block_relay_slots,
-                            extra_dial,
-                            max_peer_connections,
+                            queued, &shared, active, handles,
+                            full_relay_slots, block_relay_slots, extra_dial, max_peer_connections,
                         );
+                    };
+                    for _ in 0..parked.len() {
+                        let Some(queued) = parked.pop_front() else { break; };
+                        if waits_for_slot(&queued.dial, &active) {
+                            parked.push_back(queued);
+                            continue;
+                        }
+                        dispatch(queued, &mut active, &mut handles);
                     }
                     if allow_feelers && now >= next_feeler {
                         next_feeler =
@@ -879,16 +909,7 @@ impl P2pService {
                         let manual = manual_nodes.read();
                         let fixed = fixed_destinations.read();
                         for dial in pinned.due(&manual, &fixed, &active, &peer_table, now) {
-                            spawn_outbound_dial(
-                                &dial,
-                                &shared,
-                                &mut active,
-                                &mut handles,
-                                full_relay_slots,
-                                block_relay_slots,
-                                extra_dial,
-                                max_peer_connections,
-                            );
+                            spawn_outbound_dial(dial.into(), &shared, &mut active, &mut handles, full_relay_slots, block_relay_slots, extra_dial, max_peer_connections);
                             if !active.contains_key(&dial.addr) {
                                 pinned.finished(dial.addr, now);
                             }
@@ -907,40 +928,15 @@ impl P2pService {
                             recv(process_shutdown.closed()) -> _ => break,
                         }
                     };
-                    let Some(dial) = next_dial else {
-                        break;
-                    };
-                    if waits_for_slot(&dial, &active) {
-                        if !park_dial(&mut parked, dial, &address_book, &active) {
-                            tracing::warn!(
-                                peer_addr = %dial.addr,
-                                "p2p outbound request shed: parked dial queue full"
-                            );
+                    let Some(queued) = next_dial else { break; };
+                    if waits_for_slot(&queued.dial, &active) {
+                        let addr = queued.dial.addr;
+                        if !park_dial(&mut parked, queued, &address_book, &active) {
+                            tracing::warn!(peer_addr = %addr, "p2p outbound request shed: parked dial queue full");
                         }
                         continue;
                     }
-                    let manual = manual_nodes.read();
-                    let fixed = fixed_destinations.read();
-                    if dial.manual
-                        && (is_manual_endpoint(&manual, dial.addr)
-                            || is_manual_endpoint(&fixed, dial.addr))
-                    {
-                        continue;
-                    }
-                    if !dial.manual && is_manual_endpoint(&manual, dial.addr) {
-                        defer_rejected_dial(&dial, &address_book, &active);
-                        continue;
-                    }
-                    spawn_outbound_dial(
-                        &dial,
-                        &shared,
-                        &mut active,
-                        &mut handles,
-                        full_relay_slots,
-                        block_relay_slots,
-                        extra_dial,
-                        max_peer_connections,
-                    );
+                    dispatch(queued, &mut active, &mut handles);
                 }
                 finish_outbound_epoch(parked, &active, handles, &address_book);
             })
@@ -1012,6 +1008,13 @@ impl P2pService {
         }
         self.worker_shutdown.lock().trigger();
         self.session_cancel.lock().trigger();
+        {
+            let receiver = self.outbound_rx.lock();
+            let active = HashMap::new();
+            for queued in receiver.try_iter().take(receiver.len()) {
+                defer_rejected_dial(&queued.dial, &self.address_book, &active);
+            }
+        }
         self.overlay_addresses.lock().clear();
         if !demonstrated.is_empty() {
             self.address_book
@@ -1289,7 +1292,7 @@ impl P2pService {
         });
         drop(added);
         if self.network_active() {
-            let _ = self.outbound_tx.try_send(dial);
+            let _ = self.outbound_tx.try_send(dial.into());
         }
         Ok(())
     }
@@ -1309,9 +1312,56 @@ impl P2pService {
             return Ok(());
         }
         self.outbound_tx
-            .try_send(dial)
+            .try_send(dial.into())
             .map_err(|error| match error {
                 TrySendError::Full(_) => P2pControlError::QueueFull,
+                TrySendError::Disconnected(_) => P2pControlError::Closed,
+            })
+    }
+
+    pub fn add_connection(
+        &self,
+        addr: PeerEndpoint,
+        kind: crate::peer_info::AddConnectionKind,
+        v2_transport: bool,
+    ) -> Result<(), P2pControlError> {
+        if self.config.magic != Magic::REGTEST {
+            return Err(P2pControlError::NetworkDisabled);
+        }
+        self.manual_dial(addr, Some(v2_transport))?;
+        let session = self.session_cancel.lock();
+        if self.shutdown.is_triggered() || session.reader().is_triggered() {
+            return Err(P2pControlError::Closed);
+        }
+        if !self.network_active() {
+            return Ok(());
+        }
+        let slot = self
+            .peer_table
+            .reserve_explicit(
+                kind,
+                self.config.outbound_full_relay_slots,
+                self.config.outbound_block_relay_slots,
+            )
+            .ok_or(P2pControlError::Capacity)?;
+        let dial = OutboundDial {
+            addr,
+            manual: false,
+            v2_transport: Some(v2_transport),
+            purpose: if kind == crate::AddConnectionKind::Feeler {
+                DialPurpose::Feeler
+            } else {
+                DialPurpose::Regular
+            },
+            kind: Some(kind),
+        };
+        self.outbound_tx
+            .try_send(QueuedDial {
+                dial,
+                slot: Some(slot),
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => P2pControlError::Capacity,
                 TrySendError::Disconnected(_) => P2pControlError::Closed,
             })
     }
@@ -1369,7 +1419,9 @@ impl P2pService {
         &self,
         addr: PeerEndpoint,
     ) -> Result<(), crossbeam_channel::SendError<OutboundDial>> {
-        self.outbound_tx.send(OutboundDial::auto(addr))
+        self.outbound_tx
+            .send(OutboundDial::auto(addr).into())
+            .map_err(|error| crossbeam_channel::SendError(error.0.dial))
     }
 
     pub fn take_inbound_headers_receiver(&self) -> Option<Receiver<crate::InboundHeaders>> {
@@ -1392,8 +1444,9 @@ fn defer_rejected_dial(
     active: &HashMap<PeerEndpoint, ActiveOutbound>,
 ) {
     if dial.manual
+        || dial.kind.is_some()
         || active.iter().any(|(addr, running)| {
-            !running.manual
+            running.owns_address_claim()
                 && crate::addrman::canonical(*addr) == crate::addrman::canonical(dial.addr)
         })
     {
@@ -1409,17 +1462,20 @@ fn defer_rejected_dial(
 }
 
 fn finish_outbound_epoch(
-    parked: VecDeque<OutboundDial>,
+    parked: VecDeque<QueuedDial>,
     active: &HashMap<PeerEndpoint, ActiveOutbound>,
     handles: Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     book: &crate::addrman::AddressBook,
 ) {
-    for dial in parked {
-        defer_rejected_dial(&dial, book, active);
+    for queued in parked {
+        defer_rejected_dial(&queued.dial, book, active);
     }
     for (addr, handle) in handles {
         let _ = handle.join();
-        if active.get(&addr).is_some_and(|dial| !dial.manual) {
+        if active
+            .get(&addr)
+            .is_some_and(|dial| dial.owns_address_claim())
+        {
             book.unqueue(addr);
         }
     }
@@ -1440,9 +1496,9 @@ fn reap_finished_outbound_connections(
         }
         let (addr, handle) = handles.swap_remove(index);
         if let Some(dial) = active.remove(&addr) {
-            if dial.manual {
+            if matches!(dial, ActiveOutbound::Manual) {
                 finished.push(addr);
-            } else {
+            } else if dial.owns_address_claim() {
                 book.unqueue(addr);
             }
         }
@@ -1465,8 +1521,12 @@ fn spawn_feeler(
     handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
     max_peer_connections: usize,
 ) {
-    if active.values().any(|entry| entry.feeler)
-        || !shared.activity.is_active()
+    if active.values().any(|entry| {
+        matches!(
+            entry,
+            ActiveOutbound::Probe | ActiveOutbound::Explicit(crate::AddConnectionKind::Feeler)
+        )
+    }) || !shared.activity.is_active()
         || shared.session_cancel.is_triggered()
     {
         return;
@@ -1493,10 +1553,11 @@ fn spawn_feeler(
         return;
     }
     spawn_outbound_dial(
-        &OutboundDial {
+        OutboundDial {
             purpose: DialPurpose::Feeler,
             ..OutboundDial::auto(addr)
-        },
+        }
+        .into(),
         shared,
         active,
         handles,
@@ -1620,6 +1681,9 @@ fn dial_outbound_role(
     if dial.manual {
         return crate::peer_info::PeerRole::FullRelay;
     }
+    if let Some(kind) = dial.kind {
+        return kind.role();
+    }
     if dial.purpose == DialPurpose::Feeler {
         return crate::peer_info::PeerRole::BlockRelayOnly;
     }
@@ -1658,13 +1722,14 @@ fn count_address_failure(
 
 fn dial_is_admissible(dial: &OutboundDial, shared: &crate::listener::ConnectionShared) -> bool {
     let services_allowed = dial.manual
+        || dial.kind.is_some()
         || dial.purpose == DialPurpose::Feeler
         || shared.address_book.as_ref().is_none_or(|book| {
             let depth =
                 crate::listener::approximate_best_block_depth(shared.chain_query.as_deref());
             book.ordinary_services_eligible(dial.addr, depth)
         });
-    let allowed = if dial.manual {
+    let allowed = if dial.manual || dial.kind.is_some() {
         !shared
             .banned
             .is_banned(dial.addr.address(), SystemTime::now())
@@ -1698,7 +1763,7 @@ fn address_book_allows_dispatch(
     dial: &OutboundDial,
     book: Option<&crate::addrman::AddressBook>,
 ) -> bool {
-    if dial.manual {
+    if dial.manual || dial.kind.is_some() {
         return true;
     }
     let Some(book) = book else {
@@ -1712,7 +1777,7 @@ fn address_book_allows_dispatch(
 }
 
 fn spawn_outbound_dial(
-    dial: &OutboundDial,
+    queued: QueuedDial,
     shared: &crate::listener::ConnectionShared,
     active: &mut HashMap<PeerEndpoint, ActiveOutbound>,
     handles: &mut Vec<(PeerEndpoint, JoinHandle<Result<(), crate::PeerError>>)>,
@@ -1722,8 +1787,8 @@ fn spawn_outbound_dial(
     max_peer_connections: usize,
 ) {
     let dial = OutboundDial {
-        addr: crate::addrman::canonical(dial.addr),
-        ..*dial
+        addr: crate::addrman::canonical(queued.dial.addr),
+        ..queued.dial
     };
     if !dial_is_admissible(&dial, shared) {
         if let Some(book) = &shared.address_book {
@@ -1733,7 +1798,11 @@ fn spawn_outbound_dial(
     }
     let peer_table = shared.peer_table.as_ref();
     if dial_is_already_active(&dial, active, peer_table) {
-        if !dial.manual && active.get(&dial.addr).is_none_or(|running| running.manual) {
+        if !dial.manual
+            && active
+                .get(&dial.addr)
+                .is_none_or(|running| !running.owns_address_claim())
+        {
             if let Some(book) = &shared.address_book {
                 defer_rejected_dial(&dial, book, active);
             }
@@ -1756,6 +1825,7 @@ fn spawn_outbound_dial(
         extra_dial,
     );
     let count_failure = !dial.manual
+        && dial.kind.is_none()
         && shared
             .address_book
             .as_ref()
@@ -1763,8 +1833,11 @@ fn spawn_outbound_dial(
     let mut shared = shared.clone();
     shared.v2_transport = dial.v2_transport.unwrap_or(shared.v2_transport);
     shared.feeler = dial.purpose == DialPurpose::Feeler;
+    shared.explicit_slot = queued.slot.map(Arc::new);
     let handle = if dial.manual {
         crate::listener::spawn_pinned_outbound_connection(dial.addr, shared, role)
+    } else if let Some(kind) = dial.kind {
+        crate::listener::spawn_addconnection_dial(dial.addr, shared, kind)
     } else {
         let accounting = if count_failure {
             crate::listener::FailureAccounting::Count
@@ -1773,14 +1846,16 @@ fn spawn_outbound_dial(
         };
         crate::listener::spawn_automatic_dial(dial.addr, shared, role, accounting)
     };
-    active.insert(
-        dial.addr,
-        ActiveOutbound {
-            feeler: dial.purpose == DialPurpose::Feeler,
-            role,
-            manual: dial.manual,
-        },
-    );
+    let origin = if let Some(kind) = dial.kind {
+        ActiveOutbound::Explicit(kind)
+    } else if dial.manual {
+        ActiveOutbound::Manual
+    } else if dial.purpose == DialPurpose::Feeler {
+        ActiveOutbound::Probe
+    } else {
+        ActiveOutbound::Automatic(role)
+    };
+    active.insert(dial.addr, origin);
     handles.push((dial.addr, handle));
 }
 
@@ -1792,46 +1867,35 @@ fn next_outbound_role(
     extra_full_relay: bool,
 ) -> crate::peer_info::PeerRole {
     use crate::peer_info::PeerRole;
-    let sessions = peer_table.sessions();
-    let census: Vec<&crate::peer_table::PeerSession> = sessions
-        .iter()
-        .filter(|session| {
-            !session.lease.is_inbound()
-                && !session.lease.is_cancelled()
-                && !session.lease.is_manual()
-                && !session
-                    .addr
-                    .endpoint()
-                    .and_then(|addr| pending.get(&addr))
-                    .is_some_and(|entry| entry.feeler)
-        })
-        .collect();
-    let connected_full = census
-        .iter()
-        .filter(|session| session.lease.role() == PeerRole::FullRelay)
-        .count();
-    let connected_block = census
-        .iter()
-        .filter(|session| session.lease.role() == PeerRole::BlockRelayOnly)
-        .count();
-    let in_flight = |want: PeerRole| {
-        pending
-            .iter()
-            .filter(|(addr, outbound)| {
-                !outbound.manual
-                    && !outbound.feeler
-                    && outbound.role == want
-                    && !census
-                        .iter()
-                        .any(|session| session.addr.endpoint() == Some(**addr))
-            })
-            .count()
+    let mut full = 0;
+    let mut block = 0;
+    let mut count = |role| match role {
+        PeerRole::FullRelay => full += 1,
+        PeerRole::BlockRelayOnly => block += 1,
     };
-    let dialed_full = connected_full + in_flight(PeerRole::FullRelay);
-    let dialed_block = connected_block + in_flight(PeerRole::BlockRelayOnly);
-    if dialed_full < full_relay_slots + usize::from(extra_full_relay) {
-        PeerRole::FullRelay
-    } else if dialed_block < block_relay_slots {
+    for role in pending.values().filter_map(|entry| entry.steady_role()) {
+        count(role);
+    }
+    for session in peer_table.sessions() {
+        let lease = &session.lease;
+        if lease.is_inbound()
+            || lease.is_cancelled()
+            || lease.is_manual()
+            || session
+                .endpoint
+                .is_some_and(|addr| pending.contains_key(&addr))
+            || matches!(
+                lease.addconnection_kind(),
+                Some(crate::AddConnectionKind::AddrFetch | crate::AddConnectionKind::Feeler)
+            )
+        {
+            continue;
+        }
+        count(lease.role());
+    }
+    if full >= full_relay_slots.saturating_add(usize::from(extra_full_relay))
+        && block < block_relay_slots
+    {
         PeerRole::BlockRelayOnly
     } else {
         PeerRole::FullRelay
@@ -1878,6 +1942,7 @@ fn newest_excess_full_relay(
             !session.lease.is_inbound()
                 && !session.lease.is_cancelled()
                 && !session.lease.is_manual()
+                && session.lease.addconnection_kind() != Some(crate::AddConnectionKind::AddrFetch)
                 && session.lease.role() == crate::peer_info::PeerRole::FullRelay
         })
         .collect();
@@ -1904,15 +1969,26 @@ fn dial_has_capacity(
     blocks: usize,
     extra: bool,
 ) -> bool {
-    has_automatic_outbound_capacity(active, total, extra)
-        && (dial.purpose != DialPurpose::Anchor
-            || active
-                .values()
-                .filter(|entry| {
-                    !entry.manual && !entry.feeler && entry.role == crate::PeerRole::BlockRelayOnly
-                })
-                .count()
-                < blocks)
+    if !has_automatic_outbound_capacity(active, total, extra) {
+        return false;
+    }
+    use crate::AddConnectionKind;
+    let (role, limit) = match dial.kind {
+        Some(AddConnectionKind::OutboundFullRelay) => (
+            crate::PeerRole::FullRelay,
+            total
+                .saturating_sub(blocks)
+                .saturating_add(usize::from(extra)),
+        ),
+        Some(AddConnectionKind::BlockRelayOnly) => (crate::PeerRole::BlockRelayOnly, blocks),
+        None if dial.purpose == DialPurpose::Anchor => (crate::PeerRole::BlockRelayOnly, blocks),
+        _ => return true,
+    };
+    active
+        .values()
+        .filter(|entry| entry.steady_role() == Some(role))
+        .count()
+        < limit
 }
 
 fn has_automatic_outbound_capacity(
@@ -1922,16 +1998,16 @@ fn has_automatic_outbound_capacity(
 ) -> bool {
     let count = active
         .values()
-        .filter(|outbound| !outbound.manual && !outbound.feeler)
+        .filter(|outbound| !matches!(outbound, ActiveOutbound::Manual | ActiveOutbound::Probe))
         .count();
-    count < active_limit + usize::from(extra_dial)
+    count < active_limit.saturating_add(usize::from(extra_dial))
 }
 
 struct AddressMaintenance {
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
     network_active: Arc<AtomicBool>,
     peer_table: Arc<crate::PeerTable>,
-    outbound_tx: Sender<OutboundDial>,
+    outbound_tx: Sender<QueuedDial>,
     port: u16,
     seeds: Vec<String>,
     target: usize,
@@ -1945,17 +2021,18 @@ struct AddressMaintenance {
 }
 
 fn park_dial(
-    parked: &mut VecDeque<OutboundDial>,
-    dial: OutboundDial,
+    parked: &mut VecDeque<QueuedDial>,
+    queued: QueuedDial,
     book: &crate::addrman::AddressBook,
     active: &HashMap<PeerEndpoint, ActiveOutbound>,
 ) -> bool {
+    let dial = queued.dial;
     if dial.manual {
         let addr = crate::addrman::canonical(dial.addr);
         if parked.iter().any(|queued| {
-            queued.manual
-                && queued.v2_transport == dial.v2_transport
-                && crate::addrman::canonical(queued.addr) == addr
+            queued.dial.manual
+                && queued.dial.v2_transport == dial.v2_transport
+                && crate::addrman::canonical(queued.dial.addr) == addr
         }) {
             return true;
         }
@@ -1965,7 +2042,7 @@ fn park_dial(
         defer_rejected_dial(&dial, book, active);
         return false;
     }
-    parked.push_back(dial);
+    parked.push_back(queued);
     true
 }
 
@@ -2075,10 +2152,13 @@ fn queue_restart_anchors(
         }
         if maintenance
             .outbound_tx
-            .try_send(OutboundDial {
-                purpose: DialPurpose::Anchor,
-                ..OutboundDial::auto(addr)
-            })
+            .try_send(
+                OutboundDial {
+                    purpose: DialPurpose::Anchor,
+                    ..OutboundDial::auto(addr)
+                }
+                .into(),
+            )
             .is_err()
         {
             maintenance.address_book.defer_anchor(addr);
@@ -2289,7 +2369,7 @@ fn queue_address_candidates(
         }
         if maintenance
             .outbound_tx
-            .try_send(OutboundDial::auto(addr))
+            .try_send(OutboundDial::auto(addr).into())
             .is_err()
         {
             maintenance.address_book.reject_queued(addr);
@@ -2646,12 +2726,7 @@ mod tests {
         );
         let mut pending = HashMap::from([(
             PeerEndpoint::from(([127, 0, 0, 1], 2)),
-            ActiveOutbound {
-                feeler: false,
-
-                role: PeerRole::FullRelay,
-                manual: true,
-            },
+            ActiveOutbound::Manual,
         )]);
         let automatic_dial = OutboundDial::auto(PeerEndpoint::from(([127, 0, 0, 1], 3)));
 
@@ -2667,12 +2742,7 @@ mod tests {
 
         pending.insert(
             PeerEndpoint::from(([127, 0, 0, 1], 4)),
-            ActiveOutbound {
-                feeler: false,
-
-                role: PeerRole::FullRelay,
-                manual: false,
-            },
+            ActiveOutbound::Automatic(PeerRole::FullRelay),
         );
         assert!(
             !has_automatic_outbound_capacity(&pending, 1, false),
@@ -2726,6 +2796,32 @@ mod tests {
         );
     }
 
+    // P2P-12
+    #[test]
+    fn transient_dials_use_total_capacity_without_taking_a_relay_slot() {
+        use crate::AddConnectionKind::{AddrFetch, BlockRelayOnly, Feeler, OutboundFullRelay};
+        let table = crate::PeerTable::new();
+        let first = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        let next = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8334));
+        for transient in [AddrFetch, Feeler] {
+            let mut active = HashMap::from([(first, ActiveOutbound::Explicit(transient))]);
+            assert_eq!(
+                next_outbound_role(&table, &active, 1, 1, false),
+                crate::PeerRole::FullRelay
+            );
+            for kind in [OutboundFullRelay, BlockRelayOnly] {
+                let dial = OutboundDial {
+                    kind: Some(kind),
+                    ..OutboundDial::auto(next)
+                };
+                assert!(dial_has_capacity(&dial, &active, 2, 1, false));
+                assert!(!dial_has_capacity(&dial, &active, 1, 0, false));
+            }
+            active.insert(next, ActiveOutbound::Explicit(OutboundFullRelay));
+            assert!(!has_automatic_outbound_capacity(&active, 2, false));
+        }
+    }
+
     #[test]
     fn in_flight_dials_hold_their_class() {
         use crate::peer_info::PeerRole;
@@ -2735,12 +2831,7 @@ mod tests {
         for port in 1..=8_u16 {
             pending.insert(
                 PeerEndpoint::from(([127, 0, 0, 1], port)),
-                ActiveOutbound {
-                    feeler: false,
-
-                    role: PeerRole::FullRelay,
-                    manual: false,
-                },
+                ActiveOutbound::Automatic(PeerRole::FullRelay),
             );
         }
         assert!(
@@ -2753,12 +2844,7 @@ mod tests {
         for port in 9..=10_u16 {
             pending.insert(
                 PeerEndpoint::from(([127, 0, 0, 1], port)),
-                ActiveOutbound {
-                    feeler: false,
-
-                    role: PeerRole::BlockRelayOnly,
-                    manual: false,
-                },
+                ActiveOutbound::Automatic(PeerRole::BlockRelayOnly),
             );
         }
         assert!(
@@ -2781,15 +2867,7 @@ mod tests {
             let addr = PeerEndpoint::from(([127, 0, 0, 1], port));
             let (tx, _rx) = crossbeam_channel::unbounded();
             table.register(addr, PeerLease::new(tx));
-            pending.insert(
-                addr,
-                ActiveOutbound {
-                    feeler: false,
-
-                    role: PeerRole::FullRelay,
-                    manual: false,
-                },
-            );
+            pending.insert(addr, ActiveOutbound::Automatic(PeerRole::FullRelay));
         }
         assert!(
             matches!(
@@ -3031,7 +3109,7 @@ mod tests {
             service.config.apply_to(&mut shared);
             let mut handles = Vec::new();
             spawn_outbound_dial(
-                &dial,
+                dial,
                 &shared,
                 &mut HashMap::new(),
                 &mut handles,
@@ -3140,7 +3218,10 @@ mod tests {
             }
             assert_eq!(service.added_nodes().len(), 1);
             let queue = service.outbound_rx.lock();
-            assert_eq!(queue.try_recv(), Ok(OutboundDial::pinned(endpoint)));
+            assert_eq!(
+                queue.try_recv().expect("pinned dial").dial,
+                OutboundDial::pinned(endpoint)
+            );
             assert!(queue.is_empty());
         }
     }
@@ -3173,7 +3254,7 @@ mod tests {
         );
         for requested in [Some(false), None, Some(true)] {
             let dial = service.outbound_rx.lock().try_recv().expect("queued dial");
-            assert_eq!(dial.v2_transport, requested);
+            assert_eq!(dial.dial.v2_transport, requested);
         }
         let mut pins = pinned::PinnedPeers::default();
         let now = Instant::now();
@@ -3223,11 +3304,11 @@ mod tests {
             }]
         );
         let dial = service.outbound_rx.lock().try_recv().expect("recv");
-        assert_eq!(dial, OutboundDial::pinned(addr1));
+        assert_eq!(dial.dial, OutboundDial::pinned(addr1));
 
         service
             .outbound_tx
-            .try_send(OutboundDial::pinned(addr1))
+            .try_send(OutboundDial::pinned(addr1).into())
             .expect("send");
 
         assert_eq!(
@@ -3290,6 +3371,241 @@ mod tests {
         );
         assert_eq!(service.added_nodes().as_slice(), &[]);
         assert!(service.outbound_rx.lock().try_recv().is_err());
+    }
+    // P2P-12
+    #[test]
+    fn explicit_admission_reserves_one_slot_across_concurrent_requests() {
+        let service = P2pService::new(
+            P2pServiceConfig {
+                magic: Magic::REGTEST,
+                outbound_full_relay_slots: 1,
+                outbound_block_relay_slots: 0,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let barrier = std::sync::Barrier::new(4);
+        let results = thread::scope(|scope| {
+            let workers = [8333, 8334, 8335, 8336].map(|port| {
+                let barrier = &barrier;
+                let service = &service;
+                scope.spawn(move || {
+                    barrier.wait();
+                    service.add_connection(
+                        PeerEndpoint::from((Ipv4Addr::LOCALHOST, port)),
+                        crate::AddConnectionKind::OutboundFullRelay,
+                        false,
+                    )
+                })
+            });
+            workers.map(|worker| worker.join().expect("admission worker"))
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == Err(P2pControlError::Capacity))
+                .count(),
+            3
+        );
+    }
+
+    // P2P-12
+    #[test]
+    fn addconnection_queues_an_explicit_dial_without_a_pin() {
+        let service = P2pService::new(
+            P2pServiceConfig {
+                magic: Magic::REGTEST,
+                outbound_full_relay_slots: 1,
+                outbound_block_relay_slots: 1,
+                outbound_queue_limit: 4,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let endpoint = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        service
+            .add_connection(endpoint, crate::AddConnectionKind::BlockRelayOnly, false)
+            .expect("explicit admission");
+        assert!(
+            service.added_nodes().is_empty(),
+            "addconnection must not pin"
+        );
+        let held = service.outbound_rx.lock().try_recv().expect("queued dial");
+        assert_eq!(
+            dial_outbound_role(
+                &held.dial,
+                &service.peer_table,
+                &HashMap::new(),
+                1,
+                1,
+                false
+            ),
+            crate::PeerRole::BlockRelayOnly
+        );
+        let next = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8334));
+        assert_eq!(
+            service.add_connection(next, crate::AddConnectionKind::BlockRelayOnly, false),
+            Err(P2pControlError::Capacity)
+        );
+        drop(held);
+        service
+            .add_connection(next, crate::AddConnectionKind::BlockRelayOnly, false)
+            .expect("failed dial releases the slot");
+        service.shutdown();
+        assert!(service.outbound_rx.lock().is_empty());
+        assert!(
+            service
+                .table()
+                .reserve_explicit(crate::AddConnectionKind::BlockRelayOnly, 1, 1)
+                .is_some(),
+            "the cancelled request must release its block slot"
+        );
+        assert_eq!(
+            service.add_connection(endpoint, crate::AddConnectionKind::BlockRelayOnly, false),
+            Err(P2pControlError::Closed)
+        );
+    }
+
+    // P2P-12
+    #[test]
+    fn addconnection_capacity_counts_sessions_and_pending_not_manual_peers() {
+        let endpoint = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
+        let other = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8334));
+        let service = P2pService::new(
+            P2pServiceConfig {
+                magic: Magic::REGTEST,
+                outbound_full_relay_slots: 1,
+                outbound_block_relay_slots: 1,
+                outbound_queue_limit: 8,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        service
+            .peer_table
+            .register(endpoint, crate::PeerLease::new(tx));
+        assert!(service.peer_table.is_connected(endpoint));
+        assert_eq!(
+            service.add_connection(endpoint, crate::AddConnectionKind::OutboundFullRelay, false),
+            Err(P2pControlError::Capacity),
+            "a live automatic full-relay session consumes the slot"
+        );
+        service
+            .add_connection(other, crate::AddConnectionKind::BlockRelayOnly, false)
+            .expect("block slot is still free");
+        assert_eq!(
+            service.add_connection(other, crate::AddConnectionKind::AddrFetch, false),
+            Err(P2pControlError::Capacity),
+            "the pending block dial plus the live session fill total outbound"
+        );
+
+        let manual_service = P2pService::new(
+            P2pServiceConfig {
+                magic: Magic::REGTEST,
+                outbound_full_relay_slots: 1,
+                outbound_block_relay_slots: 1,
+                outbound_queue_limit: 8,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        manual_service.peer_table.register(
+            endpoint,
+            crate::PeerLease::new_manual(tx, crate::PeerRole::FullRelay),
+        );
+        assert!(manual_service.peer_table.is_connected(endpoint));
+        manual_service
+            .add_connection(endpoint, crate::AddConnectionKind::OutboundFullRelay, false)
+            .expect("manual sessions do not consume automatic slots");
+    }
+
+    // P2P-12
+    #[test]
+    fn explicit_dial_retries_an_unanswered_v2_handshake_over_v1() {
+        use std::io::Read as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = PeerEndpoint::from(listener.local_addr().expect("endpoint"));
+        let service = P2pService::new(
+            P2pServiceConfig {
+                magic: Magic::REGTEST,
+                outbound_full_relay_slots: 1,
+                v2_transport: true,
+                ..P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        );
+        service
+            .add_connection(endpoint, crate::AddConnectionKind::OutboundFullRelay, true)
+            .expect("explicit v2 request");
+        let queued = service.outbound_rx.lock().try_recv().expect("queued dial");
+        assert_eq!(
+            queued.dial.kind,
+            Some(crate::AddConnectionKind::OutboundFullRelay)
+        );
+        assert_eq!(queued.dial.v2_transport, Some(true));
+        assert!(!queued.dial.manual);
+        let mut shared = crate::listener::test_shared(
+            service.table(),
+            service.inbound_headers_tx.clone(),
+            service.inbound_blocks_tx.clone(),
+        );
+        service.config.apply_to(&mut shared);
+        let mut handles = Vec::new();
+        let mut active = HashMap::new();
+        spawn_outbound_dial(
+            queued,
+            &shared,
+            &mut active,
+            &mut handles,
+            8,
+            2,
+            false,
+            DEFAULT_MAX_PEER_CONNECTIONS,
+        );
+        drop(shared);
+        assert!(matches!(
+            active.get(&endpoint),
+            Some(ActiveOutbound::Explicit(
+                crate::AddConnectionKind::OutboundFullRelay
+            ))
+        ));
+        let (_, worker) = handles.pop().expect("explicit dial worker");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut v1_openings = Vec::new();
+        while !worker.is_finished() && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking reader");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .expect("read timeout");
+                    let mut prefix = [0; 16];
+                    stream.read_exact(&mut prefix).expect("opening bytes");
+                    v1_openings.push(&prefix[4..] == b"version\0\0\0\0\0");
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(JOIN_POLL_INTERVAL);
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+        assert!(worker.is_finished(), "the dial must finish on remote close");
+        assert!(worker.join().expect("worker").is_err());
+        assert!(
+            service
+                .add_connection(endpoint, crate::AddConnectionKind::OutboundFullRelay, false)
+                .is_ok()
+        );
+        assert_eq!(
+            v1_openings,
+            [false, true],
+            "explicit v2 first, then the unanswered-v2 v1 retry"
+        );
     }
     #[test]
     fn added_node_duplicate_outranks_ban() {
@@ -3388,14 +3704,14 @@ mod tests {
             ..OutboundDial::pinned(endpoint)
         });
         for dial in requests {
-            assert!(park_dial(&mut parked, dial, &book, &active));
+            assert!(park_dial(&mut parked, dial.into(), &book, &active));
             let alias = OutboundDial {
                 addr: mapped,
                 ..dial
             };
-            assert!(park_dial(&mut parked, alias, &book, &active));
+            assert!(park_dial(&mut parked, alias.into(), &book, &active));
         }
-        assert_eq!(parked, requests);
+        assert!(parked.iter().map(|q| q.dial).eq(requests));
     }
 
     #[test]
@@ -3405,10 +3721,12 @@ mod tests {
         book.learn_dns("seed", &[address], 10_000);
         book.queued(address);
         assert_eq!(book.select(&[], &[], 10_000, u64::MAX, |_| true), None);
-        let mut parked = VecDeque::from(vec![OutboundDial::auto(address); MAX_PARKED_DIALS]);
+        let mut parked = (0..MAX_PARKED_DIALS)
+            .map(|_| OutboundDial::auto(address).into())
+            .collect();
         assert!(!park_dial(
             &mut parked,
-            OutboundDial::auto(address),
+            OutboundDial::auto(address).into(),
             &book,
             &HashMap::new()
         ));
@@ -3421,7 +3739,7 @@ mod tests {
         target: usize,
     ) -> (
         AddressMaintenance,
-        Receiver<OutboundDial>,
+        Receiver<QueuedDial>,
         bitcoin_rs_consensus::latch::LatchWriter,
     ) {
         let (tx, rx) = crossbeam_channel::bounded(16);
@@ -3830,7 +4148,7 @@ mod tests {
             3,
             "ticks cannot keep filling a pending dial pipeline"
         );
-        let parked = rx.try_recv().expect("queued");
+        let parked = rx.try_recv().expect("queued").dial;
         queue_address_candidates(&maintenance, 10_000, tick, 0);
         assert_eq!(rx.len(), 2, "parking keeps the claim occupied");
         maintenance.address_book.attempt_failed(parked.addr, 10_001);
@@ -3911,7 +4229,7 @@ mod tests {
         service.address_book.queued(address);
         service
             .outbound_tx
-            .try_send(OutboundDial::auto(address))
+            .try_send(OutboundDial::auto(address).into())
             .expect("queue");
         let outbound_rx = service.outbound_rx.lock().clone();
         service
@@ -3981,18 +4299,10 @@ mod tests {
         shared.address_book = Some(book.clone());
         let address = PeerEndpoint::from((Ipv4Addr::LOCALHOST, 8333));
         book.queued(address);
-        let mut active = HashMap::from([(
-            address,
-            ActiveOutbound {
-                feeler: false,
-
-                role: crate::PeerRole::FullRelay,
-                manual: true,
-            },
-        )]);
+        let mut active = HashMap::from([(address, ActiveOutbound::Manual)]);
         let mut handles = Vec::new();
         spawn_outbound_dial(
-            &OutboundDial::pinned(address),
+            OutboundDial::pinned(address).into(),
             &shared,
             &mut active,
             &mut handles,
@@ -4009,11 +4319,10 @@ mod tests {
         for manual in [true, false] {
             active.insert(
                 address,
-                ActiveOutbound {
-                    feeler: false,
-
-                    role: crate::PeerRole::FullRelay,
-                    manual,
+                if manual {
+                    ActiveOutbound::Manual
+                } else {
+                    ActiveOutbound::Automatic(crate::PeerRole::FullRelay)
                 },
             );
             handles.push((address, thread::spawn(|| Ok(()))));
@@ -4100,15 +4409,7 @@ mod tests {
             crate::PeerRole::FullRelay
         );
         let mut pending = HashMap::new();
-        pending.insert(
-            address,
-            ActiveOutbound {
-                feeler: true,
-
-                manual: false,
-                role: crate::PeerRole::BlockRelayOnly,
-            },
-        );
+        pending.insert(address, ActiveOutbound::Probe);
         assert!(
             has_automatic_outbound_capacity(&pending, 1, false),
             "a probe does not consume a steady slot"
@@ -4138,7 +4439,7 @@ mod tests {
         let mut active = Vec::new();
         maintenance
             .outbound_tx
-            .try_send(OutboundDial::pinned(first))
+            .try_send(OutboundDial::pinned(first).into())
             .expect("saturate");
         assert_eq!(
             queue_restart_anchors(
@@ -4151,7 +4452,7 @@ mod tests {
             2
         );
         assert!(book.anchor_eligible(first, &[], 10_002));
-        assert!(receiver.try_recv().expect("drain").manual);
+        assert!(receiver.try_recv().expect("drain").dial.manual);
         queue_restart_anchors(
             &maintenance,
             &mut anchors,
@@ -4159,7 +4460,7 @@ mod tests {
             &mut active,
             10_002,
         );
-        assert_eq!(receiver.try_recv().expect("first").addr, first);
+        assert_eq!(receiver.try_recv().expect("first").dial.addr, first);
         assert!(book.anchor_dispatched(first));
         let _lease = register_ready_block_peer(&maintenance.peer_table, first);
         queue_restart_anchors(
@@ -4169,7 +4470,10 @@ mod tests {
             &mut active,
             10_003,
         );
-        assert_eq!(receiver.try_recv().expect("diverse second").addr, other);
+        assert_eq!(
+            receiver.try_recv().expect("diverse second").dial.addr,
+            other
+        );
         assert_eq!(anchors, VecDeque::<PeerEndpoint>::new());
         book.defer_anchor(other);
         book.return_restart_anchors(10_004);
@@ -4215,7 +4519,8 @@ mod tests {
             );
             let regular = receiver
                 .try_recv()
-                .expect("the vacant steady slot is filled while probe is in flight");
+                .expect("the vacant steady slot is filled while probe is in flight")
+                .dial;
             assert_ne!(regular.addr, probe);
             assert_eq!(regular.purpose, DialPurpose::Regular);
             queue_address_candidates(
@@ -4423,7 +4728,7 @@ mod tests {
                 &mut Vec::new(),
                 10_002,
             );
-            assert_eq!(queue.try_recv().expect("first anchor").addr, first);
+            assert_eq!(queue.try_recv().expect("first anchor").dial.addr, first);
             assert_eq!(
                 book.pending_count_excluding(&[]),
                 1,
@@ -4440,7 +4745,8 @@ mod tests {
             if target == 2 {
                 let ordinary = queue
                     .try_recv()
-                    .expect("the free full-relay slot remains usable");
+                    .expect("the free full-relay slot remains usable")
+                    .dial;
                 assert_eq!(ordinary.addr, full);
                 assert_eq!(ordinary.purpose, DialPurpose::Regular);
             }
@@ -4461,7 +4767,7 @@ mod tests {
                 &mut Vec::new(),
                 10_003,
             );
-            let fallback = queue.try_recv().expect("second persisted anchor");
+            let fallback = queue.try_recv().expect("second persisted anchor").dial;
             assert_eq!(fallback.addr, second);
             assert_eq!(fallback.purpose, DialPurpose::Anchor);
             assert_eq!(
@@ -4491,11 +4797,7 @@ mod tests {
         let second: PeerEndpoint = "9.2.1.1:8333".parse().expect("second");
         let busy = HashMap::from([(
             first,
-            ActiveOutbound {
-                role: crate::PeerRole::BlockRelayOnly,
-                manual: false,
-                feeler: false,
-            },
+            ActiveOutbound::Automatic(crate::PeerRole::BlockRelayOnly),
         )]);
         assert!(
             !dial_has_capacity(
@@ -4572,10 +4874,10 @@ mod tests {
             }
             let mut active = HashMap::from([(
                 address,
-                ActiveOutbound {
-                    manual: false,
-                    feeler,
-                    role: crate::PeerRole::BlockRelayOnly,
+                if feeler {
+                    ActiveOutbound::Probe
+                } else {
+                    ActiveOutbound::Automatic(crate::PeerRole::BlockRelayOnly)
                 },
             )]);
             let mut shared = crate::listener::ConnectionShared::new(
@@ -4601,7 +4903,7 @@ mod tests {
             let duplicate = OutboundDial::auto(mapped);
             let mut handles = Vec::new();
             spawn_outbound_dial(
-                &duplicate,
+                duplicate.into(),
                 &shared,
                 &mut active,
                 &mut handles,
@@ -4621,8 +4923,8 @@ mod tests {
                 book.is_pending(address),
                 "manual-policy rejection preserves active owner"
             );
-            let mut parked = VecDeque::from(vec![duplicate; MAX_PARKED_DIALS]);
-            assert!(!park_dial(&mut parked, duplicate, &book, &active));
+            let mut parked = (0..MAX_PARKED_DIALS).map(|_| duplicate.into()).collect();
+            assert!(!park_dial(&mut parked, duplicate.into(), &book, &active));
             assert!(book.is_pending(address), "overflow preserves active owner");
             assert_eq!(book.is_feeler(address), feeler);
             let worker_book = Arc::clone(&book);
@@ -4722,7 +5024,8 @@ mod tests {
         maintenance.network_active.store(true, Ordering::Release);
         let queued = queue
             .recv_timeout(Duration::from_secs(3))
-            .expect("first active anchor");
+            .expect("first active anchor")
+            .dial;
         assert_eq!(queued.addr, address);
         assert_eq!(queued.purpose, DialPurpose::Anchor);
         assert!(book.is_pending(address));
@@ -4836,7 +5139,7 @@ mod tests {
             let mut active = HashMap::new();
             let mut handles = Vec::new();
             spawn_outbound_dial(
-                &parked.pop_front().expect("parked dial"),
+                parked.pop_front().expect("parked dial"),
                 &shared,
                 &mut active,
                 &mut handles,
@@ -4916,7 +5219,11 @@ mod tests {
             0,
         );
         assert_eq!(
-            queue.try_recv().expect("healthy ordinary candidate").addr,
+            queue
+                .try_recv()
+                .expect("healthy ordinary candidate")
+                .dial
+                .addr,
             healthy
         );
     }

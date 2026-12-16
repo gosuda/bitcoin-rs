@@ -86,14 +86,7 @@ mod tests {
         );
         assert_eq!(pins.retries.len(), 3);
         for endpoint in [ip, onion, i2p] {
-            active.insert(
-                endpoint,
-                ActiveOutbound {
-                    feeler: false,
-                    role: crate::PeerRole::FullRelay,
-                    manual: true,
-                },
-            );
+            active.insert(endpoint, ActiveOutbound::Manual);
         }
         assert_eq!(
             pins.due(

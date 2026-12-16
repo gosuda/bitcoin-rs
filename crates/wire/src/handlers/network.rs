@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitcoin::hex::DisplayHex;
-use bitcoin_rs_consensus::primitives::{BlockHash, Hash256, unix_time_secs};
+use bitcoin_rs_consensus::primitives::{BlockHash, Hash256, Network, unix_time_secs};
 use bitcoin_rs_p2p::dispatch::BlockFetchError;
 use bitcoin_rs_p2p::{BannedSubnet, IpSubnet};
 use sonic_rs::{JsonValueTrait, Value};
@@ -362,16 +362,26 @@ fn peer_info_wire(
         bytes_received_per_message: per_message_map(peer.counters.recv_per_message()),
         inv_to_send: 0,
         last_inv_sequence: 0,
-        connection_type: Some(if session.lease.is_inbound() {
-            ConnectionType::Inbound
-        } else if session.lease.is_manual() {
-            ConnectionType::Manual
-        } else {
-            match session.lease.role() {
-                bitcoin_rs_p2p::PeerRole::BlockRelayOnly => ConnectionType::BlockRelayOnly,
-                bitcoin_rs_p2p::PeerRole::FullRelay => ConnectionType::OutboundFullRelay,
-            }
-        }),
+        connection_type: match session.lease.addconnection_kind() {
+            Some(kind) => Some(match kind {
+                bitcoin_rs_p2p::AddConnectionKind::OutboundFullRelay => {
+                    ConnectionType::OutboundFullRelay
+                }
+                bitcoin_rs_p2p::AddConnectionKind::BlockRelayOnly => ConnectionType::BlockRelayOnly,
+                bitcoin_rs_p2p::AddConnectionKind::AddrFetch => ConnectionType::AddrFetch,
+                bitcoin_rs_p2p::AddConnectionKind::Feeler => ConnectionType::Feeler,
+            }),
+            None => Some(if session.lease.is_inbound() {
+                ConnectionType::Inbound
+            } else if session.lease.is_manual() {
+                ConnectionType::Manual
+            } else {
+                match session.lease.role() {
+                    bitcoin_rs_p2p::PeerRole::BlockRelayOnly => ConnectionType::BlockRelayOnly,
+                    bitcoin_rs_p2p::PeerRole::FullRelay => ConnectionType::OutboundFullRelay,
+                }
+            }),
+        },
         transport_protocol_type: match peer.transport {
             bitcoin_rs_p2p::TransportProtocol::V1 => TransportProtocolType::V1,
             bitcoin_rs_p2p::TransportProtocol::V2 { .. } => TransportProtocolType::V2,
@@ -513,6 +523,27 @@ pub(crate) fn ping(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcErro
     Ok(Value::new_null())
 }
 
+fn peer_endpoint(
+    p2p: &bitcoin_rs_p2p::P2pService,
+    address: &str,
+    invalid: &'static str,
+) -> Result<bitcoin_rs_p2p::PeerEndpoint, RpcError> {
+    if let Ok(endpoint) = bitcoin_rs_p2p::PeerEndpoint::from_str(address) {
+        Ok(endpoint)
+    } else if address.rsplit_once(':').is_some_and(|(host, _)| {
+        host.get(host.len().saturating_sub(4)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".i2p"))
+    }) {
+        p2p.resolve_peer(address)
+            .map_err(|_| RpcError::InvalidParams("I2P name resolution failed"))?
+            .into_iter()
+            .next()
+            .ok_or(RpcError::InvalidParams("I2P name has no destination"))
+    } else {
+        Err(RpcError::InvalidParams(invalid))
+    }
+}
+
 pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, 3)?;
     let node = required_str(params, 0, "node is required")?;
@@ -553,23 +584,7 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
             "Error: Node already added.",
         ));
     }
-    let addr = if let Ok(endpoint) = bitcoin_rs_p2p::PeerEndpoint::from_str(node) {
-        endpoint
-    } else if node
-        .to_ascii_lowercase()
-        .rsplit_once(':')
-        .is_some_and(|(host, _)| host.ends_with(".i2p"))
-    {
-        p2p.resolve_peer(node)
-            .map_err(|_| RpcError::InvalidParams("I2P name resolution failed"))?
-            .into_iter()
-            .next()
-            .ok_or(RpcError::InvalidParams("I2P name has no destination"))?
-    } else {
-        return Err(RpcError::InvalidParams(
-            "node must be a valid host:port address",
-        ));
-    };
+    let addr = peer_endpoint(p2p, node, "node must be a valid host:port address")?;
     if command == "add" {
         p2p.add_node_with_transport(addr, node, v2_transport)
     } else {
@@ -577,6 +592,64 @@ pub(crate) fn addnode(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcEr
     }
     .map_err(control_error_to_rpc_error)?;
     Ok(Value::new_null())
+}
+
+pub(crate) fn addconnection(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    super::ensure_at_most_params(params, 3)?;
+    if ctx.chain.chain_network != Network::Regtest {
+        return Err(RpcError::Misc(
+            "addconnection is for regression testing (-regtest mode) only.".to_owned(),
+        ));
+    }
+    let address = required_str(params, 0, "address is required")?;
+    let connection_type = required_str(params, 1, "connection_type is required")?
+        .trim_matches(|c: char| c.is_ascii_whitespace());
+    let kind = match connection_type {
+        "outbound-full-relay" => bitcoin_rs_p2p::AddConnectionKind::OutboundFullRelay,
+        "block-relay-only" => bitcoin_rs_p2p::AddConnectionKind::BlockRelayOnly,
+        "addr-fetch" => bitcoin_rs_p2p::AddConnectionKind::AddrFetch,
+        "feeler" => bitcoin_rs_p2p::AddConnectionKind::Feeler,
+        _ => {
+            return Err(RpcError::InvalidParameter(
+                "addconnection: connection_type must be one of: outbound-full-relay, block-relay-only, addr-fetch, feeler"
+                    .to_owned(),
+            ));
+        }
+    };
+    let array = params_array(params)?;
+    let v2transport_value = array
+        .get(2)
+        .ok_or(RpcError::InvalidParams("v2transport is required"))?;
+    let v2transport = v2transport_value
+        .as_bool()
+        .ok_or_else(|| super::wrong_type(3, "v2transport", v2transport_value, "bool"))?;
+    ctx.network
+        .p2p
+        .validate_dial_transport(Some(v2transport))
+        .map_err(addconnection_error_to_rpc_error)?;
+    let addr = peer_endpoint(
+        &ctx.network.p2p,
+        address,
+        "address must be a valid host:port address",
+    )?;
+    ctx.network
+        .p2p
+        .add_connection(addr, kind, v2transport)
+        .map_err(addconnection_error_to_rpc_error)?;
+    typed_to_sonic(&v31::AddConnection {
+        address: address.to_owned(),
+        connection_type: connection_type.to_owned(),
+    })
+}
+
+fn addconnection_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcError {
+    match error {
+        bitcoin_rs_p2p::P2pControlError::V2Disabled => RpcError::InvalidParameter(
+            "Error: Adding v2transport connections requires -v2transport init flag to be set."
+                .to_owned(),
+        ),
+        other => control_error_to_rpc_error(other),
+    }
 }
 
 fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcError {
@@ -594,6 +667,9 @@ fn control_error_to_rpc_error(error: bitcoin_rs_p2p::P2pControlError) -> RpcErro
         bitcoin_rs_p2p::P2pControlError::AlreadyAdded => {
             RpcError::ClientNodeAlreadyAdded("Error: Node already added.")
         }
+        bitcoin_rs_p2p::P2pControlError::Capacity => RpcError::ClientNodeCapacityReached(
+            "Error: Already at capacity for specified connection type.",
+        ),
         bitcoin_rs_p2p::P2pControlError::QueueFull => {
             RpcError::Internal("p2p outbound queue full".to_owned())
         }
@@ -1727,6 +1803,216 @@ mod addnode_validation_tests {
             Err(RpcError::InvalidParams("node is banned"))
         ));
         assert_eq!(ctx.network.p2p.added_nodes().as_slice(), &[]);
+    }
+
+    fn regtest_context(
+        v2_transport: bool,
+        v2_only: bool,
+        full_slots: usize,
+        block_slots: usize,
+        queue_limit: usize,
+    ) -> Arc<Context> {
+        let p2p = Arc::new(bitcoin_rs_p2p::P2pService::new(
+            bitcoin_rs_p2p::P2pServiceConfig {
+                v2_transport,
+                v2_only,
+                magic: bitcoin::p2p::Magic::REGTEST,
+                outbound_full_relay_slots: full_slots,
+                outbound_block_relay_slots: block_slots,
+                outbound_queue_limit: queue_limit,
+                ..bitcoin_rs_p2p::P2pServiceConfig::default()
+            },
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+        ));
+        let mut ctx = Context::new();
+        ctx.chain.chain_network = Network::Regtest;
+        ctx.network.peer_table = p2p.table();
+        ctx.network.p2p = p2p;
+        Arc::new(ctx)
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_refuses_non_regtest_before_queueing() {
+        let ctx = context_with_v2_transport(true, false);
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        for params in [
+            json!(["127.0.0.1:8333", "feeler", true]),
+            json!(["127.0.0.1:8333", "bogus", false]),
+            json!({"address": "127.0.0.1:8333", "connection_type": "feeler", "v2transport": true}),
+        ] {
+            let error = handler
+                .dispatch("addconnection", &params)
+                .expect_err("non-regtest refusal");
+            assert!(
+                matches!(&error, RpcError::Misc(message) if message == "addconnection is for regression testing (-regtest mode) only."),
+                "unexpected refusal: {error:?}"
+            );
+            assert_eq!(error.code(), -1);
+        }
+        handler
+            .dispatch("addnode", &json!(["127.0.0.1:8333", "onetry"]))
+            .expect("refusals consumed no queue slot");
+        assert!(matches!(
+            handler.dispatch("addnode", &json!(["127.0.0.2:8333", "onetry"])),
+            Err(RpcError::Internal(_))
+        ));
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_returns_object_for_positional_and_named_forms() {
+        for (params, expected_type) in [
+            (json!(["127.0.0.1:8333", " feeler ", false]), "feeler"),
+            (
+                json!({"address": "127.0.0.1:8333", "connection_type": "block-relay-only", "v2transport": true}),
+                "block-relay-only",
+            ),
+            (
+                json!({"args": ["127.0.0.1:8333"], "connection_type": "addr-fetch", "v2transport": false}),
+                "addr-fetch",
+            ),
+            (
+                json!({"address": "127.0.0.1:8333", "connection_type": "outbound-full-relay", "v2transport": false}),
+                "outbound-full-relay",
+            ),
+        ] {
+            let ctx = regtest_context(true, false, 8, 2, 8);
+            let handler = crate::Handler::new(Arc::clone(&ctx));
+            let result = handler
+                .dispatch("addconnection", &params)
+                .expect("regtest admission");
+            assert_eq!(result["address"], json!("127.0.0.1:8333"));
+            assert_eq!(result["connection_type"], json!(expected_type));
+            assert!(
+                ctx.network.p2p.added_nodes().is_empty(),
+                "addconnection never pins a node"
+            );
+        }
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_rejects_malformed_inputs_without_queueing() {
+        let ctx = regtest_context(true, false, 8, 2, 1);
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let unknown = handler
+            .dispatch("addconnection", &json!(["127.0.0.1:8333", "bogus", false]))
+            .expect_err("unknown connection type");
+        assert_eq!(unknown.code(), RpcError::CORE_INVALID_PARAMETER);
+        for params in [
+            json!(["127.0.0.1:8333", "feeler"]),
+            json!([]),
+            json!(["not-an-address", "feeler", false]),
+        ] {
+            assert!(
+                handler.dispatch("addconnection", &params).is_err(),
+                "malformed input must refuse: {params:?}"
+            );
+        }
+        for params in [
+            json!(["127.0.0.1:8333", "feeler", null]),
+            json!(["127.0.0.1:8333", "feeler", "true"]),
+            json!({"address": "127.0.0.1:8333", "connection_type": "feeler", "v2transport": 1}),
+        ] {
+            let error = handler
+                .dispatch("addconnection", &params)
+                .expect_err("v2transport must be a boolean");
+            assert_eq!(error.code(), RpcError::CORE_INVALID_TYPE, "{params:?}");
+        }
+        assert!(matches!(
+            handler.dispatch(
+                "addconnection",
+                &json!(["127.0.0.1:8333", "feeler", false, "extra"])
+            ),
+            Err(RpcError::Misc(_))
+        ));
+        handler
+            .dispatch("addconnection", &json!(["127.0.0.1:8333", "feeler", false]))
+            .expect("rejections consumed no queue slot");
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_rejects_disabled_transports_with_core_messages() {
+        let disabled = regtest_context(false, false, 8, 2, 8);
+        let handler = crate::Handler::new(disabled);
+        let refused = handler.dispatch("addconnection", &json!(["127.0.0.1:8333", "feeler", true]));
+        assert!(matches!(
+            &refused,
+            Err(RpcError::InvalidParameter(message))
+                if message == "Error: Adding v2transport connections requires -v2transport init flag to be set."
+        ));
+        let only = regtest_context(true, true, 8, 2, 8);
+        let handler = crate::Handler::new(only);
+        let error = handler
+            .dispatch("addconnection", &json!(["127.0.0.1:8333", "feeler", false]))
+            .expect_err("v1 conflicts with v2-only policy");
+        assert_eq!(error.code(), RpcError::CORE_INVALID_PARAMETER);
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_capacity_counts_pending_requests() {
+        let ctx = regtest_context(false, false, 1, 1, 16);
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let admitted = |handler: &crate::Handler, address: &str, kind: &str| {
+            handler
+                .dispatch("addconnection", &json!([address, kind, false]))
+                .unwrap_or_else(|err| panic!("{kind} to {address} refused: {err}"))
+        };
+        let refused = |handler: &crate::Handler, address: &str, kind: &str| {
+            let error = handler
+                .dispatch("addconnection", &json!([address, kind, false]))
+                .expect_err("capacity refusal");
+            assert!(
+                matches!(error, RpcError::ClientNodeCapacityReached(_)),
+                "{kind} to {address}: {error:?}"
+            );
+            assert_eq!(error.code(), -34);
+        };
+        admitted(&handler, "127.0.0.1:8333", "outbound-full-relay");
+        refused(&handler, "127.0.0.2:8333", "outbound-full-relay");
+        admitted(&handler, "127.0.0.3:8333", "block-relay-only");
+        refused(&handler, "127.0.0.4:8333", "block-relay-only");
+        refused(&handler, "127.0.0.5:8333", "addr-fetch");
+        refused(&handler, "127.0.0.6:8333", "feeler");
+        assert!(ctx.network.p2p.added_nodes().is_empty());
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_rejects_banned_destination() {
+        let ctx = regtest_context(false, false, 8, 2, 8);
+        setban(&ctx, &json!(["127.0.0.0/24", "add"])).expect("setban");
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        assert!(matches!(
+            handler.dispatch("addconnection", &json!(["127.0.0.1:8333", "feeler", false])),
+            Err(RpcError::InvalidParams("node is banned"))
+        ));
+        handler
+            .dispatch("addconnection", &json!(["127.0.1.1:8333", "feeler", false]))
+            .expect("outside the banned subnet");
+    }
+
+    // API-02, P2P-12
+    #[test]
+    fn addconnection_skips_queueing_while_network_is_inactive() {
+        let ctx = regtest_context(false, false, 8, 2, 1);
+        ctx.network.p2p.set_network_active(false);
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let result = handler
+            .dispatch("addconnection", &json!(["127.0.0.1:8333", "feeler", false]))
+            .expect("inactive network answers without dialing");
+        assert_eq!(result["connection_type"], json!("feeler"));
+        ctx.network.p2p.set_network_active(true);
+        handler
+            .dispatch("addconnection", &json!(["127.0.0.1:8333", "feeler", false]))
+            .expect("first active request takes the only queue slot");
+        let error = handler
+            .dispatch("addconnection", &json!(["127.0.0.2:8333", "feeler", false]))
+            .expect_err("queue is full");
+        assert_eq!(error.code(), RpcError::CORE_CLIENT_NODE_CAPACITY_REACHED);
     }
 
     #[test]

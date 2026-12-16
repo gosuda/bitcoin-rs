@@ -575,6 +575,21 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - Stalled packets retain only received bytes.
 - Proof: Known untyped commands from `CORE_UNTYPED_COMMANDS` keep distinct receive buckets, as the long form does. Truly unknown names map to generic `unknown` and do not reject the alias vector. `crates/p2p/src/transport.rs::bip333_known_untyped_and_unknown_aliases_resolve_for_accounting` sends an alias vector with `sendtxrcncl` and a truly unknown name through the encrypted reader. It checks distinct `sendtxrcncl` accounting against generic `unknown` accounting. `crates/p2p/src/transport.rs::bip333_block_overrides_resolve_before_image_lane_admission` checks that aliased commands resolve before image lane admission. The `test: bitcoin-rs-p2p` profile in `scripts/ci-pr.sh` runs both tests.
 
+### `P2P-12`: Regtest addconnection dials
+
+- **Owner**: `P2pService::add_connection` (`service.rs`, admission and queueing), `spawn_addconnection_dial` and `ConnectionOrigin::AddConnection` (`listener.rs`, dial and lease kind), `PeerLease::addconnection_kind` (`connection.rs`, session label), `addconnection` (`crates/wire/src/handlers/network.rs`, RPC validation).
+- The RPC refuses with `-1` before resolution or dialing when the chain is not regtest, as Core maps the thrown runtime error to `RPC_MISC_ERROR`.
+- `outbound-full-relay` and `addr-fetch` use the full-relay role. `block-relay-only` and `feeler` use the block-relay-only role.
+- Admission MUST count each live automatic session and each explicit reservation once. The peer table serializes the count and reservation. An explicit dial keeps the reservation in the queue, during TCP setup and fallback, and through the session. A failure, cancellation, or completed session releases it.
+- Manual sessions use no automatic slots. The full-relay and block-relay limits apply separately. Address fetches and feelers use only the total limit. A full slot or queue returns `-34`.
+- Transport validation, banned-destination refusal, and disabled-network refusal run before queueing. An inactive network answers success without queueing, as `addnode onetry` does.
+- An explicit dial MUST NOT create a manual pin or schedule a reconnect. A rejected explicit dial does not defer an address-book entry.
+- Explicit dials bypass the address-book queued check and the ordinary-services prefilter. They keep the banned destination check at queue time and at dial time.
+- `getpeerinfo` reports the requested kind for the session. `NetTrace` labels the kind.
+- A feeler uses the existing feeler session. It closes when the remote version arrives. An addr-fetch session always owes one `getaddr`. It appears in `getpeerinfo` but MUST NOT enter the sync or transaction relay candidate set. The address-fetch loop processes addresses, keepalives and transport aliases only. It closes after an `addr` or `addrv2` message with more than one entry, or when the connection is more than five minutes old.
+- An explicit `v2transport=true` dial starts v2 without an address-book service hint. The existing unanswered-v2 fallback retries once over v1. `false` forces v1 unless node policy requires v2. See `P2P-11`.
+- Proof: `addconnection_queues_an_explicit_dial_without_a_pin`, `addconnection_capacity_counts_sessions_and_pending_not_manual_peers`, `transient_dials_use_total_capacity_without_taking_a_relay_slot`, and `explicit_dial_retries_an_unanswered_v2_handshake_over_v1` in `crates/p2p/src/service.rs`; `addr_fetch_ignores_headers_and_inventory_but_answers_ping`, `addr_fetch_disconnects_after_more_than_one_address`, `addr_fetch_expires_without_waiting_for_another_message` in `crates/p2p/src/listener.rs`; `addr_fetch_is_visible_but_does_not_supply_sync_work` in `crates/p2p/src/peer_table.rs`; `missing_parent_probe_skips_address_fetch_connections` in `crates/node/src/p2p/sync/headers.rs`; the `addconnection_*` tests in `crates/wire/src/handlers/network.rs`.
+
 ## P2P synchronization and inbound eviction scope limits
 
 - `BlockSync` owns header-request planning and `getdata` fan-out.

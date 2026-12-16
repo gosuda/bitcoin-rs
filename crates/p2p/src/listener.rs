@@ -200,6 +200,7 @@ pub struct ConnectionShared {
     pub banned: crate::BannedReader,
     pub(crate) address_book: Option<Arc<crate::addrman::AddressBook>>,
     pub(crate) feeler: bool,
+    pub(crate) explicit_slot: Option<Arc<crate::peer_table::ExplicitDialSlot>>,
     pub activity: Arc<crate::NetworkActivity>,
     pub session_cancel: bitcoin_rs_consensus::latch::LatchReader,
     pub peer_ready: PeerReadyHandle,
@@ -328,6 +329,7 @@ impl ConnectionShared {
             banned: banned.into(),
             address_book: None,
             feeler: false,
+            explicit_slot: None,
             activity,
             session_cancel,
             peer_ready,
@@ -576,6 +578,9 @@ impl ConnectionShared {
         if self.peer_table.publish_info(peer_addr, lease, info.clone())
             && self.peer_table.is_current(source)
         {
+            if lease.addconnection_kind() == Some(crate::AddConnectionKind::AddrFetch) {
+                return true;
+            }
             if package_relay != 0 {
                 self.peer_table.note_package_relay(source, package_relay);
             }
@@ -1007,10 +1012,26 @@ pub(crate) fn spawn_automatic_dial(
     )
 }
 
+#[must_use]
+pub(crate) fn spawn_addconnection_dial(
+    addr: PeerEndpoint,
+    shared: ConnectionShared,
+    kind: crate::peer_info::AddConnectionKind,
+) -> std::thread::JoinHandle<Result<(), crate::wire::PeerError>> {
+    spawn_dial(
+        addr,
+        shared,
+        kind.role(),
+        ConnectionOrigin::AddConnection(kind),
+        FailureAccounting::Ignore,
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectionOrigin {
     Manual,
     Automatic,
+    AddConnection(crate::peer_info::AddConnectionKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1059,7 +1080,9 @@ fn run_outbound_connection(
     failure_accounting: FailureAccounting,
 ) -> Result<(), crate::wire::PeerError> {
     match origin {
-        ConnectionOrigin::Manual => shared.check_manual_destination(addr)?,
+        ConnectionOrigin::Manual | ConnectionOrigin::AddConnection(_) => {
+            shared.check_manual_destination(addr)?
+        }
         ConnectionOrigin::Automatic => shared.check_automatic_destination(addr)?,
     }
     if !shared.activity.is_active() {
@@ -1083,11 +1106,13 @@ fn run_outbound_connection(
     }
     let try_v2 = shared.v2_only
         || shared.v2_transport
-            && (origin == ConnectionOrigin::Manual
-                || shared
-                    .address_book
-                    .as_ref()
-                    .is_some_and(|book| book.advertises(addr, ServiceFlags::P2P_V2)));
+            && (matches!(
+                origin,
+                ConnectionOrigin::Manual | ConnectionOrigin::AddConnection(_)
+            ) || shared
+                .address_book
+                .as_ref()
+                .is_some_and(|book| book.advertises(addr, ServiceFlags::P2P_V2)));
     let transport_choice = if try_v2 {
         TransportChoice::PreferV2
     } else {
@@ -1157,7 +1182,9 @@ fn dial(
     let stream = connected.stream;
     configure_peer_stream(&stream).map_err(crate::wire::PeerError::Io)?;
     match origin {
-        ConnectionOrigin::Manual => shared.check_manual_destination(addr)?,
+        ConnectionOrigin::Manual | ConnectionOrigin::AddConnection(_) => {
+            shared.check_manual_destination(addr)?
+        }
         ConnectionOrigin::Automatic => shared.check_automatic_destination(addr)?,
     }
     if shared.is_session_cancelled() {
@@ -1179,6 +1206,9 @@ fn dial(
             crate::PeerLease::new_block_relay(outbound_tx)
         }
         (_, ConnectionOrigin::Manual) => crate::PeerLease::new_manual(outbound_tx, role),
+        (_, ConnectionOrigin::AddConnection(kind)) => {
+            crate::PeerLease::new_addconnection(outbound_tx, kind)
+        }
     }
     .with_shared_budget(&shared.shared_outbound)
     .with_no_ban(shared.banned.is_noban(addr.address()))
@@ -1203,7 +1233,9 @@ fn dial(
         }
     };
     let check = match origin {
-        ConnectionOrigin::Manual => shared.check_manual_destination(addr),
+        ConnectionOrigin::Manual | ConnectionOrigin::AddConnection(_) => {
+            shared.check_manual_destination(addr)
+        }
         ConnectionOrigin::Automatic => shared.check_automatic_destination(addr),
     };
     if let Err(error) = check {
@@ -1264,10 +1296,16 @@ fn dial(
     let counters = std::sync::Arc::clone(stream.counters());
     let mut peer = Peer::with_transport(stream, shared.magic, negotiated);
     peer.account_message_bytes(std::sync::Arc::clone(&counters));
-    let trace = if origin == ConnectionOrigin::Manual {
-        crate::net_trace::NetTrace::manual_outbound(lease.node_id(), addr.into())
-    } else {
-        crate::net_trace::NetTrace::outbound(lease.node_id(), addr.into(), role)
+    let trace = match origin {
+        ConnectionOrigin::Manual => {
+            crate::net_trace::NetTrace::manual_outbound(lease.node_id(), addr.into())
+        }
+        ConnectionOrigin::AddConnection(kind) => {
+            crate::net_trace::NetTrace::addconnection(lease.node_id(), addr.into(), kind)
+        }
+        ConnectionOrigin::Automatic => {
+            crate::net_trace::NetTrace::outbound(lease.node_id(), addr.into(), role)
+        }
     };
     peer.attach_net_trace(trace);
     shared.offer_relay_capabilities(&mut peer, role);
@@ -2474,14 +2512,18 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
     let mut staletip_budget = 10_u32;
     let mut last_staletip_refill = Instant::now();
     let mut answered_getaddr = false;
+    let addr_fetch = lease.addconnection_kind() == Some(crate::AddConnectionKind::AddrFetch);
     let mut getaddr_owed = !lease.is_inbound()
-        && lease.role().relays_transactions()
-        && shared
-            .address_book
-            .as_ref()
-            .is_some_and(|book| book.len() < 1024);
+        && (addr_fetch
+            || lease.role().relays_transactions()
+                && shared
+                    .address_book
+                    .as_ref()
+                    .is_some_and(|book| book.len() < 1024));
     loop {
-        if peer.state == PeerState::Disconnecting {
+        if peer.state == PeerState::Disconnecting
+            || (addr_fetch && lease.connected_at().elapsed() > Duration::from_mins(5))
+        {
             return Ok(());
         }
 
@@ -2666,6 +2708,18 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                         (memory_credit, message, raw)
                     };
                     keepalive.record_recv(Instant::now());
+                    if addr_fetch
+                        && !matches!(
+                            message,
+                            crate::Message::Addr(_)
+                                | crate::Message::AddrV2(_)
+                                | crate::Message::Ping(_)
+                                | crate::Message::Pong(_)
+                                | crate::Message::Set324Alias(_)
+                        )
+                    {
+                        continue;
+                    }
                     let Some(message) =
                         enforce_relay_role(lease.role(), shared.blocksonly, message)?
                     else {
@@ -2856,6 +2910,7 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
         }
         match message {
             crate::Message::Addr(addresses) => {
+                let raw_count = addresses.len();
                 let addresses: Vec<_> = addresses
                     .iter()
                     .filter_map(|(seen, addr)| {
@@ -2876,8 +2931,12 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                     &mut address_budget,
                     &mut last_address_refill,
                 );
+                if addr_fetch && raw_count > 1 {
+                    return Ok(());
+                }
             }
             crate::Message::AddrV2(addresses) => {
+                let raw_count = addresses.len();
                 let addresses: Vec<_> = addresses
                     .iter()
                     .filter_map(|addr| {
@@ -2911,6 +2970,9 @@ pub fn run_message_loop<S: std::io::Read + std::io::Write>(
                     &mut address_budget,
                     &mut last_address_refill,
                 );
+                if addr_fetch && raw_count > 1 {
+                    return Ok(());
+                }
             }
             crate::Message::GetAddr
                 if lease.is_inbound()
@@ -5814,6 +5876,154 @@ mod address_tests {
                 port: 8333,
             }],
             "the reply renders the same learned row in BIP155 form"
+        );
+    }
+
+    // P2P-12
+    #[test]
+    fn addr_fetch_expires_without_waiting_for_another_message() {
+        let table = Arc::new(crate::PeerTable::new());
+        let shared = test_shared(
+            Arc::clone(&table),
+            crossbeam_channel::unbounded().0,
+            crossbeam_channel::unbounded().0,
+        );
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let source = PeerEndpoint::from(([127, 0, 0, 1], 9000));
+        let mut lease =
+            crate::PeerLease::new_addconnection(sender, crate::AddConnectionKind::AddrFetch);
+        lease.backdate_for_test(
+            Instant::now()
+                .checked_sub(Duration::from_secs(301))
+                .expect("clock covers the address-fetch deadline"),
+        );
+        table.register(source, lease.clone());
+        let mut peer = Peer::new(std::io::Cursor::new(Vec::<u8>::new()), shared.magic);
+        peer.state = PeerState::Ready;
+        run_message_loop(&mut peer, source, &lease, &shared, None).expect("expired address fetch");
+        assert!(
+            receiver.is_empty(),
+            "an expired connection must not send getaddr"
+        );
+    }
+
+    // P2P-12
+    #[test]
+    fn addr_fetch_ignores_headers_and_inventory_but_answers_ping() {
+        use bitcoin::p2p::message_blockdata::Inventory;
+        use std::sync::atomic::Ordering;
+
+        let table = Arc::new(crate::PeerTable::new());
+        let (headers, incoming) = crossbeam_channel::unbounded();
+        let (wake, announced_block) = crossbeam_channel::bounded(1);
+        let policy = Arc::new(super::transaction_poll_tests::MockTxPolicy::default());
+        let mut shared = test_shared(
+            Arc::clone(&table),
+            headers,
+            crossbeam_channel::unbounded().0,
+        );
+        shared.block_sync = Some(Arc::new(
+            super::aggregate_budget_tests::CompactAdmissionObserver::default(),
+        ));
+        shared.wake_tx = Some(wake);
+        shared.tx_policy = Some(policy.clone());
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let lease =
+            crate::PeerLease::new_addconnection(sender, crate::AddConnectionKind::AddrFetch);
+        let source = PeerEndpoint::from(([127, 0, 0, 1], 9000));
+        table.register(source, lease.clone());
+        let addr = |last| {
+            (
+                1,
+                Address::new(
+                    &std::net::SocketAddr::from(([127, 0, 0, last], 8333)),
+                    ServiceFlags::NETWORK,
+                ),
+            )
+        };
+        let mut input = Vec::new();
+        for message in [
+            Message::Headers(vec![Network::Regtest.genesis_block().header]),
+            Message::Inv(vec![
+                Inventory::Block(bitcoin::BlockHash::from_byte_array([3; 32])),
+                Inventory::Transaction(bitcoin::Txid::from_byte_array([5; 32])),
+            ]),
+            Message::Ping(713),
+            Message::Addr(vec![addr(2), addr(3)]),
+        ] {
+            crate::wire::write_message(&mut input, shared.magic, &message).expect("frame");
+        }
+        let mut peer = Peer::new(std::io::Cursor::new(input), shared.magic);
+        peer.state = PeerState::Ready;
+        run_message_loop(&mut peer, source, &lease, &shared, None).expect("address fetch");
+        assert!(
+            incoming.is_empty(),
+            "an address fetch cannot start header sync"
+        );
+        assert!(
+            announced_block.is_empty(),
+            "inventory must not wake block sync"
+        );
+        assert_eq!(policy.announcements.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            keepalive_probes_stripped(receiver.drain_messages()),
+            [Message::GetAddr, Message::Pong(713)]
+        );
+    }
+
+    // P2P-12
+    #[test]
+    fn addr_fetch_disconnects_after_more_than_one_address() {
+        let table = Arc::new(crate::PeerTable::new());
+        let (headers_tx, _) = crossbeam_channel::unbounded();
+        let (blocks_tx, _) = crossbeam_channel::unbounded();
+        let mut shared = test_shared(Arc::clone(&table), headers_tx, blocks_tx);
+        let book = crate::addrman::AddressBook::open(None, shared.magic.to_bytes(), true, None);
+        shared.address_book = Some(Arc::clone(&book));
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let source = PeerEndpoint::from(([127, 0, 0, 1], 9000));
+        let lease = crate::PeerLease::new_addconnection(
+            sender,
+            crate::peer_info::AddConnectionKind::AddrFetch,
+        );
+        table.register(source, lease.clone());
+        let timestamp = u32::try_from(crate::addrman::now()).expect("timestamp");
+        let endpoint = PeerEndpoint::from(([127, 0, 0, 2], 8333));
+        let entry = |octet: u8, services| {
+            (
+                timestamp,
+                Address::new(
+                    &std::net::SocketAddr::from(([127, 0, 0, octet], 8333)),
+                    services,
+                ),
+            )
+        };
+        let unread = Message::Addr(vec![entry(5, ServiceFlags::NETWORK)]);
+        let mut input = Vec::new();
+        for message in [
+            Message::Addr(vec![entry(2, ServiceFlags::NETWORK)]),
+            Message::Addr(vec![
+                entry(2, ServiceFlags::WITNESS),
+                entry(4, ServiceFlags::NETWORK),
+            ]),
+            unread.clone(),
+        ] {
+            crate::wire::write_message(&mut input, shared.magic, &message).expect("frame");
+        }
+        let mut peer = Peer::new(std::io::Cursor::new(input), shared.magic);
+        peer.state = PeerState::Ready;
+        let result = run_message_loop(&mut peer, source, &lease, &shared, None);
+        assert!(result.is_ok(), "addr-fetch closes cleanly: {result:?}");
+        assert!(
+            book.advertises(endpoint, ServiceFlags::NETWORK | ServiceFlags::WITNESS),
+            "both address messages contribute service flags"
+        );
+        assert_eq!(
+            peer.read_message()
+                .expect("trailing frame")
+                .map(|(message, _)| message),
+            Some(unread),
+            "the multi-address reply must end the session before the next frame"
         );
     }
 }

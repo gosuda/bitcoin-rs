@@ -52,7 +52,7 @@ The [service documentation](../silent-payments.md) specifies the index, RPC resu
 - An all-notification batch answers 204 with no body.
 - A batch drops a v2 notification member with a refused envelope, matching Core's `IsNotification` gate.
 - The same object sent alone reports its refusal.
-- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-23`, `-24`, `-25`, `-26`, and `-32`.
+- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-23`, `-24`, `-25`, `-26`, `-32`, and `-34`.
 - Excess positional or `args`-prefix arguments return Core `-1` (`RpcError::Misc`), matching Core `RPCHelpMan::IsValidNumArgs` -> `HelpResult` -> `RPC_MISC_ERROR`.
 - `createrawtransaction` consumes only `inputs`, `outputs`, `locktime`, and `replaceable`.
 - The version stays 2.
@@ -116,6 +116,7 @@ These methods use the RPC credentials in `API-08`. The registry marks `getblockt
 
 - `logging` returns this process's category flags. Optional `include` and `exclude` arrays contain category names. The node validates both lists before changing any flags. An unknown category returns `-8`. Exclusions take precedence. The categories are a subset of Core's, and changes do not survive a restart.
 - `addnode` accepts `node`, `command`, and optional `v2transport`. For `add` and `onetry`, omission or `null` uses node policy. `false` selects v1. `true` tries v2 with v1 fallback unless policy requires v2. A request for disabled v2 or for v1 under a v2-only policy returns `-8`. `remove` checks the same policy but does not dial.
+- `addconnection` accepts `address`, `connection_type`, and required `v2transport`, in positional or named form. It refuses with `-1` on a non-regtest chain before resolution or dialing. The node trims `connection_type`. Valid values are `outbound-full-relay`, `block-relay-only`, `addr-fetch`, and `feeler`. A request for disabled v2 transport returns `-8`. A full per-type slot, a full total outbound limit, or a full outbound queue returns `-34`. Success returns `{address, connection_type}` with the trimmed type. The call creates one dial only. It creates no pin. It uses the production network, ban, and queue admission of `addnode onetry`. See `P2P-12` in [p2p-wire.md](p2p-wire.md).
 - `getblockfrompeer` takes `blockhash` and `peer_id`. It requests a missing body on the current header chain ahead of the connected tip from the specified, fully connected witness peer. It cannot fetch side branches or recover pruned blocks. In prune mode it refuses requests above the applied tip. The result `{}` means the peer's outbound queue accepted the request. It does not confirm receipt or validation.
 - `getblocktweaks` takes one `block` height or hash. It requires the `silent-payments` build feature and `--silent-payments`. It refuses requests during initial download or if the index tip differs from the applied tip in height or hash. Before returning the row, it checks the applied tip and recovery state again.
 - `savemempool` and `importmempool` take no arguments. Both use only `<data-dir>/mempool-snapshot.dat`. The caller cannot select a server path. This is a [native snapshot](mempool-policy.md#restart-snapshots), not Core's `mempool.dat`.

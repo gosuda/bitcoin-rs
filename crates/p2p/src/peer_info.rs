@@ -24,6 +24,34 @@ impl PeerRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddConnectionKind {
+    OutboundFullRelay,
+    BlockRelayOnly,
+    AddrFetch,
+    Feeler,
+}
+
+impl AddConnectionKind {
+    #[must_use]
+    pub const fn role(self) -> PeerRole {
+        match self {
+            Self::OutboundFullRelay | Self::AddrFetch => PeerRole::FullRelay,
+            Self::BlockRelayOnly | Self::Feeler => PeerRole::BlockRelayOnly,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OutboundFullRelay => "outbound-full-relay",
+            Self::BlockRelayOnly => "block-relay-only",
+            Self::AddrFetch => "addr-fetch",
+            Self::Feeler => "feeler",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
     pub endpoint: Option<PeerEndpoint>,

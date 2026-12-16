@@ -595,12 +595,9 @@ impl BlockSync {
     pub(super) fn request_headers_from_eligible(&self) {
         let source = self
             .peer_table
-            .sessions()
+            .usable_peers()
             .into_iter()
-            .filter(|session| {
-                !session.lease.is_cancelled()
-                    && session.info.as_ref().is_some_and(header_probe_eligible)
-            })
+            .filter(|session| session.info.as_ref().is_some_and(header_probe_eligible))
             .min_by_key(|session| session.endpoint)
             .map(|session| session.lease.source(session.endpoint));
         self.request_headers_from(source);
@@ -1358,6 +1355,26 @@ mod stale_tip_routing_tests {
                 .unwrap_or_else(|error| panic!("main header inserts: {error}"));
         }
         tree
+    }
+
+    // P2P-12, SYNC-03
+    #[test]
+    fn missing_parent_probe_skips_address_fetch_connections() -> TestResult {
+        use bitcoin_rs_p2p::test_support::{address_fetch_channel, synthetic_peer, test_addr};
+
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, _headers) = routing_sync(regtest_tree_with_main(), floor);
+        let addr = test_addr(18440, 0)?;
+        let (fetch, incoming) = address_fetch_channel();
+        peers.register(addr, fetch.clone());
+        assert!(peers.publish_info(addr, &fetch, synthetic_peer(addr, 8)));
+        sync.request_headers_from_eligible();
+        assert!(incoming.is_empty());
+        let (_regular, relay) = connected_peer(&peers, 18441, 8);
+        sync.request_headers_from_eligible();
+        assert!(matches!(relay.try_recv()?, Message::GetHeaders(_)));
+        assert!(incoming.is_empty());
+        Ok(())
     }
 
     #[test]

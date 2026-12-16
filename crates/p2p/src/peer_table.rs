@@ -13,9 +13,7 @@ use parking_lot::RwLock;
 use crate::connection::{ConnectionId, OutboundRefusal, PeerLease, PeerSource};
 use crate::counters::PeerCounters;
 use crate::peer::CompactBlockNegotiation;
-use crate::peer_info::PeerInfo;
-#[cfg(test)]
-use crate::peer_info::PeerRole;
+use crate::peer_info::{AddConnectionKind, PeerInfo, PeerRole};
 
 const MAX_DEMONSTRATED_TIPS: usize = 8;
 const MAX_PENDING_DEMONSTRATED_TIPS: usize = 64;
@@ -108,9 +106,54 @@ impl Entry {
 #[derive(Debug, Default)]
 struct TableView {
     map: HashMap<PeerRemote, Entry>,
+    explicit: OutboundCounts,
     retired: Vec<Arc<PeerCounters>>,
     settled_recv: u64,
     settled_sent: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OutboundCounts {
+    full: usize,
+    block: usize,
+    total: usize,
+}
+
+impl OutboundCounts {
+    fn hold(&mut self, kind: AddConnectionKind) {
+        self.total += 1;
+        match kind {
+            AddConnectionKind::OutboundFullRelay => self.full += 1,
+            AddConnectionKind::BlockRelayOnly => self.block += 1,
+            AddConnectionKind::AddrFetch | AddConnectionKind::Feeler => {}
+        }
+    }
+
+    fn permits(self, kind: AddConnectionKind, full: usize, block: usize) -> bool {
+        self.total < full.saturating_add(block)
+            && match kind {
+                AddConnectionKind::OutboundFullRelay => self.full < full,
+                AddConnectionKind::BlockRelayOnly => self.block < block,
+                AddConnectionKind::AddrFetch | AddConnectionKind::Feeler => true,
+            }
+    }
+}
+
+pub(crate) struct ExplicitDialSlot {
+    table: Arc<PeerTable>,
+    kind: AddConnectionKind,
+}
+
+impl Drop for ExplicitDialSlot {
+    fn drop(&mut self) {
+        let mut entries = self.table.entries.write();
+        entries.explicit.total -= 1;
+        match self.kind {
+            AddConnectionKind::OutboundFullRelay => entries.explicit.full -= 1,
+            AddConnectionKind::BlockRelayOnly => entries.explicit.block -= 1,
+            AddConnectionKind::AddrFetch | AddConnectionKind::Feeler => {}
+        }
+    }
 }
 
 impl std::ops::Deref for TableView {
@@ -186,6 +229,38 @@ impl PeerTable {
     pub fn new() -> Self {
         Self::default()
     }
+    pub(crate) fn reserve_explicit(
+        self: &Arc<Self>,
+        kind: AddConnectionKind,
+        full: usize,
+        block: usize,
+    ) -> Option<ExplicitDialSlot> {
+        let mut entries = self.entries.write();
+        let mut used = entries.explicit;
+        for entry in entries.values() {
+            let lease = &entry.lease;
+            if lease.is_inbound()
+                || lease.is_cancelled()
+                || lease.is_manual()
+                || lease.addconnection_kind().is_some()
+            {
+                continue;
+            }
+            used.hold(match lease.role() {
+                PeerRole::FullRelay => AddConnectionKind::OutboundFullRelay,
+                PeerRole::BlockRelayOnly => AddConnectionKind::BlockRelayOnly,
+            });
+        }
+        if !used.permits(kind, full, block) {
+            return None;
+        }
+        entries.explicit.hold(kind);
+        Some(ExplicitDialSlot {
+            table: Arc::clone(self),
+            kind,
+        })
+    }
+
     pub(crate) fn begin_outbound_handshake_nonce(&self, nonce: u64) -> OutboundHandshakeNonce {
         self.outbound_handshake_nonces.begin(nonce)
     }
@@ -1030,7 +1105,11 @@ impl PeerTable {
         let entries = self.entries.read();
         let mut sessions: Vec<PeerSession> = entries
             .iter()
-            .filter(|(_, entry)| !entry.lease.is_cancelled() && entry.info.is_some())
+            .filter(|(_, entry)| {
+                !entry.lease.is_cancelled()
+                    && entry.info.is_some()
+                    && entry.lease.addconnection_kind() != Some(AddConnectionKind::AddrFetch)
+            })
             .map(|(addr, entry)| entry.session(*addr))
             .collect();
         sessions.sort_unstable_by_key(|session| session.lease.connection_id().get());
@@ -2081,6 +2160,21 @@ mod tests {
         assert!(table.remove_current(addr(1), &a));
         assert!(table.remove_current(addr(2), &b));
         assert!(table.is_empty());
+    }
+
+    // P2P-12
+    #[test]
+    fn addr_fetch_is_visible_but_does_not_supply_sync_work() {
+        let table = PeerTable::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let fetch = PeerLease::new_addconnection(tx, crate::AddConnectionKind::AddrFetch);
+        let regular = lease();
+        register_ready(&table, addr(1), &fetch);
+        register_ready(&table, addr(2), &regular);
+        assert_eq!(table.infos().len(), 2);
+        let peers = table.usable_peers();
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].lease.same_connection(&regular));
     }
 
     #[test]
