@@ -831,7 +831,6 @@ impl Context {
         self
     }
 
-    /// Supplies the live node readiness check for authenticated HTTP probes.
     #[must_use]
     pub fn with_readiness(mut self, readiness: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         self.readiness = Some(Box::new(readiness));
