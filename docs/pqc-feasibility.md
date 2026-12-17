@@ -738,7 +738,7 @@ require their own decisions.
 
 ## Local hybrid transport experiment
 
-On Unix, run `forge test --locked -p bitcoin-rs-p2p --features hybrid-research --lib handshake::hybrid::`.
+On Unix, run `cargo test --locked -p bitcoin-rs-p2p --features hybrid-research --lib handshake::hybrid::`.
 The tests use two in-memory peers and the installed OpenSSL CLI with ML-KEM-768.
 The node does not link OpenSSL, offer the experiment, or change its wire format.
 
