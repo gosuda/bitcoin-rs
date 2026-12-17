@@ -228,7 +228,6 @@ impl UtxoRecord {
         CoinRow::decode(bytes).map(|_| ())
     }
 
-    /// The engine value only. The transaction ID is stored in the key.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.buf
