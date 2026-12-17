@@ -120,7 +120,6 @@ pub trait TxIndexSnapshot: Send + Sync {
 pub trait IndexReader: Send + Sync {
     fn snapshot(&self) -> Result<Box<dyn TxIndexSnapshot + '_>, IndexError>;
 
-    /// Read the selected row and its exact applied-tip watermark in one snapshot.
     #[cfg(feature = "silent-payments")]
     fn block_tweaks(
         &self,
