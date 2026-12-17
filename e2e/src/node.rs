@@ -869,7 +869,6 @@ impl ProcessNode {
         self.take_datadir()
     }
 
-    /// Force the child to exit and reap it before returning its data directory.
     pub fn kill_keep_datadir(mut self) -> Result<TempDir> {
         self.send_sigkill()?;
         self.child.wait()?;
