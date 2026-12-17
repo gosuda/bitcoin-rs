@@ -5643,10 +5643,8 @@ mod reorg_notifications {
         Ok(observed)
     }
 
-    fn assert_post_switch_recovery(core: &mut ProcessNode, mut node: ProcessNode) -> Result<()> {
-        let datadir = node.take_datadir()?;
-        node.send_sigkill();
-        drop(node);
+    fn assert_post_switch_recovery(core: &mut ProcessNode, node: ProcessNode) -> Result<()> {
+        let datadir = node.kill_keep_datadir()?;
         let mut recovered =
             ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &SpawnOptions::default(), datadir)?;
         assert_eq!(
