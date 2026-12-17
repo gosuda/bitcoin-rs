@@ -89,7 +89,7 @@ The default, `--checker configured`, selects the checker registered for each mod
 
 Read the evidence codes, not only the exit status. A counterexample is code 13. Code 14 means timeout, out-of-memory, or incomplete output. Code 16 means no run at or above the module's K floor. Codes 14 and 16 are unavailable evidence, not passes.
 
-The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. Its per-module table records complete TLC passes for 15 of the 17 registered modules, including `ChainAdmission/Commit` (275,788 distinct states), and timeouts with no verdict (evidence code 14) for `NodeBudget/NodeBudget` and the registered `EpochCommit/Commit` identity. The full Apalache run also remains incomplete. A TLC result is not an Apalache result.
+The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. TLC passed 16 of the 17 registered models, including `ChainAdmission/Commit` (275,788 distinct states). For `EpochCommit/Commit` at `MaxHeight=4`, TLC checked safety and conditional progress on the complete graph of 1,599,553 distinct states. `NodeBudget/NodeBudget` timed out without a verdict (evidence code 14). The separate Apalache run remains incomplete.
 
 The default timeout is 3,600 seconds per solver invocation. This resource limit does not establish safety or progress.
 
