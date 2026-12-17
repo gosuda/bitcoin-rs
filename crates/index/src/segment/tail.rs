@@ -1136,26 +1136,25 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
 
     let ordinal_gen0 = format::tx_dir_kind_prefix(0, format::TX_KIND_ORDINAL);
     let row_bytes = format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN;
-    let mut seek = Vec::with_capacity(row_bytes + 1);
-    seek.extend_from_slice(&ordinal_gen0);
-    while let Some((key, value)) = snapshot
-        .first_prefix_from_bounded(ColumnFamily::TxDir, &ordinal_gen0, &seek, row_bytes)
-        .map_err(StorageError::backend)?
-    {
-        seek.clear();
-        seek.extend_from_slice(&key);
-        seek.push(0);
-        let (Some(ordinal), Some(row)) = (
-            format::decode_tx_ordinal_key(&key),
-            format::decode_tx_ordinal_value(&value),
-        ) else {
-            continue;
-        };
-        if row.txid != [0u8; 32] {
-            state.txid_to_ordinal.insert(row.txid, ordinal);
-        }
-        state.next_ordinal = state.next_ordinal.max(ordinal.saturating_add(1));
-    }
+    snapshot
+        .visit_prefix_bounded(
+            ColumnFamily::TxDir,
+            &ordinal_gen0,
+            row_bytes,
+            &mut |key, value| {
+                let (Some(ordinal), Some(row)) = (
+                    format::decode_tx_ordinal_key(key),
+                    format::decode_tx_ordinal_value(value),
+                ) else {
+                    return;
+                };
+                if row.txid != [0; 32] {
+                    state.txid_to_ordinal.insert(row.txid, ordinal);
+                }
+                state.next_ordinal = state.next_ordinal.max(ordinal.saturating_add(1));
+            },
+        )
+        .map_err(StorageError::backend)?;
     let gen0 = 0u64.to_be_bytes();
     for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &gen0)? {
         let (key, value) = item?;

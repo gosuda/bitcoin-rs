@@ -10712,7 +10712,11 @@ mod recovery_tests {
         Ok(())
     }
 
-    type TxAnswer = (Vec<(u32, TxPosition)>, Vec<Vec<(Vec<u8>, Vec<u8>)>>);
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct WinnerAnswers {
+        positions: Vec<Vec<(u32, TxPosition)>>,
+        histories: HashMap<ScriptHash, Vec<bitcoin_rs_storage::KvPair>>,
+    }
 
     struct BulkOracle {
         _dirs: (tempfile::TempDir, tempfile::TempDir),
@@ -10749,27 +10753,20 @@ mod recovery_tests {
     fn winner_answers(
         view: &crate::segment::SegmentSnapshot<'_>,
         blocks: &[bitcoin_rs_storage::CommittedBlock],
-    ) -> Vec<TxAnswer> {
-        let mut answers = Vec::new();
-        let mut histories = std::collections::HashMap::new();
+    ) -> WinnerAnswers {
+        let mut answers = WinnerAnswers::default();
         for block in blocks {
             for tx in &block.txs {
                 let txid = bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&tx.txid));
-                let positions = view.tx_answer_for_test(&txid).expect("tx answer");
-                let outputs = tx
-                    .outputs
-                    .iter()
-                    .map(|output| {
-                        let hash = ScriptHash::from_script_bytes(&output.script);
-                        histories
-                            .entry(hash.to_byte_array())
-                            .or_insert_with(|| {
-                                view.history_answer_for_test(hash).expect("history answer")
-                            })
-                            .clone()
-                    })
-                    .collect();
-                answers.push((positions, outputs));
+                answers
+                    .positions
+                    .push(view.tx_answer_for_test(&txid).expect("tx answer"));
+                for output in &tx.outputs {
+                    let hash = ScriptHash::from_script_bytes(&output.script);
+                    answers.histories.entry(hash).or_insert_with(|| {
+                        view.history_answer_for_test(hash).expect("history answer")
+                    });
+                }
             }
         }
         answers
@@ -10816,9 +10813,7 @@ mod recovery_tests {
             "rewound blocks answer as the bulk build does"
         );
         assert!(
-            rewound_live
-                .iter()
-                .all(|(positions, _)| positions.is_empty()),
+            rewound_live.positions.iter().all(Vec::is_empty),
             "rewound transactions leave no tx lookup answer"
         );
     }

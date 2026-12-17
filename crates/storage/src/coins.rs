@@ -64,6 +64,7 @@ pub use cache::CoinCache;
 pub const COIN_KEY_LEN: usize = 32;
 const INGEST_BATCH_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 const STATS_CHANGE_KEYS_PER_READ: usize = 4096;
+const STATS_CHANGE_SMALL_ROW_BYTES: usize = 128;
 
 /// Exclusive upper bound for full-keyspace scans over the `coins` family.
 pub const COIN_KEYSPACE_END: &[u8] = &[0xff_u8; 64];
@@ -382,6 +383,7 @@ impl CoinStore {
         for chunk in rows.chunks(STATS_CHANGE_KEYS_PER_READ) {
             let known: Vec<CoinKey> = chunk.iter().filter(|row| !row.2).map(|row| row.0).collect();
             let mut before = self.read_rows(&known, None)?.into_iter();
+            let mut max_row_bytes = 0;
             let images: Vec<(&CoinKey, Option<Bytes>, &Option<Bytes>)> = chunk
                 .iter()
                 .map(|(key, record, absent)| {
@@ -390,11 +392,20 @@ impl CoinStore {
                     } else {
                         before.next().flatten()
                     };
+                    let row_bytes = before.as_ref().map_or(0, Bytes::len)
+                        + record.as_ref().map_or(0, Bytes::len);
+                    max_row_bytes = max_row_bytes.max(row_bytes);
                     (key, before, record)
                 })
                 .collect();
+            let min_len = if max_row_bytes <= STATS_CHANGE_SMALL_ROW_BYTES {
+                8
+            } else {
+                1
+            };
             let part = images
                 .par_iter()
+                .with_min_len(min_len)
                 .try_fold(StatsDelta::default, |mut stats, (key, before, record)| {
                     let txid = Hash256::from_le_bytes(key.as_bytes());
                     record_stats_change(

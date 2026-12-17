@@ -127,6 +127,15 @@ pub struct RocksDbStore {
     guard: Option<crate::StoreGuard>,
 }
 
+#[cfg(target_os = "linux")]
+fn tmpfs_probe_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => path,
+    }
+}
+
 impl RocksDbStore {
     #[must_use]
     pub fn guarded_by(self, guard: crate::StoreGuard) -> Self {
@@ -176,6 +185,17 @@ impl RocksDbStore {
         db_options.create_missing_column_families(true);
         db_options.set_compression_type(DBCompressionType::Lz4);
         db_options.set_atomic_flush(false);
+        #[cfg(target_os = "linux")]
+        {
+            const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
+            let filesystem = rustix::fs::statfs(path).or_else(|error| match error {
+                rustix::io::Errno::NOENT => rustix::fs::statfs(tmpfs_probe_parent(path)),
+                _ => Err(error),
+            });
+            if filesystem.is_ok_and(|fs| fs.f_type == TMPFS_MAGIC) {
+                db_options.set_allow_fallocate(false);
+            }
+        }
 
         let write_buffer_size = resources.as_ref().map_or(WRITE_BUFFER_SIZE, |resources| {
             db_options.set_write_buffer_manager(&resources.write_buffers);
@@ -286,6 +306,14 @@ impl RocksDbStore {
     }
 }
 
+fn prefix_read_options(prefix: &[u8]) -> ReadOptions {
+    let mut options = ReadOptions::default();
+    if let Some(end) = crate::trait_::prefix_successor(prefix) {
+        options.set_iterate_upper_bound(end);
+    }
+    options
+}
+
 impl KvStore for RocksDbStore {
     fn get_bounded(
         &self,
@@ -315,7 +343,7 @@ impl KvStore for RocksDbStore {
         let prefix = prefix.to_vec();
         let iterator = self.db.iterator_cf_opt(
             handle,
-            ReadOptions::default(),
+            prefix_read_options(&prefix),
             IteratorMode::From(&prefix, Direction::Forward),
         );
         Ok(Box::new(
@@ -342,7 +370,7 @@ impl KvStore for RocksDbStore {
             .db
             .iterator_cf_opt(
                 self.cf_handle(cf)?,
-                ReadOptions::default(),
+                prefix_read_options(prefix),
                 IteratorMode::From(core::cmp::max(start, prefix), Direction::Forward),
             )
             .map(|item| item.map_err(StorageError::backend));
@@ -503,132 +531,28 @@ impl KvStore for RocksDbStore {
         records
     }
 
+    fn stage_sorted(
+        &self,
+        cf: ColumnFamily,
+        rows: &mut dyn Iterator<Item = crate::KvPair>,
+        scratch: &Path,
+    ) -> Result<Option<crate::StagedIngest<'_>>, StorageError> {
+        let files = self.build_ssts(cf, rows, scratch)?;
+        Ok(Some(Box::new(move || {
+            let _guard = self.write_lock.lock();
+            self.install_ssts(cf, files)
+        })))
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,
         rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
         scratch: &Path,
     ) -> Result<u64, StorageError> {
-        const TARGET_BYTES: u64 = 256 * 1024 * 1024;
-
         let _guard = self.write_lock.lock();
-        let cf_handle = self.cf_handle(cf)?;
-        std::fs::create_dir_all(scratch).map_err(StorageError::Io)?;
-
-        let mut writer_opts = Options::default();
-        writer_opts.set_compression_type(DBCompressionType::Lz4);
-        writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
-        writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
-
-        let mut sst_paths: Vec<std::path::PathBuf> = Vec::new();
-        let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
-        let mut file_idx = 0usize;
-        let mut current_writer: Option<SstFileWriter<'_>> = None;
-        let mut writer_rows = 0u64;
-        let mut total_count = 0u64;
-        let mut prev_key: Option<Vec<u8>> = None;
-
-        for (k, v) in rows {
-            if let Some(prev) = &prev_key {
-                if k.as_slice() <= prev.as_slice() {
-                    remove_scratch_files(&sst_paths);
-                    return Err(StorageError::InvalidOperation(
-                        "keys not strictly ascending",
-                    ));
-                }
-            }
-
-            let row_bytes = u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX);
-
-            if row_bytes >= TARGET_BYTES {
-                if let Some(mut w) = current_writer.take() {
-                    if writer_rows > 0 {
-                        w.finish().map_err(|e| {
-                            remove_scratch_files(&sst_paths);
-                            StorageError::backend(e)
-                        })?;
-                    }
-                    writer_rows = 0;
-                }
-
-                let (mut solo_writer, path) =
-                    create_sst_writer(scratch, call_id, file_idx, &writer_opts).inspect_err(
-                        |_| {
-                            remove_scratch_files(&sst_paths);
-                        },
-                    )?;
-                sst_paths.push(path);
-                file_idx += 1;
-                solo_writer.put(&k, &v).map_err(|e| {
-                    let _ = solo_writer.finish();
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-                solo_writer.finish().map_err(|e| {
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-            } else {
-                if let Some(mut w) = current_writer.take() {
-                    if writer_rows > 0 && w.file_size() >= TARGET_BYTES {
-                        w.finish().map_err(|e| {
-                            remove_scratch_files(&sst_paths);
-                            StorageError::backend(e)
-                        })?;
-                        writer_rows = 0;
-                    } else {
-                        current_writer = Some(w);
-                    }
-                }
-
-                if current_writer.is_none() {
-                    let (w, path) = create_sst_writer(scratch, call_id, file_idx, &writer_opts)
-                        .inspect_err(|_| {
-                            remove_scratch_files(&sst_paths);
-                        })?;
-                    sst_paths.push(path);
-                    file_idx += 1;
-                    current_writer = Some(w);
-                    writer_rows = 0;
-                }
-
-                let Some(writer) = current_writer.as_mut() else {
-                    remove_scratch_files(&sst_paths);
-                    return Err(StorageError::InvalidOperation("writer unavailable"));
-                };
-                writer.put(&k, &v).map_err(|e| {
-                    let _ = writer.finish();
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-                writer_rows += 1;
-            }
-
-            prev_key = Some(k);
-            total_count += 1;
-        }
-
-        if let Some(mut w) = current_writer.take() {
-            if writer_rows > 0 {
-                w.finish().map_err(|e| {
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-            }
-        }
-
-        if total_count > 0 && !sst_paths.is_empty() {
-            let mut ingest_opts = IngestExternalFileOptions::default();
-            ingest_opts.set_move_files(true);
-            self.db
-                .ingest_external_file_cf_opts(cf_handle, &ingest_opts, sst_paths.clone())
-                .map_err(|e| {
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-        }
-
-        Ok(total_count)
+        let files = self.build_ssts(cf, rows, scratch)?;
+        self.install_ssts(cf, files)
     }
 
     fn delete_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> Result<(), StorageError> {
@@ -718,9 +642,123 @@ fn create_sst_writer<'opts>(
     Ok((writer, path))
 }
 
-fn remove_scratch_files(paths: &[std::path::PathBuf]) {
-    for path in paths {
-        let _ = std::fs::remove_file(path);
+#[derive(Default)]
+struct PendingSsts {
+    paths: Vec<std::path::PathBuf>,
+    count: u64,
+}
+
+impl Drop for PendingSsts {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl RocksDbStore {
+    fn build_ssts(
+        &self,
+        cf: ColumnFamily,
+        rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+        scratch: &Path,
+    ) -> Result<PendingSsts, StorageError> {
+        const TARGET_BYTES: u64 = 256 * 1024 * 1024;
+
+        self.cf_handle(cf)?;
+        std::fs::create_dir_all(scratch).map_err(StorageError::Io)?;
+
+        let mut writer_opts = Options::default();
+        writer_opts.set_compression_type(DBCompressionType::Lz4);
+        writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
+        writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
+
+        let mut files = PendingSsts::default();
+        let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
+        let mut file_idx = 0usize;
+        let mut current_writer: Option<SstFileWriter<'_>> = None;
+        let mut writer_rows = 0u64;
+        let mut prev_key: Option<Vec<u8>> = None;
+
+        for (k, v) in rows {
+            if let Some(prev) = &prev_key {
+                if k.as_slice() <= prev.as_slice() {
+                    return Err(StorageError::InvalidOperation(
+                        "keys not strictly ascending",
+                    ));
+                }
+            }
+
+            let row_bytes = u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX);
+
+            if row_bytes >= TARGET_BYTES {
+                if let Some(mut w) = current_writer.take() {
+                    if writer_rows > 0 {
+                        w.finish().map_err(StorageError::backend)?;
+                    }
+                    writer_rows = 0;
+                }
+
+                let (mut solo_writer, path) =
+                    create_sst_writer(scratch, call_id, file_idx, &writer_opts)?;
+                files.paths.push(path);
+                file_idx += 1;
+                solo_writer.put(&k, &v).map_err(|e| {
+                    let _ = solo_writer.finish();
+                    StorageError::backend(e)
+                })?;
+                solo_writer.finish().map_err(StorageError::backend)?;
+            } else {
+                if let Some(mut w) = current_writer.take() {
+                    if writer_rows > 0 && w.file_size() >= TARGET_BYTES {
+                        w.finish().map_err(StorageError::backend)?;
+                        writer_rows = 0;
+                    } else {
+                        current_writer = Some(w);
+                    }
+                }
+
+                if current_writer.is_none() {
+                    let (w, path) = create_sst_writer(scratch, call_id, file_idx, &writer_opts)?;
+                    files.paths.push(path);
+                    file_idx += 1;
+                    current_writer = Some(w);
+                    writer_rows = 0;
+                }
+
+                let Some(writer) = current_writer.as_mut() else {
+                    return Err(StorageError::InvalidOperation("writer unavailable"));
+                };
+                writer.put(&k, &v).map_err(|e| {
+                    let _ = writer.finish();
+                    StorageError::backend(e)
+                })?;
+                writer_rows += 1;
+            }
+
+            prev_key = Some(k);
+            files.count += 1;
+        }
+
+        if let Some(mut w) = current_writer.take() {
+            if writer_rows > 0 {
+                w.finish().map_err(StorageError::backend)?;
+            }
+        }
+
+        Ok(files)
+    }
+
+    fn install_ssts(&self, cf: ColumnFamily, mut files: PendingSsts) -> Result<u64, StorageError> {
+        if !files.paths.is_empty() {
+            let mut opts = IngestExternalFileOptions::default();
+            opts.set_move_files(true);
+            self.db
+                .ingest_external_file_cf_opts(self.cf_handle(cf)?, &opts, files.paths.clone())
+                .map_err(StorageError::backend)?;
+            files.paths.clear();
+        }
+        Ok(files.count)
     }
 }
 
@@ -810,7 +848,7 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
         start: &[u8],
         max_bytes: usize,
     ) -> Result<Option<crate::KvPair>, crate::BoundedReadError> {
-        let mut options = ReadOptions::default();
+        let mut options = prefix_read_options(prefix);
         options.set_snapshot(&self.snapshot);
         let mut rows = self
             .db
@@ -823,6 +861,28 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             .filter(|(key, _)| key.starts_with(prefix))
             .map(|(key, value)| crate::error::copy_row_bounded(key, value, max_bytes))
             .transpose()
+    }
+
+    fn visit_prefix_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        max_row_bytes: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<(), crate::BoundedReadError> {
+        let mut options = ReadOptions::default();
+        options.set_iterate_range(PrefixRange(prefix));
+        let mut rows = self
+            .snapshot
+            .raw_iterator_cf_opt(self.db.cf_handle(cf)?, options);
+        rows.seek_to_first();
+        while let Some((key, value)) = rows.item() {
+            crate::error::check_row_size(key, value, max_row_bytes)?;
+            visit(key, value);
+            rows.next();
+        }
+        rows.status().map_err(StorageError::backend)?;
+        Ok(())
     }
 
     fn last_prefix_from_bounded(
@@ -894,13 +954,13 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
         let prefix = prefix.to_vec();
         let iterator = self.snapshot.iterator_cf_opt(
             handle,
-            ReadOptions::default(),
+            prefix_read_options(&prefix),
             IteratorMode::From(&prefix, Direction::Forward),
         );
         Ok(Box::new(
             iterator
                 .map(|item| {
-                    item.map(|(key, value)| (key.to_vec(), value.to_vec()))
+                    item.map(|(key, value)| (key.into_vec(), value.into_vec()))
                         .map_err(StorageError::backend)
                 })
                 .take_while(move |item| match item {
@@ -945,7 +1005,7 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
             .snapshot
             .iterator_cf_opt(
                 self.db.cf_handle(cf)?,
-                ReadOptions::default(),
+                prefix_read_options(prefix),
                 IteratorMode::From(core::cmp::max(start, prefix), Direction::Forward),
             )
             .map(|item| item.map_err(StorageError::backend));
@@ -957,6 +1017,70 @@ impl KvSnapshot for RocksDbSnapshot<'_> {
 mod bounded_snapshot_tests {
     use super::{KvStore, RocksDbStore};
     use crate::{BoundedReadError, ColumnFamily};
+
+    // ARCH-02
+    #[test]
+    fn forward_prefix_reads_do_not_skip_deletions_in_the_next_prefix()
+    -> Result<(), crate::test_support::TestError> {
+        use crate::{PrefixScan, PrefixScanLimit};
+        use rust_rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::TxDir;
+        let prefix = b"p\xff";
+        let mut rows = store.new_batch();
+        rows.put(cf, prefix, b"hit");
+        rows.put(cf, b"r", b"outside");
+        let mut deletes = store.new_batch();
+        for n in 0..32 {
+            rows.put(cf, &[b'q', n], b"old");
+            deletes.delete(cf, &[b'q', n]);
+        }
+        store.write(rows)?;
+        let before = store.snapshot()?;
+        store.write(deletes)?;
+        let after = store.snapshot()?;
+        let limit = PrefixScanLimit {
+            max_rows: 1,
+            max_bytes: 5,
+        };
+        let hit = PrefixScan {
+            rows: vec![(prefix.to_vec(), b"hit".to_vec())],
+            complete: true,
+        };
+        let page = before.scan_prefix_bounded(cf, b"q", limit)?;
+        assert!(!page.complete);
+        assert_eq!(page.rows, [(b"q\0".to_vec(), b"old".to_vec())]);
+        assert_eq!(
+            before.first_prefix_from_bounded(cf, b"q", b"q\x01", 5)?,
+            Some((b"q\x01".to_vec(), b"old".to_vec()))
+        );
+
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut stats = PerfContext::default();
+        stats.reset();
+        assert!(after.scan_prefix_bounded(cf, b"q", limit)?.rows.is_empty());
+        let control = stats.metric(PerfMetric::InternalDeleteSkippedCount);
+        stats.reset();
+        assert_eq!(store.scan_prefix_bounded(cf, prefix, limit)?, hit);
+        assert_eq!(after.scan_prefix_bounded(cf, prefix, limit)?, hit);
+        assert_eq!(store.scan_prefix_from_bounded(cf, prefix, b"", limit)?, hit);
+        assert_eq!(
+            after.scan_prefix_from_bounded(cf, prefix, prefix, limit)?,
+            hit
+        );
+        assert!(
+            after
+                .first_prefix_from_bounded(cf, prefix, b"p\xff\0", 5)?
+                .is_none()
+        );
+        let skipped = stats.metric(PerfMetric::InternalDeleteSkippedCount);
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert!(control > 0);
+        assert_eq!(skipped, 0);
+        Ok(())
+    }
 
     // BUD-01
     #[test]
@@ -988,6 +1112,65 @@ mod bounded_snapshot_tests {
                 .get_many_sorted_bounded(cf, &[b"c", b"a"], 5)
                 .is_err()
         );
+        Ok(())
+    }
+
+    // BUD-01
+    #[test]
+    fn bounded_visit_uses_snapshot_order_and_stops_before_an_oversized_row()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let disk = RocksDbStore::open(dir.path())?;
+        let memory = crate::memory_kv::MemoryKvStore::default();
+        let cf = ColumnFamily::TxDir;
+        let data: &[(&[u8], &[u8])] = &[
+            (b"a", b"outside"),
+            (b"p", b"one"),
+            (b"p\0", b"ok"),
+            (b"px", b"big"),
+            (b"py", b"ok"),
+            (b"q", b"outside"),
+            (b"\xff", b"end"),
+            (b"\xff\xff", b"last"),
+        ];
+        let stores: [&dyn KvStore; 2] = [&disk, &memory];
+        for store in stores {
+            for &(key, value) in data {
+                store.put(cf, key, value)?;
+            }
+            let snapshot = store.snapshot()?;
+            store.put(cf, b"px", b"x")?;
+            let mut rows = Vec::new();
+            let collect = |prefix: &[u8], limit, rows: &mut Vec<_>| {
+                snapshot.visit_prefix_bounded(cf, prefix, limit, &mut |key, value| {
+                    rows.push((key.to_vec(), value.to_vec()));
+                })
+            };
+            let first = collect(b"p", 3, &mut rows);
+            assert_eq!(first, Err(BoundedReadError::Limit { size: 4, limit: 3 }));
+            assert!(rows.is_empty());
+            let result = collect(b"p", 4, &mut rows);
+            assert_eq!(result, Err(BoundedReadError::Limit { size: 5, limit: 4 }));
+            assert_eq!(
+                rows,
+                [
+                    (b"p".to_vec(), b"one".to_vec()),
+                    (b"p\0".to_vec(), b"ok".to_vec())
+                ]
+            );
+            for (prefix, limit) in [(b"".as_slice(), 8), (b"p", 5), (b"z", 0), (b"\xff", 6)] {
+                rows.clear();
+                collect(prefix, limit, &mut rows)?;
+                assert!(
+                    rows.iter()
+                        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                        .eq(data
+                            .iter()
+                            .copied()
+                            .filter(|(key, _)| key.starts_with(prefix)))
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1049,6 +1232,8 @@ mod tests {
 
     use super::RocksDbStore;
     use crate::{ColumnFamily, KvStore, StorageError};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
 
     const ROWS: u32 = 4096;
     const VALUE_LEN: u16 = 1024;
@@ -1115,6 +1300,38 @@ mod tests {
             .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
 
         assert_rows_stored_below_seven_eighths(&store, &rows)
+    }
+
+    // PRJ-09
+    #[test]
+    fn staged_tables_are_private_until_installed() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::TxDir;
+        store.put(cf, b"k", b"old")?;
+        for commit in [false, true] {
+            let mut rows = std::iter::once((b"k".to_vec(), b"new".to_vec()));
+            let Some(install) = store.stage_sorted(cf, &mut rows, scratch.path())? else {
+                panic!("RocksDB must stage the table");
+            };
+            assert!(rows.next().is_none());
+            assert_eq!(store.get(cf, b"k")?.as_deref(), Some(b"old".as_slice()));
+            if commit {
+                assert_eq!(install()?, 1);
+                assert_eq!(store.get(cf, b"k")?.as_deref(), Some(b"new".as_slice()));
+            } else {
+                drop(install);
+                assert_eq!(store.get(cf, b"k")?.as_deref(), Some(b"old".as_slice()));
+            }
+            assert_eq!(
+                std::fs::read_dir(scratch.path())
+                    .map_err(StorageError::Io)?
+                    .count(),
+                0
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1204,5 +1421,45 @@ mod tests {
 
         assert_eq!(table_property(&store, "# data blocks")?, Some(1));
         assert_filter_below_one_byte_for_each_key(&store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_tmpfs_database_disables_file_preallocation() -> Result<(), StorageError> {
+        let root = Path::new("/dev/shm");
+        if !rustix::fs::statfs(root).is_ok_and(|fs| fs.f_type == 0x0102_1994) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir_in(root)?;
+        let path = dir.path().join("chainstate");
+        drop(RocksDbStore::open(&path)?);
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().starts_with(b"OPTIONS-") {
+                continue;
+            }
+            let options = std::fs::read_to_string(entry.path())?;
+            assert!(options.contains("allow_fallocate=false"));
+            return Ok(());
+        }
+        Err(StorageError::InvalidOperation(
+            "missing RocksDB options file",
+        ))
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bare_relative_path_probes_current_directory_for_tmpfs() {
+        assert_eq!(
+            super::tmpfs_probe_parent(Path::new("chainstate")),
+            Path::new(".")
+        );
+        assert_eq!(
+            super::tmpfs_probe_parent(Path::new("nested/db")),
+            Path::new("nested")
+        );
+        assert_eq!(super::tmpfs_probe_parent(Path::new("/db")), Path::new("/"));
+        assert!(rustix::fs::statfs(super::tmpfs_probe_parent(Path::new("chainstate"))).is_ok());
     }
 }

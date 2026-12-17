@@ -66,6 +66,7 @@ class ProofsCratePathsTest(unittest.TestCase):
                     '[package]\nname = "bitcoin-rs-storage"\nversion = "0.0.0"\n'
                     'edition = "2024"\nautotests = false\n'
                     "[features]\ndefault = []\nmdbx = []\n"
+                    '[dependencies]\nzerocopy = { version = "0.8", features = ["alloc"] }\n'
                     '[[test]]\nname = "mdbx_bounded_read_allocation"\n'
                     'path = "mdbx_bounded_read_allocation_tests.rs"\n'
                     'required-features = ["mdbx"]\n'
@@ -98,8 +99,9 @@ class ProofsCratePathsTest(unittest.TestCase):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
+            shutil.copy2(SCRIPTS.parent / "Cargo.lock", root / "Cargo.lock")
             (root / "scripts").mkdir()
-            for name in ("ci-pr.sh", "extract_lean.sh"):
+            for name in ("ci-pr.sh", "extract_lean.sh", "proof-rustflags.sh"):
                 shutil.copy2(SCRIPTS / name, root / "scripts" / name)
             shutil.copy2(
                 SCRIPTS.parent / "docs/lean/lean-toolchain",
@@ -168,6 +170,20 @@ release = root / "release"
 
 
 def run_kani() -> None:
+    effective = sys.argv[2:]
+    if "--cbmc-args" in effective:
+        effective = effective[: effective.index("--cbmc-args")]
+    if "--version" in sys.argv[2:] and "--version" not in effective:
+        (root / "started" / Path.cwd().name).touch()
+        raise SystemExit("build started during version probe")
+    if "--version" in effective:
+        version = os.environ.get("PROBE_KANI_VERSION", "0.68.0")
+        if "--verbose" in effective:
+            print(f"Kani Rust Verifier {version} (kani-{version}) (cargo plugin)")
+        else:
+            print(f"Kani Rust Verifier {version} (cargo plugin)")
+        print("CBMC 6.11.0")
+        return
     (root / "started" / Path.cwd().name).touch()
     deadline = time.monotonic() + 20
     while not release.exists():
@@ -228,7 +244,7 @@ class ProofsJobLimitsTest(unittest.TestCase):
             )
         scripts = root / "scripts"
         scripts.mkdir()
-        for name in ("ci-pr.sh", "extract_lean.sh"):
+        for name in ("ci-pr.sh", "extract_lean.sh", "proof-rustflags.sh"):
             shutil.copy2(SCRIPTS / name, scripts / name)
         (scripts / "check_models.py").write_text(WORKER_PROBE, encoding="utf-8")
         lean = root / "docs/lean"
@@ -273,6 +289,43 @@ class ProofsJobLimitsTest(unittest.TestCase):
             PROOFS_PROBE_WIDTH=str(min(expected, crate_count)),
         )
         return environment
+
+    def test_wrong_kani_refuses_before_any_proof_starts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root, "1", 1, 1)
+            environment["PROBE_KANI_VERSION"] = "0.68.0-rc.1"
+            status, output = run_proofs(root, environment)
+            self.assertNotEqual(status, 0, output)
+            self.assertIn("Expected Kani", output)
+            self.assertFalse(any((root / "probe/started").iterdir()))
+            self.assertFalse((root / "probe/model-arguments").exists())
+
+    def test_kani_version_ignores_trailing_solver_arguments(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root, "1", 1, 1)
+            environment["PROOFS_KANI_CMD"] = (
+                f"env -- {environment['PROOFS_KANI_CMD']} --cbmc-args --object-bits 16"
+            )
+            status, output = run_proofs(root, environment)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(
+                {path.name for path in (root / "probe/started").iterdir()},
+                {"probe-00"},
+            )
+
+    def test_verbose_kani_banner_with_revision_passes_version_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proofs-version-") as temporary:
+            root = Path(temporary)
+            environment = self.fixture(root, "1", 1, 1)
+            environment["PROOFS_KANI_CMD"] += " --verbose"
+            status, output = run_proofs(root, environment)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(
+                {path.name for path in (root / "probe/started").iterdir()},
+                {"probe-00"},
+            )
 
     def test_decimal_limit_reaches_both_schedulers(self) -> None:
         cases = (

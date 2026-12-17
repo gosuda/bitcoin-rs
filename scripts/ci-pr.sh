@@ -294,6 +294,32 @@ proofs_stage() {
     return 2
   fi
 
+  local -a kani_cmd=(cargo kani --tests -Z stubbing)
+  if [[ -n "${PROOFS_KANI_CMD:-}" ]]; then
+    read -r -a kani_cmd <<< "$PROOFS_KANI_CMD"
+  fi
+  if (( num_crates > 0 )); then
+    local -a version_cmd=()
+    local version_token
+    local kani_seen=0
+    for version_token in "${kani_cmd[@]}"; do
+      case "$version_token" in
+        kani|*/kani|cargo-kani|*/cargo-kani) kani_seen=1 ;;
+        --cbmc-args|--cbmc-args=*) break ;;
+        --) if (( kani_seen )); then break; fi ;;
+      esac
+      version_cmd+=("$version_token")
+    done
+    local actual
+    actual=$("${version_cmd[@]}" --version) || return 1
+    local first_line
+    first_line="${actual%%$'\n'*}"
+    if [[ "$first_line" != 'Kani Rust Verifier 0.68.0 '* || "$first_line" != *'(cargo plugin)' ]]; then
+      printf 'Expected Kani 0.68.0, got: %s\n' "$first_line" >&2
+      return 1
+    fi
+  fi
+
   local -a pending_pids=()
   local -A job_labels=()
   local -A job_logs=()
@@ -429,12 +455,10 @@ proofs_stage() {
     echo "==> ${kani_label}"
     (
       set -euo pipefail
-      local -a cmd=(cargo kani --tests -Z stubbing)
-      if [[ -n "${kani_features[$crate]:-}" ]]; then
+      source scripts/proof-rustflags.sh
+      local -a cmd=("${kani_cmd[@]}")
+      if [[ -z "${PROOFS_KANI_CMD:-}" && -n "${kani_features[$crate]:-}" ]]; then
         cmd+=(--features "${kani_features[$crate]}")
-      fi
-      if [[ -n "${PROOFS_KANI_CMD:-}" ]]; then
-        read -r -a cmd <<< "${PROOFS_KANI_CMD}"
       fi
       env -C "${crate}" CARGO_TARGET_DIR="${kani_target_dir}" "${cmd[@]}"
     ) > "$kani_log" 2>&1 &

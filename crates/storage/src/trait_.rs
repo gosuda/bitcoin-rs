@@ -5,6 +5,10 @@ use std::path::Path;
 
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
+/// Installs one sorted family into the store that staged it. Dropping the
+/// operation before installation discards its private files.
+pub type StagedIngest<'a> = Box<dyn FnOnce() -> Result<u64, StorageError> + 'a>;
+
 pub type KvIter<'a> = Box<dyn Iterator<Item = Result<KvPair, StorageError>> + 'a>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,7 +124,13 @@ fn kill_process() -> ! {
         target_os = "android",
         target_os = "redox"
     ))]
-    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    if rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+        .is_ok()
+    {
+        loop {
+            std::thread::park();
+        }
+    }
     std::process::abort()
 }
 
@@ -248,6 +258,17 @@ pub trait KvStore: Send + Sync + 'static {
         records
     }
 
+    /// A supported store consumes the entire stream without changing the
+    /// visible rows. A store that returns `None` leaves the iterator untouched.
+    fn stage_sorted(
+        &self,
+        _cf: ColumnFamily,
+        _rows: &mut dyn Iterator<Item = KvPair>,
+        _scratch: &Path,
+    ) -> Result<Option<StagedIngest<'_>>, StorageError> {
+        Ok(None)
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,
@@ -320,6 +341,27 @@ pub trait KvSnapshot: Send + Sync {
         _max_bytes: usize,
     ) -> Result<Option<KvPair>, crate::BoundedReadError> {
         Err(crate::BoundedReadError::Unsupported)
+    }
+
+    /// Visit matching rows in key order. Reject a key and value that together
+    /// exceed `max_row_bytes` before copying them or calling `visit` for that row.
+    fn visit_prefix_bounded(
+        &self,
+        cf: ColumnFamily,
+        prefix: &[u8],
+        max_row_bytes: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<(), crate::BoundedReadError> {
+        let mut seek = prefix.to_vec();
+        while let Some((key, value)) =
+            self.first_prefix_from_bounded(cf, prefix, &seek, max_row_bytes)?
+        {
+            visit(&key, &value);
+            seek.clear();
+            seek.extend_from_slice(&key);
+            seek.push(0);
+        }
+        Ok(())
     }
 
     /// Read the last prefix row at or before `start`. Bound the key and value together before copying.
