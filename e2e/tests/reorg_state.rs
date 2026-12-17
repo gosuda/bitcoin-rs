@@ -436,9 +436,7 @@ fn invalid_higher_work_body_cannot_change_active_chain() -> Result<()> {
     assert_eq!(sorted_mempool(&mut node)?, Vec::<String>::new());
     assert_eq!(node.rpc("getblockhash", &json!([1]))?, json!(old_tip));
 
-    let datadir = node.take_datadir()?;
-    node.send_sigkill();
-    drop(node);
+    let datadir = node.kill_keep_datadir()?;
     let mut node =
         ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &SpawnOptions::default(), datadir)?;
     compare_reply(
