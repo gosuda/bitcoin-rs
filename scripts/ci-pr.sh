@@ -213,6 +213,9 @@ test_crates_profiles() {
 
 test_with_consumers() (
   local scratch
+  if [[ "${TMPDIR:-/tmp}" != /* ]]; then
+    export TMPDIR="$PWD/$TMPDIR"
+  fi
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
   trap 'rm -rf -- "$scratch"' EXIT
   BITCOIN_RS_G17_TARGET="$scratch/target" cargo_test "$@"
