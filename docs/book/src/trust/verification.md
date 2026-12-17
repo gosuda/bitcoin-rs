@@ -89,7 +89,7 @@ The default, `--checker configured`, selects the checker registered for each mod
 
 Read the evidence codes, not only the exit status. A counterexample is code 13. Code 14 means timeout, out-of-memory, or incomplete output. Code 16 means no run at or above the module's K floor. Codes 14 and 16 are unavailable evidence, not passes.
 
-The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. TLC passed 16 of the 17 registered models, including `ChainAdmission/Commit` (275,788 distinct states). For `EpochCommit/Commit` at `MaxHeight=4`, TLC checked safety and conditional progress on the complete graph of 1,599,553 distinct states. `NodeBudget/NodeBudget` timed out without a verdict (evidence code 14). The separate Apalache run remains incomplete.
+The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. The contract records a TLC pass for each of the 17 registered models, including `ChainAdmission/Commit` (275,788 distinct states). For `EpochCommit/Commit` at `MaxHeight=4`, TLC checked safety and conditional progress on the complete graph of 1,599,553 distinct states. For `NodeBudget/NodeBudget`, TLC checked all 14,883,840 distinct states. Its `ConditionalProgress` property is always true, so this check establishes safety but not liveness. The separate Apalache run remains incomplete.
 
 The default timeout is 3,600 seconds per solver invocation. This resource limit does not establish safety or progress.
 
@@ -125,7 +125,7 @@ A gap clause has no tagged proof artifact. An owner tag alone is not proof. Add 
 
 ## What no layer proves
 
-There is no formal proof of the whole node. There is no recorded external JSON-RPC, REST, or ZMQ consumer run. There is no product benchmark cell at the acceptance threshold. The `CORE-05` and `CORE-06` live lanes are main-only, and `CORE-07` needs a local Core checkout. The full formal model-checking gate remains unresolved.
+There is no formal proof of the whole node. There is no recorded external JSON-RPC, REST, or ZMQ consumer run. There is no product benchmark cell at the acceptance threshold. The `CORE-05` and `CORE-06` live lanes are main-only, and `CORE-07` needs a local Core checkout.
 
 Use those limits when you describe a result. "Tested" names the layer and the scope. "Verified" without a scope names nothing.
 
