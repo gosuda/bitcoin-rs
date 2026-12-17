@@ -800,6 +800,22 @@ mod tests {
         }
 
         #[test]
+        fn unavailable_trigger_ancestor_returns_ancestry_error() -> Result<(), Error> {
+            let (mut tree, base, trigger, other) = fork()?;
+            let side = extend(&mut tree, other, 3)?;
+            let first = extend(&mut tree, trigger, 4)?;
+            let _ = extend(&mut tree, first, 5)?;
+            tree.node_mut(side)?.parent = Some(base);
+            let hash = tree.node(trigger)?.hash;
+            let profile = Profile::new(1, hash, 1)?;
+            assert!(matches!(
+                profile.mode(&tree, Network::Regtest, side, 3),
+                Err(Error::Ancestry)
+            ));
+            Ok(())
+        }
+
+        #[test]
         fn hard_mode_only_removes_the_transitional_spend() {
             for leaf in [Leaf::Protected, Leaf::Transitional] {
                 for valid in [false, true] {
