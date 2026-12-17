@@ -1,7 +1,7 @@
 use super::{compact_len, tagged_hash, tapleaf_hash};
 use crate::primitives::varint;
-use sha2::{Digest, Sha256};
-use std::cell::UnsafeCell;
+use sha2::Sha256;
+use std::cell::Cell;
 
 const MAX_SCRIPT_LEN: usize = 253;
 
@@ -11,67 +11,52 @@ const RECORDER_CAP: usize = 2 * 32 + 1 + 3 + MAX_SCRIPT_LEN;
 
 const MESSAGE_CAP: usize = 1 + 3 + MAX_SCRIPT_LEN;
 
+#[derive(Clone, Copy, Default)]
 struct Record {
-    bytes: [u8; RECORDER_CAP],
+    index: usize,
+    byte: u8,
     len: usize,
 }
 
-struct Recorder(UnsafeCell<Record>);
+thread_local! {
+    static RECORDER: Cell<Record> = const { Cell::new(Record { index: 0, byte: 0, len: 0 }) };
+}
 
-// SAFETY: Kani runs each harness on a single thread, so the static recorder
-// is only ever accessed by one execution context.
-unsafe impl Sync for Recorder {}
-
-static RECORDER: Recorder = Recorder(UnsafeCell::new(Record {
-    bytes: [0_u8; RECORDER_CAP],
-    len: 0,
-}));
-
-fn stub_digest(_data: &[u8]) -> [u8; 32] {
+fn stub_digest(data: &[u8]) -> [u8; 32] {
+    assert!(data == b"TapLeaf", "the input must use the TapLeaf tag");
     STUB_TAG_DIGEST
 }
 
-fn stub_tag_engine(_tag: &[u8]) -> Sha256 {
-    let mut engine = Sha256::new();
-    super::hash_feed(&mut engine, &STUB_TAG_DIGEST);
-    super::hash_feed(&mut engine, &STUB_TAG_DIGEST);
-    engine
+fn stub_tag_engine(tag: &[u8]) -> Sha256 {
+    super::init_tag_engine(tag)
 }
 
 fn stub_feed(_engine: &mut Sha256, data: &[u8]) {
-    // SAFETY: single-threaded harness, see the Sync impl above.
-    let previous = unsafe { (*RECORDER.0.get()).len };
+    let mut record = RECORDER.get();
+    let next = record.len + data.len();
     assert!(
-        previous + data.len() <= RECORDER_CAP,
+        next <= RECORDER_CAP,
         "recorder overflow: tapleaf stream exceeds its bound"
     );
-    // SAFETY: single-threaded harness, see the Sync impl above.
-    unsafe {
-        let record = &mut *RECORDER.0.get();
-        record.bytes[previous..previous + data.len()].copy_from_slice(data);
-        record.len = previous + data.len();
+    if record.len <= record.index && record.index < next {
+        record.byte = data[record.index - record.len];
     }
+    record.len = next;
+    RECORDER.set(record);
 }
 
 fn stub_finish(_engine: Sha256) -> [u8; 32] {
     [0_u8; 32]
 }
 
-fn record_reset() {
-    // SAFETY: single-threaded harness, see the Sync impl above.
-    unsafe {
-        (*RECORDER.0.get()).len = 0;
-    }
-}
-
-fn record_byte(index: usize) -> u8 {
-    // SAFETY: single-threaded harness, see the Sync impl above.
-    unsafe { (*RECORDER.0.get()).bytes[index] }
-}
-
-fn record_len() -> usize {
-    // SAFETY: single-threaded harness, see the Sync impl above.
-    unsafe { (*RECORDER.0.get()).len }
+fn observe_byte() -> usize {
+    let index: usize = kani::any();
+    kani::assume(index < RECORDER_CAP);
+    RECORDER.set(Record {
+        index,
+        ..Record::default()
+    });
+    index
 }
 
 fn spec_compact_size(value: u64) -> ([u8; 9], usize) {
@@ -122,6 +107,28 @@ fn expected_stream_byte(index: usize, leaf_version: u8, script: &[u8]) -> u8 {
         }
     }
 }
+
+fn concatenation(
+    leaf_version: u8,
+    script_buf: &[u8; MAX_SCRIPT_LEN],
+    script_len: usize,
+) -> ([u8; MESSAGE_CAP], usize) {
+    let encoded_len = varint::encode(compact_len(script_len));
+    let mut msg = [0_u8; MESSAGE_CAP];
+    msg[0] = leaf_version;
+    let head = if encoded_len.len() == 1 {
+        msg[1] = encoded_len[0];
+        msg[2..2 + MAX_SCRIPT_LEN].copy_from_slice(script_buf);
+        2
+    } else {
+        assert_eq!(encoded_len.len(), 3);
+        msg[1..4].copy_from_slice(encoded_len.as_slice());
+        msg[4..].copy_from_slice(script_buf);
+        4
+    };
+    (msg, head + script_len)
+}
+
 // SCR-03
 #[kani::proof]
 #[kani::unwind(270)]
@@ -137,39 +144,31 @@ fn tapleaf_hash_input_stream_matches_concatenation_and_spec() {
     let script_buf: [u8; MAX_SCRIPT_LEN] = kani::any();
     let script = &script_buf[..script_len];
 
-    record_reset();
+    let index = observe_byte();
+    kani::cover!(script.is_empty() && index == expected_stream_len(script));
+    kani::cover!(script_len == 0xfc && index + 1 == expected_stream_len(script));
+    kani::cover!(script_len == MAX_SCRIPT_LEN && index + 1 == RECORDER_CAP);
     let _streaming_digest = tapleaf_hash(leaf_version, script);
 
-    let index: usize = kani::any();
-    kani::assume(index < RECORDER_CAP);
     assert!(
-        record_len() == expected_stream_len(script),
+        RECORDER.get().len == expected_stream_len(script),
         "streaming feed has the wrong length"
     );
     assert!(
-        record_byte(index) == expected_stream_byte(index, leaf_version, script),
+        RECORDER.get().byte == expected_stream_byte(index, leaf_version, script),
         "streaming feed differs from the BIP341 tapleaf input bytes"
     );
 
-    record_reset();
-    let encoded_len = varint::encode(compact_len(script.len()));
-    let mut msg = [0_u8; MESSAGE_CAP];
-    msg[0] = leaf_version;
-    let head = 1 + encoded_len.len();
-    msg[1..head].copy_from_slice(encoded_len.as_slice());
-    msg[head..head + script.len()].copy_from_slice(script);
-    let msg_len = head + script.len();
-
+    let oracle_index = observe_byte();
+    let (msg, msg_len) = concatenation(leaf_version, &script_buf, script.len());
     let _oracle_digest = tagged_hash(b"TapLeaf", &msg[..msg_len]);
 
-    let oracle_index: usize = kani::any();
-    kani::assume(oracle_index < RECORDER_CAP);
     assert!(
-        record_len() == expected_stream_len(script),
+        RECORDER.get().len == expected_stream_len(script),
         "concatenation feed has the wrong length"
     );
     assert!(
-        record_byte(oracle_index) == expected_stream_byte(oracle_index, leaf_version, script),
+        RECORDER.get().byte == expected_stream_byte(oracle_index, leaf_version, script),
         "concatenation feed differs from the BIP341 tapleaf input bytes"
     );
 }

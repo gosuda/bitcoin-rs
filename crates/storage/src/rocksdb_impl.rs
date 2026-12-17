@@ -531,132 +531,28 @@ impl KvStore for RocksDbStore {
         records
     }
 
+    fn stage_sorted(
+        &self,
+        cf: ColumnFamily,
+        rows: &mut dyn Iterator<Item = crate::KvPair>,
+        scratch: &Path,
+    ) -> Result<Option<crate::StagedIngest<'_>>, StorageError> {
+        let files = self.build_ssts(cf, rows, scratch)?;
+        Ok(Some(Box::new(move || {
+            let _guard = self.write_lock.lock();
+            self.install_ssts(cf, files)
+        })))
+    }
+
     fn ingest_sorted(
         &self,
         cf: ColumnFamily,
         rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
         scratch: &Path,
     ) -> Result<u64, StorageError> {
-        const TARGET_BYTES: u64 = 256 * 1024 * 1024;
-
         let _guard = self.write_lock.lock();
-        let cf_handle = self.cf_handle(cf)?;
-        std::fs::create_dir_all(scratch).map_err(StorageError::Io)?;
-
-        let mut writer_opts = Options::default();
-        writer_opts.set_compression_type(DBCompressionType::Lz4);
-        writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
-        writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
-
-        let mut sst_paths: Vec<std::path::PathBuf> = Vec::new();
-        let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
-        let mut file_idx = 0usize;
-        let mut current_writer: Option<SstFileWriter<'_>> = None;
-        let mut writer_rows = 0u64;
-        let mut total_count = 0u64;
-        let mut prev_key: Option<Vec<u8>> = None;
-
-        for (k, v) in rows {
-            if let Some(prev) = &prev_key {
-                if k.as_slice() <= prev.as_slice() {
-                    remove_scratch_files(&sst_paths);
-                    return Err(StorageError::InvalidOperation(
-                        "keys not strictly ascending",
-                    ));
-                }
-            }
-
-            let row_bytes = u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX);
-
-            if row_bytes >= TARGET_BYTES {
-                if let Some(mut w) = current_writer.take() {
-                    if writer_rows > 0 {
-                        w.finish().map_err(|e| {
-                            remove_scratch_files(&sst_paths);
-                            StorageError::backend(e)
-                        })?;
-                    }
-                    writer_rows = 0;
-                }
-
-                let (mut solo_writer, path) =
-                    create_sst_writer(scratch, call_id, file_idx, &writer_opts).inspect_err(
-                        |_| {
-                            remove_scratch_files(&sst_paths);
-                        },
-                    )?;
-                sst_paths.push(path);
-                file_idx += 1;
-                solo_writer.put(&k, &v).map_err(|e| {
-                    let _ = solo_writer.finish();
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-                solo_writer.finish().map_err(|e| {
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-            } else {
-                if let Some(mut w) = current_writer.take() {
-                    if writer_rows > 0 && w.file_size() >= TARGET_BYTES {
-                        w.finish().map_err(|e| {
-                            remove_scratch_files(&sst_paths);
-                            StorageError::backend(e)
-                        })?;
-                        writer_rows = 0;
-                    } else {
-                        current_writer = Some(w);
-                    }
-                }
-
-                if current_writer.is_none() {
-                    let (w, path) = create_sst_writer(scratch, call_id, file_idx, &writer_opts)
-                        .inspect_err(|_| {
-                            remove_scratch_files(&sst_paths);
-                        })?;
-                    sst_paths.push(path);
-                    file_idx += 1;
-                    current_writer = Some(w);
-                    writer_rows = 0;
-                }
-
-                let Some(writer) = current_writer.as_mut() else {
-                    remove_scratch_files(&sst_paths);
-                    return Err(StorageError::InvalidOperation("writer unavailable"));
-                };
-                writer.put(&k, &v).map_err(|e| {
-                    let _ = writer.finish();
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-                writer_rows += 1;
-            }
-
-            prev_key = Some(k);
-            total_count += 1;
-        }
-
-        if let Some(mut w) = current_writer.take() {
-            if writer_rows > 0 {
-                w.finish().map_err(|e| {
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-            }
-        }
-
-        if total_count > 0 && !sst_paths.is_empty() {
-            let mut ingest_opts = IngestExternalFileOptions::default();
-            ingest_opts.set_move_files(true);
-            self.db
-                .ingest_external_file_cf_opts(cf_handle, &ingest_opts, sst_paths.clone())
-                .map_err(|e| {
-                    remove_scratch_files(&sst_paths);
-                    StorageError::backend(e)
-                })?;
-        }
-
-        Ok(total_count)
+        let files = self.build_ssts(cf, rows, scratch)?;
+        self.install_ssts(cf, files)
     }
 
     fn delete_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> Result<(), StorageError> {
@@ -746,9 +642,123 @@ fn create_sst_writer<'opts>(
     Ok((writer, path))
 }
 
-fn remove_scratch_files(paths: &[std::path::PathBuf]) {
-    for path in paths {
-        let _ = std::fs::remove_file(path);
+#[derive(Default)]
+struct PendingSsts {
+    paths: Vec<std::path::PathBuf>,
+    count: u64,
+}
+
+impl Drop for PendingSsts {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl RocksDbStore {
+    fn build_ssts(
+        &self,
+        cf: ColumnFamily,
+        rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+        scratch: &Path,
+    ) -> Result<PendingSsts, StorageError> {
+        const TARGET_BYTES: u64 = 256 * 1024 * 1024;
+
+        self.cf_handle(cf)?;
+        std::fs::create_dir_all(scratch).map_err(StorageError::Io)?;
+
+        let mut writer_opts = Options::default();
+        writer_opts.set_compression_type(DBCompressionType::Lz4);
+        writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
+        writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
+
+        let mut files = PendingSsts::default();
+        let call_id = NEXT_INGEST_ID.fetch_add(1, Ordering::SeqCst);
+        let mut file_idx = 0usize;
+        let mut current_writer: Option<SstFileWriter<'_>> = None;
+        let mut writer_rows = 0u64;
+        let mut prev_key: Option<Vec<u8>> = None;
+
+        for (k, v) in rows {
+            if let Some(prev) = &prev_key {
+                if k.as_slice() <= prev.as_slice() {
+                    return Err(StorageError::InvalidOperation(
+                        "keys not strictly ascending",
+                    ));
+                }
+            }
+
+            let row_bytes = u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX);
+
+            if row_bytes >= TARGET_BYTES {
+                if let Some(mut w) = current_writer.take() {
+                    if writer_rows > 0 {
+                        w.finish().map_err(StorageError::backend)?;
+                    }
+                    writer_rows = 0;
+                }
+
+                let (mut solo_writer, path) =
+                    create_sst_writer(scratch, call_id, file_idx, &writer_opts)?;
+                files.paths.push(path);
+                file_idx += 1;
+                solo_writer.put(&k, &v).map_err(|e| {
+                    let _ = solo_writer.finish();
+                    StorageError::backend(e)
+                })?;
+                solo_writer.finish().map_err(StorageError::backend)?;
+            } else {
+                if let Some(mut w) = current_writer.take() {
+                    if writer_rows > 0 && w.file_size() >= TARGET_BYTES {
+                        w.finish().map_err(StorageError::backend)?;
+                        writer_rows = 0;
+                    } else {
+                        current_writer = Some(w);
+                    }
+                }
+
+                if current_writer.is_none() {
+                    let (w, path) = create_sst_writer(scratch, call_id, file_idx, &writer_opts)?;
+                    files.paths.push(path);
+                    file_idx += 1;
+                    current_writer = Some(w);
+                    writer_rows = 0;
+                }
+
+                let Some(writer) = current_writer.as_mut() else {
+                    return Err(StorageError::InvalidOperation("writer unavailable"));
+                };
+                writer.put(&k, &v).map_err(|e| {
+                    let _ = writer.finish();
+                    StorageError::backend(e)
+                })?;
+                writer_rows += 1;
+            }
+
+            prev_key = Some(k);
+            files.count += 1;
+        }
+
+        if let Some(mut w) = current_writer.take() {
+            if writer_rows > 0 {
+                w.finish().map_err(StorageError::backend)?;
+            }
+        }
+
+        Ok(files)
+    }
+
+    fn install_ssts(&self, cf: ColumnFamily, mut files: PendingSsts) -> Result<u64, StorageError> {
+        if !files.paths.is_empty() {
+            let mut opts = IngestExternalFileOptions::default();
+            opts.set_move_files(true);
+            self.db
+                .ingest_external_file_cf_opts(self.cf_handle(cf)?, &opts, files.paths.clone())
+                .map_err(StorageError::backend)?;
+            files.paths.clear();
+        }
+        Ok(files.count)
     }
 }
 
@@ -1290,6 +1300,38 @@ mod tests {
             .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
 
         assert_rows_stored_below_seven_eighths(&store, &rows)
+    }
+
+    // PRJ-09
+    #[test]
+    fn staged_tables_are_private_until_installed() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::TxDir;
+        store.put(cf, b"k", b"old")?;
+        for commit in [false, true] {
+            let mut rows = std::iter::once((b"k".to_vec(), b"new".to_vec()));
+            let Some(install) = store.stage_sorted(cf, &mut rows, scratch.path())? else {
+                panic!("RocksDB must stage the table");
+            };
+            assert!(rows.next().is_none());
+            assert_eq!(store.get(cf, b"k")?.as_deref(), Some(b"old".as_slice()));
+            if commit {
+                assert_eq!(install()?, 1);
+                assert_eq!(store.get(cf, b"k")?.as_deref(), Some(b"new".as_slice()));
+            } else {
+                drop(install);
+                assert_eq!(store.get(cf, b"k")?.as_deref(), Some(b"old".as_slice()));
+            }
+            assert_eq!(
+                std::fs::read_dir(scratch.path())
+                    .map_err(StorageError::Io)?
+                    .count(),
+                0
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -4749,7 +4749,9 @@ mod writer_shutdown_tests {
     fn writer_exit_shuts_down_the_reader_socket_clone() {
         let (mut client, server, peer_addr) = loopback_pair();
         let reader_stream = server.try_clone().expect("reader clone");
-        client.set_nonblocking(true).expect("nonblocking client");
+        client
+            .set_read_timeout(Some(FAILSAFE))
+            .expect("client read timeout");
         let (outbound_tx, outbound_rx) = crossbeam_channel::unbounded();
         let lease = crate::PeerLease::new(outbound_tx);
         let writer = spawn_connection_writer(
