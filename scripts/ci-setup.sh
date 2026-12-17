@@ -26,7 +26,11 @@ if [ "$1" = changed ]; then
   [[ ${CI_BASE_SHA:-} =~ ^[[:xdigit:]]{40}$ ]] || exit 2
   changed_file="$(mktemp "${TMPDIR:-/tmp}/ci-changed.XXXXXX")" || exit 2
   trap 'rm -f "$changed_file"' EXIT
-  git diff --no-renames --name-only -z "$CI_BASE_SHA" HEAD -- > "$changed_file" || exit 2
+  if ! git diff --no-renames --name-only -z "$CI_BASE_SHA" HEAD -- > "$changed_file" 2>/dev/null; then
+    if git cat-file -e "$CI_BASE_SHA^{commit}" 2>/dev/null; then exit 2; fi
+    git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null || exit 2
+    git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$changed_file" || exit 2
+  fi
   LC_ALL=C grep -zE -e '^(\.github/workflows/ci\.yml|scripts/ci-(setup|pr)\.sh)$' -e "$2" "$changed_file" >/dev/null
   exit
 fi

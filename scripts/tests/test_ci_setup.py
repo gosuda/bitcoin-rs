@@ -119,6 +119,16 @@ class ChangedPathTests(unittest.TestCase):
             timeout=5,
         ).returncode
 
+    def invoke_in(self, cwd: Path, *args: str) -> int:
+        return subprocess.run(
+            ["bash", str(SCRIPT), *args],
+            cwd=cwd,
+            env=self.env,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        ).returncode
+
     def test_rename_checks_both_paths_against_the_event_base(self) -> None:
         self.commit("docs/input")
         self.assertEqual(self.invoke("changed", "^fuzz/"), 0)
@@ -156,6 +166,58 @@ class ChangedPathTests(unittest.TestCase):
         for event in ("push", "merge_group", "workflow_dispatch"):
             self.env["GITHUB_EVENT_NAME"] = event
             self.assertEqual(self.invoke("changed", "^fuzz/"), 0)
+
+    def test_shallow_merge_uses_the_base_parent_when_the_event_base_is_absent(
+        self,
+    ) -> None:
+        base = self.env["CI_BASE_SHA"]
+        identity = (
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=ci@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        )
+        self.git(*identity, "checkout", "-q", "-b", "feature")
+        (self.root / "fuzz").mkdir(exist_ok=True)
+        (self.root / "fuzz" / "feature").write_text("x", encoding="utf-8")
+        self.git(*identity, "add", "fuzz/feature")
+        self.git(*identity, "commit", "-q", "-m", "feature")
+        self.git(*identity, "checkout", "-q", "main")
+        (self.root / "deploy").mkdir(parents=True)
+        (self.root / "deploy" / "advance").write_text("x", encoding="utf-8")
+        self.git(*identity, "add", "deploy/advance")
+        self.git(*identity, "commit", "-q", "-m", "advance")
+        self.git(*identity, "merge", "-q", "--no-ff", "feature", "-m", "merge")
+        clone = self.root / "clone"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "-q",
+                "--depth",
+                "2",
+                "--branch",
+                "main",
+                f"file://{self.root}",
+                str(clone),
+            ],
+            env=self.env,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        missing = subprocess.run(
+            ["git", "-C", str(clone), "cat-file", "-e", f"{base}^{{commit}}"],
+            env=self.env,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(self.invoke_in(clone, "changed", "^fuzz/"), 0)
+        self.assertEqual(self.invoke_in(clone, "changed", "^deploy/"), 1)
 
 
 class CiSetupTests(unittest.TestCase):
