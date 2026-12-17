@@ -24,6 +24,9 @@ tempfile.workspace = true
 [dev-dependencies]
 bitcoin-rs-storage = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

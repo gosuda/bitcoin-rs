@@ -3,6 +3,7 @@ import Primitives.Varint
 import Utxo.Muhash
 import Utxo.Compress
 import Mempool.FeeDiagram
+import Mempool.FeeDiagram.Bounded
 import Mempool.ChunkIndex
 import ChainAdmission.Safety
 import PeerLeases.Safety

@@ -434,6 +434,7 @@ dependencies = [
  "bitcoin",
  "bitcoin-rs-consensus",
  "bitcoin-rs-storage",
+ "rustix",
  "sonic-rs",
  "tempfile",
  "thiserror",
