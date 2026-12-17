@@ -453,11 +453,10 @@ pub fn prepare(
     check_deadline(deadline)?;
     file.as_file().sync_all()?;
     check_deadline(deadline)?;
-    tracing::info!(
-        transactions = snapshot.transactions.len(),
-        bytes,
-        elapsed_ms = started.elapsed().as_millis(),
-        "prepared mempool snapshot"
+    log::info!(
+        "prepared mempool snapshot transactions={} bytes={bytes} elapsed_ms={}",
+        snapshot.transactions.len(),
+        started.elapsed().as_millis()
     );
     Ok(PreparedSnapshot {
         file,

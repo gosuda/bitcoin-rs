@@ -19,7 +19,7 @@ The clean path ends with:
 ```
 {"message":"published clean chainstate checkpoint","generation":1}
 {"message":"saved fee-estimator history","path":"$DATA/fee-estimator-history.dat","bytes":57965}
-{"message":"prepared mempool snapshot","transactions":0,"bytes":84,"elapsed_ms":"0"}
+{"message":"prepared mempool snapshot transactions=0 bytes=84 elapsed_ms=0"}
 {"message":"bitcoin-rs node exited cleanly"}
 ```
 
