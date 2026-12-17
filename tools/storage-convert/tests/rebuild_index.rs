@@ -1116,19 +1116,11 @@ fn rebuild_index_matches_the_bulk_generation_for_the_same_chain() -> TestResult 
 }
 
 fn bulk_owned_row_counts(store: &RocksDbStore) -> TestResult<Vec<u64>> {
-    let mut counts = Vec::new();
-    for cf in [
-        ColumnFamily::TxDir,
-        ColumnFamily::ScriptDict,
-        ColumnFamily::ScriptPost,
-        ColumnFamily::SpendDir,
-        ColumnFamily::ScriptStats,
-        ColumnFamily::Filters,
-        ColumnFamily::IdxMeta,
-    ] {
-        counts.push(count_rows(store, cf)?);
-    }
-    Ok(counts)
+    GENERATION_FAMILIES
+        .into_iter()
+        .chain([ColumnFamily::IdxMeta])
+        .map(|cf| count_rows(store, cf))
+        .collect()
 }
 
 // IDX-05, PRJ-05, PRJ-09

@@ -1270,6 +1270,30 @@ mod tests {
     const VALUE_LEN: u16 = 1024;
 
     #[test]
+    fn failed_family_clear_preserves_pending_writes() -> Result<(), crate::test_support::TestError>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = RocksDbStore::open(dir.path())?;
+        let missing = ColumnFamily::TxDir;
+        store
+            .db
+            .drop_cf(missing.name())
+            .map_err(StorageError::backend)?;
+
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::IdxMeta, b"key", b"value");
+        let before = batch.ops.clone();
+        let bytes = batch.encoded_bytes;
+        assert!(matches!(
+            store.stage_family_clear(missing, &mut batch),
+            Err(StorageError::UnknownColumnFamily(ColumnFamily::TxDir))
+        ));
+        assert_eq!(batch.encoded_bytes, bytes);
+        assert_eq!(batch.into_ops(), before);
+        Ok(())
+    }
+
+    #[test]
     fn staged_clear_counts_visible_keys_and_includes_the_last_key()
     -> Result<(), crate::test_support::TestError> {
         let dir = tempfile::tempdir()?;
