@@ -1022,7 +1022,11 @@ mod tests {
                 cf: ColumnFamily,
                 keys: &[&[u8]],
             ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
-                assert!(!keys.is_empty() && keys.len() <= 2048);
+                assert!(
+                    (3..=2048).contains(&keys.len()),
+                    "{cf:?} batch length {}",
+                    keys.len()
+                );
                 assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
                 self.batches.fetch_add(1, Ordering::Relaxed);
                 let mut values = self.inner.get_many_sorted(cf, keys)?;
@@ -1052,9 +1056,26 @@ mod tests {
             }
         }
 
+        let caps = crate::IndexCapabilities::TX_AND_SCRIPTS;
+        for count in [1, 2, 3, 2049, 2050] {
+            let store = Arc::new(MemoryKvStore::new());
+            let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+            commit_from_facts(&mut writer, caps, &dense_block(0, [0; 32], count))?;
+            let snapshot = store.snapshot()?;
+            let reads = Reads {
+                inner: snapshot.as_ref(),
+                singles: AtomicUsize::new(0),
+                batches: AtomicUsize::new(0),
+                truncate: None,
+            };
+            let plan = plan_prefix_cut(&reads, 0)?;
+            assert_eq!(plan.gen0_stats.len(), usize::try_from(count)?);
+            assert!(plan.gen0_stats.iter().all(|(_, stats)| stats.is_none()));
+            assert_eq!(plan.dict_deletes.len(), plan.gen0_stats.len());
+        }
+
         let store = Arc::new(MemoryKvStore::new());
         let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
-        let caps = crate::IndexCapabilities::TX_AND_SCRIPTS;
         let mut first = dense_block(0, [0; 32], 4104);
         for output in &mut first.txs[0].outputs {
             output.value = u64::from(output.vout) + 1;
