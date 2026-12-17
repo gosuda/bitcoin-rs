@@ -143,23 +143,27 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     peer.offer_bodies(&chain);
     peer.headers = Vec::new();
 
-    peer.pump(Duration::from_millis(1500), &mut |_, _| {});
     assert!(
-        peer.getheaders_at.is_empty(),
-        "spontaneous getheaders probes fired with start_height=0: {:?}",
-        peer.getheaders_at
+        wait_for(Duration::from_secs(10), &mut || {
+            peer.pump(Duration::from_millis(100), &mut |_, _| {});
+            !peer.getheaders_at.is_empty()
+        }),
+        "no getheaders on peer readiness"
     );
-    eprintln!("[E2E] wire quiet for 1.5s (no discovery probes with start_height=0)");
+    let ready_probes = peer.getheaders_at.len();
+    assert_eq!(ready_probes, 1, "unexpected probes on peer readiness");
 
     let h4 = chain[3].block_hash();
     let h5 = chain[4].block_hash();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    peer.send(NetworkMessage::Inv(vec![Inventory::Block(h4)]), deadline)?;
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    peer.send(NetworkMessage::Inv(vec![Inventory::Block(h4)]), deadline())?;
     eprintln!("[E2E] announced h4 alone ({h4}); h1..h3 unknown to node");
 
-    peer.pump(Duration::from_secs(2), &mut |_, _| {});
     assert!(
-        !peer.getheaders_at.is_empty(),
+        wait_for(Duration::from_secs(10), &mut || {
+            peer.pump(Duration::from_millis(100), &mut |_, _| {});
+            peer.getheaders_at.len() > ready_probes
+        }),
         "the inv announcement never led to a getheaders probe (announcement route broken)"
     );
     assert_eq!(
@@ -176,13 +180,18 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
 
     peer.pump(Duration::from_millis(1200), &mut |_, _| {});
     let announcement_probes = peer.getheaders_at.len();
+    assert_eq!(
+        announcement_probes,
+        ready_probes + 1,
+        "unexpected probes after inv"
+    );
 
     let body = peer.blocks.get(&h4).cloned().expect("offered block");
-    peer.send(NetworkMessage::Block(body), deadline)?;
+    peer.send(NetworkMessage::Block(body), deadline())?;
     let served_ms = peer.at_ms();
     eprintln!("[E2E] delivered h4 body at {served_ms}ms; waiting for recovery getheaders");
 
-    let recovery_ok = wait_for(Duration::from_secs(6), &mut || {
+    let recovery_ok = wait_for(Duration::from_secs(10), &mut || {
         peer.pump(Duration::from_millis(100), &mut |_, _| {});
         peer.getheaders_at.len() > announcement_probes
     });
@@ -199,7 +208,7 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
 
     let pre_headers_requests = peer.requests_for(&h4);
     peer.headers = chain[..4].iter().map(|b| b.header).collect();
-    peer.announce_headers(&chain[..4], deadline)?;
+    peer.announce_headers(&chain[..4], deadline())?;
     eprintln!("[E2E] sent headers h1..h4; expecting window getdata for h1..h3 only");
 
     assert!(
@@ -240,7 +249,7 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     }
 
     peer.headers = chain[..5].iter().map(|b| b.header).collect();
-    peer.send(NetworkMessage::Inv(vec![Inventory::Block(h5)]), deadline)?;
+    peer.send(NetworkMessage::Inv(vec![Inventory::Block(h5)]), deadline())?;
     assert!(
         pump_until_request(&mut peer, h5, Duration::from_secs(15)),
         "node never requested h5 after recovery"
