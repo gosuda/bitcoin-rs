@@ -447,8 +447,8 @@ shared dual Xeon Gold 6138 host. Use separate checkouts for parent A
 (`f96d8aca606c202bda4fef31026bc1efb6f81e36`). Copy only
 `crates/consensus/pq_block_validation_bench.rs` from B into A.
 
-For each row, run three blocks in the order A, B, B, A. Run this command
-from the corresponding checkout root. For the second row, replace the
+For each row, run three blocks. In each block, run the command in the
+order A, B, B, A from the corresponding checkout root. For the second row, replace the
 limits with `max-inputs=4 max-checks=8`.
 
 ```sh
@@ -999,7 +999,9 @@ and signing in external processes.
    A second branch connects a valid P2MR spend before the forged signature.
    The node keeps that block as its durable tip. It invalidates the failed
    block and its descendants. After restart, the UTXO hash, coin statistics
-   and durable head match the committed prefix. In the process test file,
+   and durable head match the committed prefix.
+   The test `a_heavier_branch_with_a_forged_post_quantum_signature_leaves_the_old_tip` in `crates/node/src/state.rs` covers this branch and the restart check.
+   In the process test file,
    the default profile and the default build accept each block that Core
    connects.
 4. Established for startup. Only the native engine enforces the profile.
