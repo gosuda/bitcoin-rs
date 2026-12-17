@@ -87,7 +87,7 @@ fn node_composition_root_is_not_a_production_embedding_api() -> Result<(), TestE
         .parent()
         .ok_or(TestError::Missing("workspace root"))?
         .canonicalize()?;
-    let consumer = capability_compile::ProductionConsumer::with_node(&root)?;
+    let consumer = capability_compile::ProductionConsumer::new(&root, "capability-node")?;
     let control = r"
 use bitcoin_rs_node::Node;
 pub fn observe(node: &Node) {
@@ -170,7 +170,7 @@ fn chainstate_facade_exposes_no_production_raw_mutation_handles() -> Result<(), 
         .parent()
         .ok_or(TestError::Missing("workspace root"))?
         .canonicalize()?;
-    let consumer = capability_compile::ProductionConsumer::new(&root)?;
+    let consumer = capability_compile::ProductionConsumer::new(&root, "capability-chainstate")?;
     consumer.allow_reads(&format!(
         "{READ_CONTROL}\npub fn allowed() {{ let _ = Chainstate::admit_headers; }}"
     ))?;
@@ -298,7 +298,7 @@ fn utxo_queries_expose_no_production_mutation_capability() -> Result<(), TestErr
         .parent()
         .ok_or(TestError::Missing("workspace root"))?
         .canonicalize()?;
-    let consumer = capability_compile::ProductionConsumer::new(&root)?;
+    let consumer = capability_compile::ProductionConsumer::new(&root, "capability-utxo")?;
     let control = r"
 use bitcoin_rs_storage::utxo::{UtxoReader, UtxoSetView};
 pub fn observe(reader: &UtxoReader, view: &UtxoSetView<'_>) {
