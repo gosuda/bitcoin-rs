@@ -878,26 +878,40 @@ impl P2pService {
                         let manual = manual_nodes.read();
                         if dial.purpose == DialPurpose::OneTry {
                             let addr = crate::addrman::canonical(dial.addr);
-                            let pin = manual.iter()
+                            let pin = manual
+                                .iter()
                                 .find(|node| crate::addrman::canonical(node.dial.addr) == addr)
                                 .map(|node| node.dial.v2_transport.unwrap_or(shared.v2_transport))
-                                .or_else(|| is_manual_endpoint(&fixed_destinations.read(), addr)
-                                    .then_some(shared.v2_transport));
+                                .or_else(|| {
+                                    is_manual_endpoint(&fixed_destinations.read(), addr)
+                                        .then_some(shared.v2_transport)
+                                });
                             if pin == Some(dial.v2_transport.unwrap_or(shared.v2_transport)) {
                                 return;
                             }
                         }
-                        if !dial.manual && dial.kind.is_none() && is_manual_endpoint(&manual, dial.addr) {
+                        if !dial.manual
+                            && dial.kind.is_none()
+                            && is_manual_endpoint(&manual, dial.addr)
+                        {
                             defer_rejected_dial(&dial, &address_book, active);
                             return;
                         }
                         spawn_outbound_dial(
-                            queued, &shared, active, handles,
-                            full_relay_slots, block_relay_slots, extra_dial, max_peer_connections,
+                            queued,
+                            &shared,
+                            active,
+                            handles,
+                            full_relay_slots,
+                            block_relay_slots,
+                            extra_dial,
+                            max_peer_connections,
                         );
                     };
                     for _ in 0..parked.len() {
-                        let Some(queued) = parked.pop_front() else { break; };
+                        let Some(queued) = parked.pop_front() else {
+                            break;
+                        };
                         if waits_for_slot(&queued.dial, &active) {
                             parked.push_back(queued);
                             continue;
@@ -921,7 +935,16 @@ impl P2pService {
                         let manual = manual_nodes.read();
                         let fixed = fixed_destinations.read();
                         for dial in pinned.due(&manual, &fixed, &active, &peer_table, now) {
-                            spawn_outbound_dial(dial.into(), &shared, &mut active, &mut handles, full_relay_slots, block_relay_slots, extra_dial, max_peer_connections);
+                            spawn_outbound_dial(
+                                dial.into(),
+                                &shared,
+                                &mut active,
+                                &mut handles,
+                                full_relay_slots,
+                                block_relay_slots,
+                                extra_dial,
+                                max_peer_connections,
+                            );
                             if !active.contains_key(&dial.addr) {
                                 pinned.finished(dial.addr, now);
                             }
@@ -940,14 +963,18 @@ impl P2pService {
                             recv(process_shutdown.closed()) -> _ => break,
                         }
                     };
-                    let Some(queued) = next_dial else { break; };
+                    let Some(queued) = next_dial else {
+                        break;
+                    };
                     if queued.dial.manual && queued.dial.purpose != DialPurpose::OneTry {
                         continue;
                     }
                     if waits_for_slot(&queued.dial, &active) {
                         let addr = queued.dial.addr;
                         if !park_dial(&mut parked, queued, &address_book, &active) {
-                            tracing::warn!(peer_addr = %addr, "p2p outbound request shed: parked dial queue full");
+                            log::warn!(
+                                "p2p outbound request shed: parked dial queue full for peer {addr}"
+                            );
                         }
                         continue;
                     }
