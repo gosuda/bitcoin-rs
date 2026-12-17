@@ -604,4 +604,229 @@ mod tests {
         };
         Ok(tip)
     }
+
+    mod circuit_breaker {
+        use super::{BlockHash, BlockTree, Hash256, Network, NodeStatus, synthetic_header};
+        use crate::chain::{ChainError, NodeId};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Mode {
+            Soft,
+            Armed,
+            Hard,
+        }
+
+        #[derive(Clone, Copy)]
+        enum Leaf {
+            Protected,
+            Transitional,
+        }
+
+        impl Mode {
+            fn permits(self, leaf: Leaf, signature_valid: bool) -> bool {
+                signature_valid && !matches!((self, leaf), (Self::Hard, Leaf::Transitional))
+            }
+        }
+
+        #[derive(Debug, thiserror::Error)]
+        enum Error {
+            #[error(transparent)]
+            Chain(#[from] ChainError),
+            #[error("the experiment requires regtest")]
+            Network,
+            #[error("the activation delay must be nonzero and fit the height range")]
+            Boundary,
+            #[error("the candidate does not follow the supplied parent")]
+            Height,
+            #[error("the trigger ancestor is unavailable")]
+            Ancestry,
+            #[error(transparent)]
+            Budget(#[from] crate::chain::AncestryBudgetExceeded),
+        }
+
+        struct Profile {
+            height: u32,
+            trigger: Hash256,
+            boundary: u32,
+        }
+
+        impl Profile {
+            fn new(height: u32, trigger: Hash256, delay: u32) -> Result<Self, Error> {
+                let boundary = height
+                    .checked_add(delay)
+                    .filter(|next| *next > height)
+                    .ok_or(Error::Boundary)?;
+                Ok(Self {
+                    height,
+                    trigger,
+                    boundary,
+                })
+            }
+
+            fn mode(
+                &self,
+                tree: &BlockTree,
+                network: Network,
+                parent: NodeId,
+                candidate: u32,
+            ) -> Result<Mode, Error> {
+                if network != Network::Regtest {
+                    return Err(Error::Network);
+                }
+                let predecessor = tree.node(parent)?;
+                if predecessor.height.checked_add(1) != Some(candidate) {
+                    return Err(Error::Height);
+                }
+                if candidate <= self.height {
+                    return Ok(Mode::Soft);
+                }
+                let mut budget = super::super::MAX_DEPLOYMENT_QUERY_ANCESTORS;
+                let ancestor = tree
+                    .node_at_height_from_bounded(parent, self.height, &mut budget)?
+                    .ok_or(Error::Ancestry)?;
+                if tree.node(ancestor)?.hash != self.trigger {
+                    return Ok(Mode::Soft);
+                }
+                Ok(if candidate >= self.boundary {
+                    Mode::Hard
+                } else {
+                    Mode::Armed
+                })
+            }
+        }
+
+        fn extend(tree: &mut BlockTree, parent: NodeId, nonce: u32) -> Result<NodeId, Error> {
+            let prev = tree.node(parent)?;
+            let mut header = synthetic_header(BlockHash::from(prev.hash), prev.header.time + 600);
+            header.nonce = nonce;
+            Ok(tree.insert_header(header, NodeStatus::HeaderValid)?)
+        }
+
+        fn fork() -> Result<(BlockTree, NodeId, NodeId, NodeId), Error> {
+            let mut tree = BlockTree::new();
+            let base = tree.insert_header(
+                Network::Regtest.genesis_block().header,
+                NodeStatus::HeaderValid,
+            )?;
+            let trigger = extend(&mut tree, base, 1)?;
+            let other = extend(&mut tree, base, 2)?;
+            Ok((tree, base, trigger, other))
+        }
+
+        #[test]
+        fn activation_follows_ancestry_through_both_tip_switches() -> Result<(), Error> {
+            use Mode::{Armed, Hard, Soft};
+            let (mut tree, base, trigger, other) = fork()?;
+            let profile = Profile::new(1, tree.node(trigger)?.hash, 2)?;
+            let mode = |tree: &BlockTree, parent, height| {
+                profile.mode(tree, Network::Regtest, parent, height)
+            };
+            assert_eq!(mode(&tree, base, 1)?, Soft);
+            assert_eq!(mode(&tree, trigger, 2)?, Armed);
+            assert_eq!(mode(&tree, other, 2)?, Soft);
+            let first = extend(&mut tree, trigger, 3)?;
+            assert_eq!(tree.tip_id(), Some(first));
+            assert_eq!(mode(&tree, first, 3)?, Hard);
+            let fork_child = extend(&mut tree, other, 4)?;
+            let competing = extend(&mut tree, fork_child, 5)?;
+            assert_eq!(tree.tip_id(), Some(competing));
+            assert_eq!(mode(&tree, trigger, 2)?, Armed);
+            assert_eq!(mode(&tree, competing, 4)?, Soft);
+            assert_eq!(mode(&tree, first, 3)?, Hard);
+            let boundary = extend(&mut tree, first, 6)?;
+            let restored = extend(&mut tree, boundary, 7)?;
+            assert_eq!(tree.tip_id(), Some(restored));
+            assert_eq!(mode(&tree, trigger, 2)?, Armed);
+            assert_eq!(mode(&tree, restored, 5)?, Hard);
+            assert_eq!(mode(&tree, competing, 4)?, Soft);
+            Ok(())
+        }
+
+        #[test]
+        fn replay_uses_block_hash_not_insertion_order() -> Result<(), Error> {
+            let (tree, _, trigger, _) = fork()?;
+            let profile = Profile::new(1, tree.node(trigger)?.hash, 1)?;
+            let mut replay = BlockTree::new();
+            let base = replay.insert_header(
+                Network::Regtest.genesis_block().header,
+                NodeStatus::HeaderValid,
+            )?;
+            let other = extend(&mut replay, base, 2)?;
+            let restored = extend(&mut replay, base, 1)?;
+            assert_ne!(trigger, restored);
+            assert_eq!(
+                profile.mode(&replay, Network::Regtest, other, 2)?,
+                Mode::Soft
+            );
+            assert_eq!(
+                profile.mode(&replay, Network::Regtest, restored, 2)?,
+                Mode::Hard
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_invalid_schedule_parent_height_and_network() -> Result<(), Error> {
+            let (tree, _, trigger, _) = fork()?;
+            let hash = tree.node(trigger)?.hash;
+            assert!(matches!(Profile::new(1, hash, 0), Err(Error::Boundary)));
+            assert!(matches!(
+                Profile::new(u32::MAX, hash, 1),
+                Err(Error::Boundary)
+            ));
+            let profile = Profile::new(1, hash, 1)?;
+            for network in [
+                Network::Mainnet,
+                Network::Testnet3,
+                Network::Testnet4,
+                Network::Signet,
+            ] {
+                assert!(matches!(
+                    profile.mode(&tree, network, trigger, 2),
+                    Err(Error::Network)
+                ));
+            }
+            for candidate in [1, 3] {
+                assert!(matches!(
+                    profile.mode(&tree, Network::Regtest, trigger, candidate),
+                    Err(Error::Height)
+                ));
+            }
+            assert!(matches!(
+                profile.mode(&tree, Network::Regtest, NodeId::new(999), 1),
+                Err(Error::Chain(_))
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn unavailable_trigger_ancestor_returns_ancestry_error() -> Result<(), Error> {
+            let (mut tree, base, trigger, other) = fork()?;
+            let side = extend(&mut tree, other, 3)?;
+            let first = extend(&mut tree, trigger, 4)?;
+            let _ = extend(&mut tree, first, 5)?;
+            tree.node_mut(side)?.parent = Some(base);
+            let hash = tree.node(trigger)?.hash;
+            let profile = Profile::new(1, hash, 1)?;
+            assert!(matches!(
+                profile.mode(&tree, Network::Regtest, side, 3),
+                Err(Error::Ancestry)
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn hard_mode_only_removes_the_transitional_spend() {
+            for leaf in [Leaf::Protected, Leaf::Transitional] {
+                for valid in [false, true] {
+                    let soft = Mode::Soft.permits(leaf, valid);
+                    let hard = Mode::Hard.permits(leaf, valid);
+                    assert_eq!(soft, valid);
+                    assert_eq!(Mode::Armed.permits(leaf, valid), soft);
+                    assert!(!hard || soft);
+                    assert_eq!(hard, valid && matches!(leaf, Leaf::Protected));
+                }
+            }
+        }
+    }
 }
