@@ -42,3 +42,7 @@ class ConsumerTargetTests(unittest.TestCase):
                         observed.unlink()
                         self.assertEqual(target.parent.parent, scratch)
                         self.assertFalse(target.parent.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
