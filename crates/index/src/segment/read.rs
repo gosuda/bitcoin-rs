@@ -380,8 +380,6 @@ impl<'a> FundingPrefix<'a> {
                 Ok(Some(next)) => next,
                 Ok(None) => continue,
                 Err(error) => {
-                    // A failed bounded read can hide the key. Rule out another
-                    // script in this prefix before emitting any of its records.
                     let current = &from[..scope.prefix().len() + prefix.len()];
                     if start.starts_with(&prefix)
                         && !matches!(
