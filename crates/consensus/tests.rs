@@ -8268,7 +8268,7 @@ mod script_p2mr_spend_rules {
             );
         }
 
-        // SCR-07
+        // BUD-04, SCR-07
         #[test]
         fn p2mr_many_checks_preserve_the_first_failure_and_the_unexecuted_branch() {
             let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
