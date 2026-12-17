@@ -5353,6 +5353,10 @@ mod tests {
             drop(state);
             let reopened = NodeState::open(config(dir.path(), true), None)?;
             let recovered = observe(&reopened)?;
+            assert_eq!(
+                recovered.tip.map(|tip| (tip.height, tip.hash)),
+                committed.tip.map(|tip| (tip.height, tip.hash))
+            );
             assert_eq!(recovered.durable_head, committed.durable_head);
             assert_eq!(recovered.utxo_hash, committed.utxo_hash);
             assert_eq!(recovered.coin_stats, committed.coin_stats);
