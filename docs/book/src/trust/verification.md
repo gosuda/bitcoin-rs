@@ -73,7 +73,9 @@ CI does not run this stage because the runners carry no Kani, Lean, or Aeneas to
 
 The Kani table in [`docs/contracts/formal-verification.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) records four primitives harnesses under one second each and one mempool chunk-index antisymmetry harness at 489 seconds. Four properties exceeded the 1,800-second Kani budget and moved to Lean: chunk-index transitivity, fee-diagram rate-comparison totality, the compressed-amount round trip inside the money supply, and the storage lease refusal line.
 
-The Lean build covers every module except `docs/lean/Extracted/`. Building the extracted tree needs the Aeneas Lean library as a lake dependency, and the contract pins the Aeneas tool asset but not that library wiring. `scripts/extract_lean.sh --check` writes to a temporary directory and fails when the output differs from the checked-in extraction. It exits 67 on a crate whose status is not `extracted`, except for crates named in `EXTRACT_UNEXTRACTED_ALLOW`, which is unset by default.
+The default Lean build includes the generated definitions in `Extracted/` and the proofs in `Bridges/`. Lake pins the Aeneas Lean library to the same revision as the extraction tool. The first build needs network access if the pinned dependencies are missing.
+
+`scripts/extract_lean.sh --check` writes to a temporary directory and fails when the output differs from the checked-in extraction. It exits 67 on a crate whose status is not `extracted`, except for crates named in `EXTRACT_UNEXTRACTED_ALLOW`, which is unset by default.
 
 These tools prove bounded properties and named theorems. They do not prove that an unextracted Rust path matches its Lean model, and they do not prove node behavior that no harness covers.
 

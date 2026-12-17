@@ -142,8 +142,8 @@ This table shows the status of each Kani harness and each property that moved to
 | primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani covers script lengths 0 through 253. It compares the length and an arbitrary byte of each input stream with the BIP341 format. It checks the tag and substitutes a fixed digest for SHA-256. The wallet vectors in `tapleaf_hash_matches_bip341_wallet_vectors` check actual digests. | None |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |
 | mempool chunk_index | `chunk_key_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/ChunkIndex.lean::chunkKey_strict_total_order` |
-| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder` |
-| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s) | `docs/lean/Utxo/Compress.lean::dec_enc` |
+| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`<br>`docs/lean/Bridges/FeeDiagram.lean::extracted_rate_cmp`<br>`docs/lean/Bridges/FeeDiagram.lean::extracted_rate_cmp_trans` |
+| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s) | `docs/lean/Utxo/Compress.lean::dec_enc`<br>`docs/lean/Bridges/CompressAmount.lean::extracted_compress_amount` |
 | storage lease | `refusal_line_never_passes_a_mandatory_floor` | Moved to Lean (>1800 s) | `docs/lean/Storage/Lease.lean::refusal_line_never_passes_floor` |
 | storage schema epoch 3 | retired lifecycle (`RCV-09`) | Independent Lean model compiled | `docs/lean/Storage/Schema.lean::invariant_step` |
 | storage schema epoch 4 | retired lifecycle (`RCV-09`, `RCV-10`) | Independent Lean model compiled | `docs/lean/Storage/SchemaEpoch4.lean::invariant_step` |

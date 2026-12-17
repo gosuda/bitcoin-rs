@@ -50,6 +50,7 @@ def Encodes (a c : Nat) : Prop :=
   dec c = a ∧ ((a = 0 ∧ c = 0) ∨
     ∃ n e, 0 < n ∧ e ≤ 9 ∧ (e < 9 → n % 10 ≠ 0) ∧ n * 10 ^ e = a ∧ c = enc n e)
 
+-- PRJ-11
 theorem extracted_compress_amount (a : U64)
     (limit : MAX_COMPRESSIBLE_AMOUNT ⦃ m => m.val = maxMoney ⦄) :
     compress_amount a ⦃ r =>
