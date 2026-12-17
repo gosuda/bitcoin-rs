@@ -9,6 +9,8 @@ use crate::{IndexCapabilities, IndexCapability, IndexError};
 use bitcoin_rs_storage::{BufferedWriteBatch, ColumnFamily, KvSnapshot, KvStore, StorageError};
 use std::path::Path;
 
+mod ordered;
+
 const FAN_IN: usize = 16;
 const SORT_BYTES: u64 = 8 << 20;
 const MAX_MERGE_ORDINALS: u32 = 2_000_000;
@@ -217,7 +219,7 @@ impl Script {
         base: u32,
         value: &[u8],
         chunker: &mut PostingChunker,
-        output: &mut Output<'_>,
+        mut emit: impl FnMut(Vec<u8>, Vec<u8>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if self.ordinal.is_some_and(|last| last >= base) {
             return Err(IndexError::InvalidSealMarker);
@@ -227,7 +229,7 @@ impl Script {
         for (ordinal, flags) in items {
             let delta = ordinal - self.ordinal.unwrap_or(0);
             if let Some((key, value)) = chunker.push(delta, flags) {
-                output.push(key, value)?;
+                emit(key, value)?;
             }
             self.ordinal = Some(ordinal);
         }
@@ -263,7 +265,9 @@ fn script_rows(
                 let base = key[hash.len()..]
                     .try_into()
                     .map_err(|_| IndexError::InvalidSealMarker)?;
-                script.append(u32::from_be_bytes(base), value, &mut chunker, &mut post)?;
+                script.append(u32::from_be_bytes(base), value, &mut chunker, |k, v| {
+                    post.push(k, v)
+                })?;
             }
             row = entries.next().transpose().map_err(StorageError::Io)?;
         }
@@ -313,7 +317,14 @@ pub(crate) fn stage(
         .map_err(StorageError::Io)?;
     let budget = SpillBudget::new(SORT_BYTES);
     let set = SpillSet::new(&budget, work.path().to_path_buf());
-    if capabilities.contains(IndexCapability::ScriptHistory) {
+    let merge = ordered::Merge {
+        snapshot: snapshot.as_ref(),
+        group,
+        generation: id,
+        store,
+        dir: work.path(),
+    };
+    if capabilities.contains(IndexCapability::ScriptHistory) && !merge.scripts()? {
         let mut input = set.sorter("scripts");
         if !collect_scripts(snapshot.as_ref(), group, &mut input)? {
             return Ok(None);
@@ -334,6 +345,11 @@ pub(crate) fn stage(
         ),
     ] {
         if !owners.iter().any(|owner| capabilities.contains(owner)) {
+            continue;
+        }
+        if matches!(family, ColumnFamily::TxDir | ColumnFamily::SpendDir)
+            && merge.directory(family)?
+        {
             continue;
         }
         let mut rows = Output::new(&set, family, name);
