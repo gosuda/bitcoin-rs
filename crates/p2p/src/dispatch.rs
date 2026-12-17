@@ -90,7 +90,6 @@ pub enum BlockFetchError {
 }
 
 pub trait BlockFetcher: Send + Sync {
-    /// Success means the peer's outbound queue accepted the request, not that a body arrived.
     fn fetch_block_from_peer(&self, hash: Hash256, peer_id: u64) -> Result<(), BlockFetchError>;
 }
 
