@@ -276,6 +276,18 @@ pub trait KvStore: Send + Sync + 'static {
         scratch: &Path,
     ) -> Result<u64, StorageError>;
 
+    /// If supported, append a clear of the family to `batch` and return the
+    /// number of visible rows. `None` leaves the batch unchanged. The batch
+    /// must have no pending writes to this family. The caller must exclude
+    /// writes to the family from the scan through batch commit.
+    fn stage_family_clear(
+        &self,
+        _cf: ColumnFamily,
+        _batch: &mut BufferedWriteBatch,
+    ) -> Result<Option<u64>, StorageError> {
+        Ok(None)
+    }
+
     fn delete_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> Result<(), StorageError>;
 
     fn checkpoint(&self, dir: &Path) -> Result<(), StorageError>;

@@ -2240,6 +2240,51 @@ mod generation_parity {
         Ok(())
     }
 
+    // IDX-05
+    #[test]
+    fn rocksdb_offline_reset_keeps_the_format_marker_and_rows_together() -> Result<(), TestError> {
+        use bitcoin_rs_index::{
+            INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE, reset_offline,
+        };
+        use bitcoin_rs_storage::PersistFault::{FailApply, FailSync};
+
+        let dir = tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let owned = [ColumnFamily::TxConfirmed, ColumnFamily::Filters];
+        let meta = ColumnFamily::UtxoMeta;
+        let old_format = 10_u32.to_le_bytes();
+        let mut batch = store.new_batch();
+        for cf in owned {
+            batch.put(cf, b"k", b"old");
+            batch.put(cf, b"key", b"old");
+        }
+        batch.put(meta, INDEX_FORMAT_VERSION_KEY, &old_format);
+        batch.put(ColumnFamily::Coins, b"k", b"other");
+        store.write_durable(batch)?;
+
+        for (fault, format, value) in [
+            (FailApply, old_format, Some(b"old".as_slice())),
+            (FailSync, INDEX_FORMAT_VERSION_VALUE, None),
+        ] {
+            store.arm_persist_fault(fault);
+            assert!(matches!(
+                reset_offline(&store),
+                Err(IndexError::Storage(StorageError::Io(_)))
+            ));
+            for cf in owned {
+                assert_eq!(store.get(cf, b"k")?.as_deref(), value, "{cf:?}");
+                assert_eq!(store.get(cf, b"key")?.as_deref(), value, "{cf:?}");
+            }
+            let stamp = store.get(meta, INDEX_FORMAT_VERSION_KEY)?;
+            assert_eq!(stamp.as_deref(), Some(format.as_slice()));
+            assert_eq!(
+                store.get(ColumnFamily::Coins, b"k")?.as_deref(),
+                Some(b"other".as_slice())
+            );
+        }
+        Ok(())
+    }
+
     // IDX-13
     #[test]
     fn reset_offline_clears_the_snapshot_provenance() -> Result<(), TestError> {

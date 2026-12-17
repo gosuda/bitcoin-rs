@@ -793,15 +793,17 @@ fn live_reference(blocks: &[FixtureBlock]) -> TestResult<Reference> {
     Ok(Reference { store, _dir: dir })
 }
 
+const GENERATION_FAMILIES: [ColumnFamily; 6] = [
+    ColumnFamily::TxDir,
+    ColumnFamily::ScriptDict,
+    ColumnFamily::ScriptPost,
+    ColumnFamily::SpendDir,
+    ColumnFamily::ScriptStats,
+    ColumnFamily::Filters,
+];
+
 fn assert_generation_matches(converter: &RocksDbStore, reference: &RocksDbStore) {
-    for cf in [
-        ColumnFamily::TxDir,
-        ColumnFamily::ScriptDict,
-        ColumnFamily::ScriptPost,
-        ColumnFamily::SpendDir,
-        ColumnFamily::ScriptStats,
-        ColumnFamily::Filters,
-    ] {
+    for cf in GENERATION_FAMILIES {
         assert_eq!(
             family_digest(converter, cf, BULK_GEN_ID),
             family_digest(reference, cf, BULK_GEN_ID),
@@ -1471,18 +1473,27 @@ fn rebuild_index_replaces_stale_generations_instead_of_overlaying() -> TestResul
     {
         let store = RocksDbStore::open(datadir.join("txindex"))?;
         let mut batch = store.new_batch();
-        batch.put(ColumnFamily::TxDir, &stale_key, b"stale");
+        for cf in GENERATION_FAMILIES {
+            batch.put(cf, &stale_key, b"stale");
+        }
+        batch.put(ColumnFamily::IdxMeta, b"gen/stale", b"stale");
         store.write_durable(batch)?;
     }
 
+    let mut expected = vec![(ColumnFamily::UtxoMeta, 0), (ColumnFamily::IdxMeta, 1)];
+    expected.extend(GENERATION_FAMILIES.map(|cf| (cf, 1)));
     for _ in 0..2 {
         let output = rebuild(&datadir)?;
-        parse_rebuild_report(&output)?;
+        let report = parse_rebuild_report(&output)?;
         let store = RocksDbStore::open(datadir.join("txindex"))?;
-        assert!(
-            store.get(ColumnFamily::TxDir, &stale_key)?.is_none(),
-            "a stale generation row must be removed before the rebuild"
-        );
+        for (cf, rows) in &mut expected {
+            assert_eq!(family_removed(&report, cf.name()), *rows, "{cf:?}");
+            *rows = count_rows(&store, *cf)?;
+        }
+        for cf in GENERATION_FAMILIES {
+            assert!(store.get(cf, &stale_key)?.is_none(), "{cf:?}");
+        }
+        assert!(store.get(ColumnFamily::IdxMeta, b"gen/stale")?.is_none());
         let reference = bulk_reference(&blocks)?;
         assert_generation_matches(&store, &reference.store);
         assert_descriptors(&store, &blocks)?;
