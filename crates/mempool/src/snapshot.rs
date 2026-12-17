@@ -169,6 +169,36 @@ impl Snapshot {
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        self.write_to(&mut bytes, network, max_bytes, deadline)?;
+        Ok(bytes)
+    }
+
+    fn write_to(
+        &self,
+        out: &mut impl Write,
+        network: Network,
+        max_bytes: u64,
+        deadline: Instant,
+    ) -> io::Result<u64> {
+        const BATCH: usize = 512 * 1024;
+        let mut hash = Sha256::new();
+        let mut total = 32_u64;
+        let mut flush = |bytes: &mut Vec<u8>| -> io::Result<()> {
+            total = total
+                .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+                .filter(|&size| size <= max_bytes)
+                .ok_or_else(|| invalid("snapshot exceeds its size limit"))?;
+            for chunk in bytes.chunks(BATCH) {
+                check_deadline(deadline)?;
+                hash.update(chunk);
+                check_deadline(deadline)?;
+                out.write_all(chunk)?;
+            }
+            bytes.clear();
+            Ok(())
+        };
+
+        let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&network.genesis_block_hash().to_le_bytes());
@@ -192,18 +222,23 @@ impl Snapshot {
                     .map_err(|_| invalid("transaction too large"))?
                     .to_le_bytes(),
             );
-            bytes.extend_from_slice(&consensus_bytes(row.tx.as_ref()));
+            row.tx.consensus_encode(&mut bytes);
+            if bytes.len() >= BATCH {
+                flush(&mut bytes)?;
+            }
         }
         for (txid, delta) in &self.deltas {
             check_deadline(deadline)?;
             bytes.extend_from_slice(txid.as_bytes());
             bytes.extend_from_slice(&delta.to_le_bytes());
+            if bytes.len() >= BATCH {
+                flush(&mut bytes)?;
+            }
         }
-        bytes.extend_from_slice(&Sha256::digest(&bytes));
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
-            return Err(invalid("snapshot exceeds its size limit"));
-        }
-        Ok(bytes)
+        flush(&mut bytes)?;
+        check_deadline(deadline)?;
+        out.write_all(&hash.finalize())?;
+        Ok(total)
     }
 
     pub fn decode(
@@ -212,6 +247,22 @@ impl Snapshot {
         max_bytes: u64,
         deadline: Instant,
     ) -> io::Result<Self> {
+        let mut snapshot = Self {
+            transactions: Vec::new(),
+            deltas: Vec::new(),
+        };
+        Self::decode_into(bytes, network, max_bytes, deadline, Some(&mut snapshot))?;
+        snapshot.transactions.sort_unstable_by_key(|row| row.txid);
+        Ok(snapshot)
+    }
+
+    fn decode_into(
+        bytes: &[u8],
+        network: Network,
+        max_bytes: u64,
+        deadline: Instant,
+        mut output: Option<&mut Self>,
+    ) -> io::Result<()> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes || bytes.len() < 84 {
             return Err(invalid("invalid snapshot size"));
         }
@@ -236,7 +287,6 @@ impl Snapshot {
         if count > bytes.len() / 17 || delta_count > bytes.len() / 40 {
             return Err(invalid("snapshot record count exceeds its bound"));
         }
-        let mut transactions = Vec::new();
         let mut ids = hashbrown::HashSet::new();
         for _ in 0..count {
             check_deadline(deadline)?;
@@ -244,9 +294,11 @@ impl Snapshot {
             if !ids.insert(saved.txid) {
                 return Err(invalid("duplicate snapshot transaction"));
             }
-            transactions.push(saved);
+            if let Some(snapshot) = &mut output {
+                snapshot.transactions.push(saved);
+            }
         }
-        let mut deltas = Vec::new();
+        drop(ids);
         let mut ids = hashbrown::HashSet::new();
         for _ in 0..delta_count {
             check_deadline(deadline)?;
@@ -254,16 +306,14 @@ impl Snapshot {
             if !ids.insert(txid) {
                 return Err(invalid("duplicate snapshot fee delta"));
             }
-            deltas.push((txid, delta));
+            if let Some(snapshot) = &mut output {
+                snapshot.deltas.push((txid, delta));
+            }
         }
         if !input.is_empty() {
             return Err(invalid("trailing snapshot bytes"));
         }
-        transactions.sort_unstable_by_key(|row| row.txid);
-        Ok(Self {
-            transactions,
-            deltas,
-        })
+        Ok(())
     }
 
     pub fn order(&self) -> io::Result<Vec<usize>> {
@@ -351,7 +401,9 @@ impl PreparedSnapshot {
         let live = data_dir.join(FILE_NAME);
         let validation = read_file(&live, self.max_bytes, self.deadline).and_then(|bytes| {
             bytes
-                .map(|bytes| Snapshot::decode(&bytes, self.network, self.max_bytes, self.deadline))
+                .map(|bytes| {
+                    Snapshot::decode_into(&bytes, self.network, self.max_bytes, self.deadline, None)
+                })
                 .transpose()
         });
         match validation {
@@ -392,20 +444,18 @@ pub fn prepare(
         max_bytes,
         usize::try_from(u32::MAX).unwrap_or(usize::MAX),
     )?;
-    let bytes = snapshot.encode(network, max_bytes, deadline)?;
+    check_deadline(deadline)?;
     let mut file = tempfile::Builder::new()
         .prefix("mempool-snapshot-")
         .suffix(".tmp")
         .tempfile_in(data_dir)?;
-    for chunk in bytes.chunks(64 * 1024) {
-        check_deadline(deadline)?;
-        file.write_all(chunk)?;
-    }
+    let bytes = snapshot.write_to(&mut file, network, max_bytes, deadline)?;
+    check_deadline(deadline)?;
     file.as_file().sync_all()?;
     check_deadline(deadline)?;
     tracing::info!(
         transactions = snapshot.transactions.len(),
-        bytes = bytes.len(),
+        bytes,
         elapsed_ms = started.elapsed().as_millis(),
         "prepared mempool snapshot"
     );
@@ -1793,7 +1843,18 @@ mod tests {
         let mut trailing = valid.clone();
         trailing.insert(trailing.len() - 32, 0);
         reseal(&mut trailing);
+        let row = saved_ancestor_chain(1).remove(0);
+        let duplicate_tx = Snapshot {
+            transactions: vec![row.clone(), row.clone()],
+            deltas: Vec::new(),
+        };
+        let duplicate_delta = Snapshot {
+            transactions: Vec::new(),
+            deltas: vec![(row.txid, 10), (row.txid, -10)],
+        };
         for bytes in [
+            duplicate_tx.encode(Network::Regtest, DEFAULT_MAX_BYTES, deadline())?,
+            duplicate_delta.encode(Network::Regtest, DEFAULT_MAX_BYTES, deadline())?,
             version,
             network,
             count,
@@ -2464,6 +2525,60 @@ mod tests {
             });
         }
         rows
+    }
+
+    #[test]
+    fn snapshot_batches_preserve_records_and_propagate_short_writes() -> TestResult {
+        struct Output(Vec<u8>);
+
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(bytes.len() <= 512 * 1024);
+                let n = bytes.len().min(4096);
+                self.0.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut transactions = saved_ancestor_chain(8192);
+        transactions.sort_unstable_by_key(|row| row.txid);
+        transactions[0].unbroadcast = true;
+        let snapshot = Snapshot {
+            deltas: vec![(transactions[0].txid, -12)],
+            transactions,
+        };
+        let mut output = Output(Vec::new());
+        let size =
+            snapshot.write_to(&mut output, Network::Regtest, DEFAULT_MAX_BYTES, deadline())?;
+        assert!(size > 512 * 1024);
+        assert_eq!(usize::try_from(size).ok(), Some(output.0.len()));
+        assert_eq!(
+            Snapshot::decode(&output.0, Network::Regtest, size, deadline())?,
+            snapshot
+        );
+        assert_eq!(
+            snapshot.encode(Network::Regtest, size, deadline())?,
+            output.0
+        );
+        assert!(
+            snapshot
+                .encode(Network::Regtest, size - 1, deadline())
+                .is_err()
+        );
+        let mut limited = vec![0; 512 * 1024];
+        let result = snapshot.write_to(
+            &mut limited.as_mut_slice(),
+            Network::Regtest,
+            size,
+            deadline(),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::WriteZero));
+        assert_eq!(limited, output.0[..limited.len()]);
+        Ok(())
     }
 
     #[test]
