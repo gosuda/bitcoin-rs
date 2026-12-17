@@ -34,8 +34,8 @@ use crate::p2p::download_window::GETDATA_BATCH_SIZE;
 use crate::p2p::download_window::MAX_BLOCKS_IN_TRANSIT_PER_PEER;
 #[cfg(test)]
 use crate::p2p::download_window::PEER_INFLIGHT_BUDGET;
-#[cfg(test)]
 use crate::p2p::download_window::PENDING_BUDGET;
+#[cfg(test)]
 use crate::p2p::download_window::RECEIVED_BLOCK_BUDGET;
 #[cfg(test)]
 use crate::p2p::download_window::RECEIVED_BLOCK_TIMEOUT;
@@ -112,7 +112,7 @@ fn tip_may_be_stale(
     now.saturating_duration_since(*last_update) > block_spacing * 3
 }
 
-type ExpectedBlockHashes = SmallVec<[Hash256; RECEIVED_BLOCK_BUDGET]>;
+type ExpectedBlockHashes = SmallVec<[Hash256; PENDING_BUDGET]>;
 
 #[derive(Clone, Copy)]
 enum BlockAnnouncement {

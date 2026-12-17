@@ -1058,8 +1058,7 @@ mod tests {
         let budget = default_sync_budget(Network::Regtest);
         assert_eq!(
             budget.max_received_bytes,
-            budget
-                .max_received_blocks
+            crate::p2p::download_window::PENDING_BUDGET
                 .saturating_mul(crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE)
         );
         let block = block_with_total_size(crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE);
