@@ -336,23 +336,25 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The node checks
-the scripts of one input on one thread. It checks the inputs of a block in
-parallel only when the block has 32 or more inputs
-(`MIN_PARALLEL_SCRIPT_CHECKS`). Thus each post-quantum block above, and the
-31-input Schnorr block, runs on one thread, although the pool has 80 threads.
-Compare the post-quantum rows with the Schnorr rows that run on one thread, not
-with the 41-input Schnorr row on 80 threads. The 31-input Schnorr block is below
-the block weight limit, because 31 inputs hold at most 31 × 999 checks.
+These historical measurements record the rayon pool size, not which workers
+ran the checks. The stack limit allows at most 999 such checks in one input.
+The 31-input Schnorr block is below the block weight limit because 31 inputs
+hold at most 31 × 999 checks.
 
-Only the 41-input Schnorr row on 80 threads validates in parallel. Its peak RSS
-is 41.9 MiB more than the peak of the same block on one thread (12.1 MiB). The
-worker pool started before the reset, so the start of the pool is not in this
-difference. The harness does not divide it between thread stacks and allocator
-state. This peak also depends on the number of validations: one diagnostic run
-of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
-validation had a peak of 12.0 MiB. The table gives the peak over seven
-validations.
+Use the 41-input Schnorr row with a one-thread pool for the serial
+comparison. Do not use an 80-thread pool as a single-thread baseline.
+
+The current node uses parallel iteration for 16 or more prepared input checks
+(`MIN_PARALLEL_SCRIPT_CHECKS`). It counts prepared checks, not block inputs.
+The measurements do not establish the threshold in the measured binary.
+
+The displayed peak RSS for the 41-input Schnorr block was 53.9 MiB with
+an 80-thread pool and 12.1 MiB with a one-thread pool. The pool started before
+the reset, so the difference excludes pool startup. The harness does not
+divide the difference between thread stacks and allocator state. The table
+gives the peak over seven validations. In diagnostic runs with one validation,
+peak RSS was 36.2 MiB with an 80-thread pool and 12.0 MiB with a one-thread
+pool.
 
 Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
 The Falcon-512 signatures come from `fn-dsa-sign` 0.3.0, a dev dependency.
@@ -729,8 +731,29 @@ and signing in external processes.
    other hardware.
 7. Not applicable. The experiment adds no legacy restriction.
 8. Not applicable. The experiment has no circuit breaker.
-The next implementation milestone is the isolated commitment and verifier
-experiment. Legacy sunsets and any hard fork require their own decisions.
+
+The isolated regtest experiment in issue #1896 checks draft PQ signatures in
+P2MR leaves. It does not deploy a migration. Legacy sunsets and any hard fork
+require their own decisions.
+
+## Local hybrid transport experiment
+
+On Unix, run `cargo test --locked -p bitcoin-rs-p2p --features hybrid-research --lib handshake::hybrid::`.
+The tests use two in-memory peers and the installed OpenSSL CLI with ML-KEM-768.
+The node does not link OpenSSL, offer the experiment, or change its wire format.
+
+Both peers exchange `version`, an opt-in [BIP434](https://bips.dev/434/)
+offer, and `verack` over a regtest BIP324 session. Only the capability goes in
+the offer. The lab exchanges the public key and encapsulation separately.
+Each side binds the ElligatorSwift and ML-KEM secrets to its session and
+transcript. Both directions must confirm before the lab replaces the packet
+keys. This is not an authenticated peer identity or a proposed standard.
+
+For local timings, append `-- --ignored --nocapture` to the command.
+Each sample measures the ordinary handshake and a ping exchange, then the
+corresponding experiment with the same messages. The KEM time includes
+process startup and file I/O in a private temporary directory. It is not a
+measurement of the ML-KEM primitive or a network performance claim.
 
 [baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
 [bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89

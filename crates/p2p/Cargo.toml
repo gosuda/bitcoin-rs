@@ -22,6 +22,8 @@ test-seam = []
 # enabled in release builds.
 fuzzing = []
 
+hybrid-research = []
+
 # Optional overlay transports (I2P SAM bridge, Tor control port). Declared
 # so baseline P2P (direct TCP) builds without the overlay surface; the
 # `mod` gates land as a verified follow-up once endpoint/service lanes add
