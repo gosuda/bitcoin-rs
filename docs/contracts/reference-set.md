@@ -28,7 +28,7 @@ A version label alone is never custody: a reference MUST carry source and binary
   - `archive = "bitcoin-31.1-x86_64-linux-gnu.tar.gz"` with `archive_sha256 b80d9c3e04da78fb6f0569685673418cf686fadba9042d926d13fb87ff503f9e`
   - `bitcoind_sha256 986e63b3c8770f08d0059820ad3dd085d1ab9e1bea23946c243f858a06888a08`
   - `version_output = "Bitcoin Core daemon version v31.1.0 bitcoind"`
-- Extra `[[reference.release.platforms]]` rows of the same shape (`arm64-apple-darwin`, `win64`) run the same release on other hosts.
+- Extra `[[reference.release.platforms]]` rows of the same shape (`arm64-apple-darwin`, `win64`, `aarch64-linux-gnu`) run the same release on other hosts.
 - Captures keep their own `core_source_commit`, `core_binary_sha256`, version, regtest inputs, and allowed differences.
 - `crates/wire/tests.rs` compares these fields.
 - Changing the reference stales old captures.
