@@ -480,6 +480,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "sha2",
+ "smallvec",
  "sonic-rs",
  "tempfile",
  "thiserror",

@@ -461,6 +461,18 @@ pub(crate) fn decode_history_postings(base: Option<u32>, bytes: &[u8]) -> Option
     Some(items)
 }
 
+pub(super) fn append_tail_postings(bytes: &[u8], items: &mut smallvec::SmallVec<[PostingItem; 2]>) {
+    let start = items.len();
+    if visit_posting_items(bytes, |item| {
+        items.push(item);
+        Some(())
+    })
+    .is_none()
+    {
+        items.truncate(start);
+    }
+}
+
 fn visit_posting_items(
     mut bytes: &[u8],
     mut visit: impl FnMut(PostingItem) -> Option<()>,
