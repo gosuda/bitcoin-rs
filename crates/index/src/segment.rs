@@ -995,6 +995,165 @@ mod tests {
         Ok(())
     }
 
+    // PRJ-05, PRJ-08
+    #[test]
+    fn prefix_cut_batches_rows_in_log_order_and_keeps_later_stats() -> Result<(), PageTestError> {
+        use super::tail::{Family, plan_prefix_cut};
+        use bitcoin_rs_storage::{
+            ColumnFamily, KvIter, KvSnapshot, KvStore, MemoryKvStore, PrefixScan, PrefixScanLimit,
+            StorageError,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Reads<'a> {
+            inner: &'a dyn KvSnapshot,
+            singles: AtomicUsize,
+            batches: AtomicUsize,
+            truncate: Option<ColumnFamily>,
+        }
+        impl KvSnapshot for Reads<'_> {
+            fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                self.singles.fetch_add(1, Ordering::Relaxed);
+                self.inner.get(cf, key)
+            }
+
+            fn get_many_sorted(
+                &self,
+                cf: ColumnFamily,
+                keys: &[&[u8]],
+            ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
+                assert!(
+                    (3..=2048).contains(&keys.len()),
+                    "{cf:?} batch length {}",
+                    keys.len()
+                );
+                assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                let mut values = self.inner.get_many_sorted(cf, keys)?;
+                if self.truncate == Some(cf) {
+                    values.pop();
+                }
+                Ok(values)
+            }
+
+            fn iter_prefix<'a>(
+                &'a self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+            ) -> Result<KvIter<'a>, StorageError> {
+                self.inner.iter_prefix(cf, prefix)
+            }
+
+            fn scan_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                limit: PrefixScanLimit,
+            ) -> Result<PrefixScan, StorageError> {
+                self.inner
+                    .scan_prefix_from_bounded(cf, prefix, start, limit)
+            }
+        }
+
+        let caps = crate::IndexCapabilities::TX_AND_SCRIPTS;
+        for count in [1, 2, 3, 2049, 2050] {
+            let store = Arc::new(MemoryKvStore::new());
+            let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+            commit_from_facts(&mut writer, caps, &dense_block(0, [0; 32], count))?;
+            let snapshot = store.snapshot()?;
+            let reads = Reads {
+                inner: snapshot.as_ref(),
+                singles: AtomicUsize::new(0),
+                batches: AtomicUsize::new(0),
+                truncate: None,
+            };
+            let plan = plan_prefix_cut(&reads, 0)?;
+            assert_eq!(plan.gen0_stats.len(), usize::try_from(count)?);
+            assert!(plan.gen0_stats.iter().all(|(_, stats)| stats.is_none()));
+            assert_eq!(plan.dict_deletes.len(), plan.gen0_stats.len());
+        }
+
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+        let mut first = dense_block(0, [0; 32], 4104);
+        for output in &mut first.txs[0].outputs {
+            output.value = u64::from(output.vout) + 1;
+        }
+        let mut later = dense_block(2, [0; 32], 1).txs.remove(0);
+        later.offset = 1;
+        later.outputs[0].script = first.txs[0].outputs[0].script.clone();
+        first.txs.push(later);
+        let mut second = dense_block(1, first.hash, 1);
+        second.txs[0].outputs[0].script = first.txs[0].outputs[2050].script.clone();
+        commit_from_facts(&mut writer, caps, &first)?;
+        commit_from_facts(&mut writer, caps, &second)?;
+        let snapshot = store.snapshot()?;
+        let mut reads = Reads {
+            inner: snapshot.as_ref(),
+            singles: AtomicUsize::new(0),
+            batches: AtomicUsize::new(0),
+            truncate: None,
+        };
+        let plan = plan_prefix_cut(&reads, 0)?;
+        assert!(reads.singles.load(Ordering::Relaxed) < 10);
+        assert!((1..=12).contains(&reads.batches.load(Ordering::Relaxed)));
+        assert_eq!(plan.tail_at, Some((1, second.hash)));
+        assert_eq!(plan.rows.len(), 4109);
+        assert_eq!(plan.gen0_stats.len(), 4104);
+        assert_eq!(plan.dict_deletes.len(), 4103);
+        for (i, (family, key, _)) in plan.rows[2..4106].iter().enumerate() {
+            assert_eq!(*family, Family::ScriptPost);
+            assert_eq!(*key, encode_script_post_key(0, u32::try_from(i)?, 0));
+        }
+        let (family, key, value) = &plan.rows[4108];
+        assert_eq!(*family, Family::ScriptPost);
+        assert_eq!(*key, encode_script_post_key(0, 0, 1));
+        assert_eq!(
+            *value,
+            encode_posting_items(&[PostingItem {
+                delta_ordinal: 1,
+                flags: POSTING_FLAG_FUNDING
+            }])
+        );
+        for (id, remaining) in plan.gen0_stats {
+            let delta = plan.prefix_stats[&id];
+            assert_eq!(
+                (delta.funded_count, delta.funded_sats),
+                if id == 0 {
+                    (2, 2)
+                } else {
+                    (1, u64::from(id) + 1)
+                }
+            );
+            let expected = (id == 2050).then_some(ScriptStats {
+                funded_count: 1,
+                funded_sats: 1,
+                ..ScriptStats::default()
+            });
+            assert_eq!(remaining, expected);
+        }
+        for cf in [ColumnFamily::ScriptPost, ColumnFamily::ScriptStats] {
+            reads.truncate = Some(cf);
+            assert!(matches!(
+                plan_prefix_cut(&reads, 0),
+                Err(crate::IndexError::CorruptTailLog { height: 0 })
+            ));
+        }
+        let mut batch = store.new_batch();
+        batch.delete(
+            ColumnFamily::ScriptPost,
+            &encode_script_post_key(0, 2050, 0),
+        );
+        store.write(batch)?;
+        assert!(matches!(
+            plan_prefix_cut(store.snapshot()?.as_ref(), 1),
+            Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
+        Ok(())
+    }
+
     #[expect(clippy::expect_used)]
     fn tail_state<S: bitcoin_rs_storage::KvStore>(
         store: &S,

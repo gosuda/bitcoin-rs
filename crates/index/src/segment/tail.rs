@@ -878,11 +878,49 @@ pub fn unwind_tail_block(
 
 fn read_stats(snapshot: &dyn KvSnapshot, script_id: u32) -> Result<ScriptStats, IndexError> {
     let key = format::encode_script_stats_key(0, script_id);
-    Ok(snapshot
-        .get(ColumnFamily::ScriptStats, &key)?
-        .as_deref()
+    Ok(decode_stats(
+        snapshot.get(ColumnFamily::ScriptStats, &key)?.as_deref(),
+    ))
+}
+
+fn decode_stats(value: Option<&[u8]>) -> ScriptStats {
+    value
         .and_then(format::decode_script_stats_value)
-        .unwrap_or_default())
+        .unwrap_or_default()
+}
+
+const MIN_CUT_BATCH: usize = 3;
+const CUT_READ_BATCH: usize = 2048;
+
+fn read_cut_rows(
+    snapshot: &dyn KvSnapshot,
+    height: u32,
+    rows: &mut [(Family, Vec<u8>, Vec<u8>)],
+) -> Result<(), IndexError> {
+    for window in rows.chunks_mut(CUT_READ_BATCH) {
+        let mut refs = window.iter_mut().collect::<Vec<_>>();
+        refs.sort_unstable_by(|a, b| a.0.code().cmp(&b.0.code()).then_with(|| a.1.cmp(&b.1)));
+        for group in refs.chunk_by_mut(|a, b| a.0 == b.0) {
+            let cf = group[0].0.column_family();
+            if group.len() < MIN_CUT_BATCH || group.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+                for row in group {
+                    row.2 = snapshot
+                        .get(cf, &row.1)?
+                        .ok_or(IndexError::CorruptTailLog { height })?;
+                }
+                continue;
+            }
+            let keys = group.iter().map(|row| row.1.as_slice()).collect::<Vec<_>>();
+            let values = snapshot.get_many_sorted(cf, &keys)?;
+            if values.len() != group.len() {
+                return Err(IndexError::CorruptTailLog { height });
+            }
+            for (row, value) in group.iter_mut().zip(values) {
+                row.2 = value.ok_or(IndexError::CorruptTailLog { height })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stable-prefix cut of the tail (PRJ-05): the rows, stats, and logs of every
@@ -962,6 +1000,7 @@ pub(crate) fn plan_prefix_cut(
         }
         let ops = parse_log(value.get(LOG_HEADER_LEN..).unwrap_or(&[]))
             .ok_or(IndexError::CorruptTailLog { height: *height })?;
+        let start = rows.len();
         for op in ops {
             match op {
                 LogOp::Hash { hash } => {
@@ -971,10 +1010,7 @@ pub(crate) fn plan_prefix_cut(
                     if family == Family::ScriptDict {
                         continue;
                     }
-                    let row = snapshot
-                        .get(family.column_family(), &key)?
-                        .ok_or(IndexError::CorruptTailLog { height: *height })?;
-                    rows.push((family, key, row));
+                    rows.push((family, key, Vec::new()));
                 }
                 LogOp::Stats {
                     script_id,
@@ -983,6 +1019,7 @@ pub(crate) fn plan_prefix_cut(
                 } => apply_delta(prefix_stats.entry(script_id).or_default(), funding, sats),
             }
         }
+        read_cut_rows(snapshot, *height, &mut rows[start..])?;
     }
     let cut_hash = log_hashes
         .get(&cut)
@@ -1013,20 +1050,43 @@ pub(crate) fn plan_prefix_cut(
         }
     }
 
-    let mut gen0_stats = Vec::new();
+    let mut gen0_stats = Vec::with_capacity(prefix_stats.len());
     let mut dict_deletes = Vec::new();
-    for (&script_id, delta) in &prefix_stats {
-        let remaining = minus(read_stats(snapshot, script_id)?, *delta)
+    let mut record = |script_id: u32, value: Option<Vec<u8>>| -> Result<(), IndexError> {
+        let remaining = minus(decode_stats(value.as_deref()), prefix_stats[&script_id])
             .ok_or(IndexError::CorruptTailLog { height: cut })?;
         let hash = *script_hashes
             .get(&script_id)
             .ok_or(IndexError::CorruptTailLog { height: cut })?;
         if is_zero(&remaining) {
-            gen0_stats.push((script_id, None));
             dict_deletes.push(hash);
+            gen0_stats.push((script_id, None));
         } else {
             gen0_stats.push((script_id, Some(remaining)));
         }
+        Ok(())
+    };
+    let mut ids = prefix_stats.keys().copied();
+    let mut group = Vec::new();
+    while ids.len() >= MIN_CUT_BATCH {
+        group.extend(ids.by_ref().take(CUT_READ_BATCH));
+        group.sort_unstable();
+        let encoded = group
+            .iter()
+            .map(|&id| format::encode_script_stats_key(0, id))
+            .collect::<Vec<_>>();
+        let keys = encoded.iter().map(|key| key.as_slice()).collect::<Vec<_>>();
+        let values = snapshot.get_many_sorted(ColumnFamily::ScriptStats, &keys)?;
+        if values.len() != group.len() {
+            return Err(IndexError::CorruptTailLog { height: cut });
+        }
+        for (id, value) in group.drain(..).zip(values) {
+            record(id, value)?;
+        }
+    }
+    for id in ids {
+        let key = format::encode_script_stats_key(0, id);
+        record(id, snapshot.get(ColumnFamily::ScriptStats, &key)?)?;
     }
 
     let tip = tip_height.ok_or(IndexError::CorruptTailLog { height: cut })?;
