@@ -9,7 +9,7 @@ use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
 use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::stats::CoinStatsAccumulator;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+use bitcoin_rs_storage::{CoinKey, ColumnFamily, KvStore, RocksDbStore};
 use tempfile::tempdir;
 
 use super::support::error::{TestError, TestResult};
@@ -57,18 +57,16 @@ fn copy_tree(from: &Path, to: &Path) -> TestResult<()> {
     Ok(())
 }
 
-fn coin_key(txid_be: &str) -> TestResult<Vec<u8>> {
+fn coin_vouts(store: &dyn KvStore, txid_be: &str) -> TestResult<Option<Vec<u32>>> {
     let txid = Hash256::from_str_be(txid_be)
         .map_err(|error| TestError::Assertion(format!("txid {txid_be}: {error}")))?;
-    Ok(txid.to_le_bytes().to_vec())
-}
-
-fn coin_vouts(store: &dyn KvStore, txid_be: &str) -> TestResult<Option<Vec<u32>>> {
-    let Some(raw) = store.get(ColumnFamily::Coins, &coin_key(txid_be)?)? else {
+    let key = CoinKey(txid.to_le_bytes());
+    let Some(raw) = store.get(ColumnFamily::Coins, key.as_bytes())? else {
         return Ok(None);
     };
-    let record = UtxoRecord::from_encoded(raw.into_boxed_slice())
+    let record = UtxoRecord::from_encoded(&key, raw.into_boxed_slice())
         .map_err(|error| TestError::Assertion(format!("coin record: {error}")))?;
+    assert_eq!(record.txid(), txid);
     Ok(Some(record.outputs().map(|out| out.vout).collect()))
 }
 
@@ -84,7 +82,10 @@ fn converted_durable_head(to: &Path) -> TestResult<DurableHead> {
 fn convert_fixture(from: &Path, to: &Path) -> TestResult<ConversionReport> {
     copy_tree(&fixture_dir(), from)?;
     let output = run_converter(&["--from", path_str(from)?, "--to", path_str(to)?])?;
-    parse_report(&output)
+    let report = parse_report(&output)?;
+    assert_eq!((report.source_epoch, report.target_epoch), (3, 9));
+    assert_eq!(fs::read_to_string(to.join("CURRENT_SCHEMA"))?, "9\n");
+    Ok(report)
 }
 
 #[test]
@@ -96,7 +97,7 @@ fn converted_suffix_datadir_resumes_from_checkpoint_at_durable_head() -> TestRes
     let report = convert_fixture(from, &to)?;
     if !report.published_checkpoint {
         return Err(TestError::Assertion(
-            "a durable head above the source checkpoint must publish an epoch-4 checkpoint".into(),
+            "a durable head above the source checkpoint must publish an epoch-9 checkpoint".into(),
         ));
     }
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod session;
+mod vardiff;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,6 +11,7 @@ use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_consensus::primitives::hex::{
     hex_decode, hex_encode as primitives_hex_encode, hex_nibble,
 };
+use compact_str::CompactString;
 use sonic_rs::{Array, JsonContainerTrait, JsonValueTrait, Value};
 
 pub use crate::mining::pool::{BlockOutcome, PoolCore, RefreshError, Refreshed};
@@ -304,6 +306,7 @@ pub struct Request {
     pub has_id: bool,
     pub method: String,
     document: Value,
+    suggested_number: Option<CompactString>,
 }
 
 impl Request {
@@ -446,11 +449,22 @@ pub fn decode_line(line: &[u8]) -> Result<Incoming, DecodeFailure> {
         }
     };
     if shape {
+        let suggested_number = if method == "mining.suggest_difficulty" {
+            sonic_rs::get(line, sonic_rs::pointer!["params", 0usize])
+                .ok()
+                .and_then(|number| {
+                    let raw = number.as_raw_str();
+                    (raw.len() <= MAX_DIFFICULTY_TEXT_LEN).then(|| CompactString::from(raw))
+                })
+        } else {
+            None
+        };
         Ok(Incoming::Request(Request {
             id,
             has_id,
             method,
             document,
+            suggested_number,
         }))
     } else {
         Ok(Incoming::Response)
@@ -574,7 +588,8 @@ pub enum DifficultyError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difficulty {
-    text: String,
+    text: CompactString,
+    units: u128,
     target: ShareTarget,
 }
 
@@ -598,8 +613,15 @@ impl Difficulty {
                 JobError::ZeroTarget => DifficultyError::Zero,
                 _ => DifficultyError::Malformed,
             })?;
+        let fraction = fraction.unwrap_or_default();
+        let digits = whole
+            .bytes()
+            .chain(fraction.bytes())
+            .fold(0_u128, |n, byte| n * 10 + u128::from(byte - b'0'));
+        let places = u32::try_from(fraction.len()).map_err(|_| DifficultyError::Malformed)?;
         Ok(Self {
-            text: text.to_owned(),
+            text: CompactString::from(text),
+            units: digits * 10_u128.pow(18 - places),
             target,
         })
     }
@@ -629,7 +651,7 @@ impl DifficultyPolicy {
             min: Difficulty::parse(min)?,
             max: Difficulty::parse(max)?,
         };
-        if !policy.contains(&policy.initial) || policy.max.target > policy.min.target {
+        if !policy.contains(&policy.initial) {
             return Err(DifficultyError::OutOfOrder);
         }
         Ok(policy)
@@ -642,7 +664,7 @@ impl DifficultyPolicy {
 
     #[must_use]
     pub fn contains(&self, difficulty: &Difficulty) -> bool {
-        difficulty.target <= self.min.target && difficulty.target >= self.max.target
+        (self.min.units..=self.max.units).contains(&difficulty.units)
     }
 }
 
@@ -815,23 +837,16 @@ fn parse_configure(params: &[Value]) -> Result<Configure, WireError> {
     })
 }
 
-fn number_text(value: &Value) -> Option<String> {
-    if !value.is_number() {
-        return None;
-    }
-    if let Some(whole) = value.as_u64() {
-        return Some(whole.to_string());
-    }
-    let float = value.as_f64()?;
-    (float.is_finite() && float > 0.0).then(|| format!("{float}"))
-}
-
-fn parse_suggest(params: &[Value]) -> Result<Difficulty, WireError> {
-    let [value] = params else {
+fn parse_suggest(request: &Request) -> Result<Difficulty, WireError> {
+    let [value] = request.params() else {
         return Err(errors::INVALID_PARAMS);
     };
-    let text = number_text(value).ok_or(errors::INVALID_DIFFICULTY)?;
-    Difficulty::parse(&text).map_err(|_| errors::INVALID_DIFFICULTY)
+    let text = request
+        .suggested_number
+        .as_deref()
+        .filter(|_| value.is_number())
+        .ok_or(errors::INVALID_DIFFICULTY)?;
+    Difficulty::from_json_number(text).map_err(|_| errors::INVALID_DIFFICULTY)
 }
 
 impl ClientRequest {
@@ -849,7 +864,7 @@ impl ClientRequest {
                     Err(errors::INVALID_PARAMS)
                 }
             }
-            "mining.suggest_difficulty" => parse_suggest(params).map(Self::SuggestDifficulty),
+            "mining.suggest_difficulty" => parse_suggest(request).map(Self::SuggestDifficulty),
             _ => Ok(Self::Unknown),
         }
     }

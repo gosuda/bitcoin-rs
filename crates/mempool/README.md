@@ -12,18 +12,26 @@ enforces the `MempoolLimits` (including min-relay fee) and returns
 `SubmitError` on admission failure. `enforce_size_limit` delegates to
 `evict_lowest_fee_packages` over the same dependency-closed chunks that mining and replacement consume;
 `prioritise` adjusts an entry's effective fee, and `remove_for_block` /
-`remove_for_reorg` handle chain-driven removal. The trusted-facts doors
+`remove_for_reorg` handle chain-driven removal. The trusted-facts entry points
 `insert_entry`, `clear`, and `evict_below_fee_rate` remain as `test-seam`
 fixture surfaces only. `MempoolStats` supplies the aggregate counters
-behind `getmempoolinfo` and Esplora fee estimates. The `rbf` module plans
+behind `getmempoolinfo`. The `rbf` module plans
 replacements, and `standardness` holds the relay policy. `ReplacementPlan` and its
 oracle `check_replacement` exist only in test/test-seam builds; `ReplacementCandidate`
 is their public input type. For
 the transaction lifecycle ownership boundary, see
 [ARCH-05](../../docs/contracts/architecture.md#arch-05-node-composition-and-orchestration-boundary).
-`FeeEstimator` is fed by `tx_entered`, `tx_left`, and `block_connected`, and its
-`estimate` answers a confirmation-target query with a `FeeRate` in sat/kvB, refusing
-rather than fabricating when history is thin.
+
+`FeeEstimator` uses local confirmation history to estimate rates in sat/kvB.
+Smart estimates use exact targets from 1 to 1,008 blocks. Raw estimates
+evaluate the short, medium, and long horizons separately. Insufficient
+history yields no estimate. The 100 sat/kvB default relay fee is not a fallback.
+See [fee estimation and history](../../docs/contracts/mempool-policy.md#fee-estimation-and-history)
+for horizon limits, decay, and migration of `fee-estimator-history.dat`,
+[MPL-04](../../docs/contracts/mempool-mutations.md#mpl-04-generation-validated-admission-and-chain-change-fencing) for package observations,
+and [API-26](../../docs/contracts/external-api.md#api-26-estimatesmartfee-parameters-and-esplora-fee-estimates)
+for RPC and Esplora results.
+
 Script-execution cache: the node shares one native-only, ephemeral
 `ScriptExecutionCache` between the mempool gateway and block connect, keyed by
 the exact `(wtxid, script-flag bits)` pair with take-once semantics. Admission

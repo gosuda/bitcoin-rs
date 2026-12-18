@@ -22,7 +22,7 @@ script_index = "full"
 blockfilterindex = true
 ```
 
-`--txindex=true` and `--blockfilterindex=true` require an explicit value, while `--scriptindex=full` may omit it. Indexing refuses a pruned node with `transaction, script and compact-filter indexing are not compatible with -prune`.
+`--txindex=true` requires an explicit value, while `--blockfilterindex` and `--scriptindex` may omit their value. Indexing refuses a pruned node with `transaction, script and compact-filter indexing are not compatible with -prune`.
 
 ## Check readiness
 
@@ -105,6 +105,6 @@ A bundle is a directory containing `txlookup-v1.dat` and `manifest.json`. The wo
 
 The node does not exit after the request, and it does not remove the option. Remove it yourself; a later start that still sets it runs the request again.
 
-The owning clauses are [IDX-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-01-capability-configuration-and-internal-enablement), [IDX-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-03-query-gating-and-snapshot-consistency), [IDX-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-05-restart-reconciliation-and-schema-version-refusal), and [IDX-11](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-11-portable-index-bundle). The UTXO-set fallback for `gettxoutproof` is owned by [API-02](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface).
+For configuration and advertisement, see [IDX-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-01-capability-configuration-and-internal-enablement) and `IDX-02`. [IDX-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-03-query-gating-and-snapshot-consistency) covers query gating. `IDX-04`, `IDX-06`, and `IDX-07` cover selective reset, rollback, and recovery. [IDX-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-05-restart-reconciliation-and-schema-version-refusal) covers restart reconciliation, `IDX-10` atomic commit, and [IDX-11](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/indexing.md#idx-11-portable-index-bundle) the portable bundle. [API-02](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface) describes the UTXO-set fallback for `gettxoutproof`.
 
 Next: [Mining and the native pool](mining-and-pool.md) build candidates on top of this state.

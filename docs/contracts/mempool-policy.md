@@ -10,16 +10,20 @@ The deviation notes in that registry carry the rationale.
 ### `POL-01`: Core 31.1 policy pin and versioned `AdmissionPolicy`
 
 - Core source and binary identities are pinned by the reference-set manifest.
-- Tests use the selected rates explicitly: minimum and incremental relay 1,000 sat/kvB, dust 3,000 sat/kvB, and nulldata budget 83 bytes.
-- Core 31.1 defaults to 100 sat/kvB for both relay rates.
-- These selected settings are not a claim about upstream defaults.
-- Implemented owners are `MempoolLimits` and `MempoolPolicySnapshot`.
-- Cluster count is 64, cluster weight is at most 404,000, and at most 100 distinct direct-conflict clusters participate in a replacement.
+- `MempoolLimits` sets the relay fees, memory limit, cluster limits, and `StandardnessPolicy` at startup.
+- The minimum and incremental relay fees each default to 100 sat/kvB, as in Core 31.1.
+- The minimum fee sets the relay floor. The incremental fee sets the replacement charge and the fee increase after eviction.
+- The default memory limit is 300,000,000 bytes.
+- By default, a cluster can contain at most 64 transactions and 101,000 virtual bytes (404,000 weight units).
+- A replacement can involve at most 100 distinct direct-conflict clusters.
+- The dust relay fee defaults to 3,000 sat/kvB.
+- By default, the aggregate nulldata budget is 83 bytes per transaction. It includes each script's CompactSize length.
+- If `max_datacarrier_bytes` is `None`, admission rejects all nulldata outputs. `MempoolPolicySnapshot` reports a zero budget.
+- The node permits bare multisig outputs by default.
 - `MAX_PACKAGE_COUNT` is 25.
 - Raw trusted insertion MAY supply a policy vsize.
 - Production admission derives sigop-adjusted weight and size.
-- A dedicated resolved and versioned `AdmissionPolicy` startup object remains a target design.
-- The current preparation stamp copies the actual enforced settings and rechecks them.
+- The preparation stamp captures the enforced settings. The writer rechecks them before admission.
 - The replacement implementation introduces no new configuration or persistence authority.
 
 ### `POL-02`: One admission owner and admission mode
@@ -34,12 +38,12 @@ The deviation notes in that registry carry the rationale.
 - New members pay one aggregate relay and pressure floor.
 - Resident fees and positively confirmed fees are excluded.
 - Native package admission uses the same preparation, scripts, graph/TRUC, and ephemeral-spend owners.
-- It does not perform replacement or capacity eviction.
-- `submit_rpc_package` uses this same stamped atomic operation for a singleton or 1-parent-1-child package.
+- Native and RPC submissions use the replacement and capacity rules in `POL-05`.
+- `submit_rpc_package` accepts a singleton or one child after its independent direct parents.
 - Like pinned Core `AcceptPackage`, it first admits individually eligible members.
-- It then retries fee and missing-input failures together.
+- If the child and at least one parent qualify for reconsideration, it retries them together.
 - An independently accepted parent survives child refusal.
-- A fee-dependent pair commits together.
+- Each successful attempt contributes only its own new members to [fee estimation](#fee-estimation-and-history).
 - Chain reads, script execution, and fee-diagram solving run outside write locks.
 - Callbacks run after pool and lifecycle locks are released.
 
@@ -103,9 +107,13 @@ The deviation notes in that registry carry the rationale.
 - Surviving relatives and newly joined clusters participate in the comparison.
 - Existing entries and their dependency links are the graph authority.
 - The pool keeps each cluster's exact linearization current on every insert, removal, and fee-delta change.
+- For a cluster of N members, at most N − 1 maximum-flow calculations split the cluster into ordered chunks.
+- Each split separates a nonempty prefix from the remaining members. Equal-rate members use dependency order.
 - One index orders all chunks by feerate, then equal-feerate prefix weight, then greatest member txid.
 - Mining and eviction walk that maintained order instead of re-solving.
 - Replacement keeps its own projection and re-solves affected diagrams before and after.
+- If admission exceeds capacity, the projection also reads the lowest indexed chunks of unaffected clusters. It stops when these chunks cover the excess.
+- Eviction counts both sides of each dependency link when it removes the child. This includes links to parents that stay in the pool.
 - Work per mutation is bounded by the cluster limits.
 - A from-scratch re-solve of the whole pool is the test oracle, not a runtime path.
 - Mining treats every derived fee chunk as indivisible.
@@ -126,13 +134,16 @@ The deviation notes in that registry carry the rationale.
 - Combined package previews enforce count, weight, txid uniqueness, dependency order, internal consistency, and projected cluster bounds.
 - The first precheck failure leaves other rows unfinished.
 - Script failures preserve only earlier script-success rows.
-- `submitpackage` supports singletons and 1p1c only.
-- Wider packages and replacement are explicitly refused.
+- `submitpackage` accepts up to 25 transactions. For multiple transactions, the last transaction must spend an output from each preceding transaction.
+- The parents must not spend one another's outputs.
+- More than 25 transactions cause `PackageCount`. An invalid child-with-parents topology causes `PackageTopology`.
 - Esplora `/txs/package` stays 404.
 - RPC submission excludes resident fees, reports different-witness residents, and caps each new member's modified feerate before scripts.
 - Native submission retains its existing base-fee guard and confirmed-member deduplication.
 - RPC treats confirmed transactions as new input-resolution attempts.
-- No package RBF or capacity eviction is implied.
+- Replacement is limited to singletons and one-parent, one-child packages. It can include direct conflicts and eligible TRUC siblings.
+- Removing resident members from the submission does not make a wider package eligible for replacement.
+- Capacity trimming can remove lower-ranked resident chunks. If the trim would remove a new member, the pool refuses the attempt before insertion.
 - TRUC requires matching unconfirmed versions and at most one ancestor or descendant.
 - TRUC requires at most 10,000 adjusted vB for a root.
 - TRUC requires at most 1,000 adjusted vB for a child.
@@ -141,7 +152,7 @@ The deviation notes in that registry carry the rationale.
 - At most one ephemeral dust output is standard.
 - Both actual and modified fees MUST be zero.
 - Any child of that unconfirmed transaction MUST spend its dust.
-- The selected positive relay floor cannot admit such a parent alone.
+- At the default relay floor, a zero-fee parent cannot enter the pool alone.
 
 ### `POL-06`: Preview purity and finality
 
@@ -170,7 +181,8 @@ The deviation notes in that registry carry the rationale.
 - Fourth, it refuses a transaction whose executable legacy sigops exceed BIP54's 2,500.
 - The reason is `bad-txns-nonstandard-inputs`.
 - A bare multisig outpoint stays standard up to Core's 20-key shape.
-- That shape is wider than the 3-key limit on new outputs.
+- New bare multisig outputs can have at most three keys.
+- If `permit_bare_multisig` is false, admission rejects new bare multisig outputs. It still permits spends of existing bare multisig outputs.
 - Witness standardness requires a direct or P2SH-wrapped witness program for every non-empty witness.
 - It refuses a witness on a P2A output.
 - It refuses a taproot annex.
@@ -225,14 +237,44 @@ The deviation notes in that registry carry the rationale.
 - A block template that the node builds from the mempool selects only admitted transactions. A raw transaction that an operator gives to `generateblock` does not go through admission.
 - Template validation and block connection compute the block flags from the same chain rule profile.
 
+## Fee estimation and history
+
+`FeeEstimator` in `crates/mempool/src/fee_estimator.rs` uses local observations of mempool admissions and block confirmations.
+The estimator tracks at most 10,000 pending transactions. If the pending set is full, it skips new samples without refusing admission.
+A tracked transaction that confirms by a target counts as a success for that target.
+A transaction still pending at the deadline counts as a miss.
+Admission alone does not count as a confirmation.
+[MPL-04](mempool-mutations.md#mpl-04-generation-validated-admission-and-chain-change-fencing) defines which admissions supply samples.
+
+| Horizon | Exact targets for smart estimates (blocks) | Maximum raw target (blocks) | Raw scale (blocks) | Decay per block |
+| --- | ---: | ---: | ---: | ---: |
+| `short` | 1–12 | 12 | 1 | 0.962 |
+| `medium` | 13–48 | 48 | 2 | 0.9952 |
+| `long` | 49–1008 | 1008 | 24 | 0.99931 |
+
+Each horizon weights older observations by its own decay factor.
+The estimator combines each observed fee bucket with all higher buckets.
+The cumulative weight of resolved observations must be at least 1.
+It returns the lowest observed bucket rate whose cumulative success fraction meets the query threshold and whose weight meets this minimum.
+The lowest bucket starts at 100 sat/kvB (0.1 sat/vB). This is not a fallback estimate or a check of the current relay floor.
+[API-26](external-api.md#api-26-estimatesmartfee-parameters-and-esplora-fee-estimates) specifies the thresholds, rounding, units, and results when no rate qualifies.
+
+`fee_history` loads `fee-estimator-history.dat` at startup and writes version 2 on a successful save.
+This file is independent of `mempool-snapshot.dat` and `CURRENT_SCHEMA`.
+When it reads version 1, the estimator retains the original bucket boundaries starting at 1,000 sat/kvB.
+It imports measured counts for targets through 25 into each horizon that covers them.
+It preserves pending entries and confirmation records. It does not copy the 25-block counts to later targets.
+Missing history gives no initial estimate.
+If the file is unreadable, corrupt, or has an unknown version, the node starts without estimates and leaves the file intact.
+The save path rechecks the file and does not overwrite rejected history.
+
 ## Restart snapshots
 
 `mempool::snapshot` owns the optional `mempool-snapshot.dat` artifact.
 The artifact is a set of admission candidates and operator fee deltas.
 It is never a second membership or Chainstate authority.
-Its independent version, genesis identity, and checksum do not change `CURRENT_SCHEMA`.
-Its configurable file-byte bound (64 MiB by default) does not change `CURRENT_SCHEMA`.
-Its 400,000-byte transaction bound does not change `CURRENT_SCHEMA`.
+The snapshot version, genesis identity, checksum, and size limits are independent of `CURRENT_SCHEMA`.
+The default file limit is 64 MiB and is configurable. A transaction cannot exceed 400,000 bytes.
 Record counts are bounded by file bytes and format u32 count fields.
 There is no separate 100,000-record cap.
 Format version 2 also stores each member's pending initial-broadcast flag.
@@ -251,8 +293,8 @@ Recovered Chainstate and the fee overlay are quiescent during this startup phase
 - Current confirmation does not let a later family revisit an earlier decision.
 - Expired and positively confirmed members remain graph connectors.
 - They are excluded from new membership.
-- A complete family of at most 25 saved members is considered as a unit.
-- Its nonempty subsets are submitted through the existing atomic gateway package operation in descending transaction count.
+- Restore considers each complete family up to the configured cluster count (64 by default) as a unit.
+- The gateway tries nonempty subsets atomically in descending transaction count, using the cluster count and weight limits rather than the ordinary 25-member package limit.
 - Deterministic parent-first ordering is used inside each subset.
 - Failed attempts change no live membership, operator priorities, or public mutation sequence.
 - The first successful subset is committed once.
@@ -271,10 +313,10 @@ Recovered Chainstate and the fee overlay are quiescent during this startup phase
 - For eight or fewer members, all 255 or fewer nonempty subsets fit this attempt budget.
 - Time or changing admission fences can still stop the search.
 - Larger families may find a maximal subset before the attempt budget runs out, but are not guaranteed to do so.
-- Discovering a 26th family member stops collection without admitting a truncated family.
+- If the next member exceeds the cluster count limit, collection stops without admitting a truncated family.
 - This bound counts saved connectors as well as new-membership candidates.
 - These search limits are independent of the file-byte budget and timeout settings.
-- Search exhaustion, unavailable admission facts, an unstable fence, or a family over 25 leaves that search uncommitted.
+- Search exhaustion, unavailable admission facts, an unstable fence, or a family above the cluster count limit leaves that search uncommitted.
 - Any of those events increments the `limited` candidate count.
 - There is no fallback that commits a parent before higher-cardinality alternatives have been rejected.
 
@@ -343,20 +385,22 @@ A synced staging file is renamed before syncing the directory where supported.
 Incompatible or corrupt ordinary live files are moved intact into a unique `mempool-snapshot-rejected-*` directory before publishing a fresh snapshot.
 Unreadable files, directories, and symlinks are not replaced.
 Interrupted staging files are never loaded.
-Restore runs within the configured cooperative deadline.
-Restore reports missing, restored, partially restored, or rejected status.
-It does not retry indefinitely.
-Selected multi-generational CPFP subsets are committed atomically in topological order within standard package limits (`MAX_PACKAGE_COUNT`).
-Each candidate record persists precomputed BIP16/BIP141 `sigop_cost` in format version 2, validated upfront against standardness limits before script execution.
-Successfully re-admitted entries survive budget exhaustion.
-The next clean shutdown snapshots the then-current pool.
 Startup aborts and failed clean checkpoints do not save.
 
-Setting `persist_mempool=false` disables both load and save.
-It leaves existing files untouched.
-There is no periodic writer.
-`savemempool` and `importmempool` remain unsupported RPCs.
-This format makes no Core disk-format claim.
+Restore reports missing, restored, partially restored, or rejected status.
+It does not retry indefinitely.
+Restore commits each selected multi-generational CPFP subset atomically in topological order. The cluster count and cluster weight limits apply. The 25-member package limit still applies to ordinary package submission and preview.
+Each candidate record persists precomputed BIP16/BIP141 `sigop_cost` in format version 2, validated upfront against standardness limits before script execution.
+Successfully re-admitted entries survive budget exhaustion.
+
+Setting `persist_mempool=false` disables startup restore, shutdown save, and both snapshot RPCs. It leaves the snapshot file untouched. There is no periodic writer.
+
+The authenticated [snapshot RPCs](external-api.md#authenticated-management-methods) use the same bounded native file, not Core's `mempool.dat`. Neither RPC accepts a caller-selected path.
+`savemempool` saves the live pool. `importmempool` checks the file and dependency order before changing membership.
+Unlike startup restore, live import submits eligible candidates individually in parent-first order through `MempoolGateway`.
+It does not apply saved fee deltas, restore pending broadcast flags, or replace or evict resident transactions.
+If the admission deadline expires, earlier commits remain in the pool. The `skipped` count includes retry-limited and unprocessed candidates.
+`live_import_only_publishes_new_members_and_preserves_local_priorities` and `live_import_never_replaces_expires_or_trims_residents` in `crates/mempool/src/snapshot.rs` cover these membership rules.
 
 ## Verification boundaries
 

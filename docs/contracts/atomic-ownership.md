@@ -345,6 +345,9 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 ### `QRY-02`: Mutation-isolated query traversal
 
 - A query must traverse its serving view without observing concurrent mutations in progress.
+- In one transition domain, several `StableRead` guards can be active at the same time. A writer must hold the domain alone.
+- When a writer waits, new readers must not join the active readers. The last reader must release its guard before a writer can start.
+- When a writer releases the domain, the oldest waiting reader gets one turn before the next writer. If no writer waits, other readers can join it. A timeout must not reserve a turn. `ARCH-07` sets the order of foreground and background writers.
 - `DerivedIndexQuery::transaction_block` MUST return the transaction body, occurrence height, and occurrence block hash from one captured read prefix. A caller MUST resolve confirmation metadata by that block hash. It MUST NOT join the occurrence height to a later active-chain publication.
 
 ### `QRY-03`: Extension stability for historical queries
@@ -433,7 +436,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 - With multiple workers and at least four candidate checks, the interpreter queues nonempty checks from the first one. The queue holds at most 16 jobs. This bound is a tuning setting, and [pqc-feasibility.md](../pqc-feasibility.md#bounded-p2mr-scheduling-experiment) records its measurement basis. It can verify four or more pending jobs on the same pool. It drains the queue at capacity, before a branch can use a result and before it accepts the script or reports a later error. A failed cryptographic check returns `PQ_SIG`. No job crosses a leaf, changes a draft charge or updates a cache.
 - The live index worker prepares one body or committed-facts projection per background permit. If permits are in use, it stops at a batch boundary and retries. Offline index builders can use their own allowance.
 - The node does not give permits to queued replay jobs. A replay job takes a permit when it starts one projection and releases it when the projection ends.
-- A tracked coin store whose batch writes a new head computes the coin statistics change before the write (`RCV-19`). For each chunk of up to 4,096 keys, the calling thread reads the committed coin rows. The global pool decodes and hashes the committed and final rows in that chunk. Pool workers do not read storage.
+- A tracked coin store whose batch writes a new head computes the coin statistics change before the write (`RCV-22`). For each chunk of up to 4,096 keys, the calling thread reads the committed coin rows. The global pool decodes and hashes the committed and final rows in that chunk. Pool workers do not read storage.
 - A full scan of the coin set runs its MuHash lanes on the global pool for large non-cancellable scans. Cancellable scans do the work on the calling thread.
 - Foreground validation acquires a foreground permit. While it waits for a permit, foreground validation does not run Rayon jobs. The permit table limits background work to the non-reserved share. On a one-worker host, a waiting foreground job prevents new background work from starting until the foreground job releases its permit.
 - Bulk scoring holds a background permit when it runs.

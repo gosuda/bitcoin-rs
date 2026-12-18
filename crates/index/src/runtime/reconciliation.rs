@@ -64,12 +64,14 @@ impl Worker {
                         quiet_armed = true;
                         continue;
                     }
-                    match self.persist_chain_cursor()? {
-                        CursorCommit::Settled => {}
-                        CursorCommit::ResetRejected | CursorCommit::NotAligned => {
-                            quiet_armed = true;
-                            continue;
-                        }
+                    if !self.enabled.is_empty()
+                        && matches!(
+                            self.persist_chain_cursor()?,
+                            CursorCommit::ResetRejected | CursorCommit::NotAligned
+                        )
+                    {
+                        quiet_armed = true;
+                        continue;
                     }
                     crossbeam_channel::select! {
                         recv(self.shutdown.closed()) -> _ => break,
@@ -112,10 +114,38 @@ impl Worker {
         let (target, fence, watermarks) = self.capture_target_watermarks()?;
         let undo_retry = self.retry_undo_gap(target.as_deref(), pending.as_ref())?;
         let action = self.reconcile_pass(target, fence, watermarks, pending)?;
+        #[cfg(feature = "silent-payments")]
+        let action = if let Some(network) = self.silent_payments
+            && pending.is_none()
+            && !self.runtime.tweaks_failed()
+        {
+            match (action, self.reconcile_tweaks(network)) {
+                (action, Err(DerivedIndexWorkerError::Tweaks(error))) => {
+                    self.runtime
+                        .tweaks_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.buffered_facts.lock().tweaks = super::catch_up::FactsQueue::default();
+                    log::error!("silent payment index unavailable until restart: {error}");
+                    action
+                }
+                (_, Err(error)) => return Err(error),
+                (ReconcileAction::Progressed, _) | (_, Ok(ReconcileAction::Progressed)) => {
+                    ReconcileAction::Progressed
+                }
+                (_, Ok(ReconcileAction::Stalled)) => ReconcileAction::Stalled,
+                (action, _) => action,
+            }
+        } else {
+            action
+        };
+        #[cfg(feature = "silent-payments")]
+        if self.enabled.is_empty() && self.runtime.tweaks_failed() {
+            self.clear_buffered_facts();
+        }
         if !matches!(action, ReconcileAction::CaughtUp) {
             return Ok(action);
         }
-        let (target, _, watermarks) = self.capture_target_watermarks()?;
+        let (target, fence, watermarks) = self.capture_target_watermarks()?;
         if self
             .rollback_selection(watermarks, target.as_deref())
             .is_some()
@@ -127,6 +157,12 @@ impl Worker {
         }
         if undo_retry.is_break() {
             return Ok(ReconcileAction::Stalled);
+        }
+        if let Some(target) = target
+            && fence.covers_filter_tip(&target)
+            && let Some(action) = self.retain_next_disconnect(fence)?
+        {
+            return Ok(action);
         }
         self.runtime.publish_phase(ReconcilePhase::FORWARD);
         if self.has_facts_gap() {
@@ -156,6 +192,10 @@ impl Worker {
                 .reset_capabilities(leftover)
                 .map_err(DerivedIndexWorkerError::Index)?;
             return Ok(ReconcileAction::Progressed);
+        }
+        #[cfg(feature = "silent-payments")]
+        if self.enabled.is_empty() && self.silent_payments.is_some() {
+            return Ok(ReconcileAction::CaughtUp);
         }
 
         if pending.is_some() {
@@ -421,7 +461,15 @@ impl Worker {
                     to_height: depth.map_or(0, |depth| watermark.height.saturating_sub(depth)),
                 },
             );
-            match self.handle_rollback_step(fence, watermarks, capabilities, watermark)? {
+            let retain_from = depth.map_or(0, |depth| {
+                watermark.height.saturating_sub(depth).saturating_add(1)
+            });
+            match self.handle_rollback_step(
+                fence.for_rollback(retain_from),
+                watermarks,
+                capabilities,
+                watermark,
+            )? {
                 ControlFlow::Break(action) => return Ok(ControlFlow::Break(action)),
                 ControlFlow::Continue((next_f, next_w)) => {
                     fence = next_f;

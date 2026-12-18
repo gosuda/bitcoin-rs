@@ -67,13 +67,9 @@ where
         #[cfg(not(feature = "surrealkv"))]
         StorageBackend::SurrealKv => Err(unsupported(namespace, StorageBackend::SurrealKv).into()),
         #[cfg(feature = "mdbx")]
-        StorageBackend::Mdbx => {
-            let cache_bytes = cache.bytes.unwrap_or(0);
-            consumer.consume(Arc::new(
-                bitcoin_rs_storage::MdbxStore::open_with_cache(path, cache_bytes)?
-                    .guarded_by(Arc::clone(guard)),
-            ))
-        }
+        StorageBackend::Mdbx => consumer.consume(Arc::new(
+            bitcoin_rs_storage::MdbxStore::open(path)?.guarded_by(Arc::clone(guard)),
+        )),
         #[cfg(not(feature = "mdbx"))]
         StorageBackend::Mdbx => Err(unsupported(namespace, StorageBackend::Mdbx).into()),
     }

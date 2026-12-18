@@ -813,9 +813,8 @@ mod tests {
             Bytes::copy_from_slice(encoded.bytes())
         }
 
-        fn decode(bytes: Option<&[u8]>) -> Option<Record> {
-            let bytes = bytes?;
-            let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+        fn decode(key: &CoinKey, bytes: Option<&[u8]>) -> Option<Record> {
+            let record = UtxoRecord::from_encoded(key, bytes?.into())
                 .unwrap_or_else(|error| panic!("production record decodes: {error:?}"));
             let mut decoded = Record { tag: 0, unspent: 0 };
             for output in record.outputs() {
@@ -853,11 +852,12 @@ mod tests {
             }
 
             fn read(&self, key: usize) -> Option<Record> {
+                let key = coin_key(key);
                 let value = self
                     .coins()
-                    .get(&coin_key(key))
+                    .get(&key)
                     .unwrap_or_else(|error| panic!("view read: {error}"));
-                decode(value.as_deref())
+                decode(&key, value.as_deref())
             }
 
             fn connect(&self, block: &[Op]) {
@@ -949,22 +949,24 @@ mod tests {
             }
 
             fn engine_row(&self, key: usize) -> Option<Record> {
+                let key = coin_key(key);
                 let row = self
                     .store
-                    .get(ColumnFamily::Coins, coin_key(key).as_bytes())
+                    .get(ColumnFamily::Coins, key.as_bytes())
                     .unwrap_or_else(|error| panic!("engine read: {error}"));
-                decode(row.as_deref())
+                decode(&key, row.as_deref())
             }
 
             fn assert_matches(&self, node: &Node) {
                 for key in 0..KEYS {
                     assert_eq!(self.read(key), node.view.read(key), "view read of {key}");
+                    let committed_key = coin_key(key);
                     let committed = self
                         .coins()
-                        .get_committed(&coin_key(key))
+                        .get_committed(&committed_key)
                         .unwrap_or_else(|error| panic!("committed read: {error}"));
                     assert_eq!(
-                        decode(committed.as_deref()),
+                        decode(&committed_key, committed.as_deref()),
                         node.view.published(key),
                         "committed read of {key}"
                     );

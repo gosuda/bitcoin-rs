@@ -336,26 +336,28 @@ the worker pool.
 | BIP 342 Schnorr, same leaf layout | 3,997,989 | 40,298 | 41 | 1 | 1.77 s (1.69 to 2.96 s) | 12.1 MiB |
 | BIP 342 Schnorr, same leaf layout | 3,072,368 | 30,969 | 31 | 80 | 1.37 s (1.35 to 2.27 s) | 12.2 MiB |
 
-The stack limit allows at most 999 such checks in one input. The historical results
-show the size of each rayon pool, not which workers ran the checks.
-The 31-input Schnorr block is below the block weight limit because 31 inputs
-hold at most 31 × 999 checks.
+The historical results show the size of each rayon pool. They do not show
+which workers ran the checks or which dispatch threshold the measured binary
+used. The stack limit allows at most 999 such checks in one input. The
+31-input Schnorr block is below the block weight limit because 31 inputs hold
+at most 31 × 999 checks.
 
 Use the 41-input Schnorr row with a one-thread pool for the serial
 comparison. Do not use an 80-thread pool as a single-thread baseline.
 
-The current verifier uses a parallel dispatch threshold of 16 prepared
-input checks (`MIN_PARALLEL_SCRIPT_CHECKS`), not 16 block inputs.
+The current node counts prepared input checks, not inputs in the block.
+With fewer than 16 prepared input checks (`MIN_PARALLEL_SCRIPT_CHECKS`), it
+runs the checks in sequence. With 16 or more, it uses a parallel iterator.
 The PQ research candidate can also dispatch selected smaller PQ batches
 in parallel.
 
 The displayed peak RSS for the 41-input Schnorr block was 53.9 MiB with
 an 80-thread pool and 12.1 MiB with a one-thread pool. The worker pool
-started before the reset, so the difference excludes pool startup. The
-harness does not divide the difference between thread stacks and allocator
-state. The peak also depends on the number of validations. For one
-validation, diagnostic runs measured 36.2 MiB with an 80-thread pool and
-12.0 MiB with a one-thread pool. The table gives the peak over seven
+started before the reset, so the start of the pool is not in this
+difference. The harness does not divide it between thread stacks and allocator
+state. This peak also depends on the number of validations: one diagnostic run
+of one validation on 80 threads had a peak of 36.2 MiB. On one thread, one
+validation had a peak of 12.0 MiB. The table gives the peak over seven
 validations.
 
 Falcon-512 is round-3 Falcon with padded 666-byte signatures, not FIPS 206.
@@ -1038,9 +1040,11 @@ and signing in external processes.
    other hardware.
 7. Not applicable. The experiment adds no legacy restriction.
 8. Not applicable. The experiment has no circuit breaker.
+
 The isolated regtest experiment for issue #1896 checks draft PQ signatures
-in P2MR leaves. It is not a migration deployment.
-Legacy sunsets and any hard fork require their own decisions.
+in P2MR leaves. The commitment and verifier experiment runs on regtest
+and does not activate new rules on public networks. It is not a migration
+deployment. Legacy sunsets and any hard fork require separate decisions.
 
 [baseline]: https://github.com/gosuda/bitcoin-rs/tree/8ac057ac9935615080b028c166a4a38328b9cf91
 [bips-snapshot]: https://github.com/bitcoin/bips/tree/c597d68e983096f623817c9feb1692d46722eb89

@@ -1,12 +1,12 @@
 # Checkpoints and recovery
 
-A checkpoint is an engine image of the published chainstate: the block tree, the `coins` keyspace, and CoinStats, written to `$DATA/chainstate-checkpoints/` with a manifest. It is an accelerator for startup. It is never proof: a replayed suffix still rechecks identities against the durable head, and a checkpoint that disagrees with the durable head is refused, not trusted.
+A checkpoint is an engine image of the published chainstate: the block tree, the `coins` keyspace, and CoinStats, written to `$DATA/chainstate-checkpoints/` with a manifest. It is an accelerator for startup, not recovery authority. Publication refuses a tip ahead of the durable head; at boot, recovery replays the gap to the head or rewinds a restored tip that leads the head after a disconnect.
 
-This chapter covers the publish protocol, the restore decision at boot, and the two refusals that protect the checkpoint against in-flight disconnects and an unanchored tip. For the durable head itself and the restore that follows the checkpoint, see [Sync, recovery, and pruning](../run/sync-and-recovery.md) and [Chain state and storage](state-and-storage.md). The normative rules live in [`RCV-*`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md).
+For the durable head and restore path, see [Sync, recovery, and pruning](../run/sync-and-recovery.md) and [Chain state and storage](state-and-storage.md). The normative rules live in [`RCV-*`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md).
 
 ## What a checkpoint contains
 
-One generation directory holds four files, named by constants in `crates/storage/src/checkpoint.rs`:
+One generation directory holds `manifest-v1.json`, `headers-v1.dat`, and `coinstats-v1.dat`, plus the `chainstate/` engine-image directory:
 
 ```
 chainstate-checkpoints/
@@ -32,17 +32,15 @@ The manifest (`CheckpointManifestV1`) records, among other fields: generation nu
 4. Copy the engine image of the chainstate store into the staging directory (`CheckpointStage::checkpoint_store`, which writes the `chainstate/` subdirectory).
 5. Write `headers-v1.dat` and `coinstats-v1.dat`. Each artifact is written through a `HashingWriter` that computes bytes and SHA-256 while writing, then the file is `sync_all`-ed.
 6. Check the CoinStats listener snapshot against the applied tip and chain tx count (`check_coinstats_listener`), and confirm the best header tip did not change while writing (`check_best_tip_unchanged`).
-7. Write `manifest-v1.json`, fsync the staging directory, `rename_noreplace` the staged directory to its final `gen-...` name, fsync the root, then write `CURRENT` to a temp file and rename it over the old one (`commit_publication`, `crates/storage/src/checkpoint/publish.rs:169-238`). With `CheckpointRetention::Replace`, older generations are removed after the rename.
+7. Write `manifest-v1.json`, fsync the staging directory, `rename_noreplace` the staged directory to its final `gen-...` name, fsync the root, then write `CURRENT` to a temp file and rename it over the old one (`commit_publication`, `crates/storage/src/checkpoint/publish.rs`). With `CheckpointRetention::Replace`, older generations are removed after the rename.
 
-Generation numbers come from `allocate_generation` (`publish.rs:280`): current generation plus one, skipping any name that already exists on disk. The number is monotonic across restarts and is what log lines and `CURRENT` refer to. A manifest whose `generation` field does not match the staged directory is rejected at commit time.
+Generation numbers come from `allocate_generation` (`publish.rs`): current generation plus one, skipping any name that already exists on disk. The number is monotonic across restarts and is what log lines and `CURRENT` refer to. A manifest whose `generation` field does not match the staged directory is rejected at commit time.
 
 A checkpoint is a copy of the published state taken under a freeze, so it can lag the durable head only backward. Both refusals in step 2 exist because a crash during a disconnect would otherwise let the checkpoint name a state the head never certified.
 
 ## Generation retention
 
 `CheckpointRetention::Replace` keeps exactly one generation: `cleanup_after_publication` removes every directory that is not the newly published one.
-
-Publication offers no index seed. The engine-checkpoint writer returns only the published checkpoint reference.
 
 ## Restore source selection at boot
 
@@ -56,7 +54,7 @@ otherwise                          -> cold  (reason=no_complete_checkpoint)
 
 The cold paths log `restore_source="cold"` with the corresponding `reason` shown above (`recovery.rs`). Checkpoint startup logs `restored chainstate checkpoint` with `height` and `hash` (`crates/node/src/state/open.rs`). These are not a universal `restore_source` log for all three sources.
 
-`ResumeSource` (`recovery.rs:14`) is `Cold` or `Checkpoint`:
+`ResumeSource` (`recovery.rs`) is `Cold` or `Checkpoint`:
 
 - **Checkpoint**: verify the manifest digest and the byte counts and SHA-256 digests of `headers-v1.dat` and `coinstats-v1.dat`, rebuild the block tree, and validate the header commitments and CoinStats fields against the manifest. Open the engine image in `chainstate/` through the storage engine. When the manifest carries an engine entry (`EngineArtifactV1`), it pins byte counts and SHA-256 digests for the image's physical files: one digest per file plus a top-level digest over the sorted per-file records. The loader checks each recorded file's byte count and digest and fails closed on missing or changed recorded bytes; the normal hosted load copies the recorded files to scratch and verifies that selected image, so unrecorded files beside it are not copied or loaded. The recorded set excludes `LOCK`, `LOG`, and `LOG.old*`; `*.log` write-ahead log files are recorded, and recording a checkpoint refuses any write-ahead log that still carries bytes. The digest authenticates the stored file bytes, not the logical rows, and loading does not recompute CoinStats from the engine's coins. If the applied tip's chain tx count is known, it must match the CoinStats tx count (`validate_chain_tx_count`); ancestors of the applied tip are seeded with the explicit `ChainTxCount::UNKNOWN` sentinel rather than guessed values. Log line: `restored chainstate checkpoint height=... hash=...` (`open.rs`).
 
@@ -64,7 +62,7 @@ Corrupt checkpoints do not fall back silently. Load errors classify into `Checkp
 
 ## The full-revalidation marker and its retirement
 
-The marker is a file named `full-revalidation` inside `$DATA/` (`FULL_REVALIDATION_MARKER`, `crates/storage/src/recovery_evidence.rs:12`). It is set by `require_full_script_attestation` (`recovery.rs:97`) when the node runs in full validation mode and the durable head's stored script attestation is below `Full`, for example after a `--validation-mode full` switch on a chain built under assume-valid. Its presence forces a cold start: the coin set is discarded and every block is revalidated from genesis, because a chain whose scripts were skipped cannot be patched incrementally.
+The marker is a file named `full-revalidation` inside `$DATA/` (`FULL_REVALIDATION_MARKER`, `crates/storage/src/recovery_evidence.rs`). It is set by `require_full_script_attestation` (`recovery.rs`) when the node runs in full validation mode and the durable head's stored script attestation is below `Full`, for example after a `--validation-mode full` switch on a chain built under assume-valid. Its presence forces a cold start: the coin set is discarded and every block is revalidated from genesis, because a chain whose scripts were skipped cannot be patched incrementally.
 
 The marker retires only through a successful checkpoint publication (`retire_full_revalidation_marker`, called from `publish_frozen`). The publication worker computes the fully validated chainstate and records it as the next generation; only then is the marker removed. Two subtleties:
 

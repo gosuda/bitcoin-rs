@@ -17,7 +17,7 @@ The contracts own the thresholds and the evidence records.
 
 ## Unit and property tests
 
-[`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. The script uses `cargo nextest` when it is installed and falls back to `cargo test --no-fail-fast` otherwise.
+[`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. In CI, `test-crates` runs as separate lanes for `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, and `wire`; locally, `storage` and `node-wire` remain group selectors that combine their old profiles. The script uses `cargo nextest` when it is installed and falls back to `cargo test --no-fail-fast` otherwise.
 
 A test that carries a contract clause id above it appears in the generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md). The tag is the link between a rule and its proof. [Contracts and evidence](../contribute/contracts.md) explains the tag format.
 
@@ -31,7 +31,7 @@ The full run is long. Use the narrowest cargo package for a local change.
 
 ## Fuzzing
 
-The repository has 23 libFuzzer targets under [`fuzz/fuzz_targets`](https://github.com/gosuda/bitcoin-rs/blob/main/fuzz/fuzz_targets). They cover P2P wire framing, BIP324 transport, block and transaction validation, script execution, snapshot and storage decoding, RPC and REST parsing, header sync, and reorg state. One target is a cross-implementation differential: `tx_differential` compares the native transaction decoder with `rust-bitcoin`. `script_differential` re-runs the native interpreter and checks determinism, flag monotonicity, and commitment-mismatch rejection.
+The repository has 31 libFuzzer targets registered in `fuzz/Cargo.toml`, with sources under [`fuzz/fuzz_targets`](https://github.com/gosuda/bitcoin-rs/blob/main/fuzz/fuzz_targets). They cover P2P wire framing, BIP324 transport, block and transaction validation, script execution, snapshot and storage decoding, RPC and REST parsing, header sync, and reorg state. One target is a cross-implementation differential: `tx_differential` compares the native transaction decoder with `rust-bitcoin`. `script_differential` re-runs the native interpreter and checks determinism, flag monotonicity, and commitment-mismatch rejection.
 
 Run one target from the repository root:
 
@@ -49,7 +49,7 @@ scripts/run-fuzz-campaign.sh all 60
 
 `all` discovers every target from `fuzz/Cargo.toml` and runs each for 60 seconds. A single target uses `scripts/run-fuzz-campaign.sh p2p_message 60`. The script exits nonzero when `fuzz/artifacts/<target>/` or `campaign-output/artifacts/` contains a crash, OOM, or timeout.
 
-Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and integer overflow checks. Campaigns enforce an RSS ceiling, a malloc ceiling, and a per-input timeout. The build gate on pull requests that touch `fuzz/**` or any `Cargo.toml` compiles every target, as enforced by the [`ci.yml` fuzz build step](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml#L69-L75). The daily campaign owns execution, minimizes seeds, and publishes non-empty corpora.
+Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and integer overflow checks. [CI](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/ci.yml) checks the fuzz lockfile and builds the targets. A pull request runs the steps that match its inputs, including the shared CI scripts and workflow. Merge groups check the lockfile only. The [daily campaign](https://github.com/gosuda/bitcoin-rs/blob/main/.github/workflows/daily-fuzz.yml) runs the targets, minimizes seeds, and publishes non-empty corpora.
 
 The corpus verdict gate is separate from a live campaign:
 
@@ -73,23 +73,23 @@ CI does not run this stage because the runners carry no Kani, Lean, or Aeneas to
 
 The Kani table in [`docs/contracts/formal-verification.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) records four primitives harnesses under one second each and one mempool chunk-index antisymmetry harness at 489 seconds. Four properties exceeded the 1,800-second Kani budget and moved to Lean: chunk-index transitivity, fee-diagram rate-comparison totality, the compressed-amount round trip inside the money supply, and the storage lease refusal line.
 
-The Lean build covers every module except `docs/lean/Extracted/`. Building the extracted tree needs the Aeneas Lean library as a lake dependency, and the contract pins the Aeneas tool asset but not that library wiring. `scripts/extract_lean.sh --check` writes to a temporary directory and fails when the output differs from the checked-in extraction. It exits 67 on a crate whose status is not `extracted`, except for crates named in `EXTRACT_UNEXTRACTED_ALLOW`, which is unset by default.
+The default Lean build checks the independent models. When you set `AENEAS_LEAN_PATH` to the library path of the pinned Aeneas backend, it also checks the generated code and the proofs that connect it to those models. Run `env -C docs/lean lake build extractedProofs` to require this check. See the [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md#run-rules) for setup and assumptions. `scripts/extract_lean.sh --check` writes to a temporary directory and fails when the output differs from the checked-in extraction. It exits 67 on a crate whose status is not `extracted`, except for crates named in `EXTRACT_UNEXTRACTED_ALLOW`, which is unset by default.
 
 These tools prove bounded properties and named theorems. They do not prove that an unextracted Rust path matches its Lean model, and they do not prove node behavior that no harness covers.
 
 ## TLA+ models
 
-Eight TLA+ modules model chain admission, datadir schema, index startup, peer leases, and mining projections: `ChainAdmission/Commit`, `ChainAdmission/Frontier`, `DatadirSchema/Marker`, `IndexOpen/Open`, `PeerLeases/Lease`, `PeerLeases/Session`, `ProjectionMining/Mining`, and `ProjectionMining/Projection`.
+The registered TLA+ modules are the rows of the per-module checker table in the formal verification contract. `scripts/check_models.py` parses that table and requires it to match the `.tla` files under `docs/models/`.
 
 ```
 python3 scripts/check_models.py
 ```
 
-The default, `--checker configured`, selects the checker registered for each module. All eight modules currently select TLC. It explores the complete finite state graph and checks `TypeOK`, `Safety`, and `ConditionalProgress` without a depth limit. Results record `k = null` and the state count. Use `--checker apalache` for separate bounded safety and temporal checks. Apalache starts at K = 128 or the module's floor, whichever is larger. It can halve a higher starting bound after resource exhaustion, but cannot go below the floor. All current floors are 128, so default runs cannot halve their bound. `--check-only` checks tool and model identities, not properties.
+The default, `--checker configured`, selects the checker registered for each module in the contract table. The TLC path explores the complete finite state graph and checks `TypeOK`, `Safety`, and `ConditionalProgress` without a depth limit. Results record `k = null` and the state count. Use `--checker apalache` for separate bounded safety and temporal checks. Apalache starts at K = 128 or the module's floor, whichever is larger. It can halve a higher starting bound after resource exhaustion, but cannot go below the floor. All current floors are 128, so default runs cannot halve their bound. `--check-only` checks tool and model identities, not properties.
 
 Read the evidence codes, not only the exit status. A counterexample is code 13. Code 14 means timeout, out-of-memory, or incomplete output. Code 16 means no run at or above the module's K floor. Codes 14 and 16 are unavailable evidence, not passes.
 
-The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. It records seven complete TLC checks. `ChainAdmission/Commit` remains blocked by an incomplete exhaustive run and a separate `TypeOK` counterexample. The full Apalache run also remains incomplete. A TLC result is not an Apalache result.
+The [formal verification contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/formal-verification.md) owns the recorded outcomes. The contract records a TLC pass for each of the 17 registered models, including `ChainAdmission/Commit` (275,788 distinct states). For `EpochCommit/Commit` at `MaxHeight=4`, TLC checked safety and conditional progress on the complete graph of 1,599,553 distinct states. For `NodeBudget/NodeBudget`, TLC checked all 14,883,840 distinct states. Its `ConditionalProgress` property is always true, so this check establishes safety but not liveness. The separate Apalache run remains incomplete.
 
 The default timeout is 3,600 seconds per solver invocation. This resource limit does not establish safety or progress.
 
@@ -119,13 +119,13 @@ That test reads the evidence document produced by `scripts/run-p2p-core-interop.
 cargo run --locked -p contract-index -- --check
 ```
 
-The check exits 0 in this checkout. The generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. `./scripts/ci-pr.sh contracts` runs the same check and also verifies the contract list in `docs/contracts/README.md`.
+The generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. `./scripts/ci-pr.sh contracts` runs the same check and also verifies the contract list in `docs/contracts/README.md`.
 
-A gap clause has no tagged artifact. It is not a waiver and not a pass. Closing one means adding the artifact and its tag, then regenerating the index in the same change-set. The count moves only when the tree moves.
+A gap clause has no tagged proof artifact. An owner tag alone is not proof. Add the proof and its tag, then regenerate the index in the same change.
 
 ## What no layer proves
 
-There is no formal proof of the whole node. There is no recorded external JSON-RPC, REST, or ZMQ consumer run. There is no product benchmark cell at the acceptance threshold. The `CORE-05` and `CORE-06` live lanes are main-only, and `CORE-07` needs a local Core checkout. The full formal model-checking gate remains unresolved.
+There is no formal proof of the whole node. There is no recorded external JSON-RPC, REST, or ZMQ consumer run. There is no product benchmark cell at the acceptance threshold. The `CORE-05` and `CORE-06` live lanes are main-only, and `CORE-07` needs a local Core checkout.
 
 Use those limits when you describe a result. "Tested" names the layer and the scope. "Verified" without a scope names nothing.
 

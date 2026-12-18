@@ -197,6 +197,7 @@ const MAX_BLOCK_BYTES: usize = 4_000_000;
 
 struct OutboxReservation<'a> {
     pool: &'a PoolCore,
+    ledger: &'a dyn ShareLedger,
     items: usize,
     bytes: usize,
     active: bool,
@@ -256,11 +257,16 @@ pub(super) struct ShareRequest<'a> {
     pub(super) version: u32,
 }
 
+enum Settlement {
+    Pooled(Arc<dyn ShareLedger>),
+    Solo(Arc<Completion>),
+}
+
 pub struct PoolCore {
     book: Mutex<JobBook>,
     published: Mutex<Published>,
     control: Arc<dyn MiningControl>,
-    ledger: Arc<dyn ShareLedger>,
+    settlement: Settlement,
     layout: ExtranonceLayout,
     version_mask: u32,
     budget: CoinbaseBudget,
@@ -303,15 +309,36 @@ impl PoolCore {
         control: Arc<dyn MiningControl>,
         ledger: Arc<dyn ShareLedger>,
     ) -> Result<Self, JobError> {
+        Ok(Self::from_book(
+            JobBook::new(config)?,
+            control,
+            Settlement::Pooled(ledger),
+        ))
+    }
+
+    /// The node must build templates with the network-checked address script.
+    pub fn solo(
+        config: JobBookConfig,
+        control: Arc<dyn MiningControl>,
+        destination: Vec<u8>,
+    ) -> Result<Self, JobError> {
+        Ok(Self::from_book(
+            JobBook::solo(config, destination)?,
+            control,
+            Settlement::Solo(Arc::new(Completion::new(0))),
+        ))
+    }
+
+    fn from_book(book: JobBook, control: Arc<dyn MiningControl>, settlement: Settlement) -> Self {
+        let config = book.config();
         let layout = config.extranonce;
         let version_mask = config.version_mask;
         let budget = config.budget;
-        let book = JobBook::new(config)?;
-        Ok(Self {
+        Self {
             book: Mutex::new(book),
             published: Mutex::new(Published::default()),
             control,
-            ledger,
+            settlement,
             layout,
             version_mask,
             budget,
@@ -322,7 +349,7 @@ impl PoolCore {
             outbox_max_bytes: 32 * 1024 * 1024,
             pending_count: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
-        })
+        }
     }
 
     #[must_use]
@@ -500,29 +527,35 @@ impl PoolCore {
         }
     }
 
-    fn attempt_item(&self, item: &Pending) -> Result<RecordOutcome, LedgerUnavailable> {
+    fn attempt_item(
+        ledger: &dyn ShareLedger,
+        item: &Pending,
+    ) -> Result<RecordOutcome, LedgerUnavailable> {
         match item {
-            Pending::Share { worker, share, .. } => self.ledger.record_share(worker, share),
+            Pending::Share { worker, share, .. } => ledger.record_share(worker, share),
             Pending::BlockRecord {
                 worker,
                 block,
                 submission,
                 ..
-            } => self
-                .ledger
+            } => ledger
                 .record_block(worker, block, submission)
                 .map(|()| RecordOutcome::Recorded),
         }
     }
 
-    fn deliver_inline(&self, item: &Pending) -> Result<RecordOutcome, LedgerUnavailable> {
+    fn deliver_inline(
+        &self,
+        ledger: &dyn ShareLedger,
+        item: &Pending,
+    ) -> Result<RecordOutcome, LedgerUnavailable> {
         self.drain_outbox();
         if self.pending_count.load(Ordering::Acquire) > 0 {
             return Err(LedgerUnavailable);
         }
         let hash = item.hash();
         for attempt in 0..self.ledger_attempts {
-            match self.attempt_item(item) {
+            match Self::attempt_item(ledger, item) {
                 Ok(outcome) => return Ok(outcome),
                 Err(LedgerUnavailable) => {
                     if attempt + 1 < self.ledger_attempts {
@@ -539,6 +572,9 @@ impl PoolCore {
     }
 
     pub fn drain_outbox_until(&self, interrupted: &dyn Fn() -> bool) {
+        let Settlement::Pooled(ledger) = &self.settlement else {
+            return;
+        };
         if interrupted() || self.pending_count.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -574,7 +610,7 @@ impl PoolCore {
                 if interrupted() {
                     break;
                 }
-                match self.attempt_item(&item) {
+                match Self::attempt_item(ledger.as_ref(), &item) {
                     Ok(RecordOutcome::Recorded | RecordOutcome::AlreadyRecorded) => {
                         item.completion().record();
                         succeeded = true;
@@ -611,7 +647,10 @@ impl PoolCore {
         }
     }
 
-    fn reserve_outbox_space(&self) -> Option<OutboxReservation<'_>> {
+    fn reserve_outbox_space<'a>(
+        &'a self,
+        ledger: &'a dyn ShareLedger,
+    ) -> Option<OutboxReservation<'a>> {
         self.drain_outbox();
         let reserve_items = 2_usize;
         let reserve_bytes = SHARE_RECORD_BYTES + BLOCK_RECORD_FRAMING_BYTES + MAX_BLOCK_BYTES;
@@ -627,6 +666,7 @@ impl PoolCore {
             outbox.reserved_bytes += reserve_bytes;
             Some(OutboxReservation {
                 pool: self,
+                ledger,
                 items: reserve_items,
                 bytes: reserve_bytes,
                 active: true,
@@ -640,27 +680,67 @@ impl PoolCore {
         request: &ShareRequest<'_>,
         target: &ShareTarget,
     ) -> Result<Credited, SubmitFailure> {
-        let mut reservation = self
-            .reserve_outbox_space()
-            .ok_or(SubmitFailure::OutboxFull)?;
-
-        let outcome = {
-            let mut book = locked(&self.book);
-            let submission = ShareSubmission {
-                session: request.session,
-                job: request.job,
-                rolled_extranonce: request.rolled,
-                ntime: request.ntime,
-                nonce: request.nonce,
-                version: request.version,
-            };
-            book.validate(&submission, target)
-                .map_err(SubmitFailure::Share)?
+        let mut reservation = match &self.settlement {
+            Settlement::Pooled(ledger) => self
+                .reserve_outbox_space(ledger.as_ref())
+                .ok_or(SubmitFailure::OutboxFull)?,
+            Settlement::Solo(completion) => {
+                let outcome = self.validate(request, target)?;
+                let block = match &outcome {
+                    ShareOutcome::Share(_) => None,
+                    ShareOutcome::Block(found) => {
+                        Some(Self::block_outcome(&self.submit_block_to_node(found))?)
+                    }
+                };
+                return Ok(Credited {
+                    hash: outcome.share().hash,
+                    class: outcome.share().class,
+                    completion: Arc::clone(completion),
+                    block,
+                });
+            }
         };
 
-        match outcome {
+        match self.validate(request, target)? {
             ShareOutcome::Share(accepted) => self.credit_share(worker, accepted, &mut reservation),
             ShareOutcome::Block(found) => self.credit_block(worker, found, &mut reservation),
+        }
+    }
+
+    fn validate(
+        &self,
+        request: &ShareRequest<'_>,
+        target: &ShareTarget,
+    ) -> Result<ShareOutcome, SubmitFailure> {
+        let submission = ShareSubmission {
+            session: request.session,
+            job: request.job,
+            rolled_extranonce: request.rolled,
+            ntime: request.ntime,
+            nonce: request.nonce,
+            version: request.version,
+        };
+        locked(&self.book)
+            .validate(&submission, target)
+            .map_err(SubmitFailure::Share)
+    }
+
+    fn block_outcome(
+        submission: &Result<BlockReceipt, MiningControlError>,
+    ) -> Result<BlockOutcome, SubmitFailure> {
+        match submission {
+            Ok(receipt) if receipt.is_stale_parent() => {
+                Err(SubmitFailure::Share(ShareError::Stale {
+                    job: receipt.job,
+                    reason: StaleReason::Invalidated,
+                }))
+            }
+            Ok(receipt) => Ok(match receipt.status() {
+                BlockStatus::Applied => BlockOutcome::Applied,
+                BlockStatus::Rejected => BlockOutcome::Rejected,
+                BlockStatus::Undetermined => BlockOutcome::Undetermined,
+            }),
+            Err(_) => Ok(BlockOutcome::NodeError),
         }
     }
 
@@ -677,7 +757,7 @@ impl PoolCore {
             share: *accepted,
             completion: Arc::clone(&completion),
         };
-        match self.deliver_inline(&item) {
+        match self.deliver_inline(reservation.ledger, &item) {
             Ok(RecordOutcome::Recorded) => completion.record(),
             Ok(RecordOutcome::AlreadyRecorded | RecordOutcome::Rejected) => {
                 return Err(SubmitFailure::Duplicate);
@@ -703,17 +783,8 @@ impl PoolCore {
         reservation: &mut OutboxReservation<'_>,
     ) -> Result<Credited, SubmitFailure> {
         let submission = self.submit_block_to_node(&found);
-        let block_outcome = match &submission {
-            Ok(receipt) => match receipt.status() {
-                BlockStatus::Applied => BlockOutcome::Applied,
-                BlockStatus::Rejected => BlockOutcome::Rejected,
-                BlockStatus::Undetermined => BlockOutcome::Undetermined,
-            },
-            Err(_) => BlockOutcome::NodeError,
-        };
+        let block_outcome = Self::block_outcome(&submission);
         let hash = found.share.hash;
-        let job = found.share.job;
-        let stale_parent = submission.as_ref().is_ok_and(BlockReceipt::is_stale_parent);
         let completion = Arc::new(Completion::new(2));
         let share_item = Pending::Share {
             worker: worker.clone(),
@@ -728,7 +799,7 @@ impl PoolCore {
         };
 
         let mut share_settled = false;
-        match self.deliver_inline(&share_item) {
+        match self.deliver_inline(reservation.ledger, &share_item) {
             Ok(RecordOutcome::Recorded) => completion.record(),
             Ok(RecordOutcome::AlreadyRecorded | RecordOutcome::Rejected) => {
                 completion.record();
@@ -741,7 +812,10 @@ impl PoolCore {
             }
         }
 
-        if self.deliver_inline(&block_item).is_err() {
+        if self
+            .deliver_inline(reservation.ledger, &block_item)
+            .is_err()
+        {
             if !reservation.commit_reserved(block_item) {
                 return Err(SubmitFailure::OutboxFull);
             }
@@ -749,12 +823,7 @@ impl PoolCore {
             completion.record();
         }
 
-        if stale_parent {
-            return Err(SubmitFailure::Share(ShareError::Stale {
-                job,
-                reason: StaleReason::Invalidated,
-            }));
-        }
+        let block_outcome = block_outcome?;
 
         if share_settled {
             return Err(SubmitFailure::Duplicate);
@@ -827,12 +896,8 @@ mod tests {
         })
     }
 
-    fn pool_with_deferred_shares(
-        ledger: Arc<ScriptedLedger>,
-        attempts: u32,
-        shares: usize,
-    ) -> Arc<PoolCore> {
-        let config = JobBookConfig {
+    fn book_config() -> JobBookConfig {
+        JobBookConfig {
             budget: CoinbaseBudget {
                 additional_size: 0,
                 additional_sigops: 0,
@@ -844,15 +909,12 @@ mod tests {
             max_jobs: 16,
             max_sessions: 16,
             max_shares_per_job: 1024,
-        };
-        let control: Arc<dyn MiningControl> = Arc::new(FakeMiningControl::default());
-        let pool = Arc::new(
-            PoolCore::new(config, control, ledger)
-                .unwrap_or_else(|error| panic!("test operation failed: {error}"))
-                .with_ledger_retry(attempts, Duration::ZERO),
-        );
+        }
+    }
+
+    fn candidate() -> Candidate {
         let prev = Hash256::from_le_bytes(&[0x33; 32]);
-        let candidate = Arc::new(Candidate {
+        Candidate {
             template_id: TemplateId::new(&prev, 1),
             previous_block_hash: prev,
             height: 2,
@@ -884,9 +946,168 @@ mod tests {
             weight: 1000,
             transactions: Vec::new(),
             witness_commitment: None,
+        }
+    }
+
+    fn solo_candidate() -> Candidate {
+        let mut candidate = candidate();
+        candidate.bits = CompactTarget::from_consensus(0x207f_ffff);
+        let commitment = Hash256::from_le_bytes(&[0xab; 32]);
+        candidate.witness_commitment = Some(commitment);
+        candidate.coinbase.inputs[0].witness.push(&[0; 32]);
+        candidate.coinbase.outputs[0].script_pubkey = Script::from_bytes(solo_destination());
+        candidate.coinbase.outputs.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: crate::mining::witness_commitment_script(&commitment).into(),
         });
+        candidate
+    }
+
+    fn solo_destination() -> Vec<u8> {
+        let mut script = vec![0, 20];
+        script.extend_from_slice(&[0x42; 20]);
+        script
+    }
+
+    #[test]
+    fn solo_rejects_scripts_that_cannot_encode_an_address() {
+        for script in [Vec::new(), vec![0x51], vec![0x6a], vec![0, 2, 1, 2]] {
+            assert!(matches!(
+                PoolCore::solo(
+                    book_config(),
+                    Arc::new(FakeMiningControl::default()),
+                    script
+                ),
+                Err(JobError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn solo_jobs_pin_the_full_reward_even_when_template_ids_repeat() -> Result<(), JobError> {
+        let control = Arc::new(FakeMiningControl::default());
+        let mut config = book_config();
+        config.budget.additional_size = 100;
+        let pool = PoolCore::solo(config, control, solo_destination())?;
+        let installed = pool.install(Arc::new(solo_candidate()), Vec::new())?;
+        let job = installed.job;
+        let mut bytes = job.coinbase_prefix().to_vec();
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(job.coinbase_suffix());
+        let tx: bitcoin::Transaction = bitcoin::consensus::deserialize(&bytes)
+            .unwrap_or_else(|error| panic!("invalid SV1 coinbase: {error}"));
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(tx.output[0].value.to_sat(), 5_000_000_000);
+        assert_eq!(tx.output[0].script_pubkey.as_bytes(), solo_destination());
+        assert_eq!(tx.output[1].value.to_sat(), 0);
+        assert_eq!(
+            tx.output[1].script_pubkey.as_bytes(),
+            crate::mining::witness_commitment_script(&Hash256::from_le_bytes(&[0xab; 32]))
+        );
+
+        let diversion = TxOut {
+            value: Amount::from_sat(1),
+            script_pubkey: Script::from_bytes(vec![0x51]),
+        };
+        let mut redirected = solo_candidate();
+        redirected.coinbase.outputs[0].script_pubkey = diversion.script_pubkey.clone();
+        let mut split = solo_candidate();
+        split.coinbase.outputs[0].value = Amount::from_sat(4_999_999_999);
+        split.coinbase.outputs.push(diversion.clone());
+        let mut reduced = solo_candidate();
+        reduced.coinbase.outputs[0].value = Amount::from_sat(4_999_999_999);
+        let mut extra_reward = solo_candidate();
+        extra_reward.coinbase.outputs.push(diversion.clone());
+        for (template, extras) in [
+            (redirected, Vec::new()),
+            (split, Vec::new()),
+            (reduced, Vec::new()),
+            (extra_reward, Vec::new()),
+            (solo_candidate(), vec![diversion]),
+        ] {
+            assert!(matches!(
+                pool.install(Arc::new(template), extras),
+                Err(JobError::SoloPayout)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn solo_submits_blocks_and_rejects_replays_without_an_accounting_outbox() -> Result<(), JobError>
+    {
+        use crate::mining::pool::Extranonce;
+        use bitcoin_rs_chain::chain::compact_is_met_by;
+
+        let control = Arc::new(FakeMiningControl::default());
+        let pool = Arc::new(
+            PoolCore::solo(book_config(), control.clone(), solo_destination())?.with_outbox(0, 0),
+        );
+        let job = pool.install(Arc::new(solo_candidate()), Vec::new())?.job;
+        let lease = pool
+            .open_lease()
+            .unwrap_or_else(|error| panic!("open solo session: {error}"));
+        let worker = WorkerIdentity {
+            account: "unregistered".to_owned(),
+            worker: "rig".to_owned(),
+        };
+        let target = ShareTarget::from_le_bytes([0xff; 32])?;
+        let rolled = [0; 4];
+        let extranonce = Extranonce {
+            session: lease.session.extranonce_prefix(),
+            rolled: &rolled,
+        };
+        for class in [ShareClass::Share, ShareClass::Block] {
+            let nonce = (0..128)
+                .find(|&nonce| {
+                    let header = job
+                        .header(extranonce, job.ntime(), job.version(), nonce)
+                        .unwrap_or_else(|error| panic!("construct solo header: {error}"));
+                    compact_is_met_by(job.bits(), Hash256::from(header.compute_hash()))
+                        == (class == ShareClass::Block)
+                })
+                .unwrap_or_else(|| panic!("missing deterministic {class:?} nonce"));
+            let request = ShareRequest {
+                session: lease.session.id(),
+                job: job.id(),
+                rolled: &rolled,
+                ntime: job.ntime(),
+                nonce,
+                version: job.version(),
+            };
+            let accepted = pool
+                .submit(&worker, &request, &target)
+                .unwrap_or_else(|_| panic!("solo {class:?} needs no ledger capacity"));
+            assert_eq!(accepted.class, class);
+            assert!(accepted.completion.is_complete());
+            assert_eq!(
+                accepted.block,
+                (class == ShareClass::Block).then_some(BlockOutcome::Applied)
+            );
+            assert_eq!(pool.pending_ledger_writes(), 0);
+            assert!(matches!(
+                pool.submit(&worker, &request, &target),
+                Err(SubmitFailure::Share(ShareError::Duplicate { .. }))
+            ));
+            assert_eq!(pool.current_job().is_some(), class == ShareClass::Share);
+        }
+        assert_eq!(control.submit_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    fn pool_with_deferred_shares(
+        ledger: Arc<ScriptedLedger>,
+        attempts: u32,
+        shares: usize,
+    ) -> Arc<PoolCore> {
+        let control: Arc<dyn MiningControl> = Arc::new(FakeMiningControl::default());
+        let pool = Arc::new(
+            PoolCore::new(book_config(), control, ledger)
+                .unwrap_or_else(|error| panic!("test operation failed: {error}"))
+                .with_ledger_retry(attempts, Duration::ZERO),
+        );
         let installed = pool
-            .install(candidate, Vec::new())
+            .install(Arc::new(candidate()), Vec::new())
             .unwrap_or_else(|error| panic!("test operation failed: {error}"));
         let lease = pool
             .open_lease()

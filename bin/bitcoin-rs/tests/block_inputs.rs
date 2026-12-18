@@ -78,7 +78,7 @@ fn taproot_heavy_block_has_complete_certified_inputs_and_candidates() -> Result<
     expected.extend_from_slice(&serialize(&prevout));
     assert_eq!(response.body, expected);
 
-    let tweaks = node.rpc("getblocktweaks", &json!([hash]))?;
+    let tweaks = crate::silent_payments::wait_for_tweaks(&mut node, &json!([hash]))?;
     assert_eq!(tweaks["hash"], hash);
     let transactions = tweaks["transactions"]
         .as_array()

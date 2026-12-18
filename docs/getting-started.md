@@ -14,7 +14,7 @@ sudo apt-get install -y libboost-dev
 
 ## Build
 
-Use a lane deliberately:
+Build configurations:
 
 | Lane | Command | Purpose |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ describes routing, persistence, and the evidence boundary.
 
 Each option also has a `BITCOIN_RS_` environment spelling using the uppercase
 TOML key (for example `BITCOIN_RS_I2P_SAM`). `BITCOIN_RS_ONLYNET` uses a comma
-list. These new options are available through CLI, environment and TOML;
+list. These options are available through CLI, environment and TOML;
 they do not add `bitcoin.conf` aliases.
 
 All proxy, SAM and control endpoints must be numeric loopback sockets with
@@ -71,10 +71,13 @@ Human-readable `.i2p` names from `--connect` or `addnode` use IVNP's SAM naming
 resolver when available; Bitcoin peer identity is the resulting Destination
 hash. Removal matches the name given at add time (or the same numeric endpoint under another spelling).
 
+For an onion `--connect` target or `--onlynet onion`, set `--onion-proxy` even if you already use `--proxy` for IP peers. The node rejects either configuration without an explicit onion route.
+
 For Tor-only outbound operation, start external Tor with a SOCKS port and run:
 
 ```sh
 bitcoin-rs --onion-proxy 127.0.0.1:9050 --onlynet onion \
+  --dns-seeds-enabled=false \
   --connect VALID_V3_SERVICE.onion:8333
 ```
 
@@ -93,6 +96,7 @@ git -C IVNP checkout "$(python3 scripts/overlay-interop.py --ivnp-revision)"
 (cd IVNP && go build -o ivnpd ./cmd/ivnpd)
 ./IVNP/ivnpd -config /path/to/ivnp.conf
 bitcoin-rs --i2p-sam 127.0.0.1:7656 --i2p-accept --onlynet i2p \
+  --dns-seeds-enabled=false \
   --connect PEER.b32.i2p:8333
 ```
 
@@ -110,10 +114,7 @@ outbound drain for bounded retries.
 bindings. `getnetworkinfo` reports configured routes, effective restrictions,
 live reachability observations and active inbound service addresses. A live
 control service is not evidence of end-to-end Bitcoin interoperability, and
-fresh SOCKS credentials alone do not establish anonymity. The manually run
-[overlay interoperability workflow](../.depot/workflows/scheduled.yml) (in the Depot dashboard, select the Scheduled workflow and dispatch it with `lane=overlay`)
-records external-backend Bitcoin exchange and restart evidence separately
-from deterministic local protocol fixtures.
+fresh SOCKS credentials alone do not establish anonymity. To test external backends, open [Scheduled](../.github/workflows/scheduled.yml) in GitHub Actions. Select **Run workflow** and set `lane` to `overlay`. The daily schedule does not run this check.
 
 ## Storage
 
@@ -166,7 +167,7 @@ getdata body response completes initial broadcast; `getmempoolentry.unbroadcast`
 and `getmempoolinfo.unbroadcastcount` report pending status. Other restored
 transactions are not automatically announced.
 Power-loss preservation and Core `savemempool`/`importmempool` compatibility
-are not provided by this initial implementation.
+are not provided.
 
 ## Start the node
 
@@ -189,6 +190,7 @@ Important defaults:
 | mempool persistence | on |
 | txindex | off |
 | scriptindex | off |
+| Silent Payments index | off |
 | fast sync | off |
 | metrics listener | off |
 | mining payout | unset |
@@ -210,7 +212,7 @@ The book chapters [Run with Docker Compose](book/src/run/docker-compose.md)
 and [Run on Kubernetes with Helm](book/src/run/kubernetes.md) give complete
 deployments with these settings.
 
-`--txindex` is the explicit Core-compatible txindex promise. `--scriptindex=utxo` enables the live script view; `--scriptindex=full` also enables confirmed script history. `--rest=true` enables the unauthenticated Core REST routes on the RPC listener.
+`--txindex` enables the Core-compatible transaction index. `--scriptindex=utxo` enables the live script view; `--scriptindex=full` also enables confirmed script history. `--rest=true` enables the unauthenticated Core REST routes on the RPC listener.
 
 `--scripthash-limit` defaults to 25,000 entries per script query (environment
 `BITCOIN_RS_SCRIPTHASH_LIMIT`, TOML `scripthash_limit`, bitcoin.conf
@@ -223,9 +225,15 @@ row and byte safety budgets still apply. This setting requires no reindexing.
 
 `--index-bundle-export <dir>` saves the `--txindex` lookup data to a bundle directory, and `--index-bundle-import <dir>` loads a bundle into a `--txindex` that has not started building. The environment variables are `BITCOIN_RS_INDEX_BUNDLE_EXPORT` and `BITCOIN_RS_INDEX_BUNDLE_IMPORT`, the TOML keys are `index_bundle_export` and `index_bundle_import`, and `bitcoin.conf` cannot set them. Both need `--txindex`, and you cannot use both in one run. Each is a one-shot request that runs when the index opens, so remove the setting after the run. A bundle holds only the lookup data, not script-index or block-filter data. The rules, including how an import is checked, are in the [indexing contract](contracts/indexing.md#idx-11-portable-index-bundle).
 
-The optional `silent-payments` build feature plus `--silent-payments` enables
-the authenticated, experimental `getblocktweaks` RPC. It needs retained certified
-block inputs rather than txindex; see [Silent Payments usage and limits](silent-payments.md).
+To enable the experimental Silent Payments index and authenticated
+`getblocktweaks` RPC, build with `--features silent-payments` and start
+with `--silent-payments`. Use an unpruned data directory. The node rejects
+active pruning and previously pruned stores. No `--txindex` is required.
+The worker backfills rows from genesis using retained blocks and undo.
+Until the index matches the applied tip's
+height and hash, even historical queries return an error. The RPC reads
+one saved row without reading undo or accepting wallet keys. See
+[Silent Payments usage and limits](silent-payments.md).
 
 `--fast-sync` (also `BITCOIN_RS_FAST_SYNC` or `fast_sync` in TOML) relaxes the block-download policy. The node targets 32 full-relay outbound peers instead of 8 (its two block-relay-only slots are unchanged). It fans block requests out as soon as two eligible outbound peers are connected instead of eight. It divides the 256-block download window across the eligible peers with a floor of 8 blocks per peer instead of 16; two peers get 128 each. The 8-block floor is reached at 32 peers. Fast sync raises the shared receive allowance from 64 MiB to 320 MiB and the shared block-image ingress allowance from 384 MiB to 2,176 MiB. The node uses this allowance in addition to the database cache. Consensus validation is unchanged. The mode is opt-in and its throughput has not been measured against the default.
 
@@ -240,17 +248,17 @@ curl -s --user "$(cat .bitcoin-rs/.cookie)" \
 
 For the tip hash only, use `getbestblockhash` with the same empty parameter list.
 
-[rpc-reference.md](rpc-reference.md) is generated from the RPC registry. It names each surface's honest state: `Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, or `Unimplemented`. The node has no in-tree wallet or private-key custody. Key-free descriptor/PSBT helpers remain available for external signers.
+[rpc-reference.md](rpc-reference.md) is generated from the RPC registry. It names each surface's support state: `Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, or `Unimplemented`. The node has no in-tree wallet or private-key custody. Key-free descriptor/PSBT helpers remain available for external signers.
 
 ## Capability state
 
-Index-backed queries expose the owner's capability state rather than treating unavailable data as empty. [contracts/indexing.md](contracts/indexing.md) owns the state vocabulary, readiness conditions, and exact query gating.
+Check which index a route uses before interpreting a miss. `/rest/tx` searches the mempool first. With `--txindex=false`, a miss returns HTTP 404 even for a confirmed transaction. That response does not prove absence from the chain. [contracts/indexing.md](contracts/indexing.md) defines index states, readiness, and query rules.
 
 ## Public consumers
 
 ### Esplora
 
-Public Esplora routes live under `/api`. Script/address routes require the applicable script-index capability. `/esplora` is the versioned backend superset; `/api/v1` belongs to the external mempool application, not this node.
+Public Esplora routes live under `/api`. Script/address routes require the applicable script-index capability. `/esplora` is the backend superset; `/api/v1` belongs to the external mempool application, not this node.
 
 Example regtest startup:
 
@@ -351,7 +359,7 @@ Startup replay distinguishes cold revalidation from recovery after an accepted c
 
 ## Validation engine
 
-`--validation-engine` (also `BITCOIN_RS_VALIDATION_ENGINE` or `validation_engine` in TOML) selects which script-verification engine validation runs on. The node resolves the setting once at startup and passes it to every script-verification seam. `--validation-mode` above is a separate policy and is unchanged. Layers run in the documented precedence: defaults, then config file, then environment, then CLI. An operator override at any of them wins over the layer below.
+`--validation-engine` (also `BITCOIN_RS_VALIDATION_ENGINE` or `validation_engine` in TOML) selects which script-verification engine validation runs on. The node resolves the setting once at startup and passes it to every script-verification seam. `--validation-mode` above is a separate policy and is unchanged.
 
 - `native` (default): the native Rust interpreter. It is compiled in every build.
 - `kernel`: Bitcoin Core's C++ engine (`libbitcoinkernel`). Requires a build with `--features kernel` (plus `cmake` and `libboost-dev`). The feature compiles kernel support in; the setting selects it.
@@ -390,7 +398,7 @@ cargo build --release -p bitcoin-rs --features p2mr-pqsig
 - `crates/consensus`, `crates/chain`, and `crates/node` library builds changed behavior. Their defaults used to compile **and implicitly select** `kernel`. They now compile nothing kernel-related and default to `native`. A library user who relied on the old kernel default must enable the `kernel` feature and select `validation_engine = "kernel"` (binary config, env, or CLI). A direct `bitcoin-rs-consensus` caller instead passes `ValidationEngine::Kernel` to the verify/parse entries described above.
 - To use bitcoinkernel, do both: build with `--features kernel` and set `validation_engine = "kernel"` (TOML), `BITCOIN_RS_VALIDATION_ENGINE=kernel` (env), or `--validation-engine kernel` (CLI).
 - Setting `kernel` without the feature fails at startup with the unsupported-build error above.
-- Bare `bitcoin-rs` runs native. The shipped Docker image compiles kernel support (`--features kernel`) and selects `kernel` at the **config-file** layer (`/etc/bitcoin-rs/default.toml`). Bare `docker run` therefore keeps today's kernel behavior. `BITCOIN_RS_VALIDATION_ENGINE=native` or a config file mounted over that one still overrides it without touching CMD. A CLI override (`--validation-engine`) replaces CMD wholesale under docker semantics, where `docker run IMAGE args` runs `bitcoin-rs args`. Going that route means repeating the whole argument list (`--config --data-dir --p2p-listen` included).
+- Bare `bitcoin-rs` runs native. The shipped Docker image compiles kernel support (`--features kernel`) and selects `kernel` at the **config-file** layer (`/etc/bitcoin-rs/default.toml`). Bare `docker run` therefore uses the kernel at startup. `BITCOIN_RS_VALIDATION_ENGINE=native` or a config file mounted over that one still overrides it without touching CMD. A CLI override (`--validation-engine`) replaces CMD wholesale under docker semantics, where `docker run IMAGE args` runs `bitcoin-rs args`. Going that route means repeating the whole argument list (`--config --data-dir --p2p-listen` included).
 - `--validation-mode fast` was removed. The supported modes are `full` and `assume-valid` (also `BITCOIN_RS_VALIDATION_MODE` or `validation_mode` in TOML). Starting in `full` mode forces a cold rebuild from block files if the stored chain has a durable attestation weaker than `Full`. This cold rebuild validates every script and requires an unpruned datadir. If your datadir was pruned, restart with `--validation-mode assume-valid` or resync.
 
 ## More

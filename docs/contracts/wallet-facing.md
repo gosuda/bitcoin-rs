@@ -9,7 +9,7 @@ Wallet keys, coin selection, and signing stay in the external process.
 ### `WF-01`: Public transports only
 
 - An external wallet talks to a running node through native Esplora HTTP at `/api`.
-- It also uses the wallet-free JSON-RPC methods declared in `MANIFEST` (`crates/wire/src/manifest.rs`).
+- It also uses the wallet-free JSON-RPC methods declared in `MANIFEST` (`crates/wire/src/registry.rs`).
 - The embeddable `Node` API (`crates/node/src/embed.rs`) is the in-process equivalent of the same facts, not a second surface.
 - The consumer gets no datadir access.
 - The consumer imports no `NodeState`, `UtxoSet`, index types, or other crate-internal handles.

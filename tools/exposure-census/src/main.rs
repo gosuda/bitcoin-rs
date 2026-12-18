@@ -1,10 +1,12 @@
 mod census;
 mod classify;
+mod dormant;
 mod evidence;
 mod legacy;
 mod snapshot;
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use serde::Serialize;
 use census::{
     Anchor, Breakdown, Census, DRAFT_REV, Error, MatchWriter, SCHEMA_VERSION, Totals, VECTOR_REV,
 };
+use dormant::Dormant;
 use evidence::Disclosures;
 use snapshot::{Format, SnapshotInfo};
 
@@ -37,6 +40,18 @@ struct Args {
         help = "Validated active-chain export, one raw hex block per line from genesis through the anchor (- for stdin)"
     )]
     blocks: Option<PathBuf>,
+    #[arg(
+        long,
+        requires_all = ["blocks", "mempool"],
+        help = "Minimum age in blocks for direct P2PK spends in the tip and mempool"
+    )]
+    dormant_blocks: Option<NonZeroU32>,
+    #[arg(
+        long,
+        requires = "dormant_blocks",
+        help = "Mempool export with one txid and raw transaction hex per line, separated by a space"
+    )]
+    mempool: Option<PathBuf>,
     #[arg(
         long,
         help = "Matching immutable UTXO snapshot; alone gives partial disclosure history"
@@ -88,9 +103,47 @@ struct Report {
     #[serde(flatten)]
     census: Breakdown,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dormant_p2pk: Option<Dormant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     published_utxo_total: Option<Totals>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy: Option<legacy::Comparison>,
+}
+
+fn replay_archive(
+    args: &Args,
+    anchor: Anchor,
+    coins: &CoinStore,
+    writer: &mut MatchWriter<'_>,
+) -> Result<(Option<Hash256>, Option<Dormant>), Error> {
+    let Some(path) = &args.blocks else {
+        return Ok((None, None));
+    };
+    let source: Box<dyn BufRead> = if path == Path::new("-") {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(BufReader::new(census::open_input(path)?))
+    };
+    let mut dormant = args.dormant_blocks.map(Dormant::new);
+    census::replay(
+        source,
+        census::Replay {
+            anchor,
+            coins,
+            writer,
+            dormant: dormant.as_mut(),
+        },
+    )?;
+    if let (Some(report), Some(path)) = (&mut dormant, &args.mempool) {
+        report.observe_mempool(path, coins, anchor.height)?;
+    }
+    let hash = hash_serialized_3_snapshot(&*coins.scan_snapshot()?, Some(anchor.height))?;
+    if args.utxo_hash.is_some_and(|expected| expected != hash) {
+        return Err(Error::Input(
+            "replayed UTXO commitment differs from --utxo-hash".into(),
+        ));
+    }
+    Ok((Some(hash), dormant))
 }
 
 fn run(args: &Args) -> Result<Report, Error> {
@@ -117,23 +170,7 @@ fn run(args: &Args) -> Result<Report, Error> {
     let coins = CoinStore::open(db.clone(), 32 << 20);
     let mut writer = MatchWriter::new(&*db);
     let complete = args.blocks.is_some();
-    let replay_hash = if let Some(path) = &args.blocks {
-        let source: Box<dyn BufRead> = if path == Path::new("-") {
-            Box::new(io::stdin().lock())
-        } else {
-            Box::new(BufReader::new(census::open_input(path)?))
-        };
-        census::replay(source, anchor, &coins, &mut writer)?;
-        let hash = hash_serialized_3_snapshot(&*coins.scan_snapshot()?, Some(anchor.height))?;
-        if args.utxo_hash.is_some_and(|expected| expected != hash) {
-            return Err(Error::Input(
-                "replayed UTXO commitment differs from --utxo-hash".into(),
-            ));
-        }
-        Some(hash)
-    } else {
-        None
-    };
+    let (replay_hash, dormant_p2pk) = replay_archive(args, anchor, &coins, &mut writer)?;
     let expected = args.utxo_hash.or(replay_hash);
     let mut first_pass = None;
     if !complete && let Some(path) = &args.snapshot {
@@ -205,6 +242,7 @@ fn run(args: &Args) -> Result<Report, Error> {
         utxo_basis,
         snapshot,
         census,
+        dormant_p2pk,
         published_utxo_total: anchor.published().then_some(Totals {
             outputs: 163_658_747,
             sats: 2_010_920_736_373_994,
