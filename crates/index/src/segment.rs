@@ -62,6 +62,67 @@ mod tests {
         );
     }
 
+    // PRJ-05, PRJ-08
+    #[test]
+    fn sealed_script_rows_follow_storage_order_before_ingestion() {
+        use super::tail::{Family, PrefixCut};
+
+        let mut rows = Vec::new();
+        let mut add = |id, slot, ordinal| {
+            rows.push((
+                Family::ScriptPost,
+                encode_script_post_key(0, id, slot).to_vec(),
+                encode_posting_items(&[PostingItem {
+                    delta_ordinal: ordinal,
+                    flags: POSTING_FLAG_FUNDING,
+                }]),
+            ));
+        };
+        add(2, 0, 17);
+        for ordinal in (0..=2048).rev() {
+            add(91, ordinal, ordinal);
+        }
+        add(91, 2049, 2048);
+        rows.push((
+            Family::ScriptPost,
+            encode_script_post_key(0, 2, 1).to_vec(),
+            vec![18, POSTING_FLAG_SPENDING, 0x80],
+        ));
+        let plan = PrefixCut {
+            next_ordinal: 2049,
+            rows,
+            script_hashes: [(2, [2; 32]), (91, [1; 32])].into_iter().collect(),
+            prefix_stats: [(2, ScriptStats::default()), (91, ScriptStats::default())]
+                .into_iter()
+                .collect(),
+            ..PrefixCut::default()
+        };
+
+        let sealed = super::sealed_rows(&plan, 7);
+        for rows in [&sealed.dict, &sealed.stats, &sealed.post] {
+            assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
+        let keys: Vec<_> = sealed
+            .post
+            .iter()
+            .map(|(key, _)| decode_script_post_chunk_key(key))
+            .collect();
+        assert_eq!(
+            keys,
+            [Some((7, 0, 2048)), Some((7, 0, 0)), Some((7, 1, 17))]
+        );
+        assert_eq!(
+            decode_chunk_postings(2048, &sealed.post[0].1),
+            Some(vec![(2048, POSTING_FLAG_FUNDING); 2])
+        );
+        let earlier: Vec<_> = (0..2048).map(|n| (n, POSTING_FLAG_FUNDING)).collect();
+        assert_eq!(decode_chunk_postings(0, &sealed.post[1].1), Some(earlier));
+        assert_eq!(
+            decode_chunk_postings(17, &sealed.post[2].1),
+            Some(vec![(17, POSTING_FLAG_FUNDING)])
+        );
+    }
+
     // PRJ-08, IDX-12
     #[test]
     fn history_pages_walk_more_than_256_posting_chunks() -> Result<(), crate::portable::TestError> {
@@ -2657,11 +2718,22 @@ fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
         tx_dir: Vec::new(),
         spend_dir: Vec::new(),
         filters: Vec::new(),
-        dict: Vec::new(),
-        post: Vec::new(),
-        stats: Vec::new(),
+        dict: Vec::with_capacity(plan.script_hashes.len()),
+        post: Vec::with_capacity(plan.script_hashes.len()),
+        stats: Vec::with_capacity(plan.prefix_stats.len()),
     };
-    let mut posts: hashbrown::HashMap<u32, Vec<format::PostingItem>> = hashbrown::HashMap::new();
+    let mut prefix_scripts: Vec<([u8; 32], u32)> = plan
+        .script_hashes
+        .iter()
+        .map(|(&old_id, &hash)| (hash, old_id))
+        .collect();
+    prefix_scripts.sort_unstable();
+    let positions: hashbrown::HashMap<_, _> = prefix_scripts
+        .iter()
+        .enumerate()
+        .map(|(slot, &(_, old_id))| (old_id, slot))
+        .collect();
+    let mut posts = vec![smallvec::SmallVec::new(); prefix_scripts.len()];
     for (family, key, value) in &plan.rows {
         let target = match family {
             tail::Family::TxDir => Some(&mut out.tx_dir),
@@ -2672,11 +2744,10 @@ fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
         };
         match (family, target) {
             (tail::Family::ScriptPost, _) => {
-                if let (Some((_, old_id, _)), Some(items)) = (
-                    format::decode_script_post_key(key),
-                    format::decode_posting_items(value),
-                ) {
-                    posts.entry(old_id).or_default().extend(items);
+                if let Some((_, old_id, _)) = format::decode_script_post_key(key)
+                    && let Some(&slot) = positions.get(&old_id)
+                {
+                    format::append_tail_postings(value, &mut posts[slot]);
                 }
             }
             (_, Some(rows)) => {
@@ -2688,18 +2759,12 @@ fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
         }
     }
 
-    let mut prefix_scripts: Vec<([u8; 32], u32)> = plan
-        .script_hashes
-        .iter()
-        .map(|(&old_id, &hash)| (hash, old_id))
-        .collect();
-    prefix_scripts.sort_unstable();
-    let mut new_ids = hashbrown::HashMap::<u32, u32>::new();
+    drop(positions);
+
     for (dense, (hash, old_id)) in prefix_scripts.into_iter().enumerate() {
         let Ok(new_id) = u32::try_from(dense) else {
             continue;
         };
-        new_ids.insert(old_id, new_id);
         out.dict.push((
             format::encode_script_dict_key(gen_id, &hash).to_vec(),
             format::encode_script_dict_value(new_id).to_vec(),
@@ -2712,23 +2777,25 @@ fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
         }
     }
 
-    for (old_id, mut items) in posts {
-        let Some(&new_id) = new_ids.get(&old_id) else {
+    for (dense, mut items) in posts.into_iter().enumerate() {
+        let Ok(new_id) = u32::try_from(dense) else {
             continue;
         };
         items.sort_unstable_by_key(|item| item.delta_ordinal);
         let mut last_ordinal = 0u32;
-        let mut repacked = Vec::with_capacity(items.len());
+        let first_chunk = out.post.len();
+        let mut chunker = format::PostingChunker::new(gen_id, new_id);
         for item in items {
             let delta = item.delta_ordinal.saturating_sub(last_ordinal);
             last_ordinal = item.delta_ordinal;
-            repacked.push(format::PostingItem {
-                delta_ordinal: delta,
-                flags: item.flags,
-            });
+            if let Some(row) = chunker.push(delta, item.flags) {
+                out.post.push(row);
+            }
         }
-        out.post
-            .extend(format::chunk_postings(gen_id, new_id, repacked));
+        if let Some(row) = chunker.finish() {
+            out.post.push(row);
+        }
+        out.post[first_chunk..].reverse();
     }
     out
 }
@@ -2792,14 +2859,7 @@ fn ingest_cut<S: bitcoin_rs_storage::KvStore>(
 ) -> Result<(), crate::IndexError> {
     let coverage = Coverage::new(plan.first, plan.cut, plan.cut_hash);
     let mut rows = sealed_rows(&plan, gen_id);
-    for list in [
-        &mut rows.tx_dir,
-        &mut rows.spend_dir,
-        &mut rows.filters,
-        &mut rows.dict,
-        &mut rows.post,
-        &mut rows.stats,
-    ] {
+    for list in [&mut rows.tx_dir, &mut rows.spend_dir, &mut rows.filters] {
         list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
