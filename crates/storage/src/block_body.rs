@@ -1,10 +1,10 @@
 use crate::durable_head::BodyExtent;
 use bitcoin_rs_consensus::primitives::{BlockBodyMetadata, Hash256, varint};
 
-use crate::block_file::FlatFileBlockReader;
+use crate::block_file::{FlatFileBlockReader, stage_block_file_max_height};
 use crate::{
     BlockFilePosition, FlatFileBlockStore, KvSnapshot, KvStore, StorageError,
-    block_file_max_height_key, decode_block_file_max_height, encode_block_file_max_height,
+    block_file_max_height_key,
 };
 
 use std::sync::Arc;
@@ -283,6 +283,21 @@ fn locator_read_error(error: crate::BoundedReadError) -> StorageError {
         }
         error => StorageError::backend(error.to_string()),
     }
+}
+
+pub(crate) fn indexed_position_bounded(
+    index: &dyn KvStore,
+    key: &[u8],
+    height: u32,
+) -> Result<Option<BlockFilePosition>, StorageError> {
+    let row = index
+        .get_bounded(
+            crate::pruning::BLOCK_DATA_CF,
+            key,
+            BlockFilePosition::ENCODED_LEN,
+        )
+        .map_err(locator_read_error)?;
+    decode_body_position(height, row.as_deref())
 }
 
 fn check_body_len(
@@ -618,20 +633,14 @@ impl<S: KvStore> BlockBodyStore for IndexedBlockBodyStore<S> {
         if existing == Some(position) {
             return Ok(());
         }
-        let max_height_key = block_file_max_height_key(position.file_no);
-        let max_height = self
-            .index
-            .get(crate::pruning::BLOCK_DATA_CF, &max_height_key)?
-            .as_deref()
-            .and_then(decode_block_file_max_height)
-            .map_or(height, |previous| previous.max(height));
         let mut batch = self.index.new_batch();
         batch.put(crate::pruning::BLOCK_DATA_CF, &key, &position.encode());
-        batch.put(
-            crate::pruning::BLOCK_DATA_CF,
-            &max_height_key,
-            &encode_block_file_max_height(max_height),
-        );
+        let _ = stage_block_file_max_height(
+            &*self.index,
+            &mut batch,
+            &block_file_max_height_key(position.file_no),
+            height,
+        )?;
         self.index.write_deferred(batch)
     }
 
@@ -767,7 +776,18 @@ mod body_position_prefetch_tests {
     struct ReadCounts {
         unbounded_copies: AtomicUsize,
         bounded_locators: AtomicUsize,
+        guarded_body_puts: AtomicUsize,
         before_write: parking_lot::Mutex<Option<BeforeIndexWrite>>,
+    }
+
+    impl ReadCounts {
+        fn run_before_write(&self) -> Result<(), StorageError> {
+            let before_write = self.before_write.lock().take();
+            if let Some(before_write) = before_write {
+                before_write()?;
+            }
+            Ok(())
+        }
     }
 
     struct AccountedReads<S>(S, Arc<ReadCounts>, BoundedSupport);
@@ -775,6 +795,18 @@ mod body_position_prefetch_tests {
     impl KvStore for AccountedReads<RocksDbStore> {
         fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
             self.0.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, BoundedReadError> {
+            match self.2 {
+                BoundedSupport::Unsupported => Err(BoundedReadError::Unsupported),
+                BoundedSupport::Forwarded => self.0.get_bounded(cf, key, max_bytes),
+            }
         }
 
         fn iter_prefix(&self, cf: ColumnFamily, prefix: &[u8]) -> Result<KvIter<'_>, StorageError> {
@@ -796,11 +828,12 @@ mod body_position_prefetch_tests {
         }
 
         fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
-            let before_write = self.1.before_write.lock().take();
-            if let Some(before_write) = before_write {
-                before_write()?;
-            }
             self.0.write(batch)
+        }
+
+        fn write_deferred(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+            self.1.run_before_write()?;
+            self.0.write_deferred(batch)
         }
 
         fn write_durable_if(
@@ -808,6 +841,23 @@ mod body_position_prefetch_tests {
             conditions: &[WriteCondition<'_>],
             batch: BufferedWriteBatch,
         ) -> Result<bool, StorageError> {
+            self.1.run_before_write()?;
+            self.1.guarded_body_puts.fetch_add(
+                batch
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(
+                            op,
+                            crate::BatchOp::Put {
+                                cf: ColumnFamily::BlockBodies,
+                                ..
+                            }
+                        )
+                    })
+                    .count(),
+                Ordering::SeqCst,
+            );
             self.0.write_durable_if(conditions, batch)
         }
 
@@ -1060,6 +1110,297 @@ mod body_position_prefetch_tests {
             Some(body.as_slice()),
             "a bounded read copies whatever its own limit admits"
         );
+        Ok(())
+    }
+
+    // CMT-02, RCV-02, RCV-03
+    #[test]
+    fn head_receipt_reuses_only_same_store_body_rows_across_restart() -> TestResult {
+        use crate::{
+            AcceptedPrefix, CoinStore, CommitAuthority, DurableHead, DurableHeadStore,
+            KvDurableHeadStore,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("index");
+        let first = Hash256::from_le_bytes(&[1; 32]);
+        let second = Hash256::from_le_bytes(&[2; 32]);
+        let fork = Hash256::from_le_bytes(&[3; 32]);
+        let head = {
+            let hooks: Arc<ReadCounts> = Arc::default();
+            let index = Arc::new(AccountedReads(
+                RocksDbStore::open(&path)?,
+                Arc::clone(&hooks),
+                BoundedSupport::Forwarded,
+            ));
+            let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+            let bodies = IndexedBlockBodyStore::new(Arc::clone(&index), files);
+            bodies.persist_block_body(5, first, b"early")?;
+            bodies.persist_block_body(9, fork, b"fork")?;
+            let early = bodies
+                .block_position(5, first)?
+                .ok_or(TestError::Missing("early body"))?;
+            let isolated = bodies
+                .stage_block_body(6, second, b"isolated")?
+                .ok_or(TestError::Missing("isolated body"))?;
+            assert_eq!(bodies.block_position(6, second)?, None);
+            let head = DurableHead {
+                commit_id: 1,
+                height: 6,
+                tip: second,
+                chain_tx_count: 7,
+                body_extent: bodies.sync_extent()?,
+                undo_extent: None,
+            };
+            let coins = Arc::new(CoinStore::open(index.clone(), 64 * 1024 * 1024));
+            let authority = CommitAuthority::new(index, coins);
+            authority
+                .commit_prefix(AcceptedPrefix {
+                    expected_head: None,
+                    next_head: head,
+                    undo_rows: Vec::new(),
+                    body_rows: vec![(5, first, early), (6, second, isolated)],
+                    attestation: None,
+                })
+                .unwrap_or_else(|error| panic!("commit: {error}"));
+            assert_eq!(hooks.guarded_body_puts.load(Ordering::SeqCst), 1);
+            head
+        };
+
+        let index = Arc::new(RocksDbStore::open(path)?);
+        assert_eq!(KvDurableHeadStore::new(index.clone()).load()?, Some(head));
+        let files = Arc::new(FlatFileBlockStore::open_with_committed_extent(
+            temp.path(),
+            head.body_extent.ok_or(TestError::Missing("body extent"))?,
+            &*index,
+        )?);
+        let bodies = IndexedBlockBodyStore::new(index.clone(), files);
+        for (height, hash, expected) in [
+            (5, first, b"early".as_slice()),
+            (6, second, b"isolated".as_slice()),
+            (9, fork, b"fork".as_slice()),
+        ] {
+            assert_eq!(
+                bodies.load_block_body(height, hash)?.as_deref(),
+                Some(expected)
+            );
+        }
+        let maximum = index.get(ColumnFamily::BlockBodies, &block_file_max_height_key(0))?;
+        assert_eq!(maximum.as_deref(), Some(9_u32.to_le_bytes().as_slice()));
+        Ok(())
+    }
+
+    // CMT-02, RCV-02
+    #[test]
+    fn a_separate_body_store_does_not_substitute_for_the_head_index() -> TestResult {
+        use crate::{AcceptedPrefix, CoinStore, CommitAuthority, DurableHead, MemoryKvStore};
+
+        let temp = tempfile::tempdir()?;
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let source = IndexedBlockBodyStore::new(Arc::new(MemoryKvStore::new()), files.clone());
+        let index = Arc::new(MemoryKvStore::new());
+        let target = IndexedBlockBodyStore::new(index.clone(), files);
+        let hash = Hash256::from_le_bytes(&[8; 32]);
+        target.persist_block_body(3, Hash256::from_le_bytes(&[3; 32]), b"old")?;
+        source.persist_block_body(8, hash, b"new")?;
+        let position = source
+            .block_position(8, hash)?
+            .ok_or(TestError::Missing("source body"))?;
+        assert_eq!(target.block_position(8, hash)?, None);
+        let coins = Arc::new(CoinStore::open(index.clone(), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(index.clone(), coins);
+        authority
+            .commit_prefix(AcceptedPrefix {
+                expected_head: None,
+                next_head: DurableHead {
+                    commit_id: 1,
+                    height: 8,
+                    tip: hash,
+                    chain_tx_count: 9,
+                    body_extent: source.sync_extent()?,
+                    undo_extent: None,
+                },
+                undo_rows: Vec::new(),
+                body_rows: vec![(8, hash, position)],
+                attestation: None,
+            })
+            .unwrap_or_else(|error| panic!("commit: {error}"));
+        assert_eq!(
+            target.load_block_body(8, hash)?.as_deref(),
+            Some(b"new".as_slice())
+        );
+        let maximum = index.get(ColumnFamily::BlockBodies, &block_file_max_height_key(0))?;
+        assert_eq!(maximum.as_deref(), Some(8_u32.to_le_bytes().as_slice()));
+        Ok(())
+    }
+
+    fn staged_body_prefix(
+        bodies: &dyn BlockBodyStore,
+        height: u32,
+        hash: Hash256,
+    ) -> TestResult<crate::AcceptedPrefix> {
+        let position = bodies
+            .stage_block_body(height, hash, b"staged")?
+            .ok_or(TestError::Missing("staged body position"))?;
+        Ok(crate::AcceptedPrefix {
+            expected_head: None,
+            next_head: crate::DurableHead {
+                commit_id: 1,
+                height,
+                tip: hash,
+                chain_tx_count: u64::from(height) + 1,
+                body_extent: bodies.sync_extent()?,
+                undo_extent: Some((height, hash)),
+            },
+            undo_rows: vec![(height, hash, Bytes::from_static(b"undo"))],
+            body_rows: vec![(height, hash, position)],
+            attestation: None,
+        })
+    }
+
+    // CMT-02, RCV-02
+    #[test]
+    fn concurrent_locator_insert_or_replacement_rejects_the_entire_prefix() -> TestResult {
+        use crate::{
+            CoinStore, CommitAuthority, CommitError, DurableHeadStore, KvDurableHeadStore,
+        };
+
+        let hash = Hash256::from_le_bytes(&[7; 32]);
+        for existing in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let hooks: Arc<ReadCounts> = Arc::default();
+            let index = Arc::new(AccountedReads(
+                RocksDbStore::open(temp.path().join("index"))?,
+                Arc::clone(&hooks),
+                BoundedSupport::Forwarded,
+            ));
+            let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+            let bodies = Arc::new(IndexedBlockBodyStore::new(index.clone(), files));
+            bodies.persist_block_body(9, Hash256::from_le_bytes(&[9; 32]), b"fork")?;
+            if existing {
+                bodies.persist_block_body(7, hash, b"old")?;
+            }
+            let prefix = staged_body_prefix(&*bodies, 7, hash)?;
+            let coins = Arc::new(CoinStore::open(index.clone(), 64 * 1024 * 1024));
+            let authority = CommitAuthority::new(index.clone(), coins);
+            *hooks.before_write.lock() = Some(Box::new({
+                let bodies = Arc::clone(&bodies);
+                move || bodies.persist_block_body(7, hash, b"concurrent")
+            }));
+            let result = authority.commit_prefix(prefix.clone());
+            assert!(matches!(result, Err(CommitError::PreconditionFailed)));
+            assert_eq!(KvDurableHeadStore::new(index.clone()).load()?, None);
+            assert_eq!(
+                index.get(ColumnFamily::UtxoMeta, crate::SCRIPT_ATTESTATION_KEY)?,
+                None
+            );
+            assert_eq!(bodies.undo_record(7, hash)?, None);
+            assert_eq!(
+                bodies.load_block_body(7, hash)?.as_deref(),
+                Some(b"concurrent".as_slice())
+            );
+            authority
+                .commit_prefix(prefix)
+                .unwrap_or_else(|error| panic!("commit with stable locator: {error}"));
+            assert_eq!(
+                bodies.load_block_body(7, hash)?.as_deref(),
+                Some(b"staged".as_slice())
+            );
+        }
+        Ok(())
+    }
+
+    // CMT-02, RCV-02
+    #[test]
+    fn unsupported_locator_reads_reject_the_entire_prefix() -> TestResult {
+        use crate::{CoinStore, CommitAuthority, CommitError};
+
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(AccountedReads(
+            RocksDbStore::open(temp.path().join("index"))?,
+            Arc::default(),
+            BoundedSupport::Unsupported,
+        ));
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let bodies = IndexedBlockBodyStore::new(index.clone(), files);
+        let hash = Hash256::from_le_bytes(&[7; 32]);
+        bodies.persist_block_body(7, hash, b"staged")?;
+        let prefix = staged_body_prefix(&bodies, 7, hash)?;
+        let coins = Arc::new(CoinStore::open(index.clone(), 64 * 1024 * 1024));
+        let authority = CommitAuthority::new(index.clone(), coins);
+        assert!(matches!(
+            authority.commit_prefix(prefix),
+            Err(CommitError::Storage(StorageError::Backend(_)))
+        ));
+        assert_eq!(
+            index.get(
+                ColumnFamily::UtxoMeta,
+                crate::durable_head::DURABLE_HEAD_KEY
+            )?,
+            None
+        );
+        assert_eq!(bodies.undo_record(7, hash)?, None);
+        assert_eq!(
+            bodies.load_block_body(7, hash)?.as_deref(),
+            Some(b"staged".as_slice())
+        );
+        Ok(())
+    }
+
+    // CMT-02, RCV-02
+    #[test]
+    fn deletion_of_a_deferred_locator_or_file_maximum_fences_the_whole_head_batch() -> TestResult {
+        use crate::{
+            AcceptedPrefix, CoinStore, CommitAuthority, CommitError, DurableHead, DurableHeadStore,
+            KvDurableHeadStore,
+        };
+
+        let hash = Hash256::from_le_bytes(&[7; 32]);
+        for key in [
+            crate::pruning::block_body_key(7, hash).to_vec(),
+            block_file_max_height_key(0).to_vec(),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let hooks: Arc<ReadCounts> = Arc::default();
+            let index = Arc::new(AccountedReads(
+                RocksDbStore::open(temp.path().join("index"))?,
+                Arc::clone(&hooks),
+                BoundedSupport::Forwarded,
+            ));
+            let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+            let bodies = IndexedBlockBodyStore::new(index.clone(), files);
+            bodies.persist_block_body(7, hash, b"body")?;
+            let position = bodies
+                .block_position(7, hash)?
+                .ok_or(TestError::Missing("body locator"))?;
+            let head = DurableHead {
+                commit_id: 1,
+                height: 7,
+                tip: hash,
+                chain_tx_count: 8,
+                body_extent: bodies.sync_extent()?,
+                undo_extent: Some((7, hash)),
+            };
+            let coins = Arc::new(CoinStore::open(index.clone(), 64 * 1024 * 1024));
+            let authority = CommitAuthority::new(index.clone(), coins);
+            let mut deletion = index.new_batch();
+            deletion.delete(ColumnFamily::BlockBodies, &key);
+            *hooks.before_write.lock() = Some(Box::new({
+                let index = index.clone();
+                move || index.0.write_durable(deletion)
+            }));
+            let result = authority.commit_prefix(AcceptedPrefix {
+                expected_head: None,
+                next_head: head,
+                undo_rows: vec![(7, hash, Bytes::from_static(b"undo"))],
+                body_rows: vec![(7, hash, position)],
+                attestation: None,
+            });
+            assert!(matches!(result, Err(CommitError::PreconditionFailed)));
+            assert_eq!(index.get(ColumnFamily::BlockBodies, &key)?, None);
+            assert_eq!(KvDurableHeadStore::new(index).load()?, None);
+            assert_eq!(bodies.undo_record(7, hash)?, None);
+        }
         Ok(())
     }
 
@@ -1465,6 +1806,28 @@ mod persist_atomicity_tests {
     use super::*;
     use crate::RocksDbStore;
     use crate::test_support::{TestError, TestResult};
+
+    // RCV-02
+    #[test]
+    fn a_deferred_body_cannot_overwrite_a_malformed_pruning_maximum() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let index = Arc::new(crate::MemoryKvStore::new());
+        let files = Arc::new(FlatFileBlockStore::open(temp.path())?);
+        let store = IndexedBlockBodyStore::new(index.clone(), files);
+        let key = block_file_max_height_key(0);
+        let cf = crate::pruning::BLOCK_DATA_CF;
+        let mut batch = index.new_batch();
+        batch.put(cf, &key, b"bad");
+        index.write_durable(batch)?;
+        let hash = Hash256::from_le_bytes(&[5; 32]);
+        assert!(matches!(
+            store.persist_block_body(5, hash, b"new"),
+            Err(StorageError::IncompatibleData(_))
+        ));
+        assert_eq!(index.get(cf, &key)?.as_deref(), Some(b"bad".as_slice()));
+        assert_eq!(store.block_position(5, hash)?, None);
+        Ok(())
+    }
 
     #[test]
     fn concurrent_persists_keep_the_file_height_maximum() -> TestResult {

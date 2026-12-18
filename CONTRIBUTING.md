@@ -23,7 +23,7 @@ From the repository root, install and select stable:
 rustup toolchain install stable --component rustfmt --component clippy
 rustup override set stable
 cargo install --locked cargo-deny
-cargo install --locked cargo-nextest --version 0.9.152  # optional: speeds the test lanes up; ci-pr.sh falls back to cargo test
+cargo install --locked cargo-nextest --version 0.9.154  # optional; ci-pr.sh falls back to cargo test
 ```
 
 [`rust-toolchain.toml`](rust-toolchain.toml), CI, pre-commit hooks, and the
@@ -36,20 +36,18 @@ job set.
 
 ## Pull-request verification
 
-[`.depot/workflows/ci.yml`](.depot/workflows/ci.yml) runs for pull requests
-against any base branch (including stacked PRs), on merge-group requests, and
-for pushes to `main`. PR green is fast feedback only: `fmt`, `deny`,
-`contracts`, `clippy`, and `test-crates` passed while `book`, `test-binary`,
-and `test-workspace` are skipped. Merge-group green adds those three heavy
-lanes as the pre-main integration signal; main checks are post-merge
-evidence. Every lane fails fast at its first failing profile. Every gate
-command lives in [`scripts/ci-pr.sh`](scripts/ci-pr.sh), which CI, the
-pre-commit hooks, and this guide all invoke:
+[CI](.github/workflows/ci.yml) runs on GitHub Actions with Depot runners.
+It checks pull requests from forks and this repository against any base,
+including stacked branches. A base change starts a new check. A title or
+description change alone does not cancel or replace it. The PR jobs in
+this workflow have a limit of 10 minutes each, excluding queue time.
+
+Run the Rust profiles locally with [`scripts/ci-pr.sh`](scripts/ci-pr.sh):
 
 ```sh
 ./scripts/ci-pr.sh fmt            # format check
 ./scripts/ci-pr.sh clippy [lane]     # kernel-free Clippy profiles, optional lane: services, node-runtime
-./scripts/ci-pr.sh test-crates [lane] # per-crate profiles, optional lane: silent-payments, storage, consensus-chain, node-wire
+./scripts/ci-pr.sh test-crates [lane] # per-crate tests; selectors below
 ./scripts/ci-pr.sh test-binary    # binary profile
 ./scripts/ci-pr.sh test-workspace # workspace kernel-free pass
 ./scripts/ci-pr.sh test           # every test lane in sequence, smallest first
@@ -59,6 +57,12 @@ pre-commit hooks, and this guide all invoke:
 ./scripts/ci-pr.sh deep           # every profile, collecting all failures
 ./scripts/ci-pr.sh all            # fmt + deep + deny + contracts
 ```
+
+`test-crates` accepts `silent-payments`, `storage-engine`, `index`,
+`consensus-chain`, `node`, and `wire`. CI runs them separately.
+Use `storage` to run `storage-engine` and `index` together, or `node-wire`
+to run `node` and `wire`. Omit the selector to run all six.
+A failing profile stops its PR job. Other matrix jobs keep running.
 
 In CI the test lanes run under cargo-nextest's pooled scheduler and link
 with mold (`bash scripts/ci-setup.sh apt nextest` installs both: `apt`
@@ -91,25 +95,15 @@ bypassing the queue are disallowed for standard pull requests.
 
 The merge queue enforces the integration contract on the latest combined ref
 (`merge_group`) before updating `dev`:
-- **PR green (`pull_request`)**: Fast feedback only. `ci-gate` requires `fmt`,
-  `deny`, `contracts`, `clippy`, and `test-crates`; `book`, `test-binary`,
-  `test-workspace`, and kernel/native checks are skipped to keep feedback fast
-  (<3 min).
-- **Merge-group green (`merge_group`)**: Pre-dev integration eligibility.
-  `deep-gate` in [`deep.yml`](.depot/workflows/deep.yml) requires the
-  `tests` matrix (`test-binary`, `test-workspace`), `book`, and `kernel`
-  (consensus kernel clippy with kernel-oracle parity, plus full-node
-  kernel clippy); `ci-gate` keeps requiring the PR lane.
-- **Main green (`push`)**: Post-merge historical evidence. Pushes to `main`
-  run the extended campaigns and reference verifications in
-  [`deep.yml`](.depot/workflows/deep.yml).
-
-Depot CI owns same-repository pull requests, merge groups, main pushes,
-compatibility schedules, and manual validation runs. GitHub Actions runs
-the fork pull-request fallback in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). Both paths use only
-explicit `depot-ubuntu-24.04` runner sizes and keep the same validation
-commands. Their pull-request conditions do not overlap.
+- **Pull request**: `ci-gate` requires lint, the test and Clippy matrix,
+  fuzz, both template-provider checks, deployment checks, and the exposure
+  explorer. Steps can exit early for unrelated paths. A failed comparison
+  fails the job.
+- **Merge group**: `ci-gate` requires lint, the matrix, and the fuzz
+  lockfile check. [Deep](.github/workflows/deep.yml) adds the book,
+  binary, workspace, and kernel checks. `deep-gate` requires all four.
+- **Push to main**: CI runs all jobs. Deep also requires the pinned Rust
+  checks and the Core comparison.
 
 GitHub Actions also owns Pages publication, which uses the `github-pages`
 environment, and the daily fuzz campaign, which publishes to the separate
@@ -123,18 +117,6 @@ them use Depot runners; the IBD check uses `depot-ubuntu-24.04-4` so its
 measurements keep one host size. Keep these publication
 permissions separate from read-only validation: only the publish job of each
 workflow gets write permissions.
-
-[`.depot/workflows/ci.yml`](.depot/workflows/ci.yml) publishes the `ci-gate`
-aggregate job: it needs `lint`, `fuzz`, `template-provider`,
-`template-provider-image`, `deploy`, and `lane`. It fails unless `lint` and
-`lane` succeed. It accepts the other four as `success` or `skipped` because
-they are event-gated to pull requests and manual runs (on pull requests their
-jobs return early success when the touched paths do not match).
-
-[`.depot/workflows/deep.yml`](.depot/workflows/deep.yml) publishes the
-`deep-gate` aggregate job: it needs `tests`, `book`, `kernel`, and `pinned`,
-requires the first three to succeed, and accepts `pinned` as `success` or
-`skipped` because it is event-gated.
 
 The repository rulesets do not currently require these gates by name. The
 remaining owner step is requiring `ci-gate` on pull requests and `deep-gate`
@@ -179,18 +161,11 @@ commands of the chapters, so they go stale together.
 
 ## Post-merge CI lanes
 
-[`.depot/workflows/deep.yml`](.depot/workflows/deep.yml) runs kernel-enabled
-tests and the main-only verification lanes. It triggers on pushes to `main` and
-on manual dispatch. The lanes are bench smoke, native-script evidence, the
-kernel oracle, and Core differential. Bench smoke
-includes the witness-activation kernel regression and the SegWit-v0 kernel
-oracle.
-Pull-request-triggered checks are defined in
-[`.depot/workflows/ci.yml`](.depot/workflows/ci.yml). The `fuzz`
-and `template-provider` jobs start on every pull request and on manual
-dispatch; on pull requests each validation step is path-gated and also
-covers shared workspace and crate manifests, while manual dispatch runs
-every step.
+[Deep](.github/workflows/deep.yml) runs on merge groups, pushes to `main`,
+and manual dispatch. Only pushes and manual runs execute the `pinned`
+matrix and the full kernel tests. The `script` lane includes witness
+activation and the SegWit-v0 kernel oracle. The `core-differential` lane
+compares the node with the pinned Core release.
 
 ### Full-node feature set
 
@@ -224,9 +199,7 @@ would skip them rather than run the oracle checks.
 
 ### Kernel-enabled checks
 
-The `bench-smoke` job in `main.yml` installs the native prerequisites and runs
-the witness-activation kernel regression plus the SegWit-v0 kernel oracle with
-retained diagnostics.
+On merge groups, the `kernel` job in [`deep.yml`](.github/workflows/deep.yml) runs kernel clippy and the kernel oracle parity tests; on `main` pushes and manual runs, the pinned `script` lane in the same workflow also runs the witness-activation kernel regression and the SegWit-v0 kernel oracle.
 
 ### Fuzzing
 
@@ -241,9 +214,9 @@ cargo install cargo-fuzz
 cargo +nightly fuzz run block_validate --target x86_64-unknown-linux-gnu -- -runs=10000
 ```
 
-[`ci.yml`](.depot/workflows/ci.yml) compiles every fuzz
-target on pull requests that touch `fuzz/**` or any `Cargo.toml`; the scheduled campaign is defined in
-[`.github/workflows/daily-fuzz.yml`](.github/workflows/daily-fuzz.yml). See
+[CI](.github/workflows/ci.yml) builds all fuzz targets for changes to the
+harness, crate sources, test data, manifests, or shared build inputs.
+[Daily fuzz](.github/workflows/daily-fuzz.yml) runs the targets. See
 [`fuzz/README.md`](fuzz/README.md) for local fuzzing, the
 [campaign automation](fuzz/README.md#campaign-automation),
 and the companion [corpus repository](https://github.com/gosuda/bitcoin-rs-fuzz-corpus).
@@ -269,7 +242,7 @@ Each lane also runs `cargo deny check bans` against the mutated lockfile.
 Optional native storage backends are owned by the named feature matrix, not
 this script.
 CI runs these endpoints in the scheduled/manual
-[`scheduled.yml`](.depot/workflows/scheduled.yml).
+[`scheduled.yml`](.github/workflows/scheduled.yml).
 
 ### Bitcoin Core differential
 
@@ -295,7 +268,7 @@ scripts/check-feature-matrix.sh pure   # kernel-free and C++-engine-free crate r
 ```
 
 CI runs the matrix and the MSRV gate in the scheduled/manual
-[`scheduled.yml`](.depot/workflows/scheduled.yml).
+[`scheduled.yml`](.github/workflows/scheduled.yml).
 
 ## Architecture and contribution scope
 
@@ -330,7 +303,7 @@ lifecycle decisions; contributors can follow this lightweight path:
    dedicated `research/<topic>` branch cut from a recorded `dev` commit rather
    than merging them into `dev`. Keep competing proposals in separate topic
    branches, sync `dev` into `research/<topic>` by controlled merge or rebase,
-   and target topic PRs at `research/<topic>` (the lint job fails for direct `research/*`
+   and target `experiment/*` PRs at `research/<topic>` (the lint job fails for direct `research/*` or `experiment/*`
    PRs against `dev` or `main`). Read-only analytics and justified
    non-consensus extensions may target `dev` behind small, reversible,
    default-off PRs with zero consensus impact. State which existing crate and

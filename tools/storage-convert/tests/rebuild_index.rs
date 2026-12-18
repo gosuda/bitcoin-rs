@@ -15,6 +15,7 @@ use bitcoin_rs_index::segment::{
     append_tail_block, meta_gen_key, seal_tail_generation,
 };
 use bitcoin_rs_index::{IndexCapability, IndexWatermark, IndexWriter};
+use bitcoin_rs_storage::checkpoint::current_schema_bytes;
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
@@ -64,7 +65,7 @@ fn parse_rebuild_report(output: &Output) -> TestResult<RebuildIndexReport> {
 fn seeded_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
     let scripthash = bitcoin_rs_index::ScriptHash::from_script_bytes(&[0x51, 0x01]);
@@ -158,14 +159,18 @@ fn rebuild_index_is_idempotent_on_a_reset_datadir() -> TestResult {
 fn rebuild_index_refuses_an_unknown_epoch() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = seeded_datadir(root.path())?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "9\n")?;
-    let output = rebuild(&datadir)?;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("epoch"),
-        "refusal must name the epoch problem: {stderr}"
-    );
+    for epoch in [8, 10] {
+        fs::write(datadir.join("CURRENT_SCHEMA"), format!("{epoch}\n"))?;
+        let output = rebuild(&datadir)?;
+        assert!(!output.status.success(), "accepted epoch {epoch}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("epoch"),
+            "refusal must name the epoch problem: {stderr}"
+        );
+        let store = RocksDbStore::open(datadir.join("txindex"))?;
+        assert_eq!(count_rows(&store, ColumnFamily::ScriptLive)?, 3);
+    }
     Ok(())
 }
 
@@ -174,7 +179,7 @@ fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -205,7 +210,7 @@ fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> 
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -222,7 +227,7 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("chainstate"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let cs_store = RocksDbStore::open(datadir.join("chainstate"))?;
     drop(cs_store);
 
@@ -670,7 +675,7 @@ fn prepare_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("blocks"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     drop(store);
     Ok(datadir)
@@ -1581,7 +1586,7 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
     drop(store);
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     symlink(&victim, datadir.join("txindex"))?;
     let output = rebuild(&datadir)?;
     assert!(

@@ -53,7 +53,7 @@ BIP30 forbids a second live transaction with a txid that already has live output
 - When scanning, `handles.utxo.has_live_outputs_for_txid` flags any duplicate; only then does `bip30::check_duplicate_txid` in `crates/consensus/src/bip30.rs` run, which exempts exactly the two historical duplicate-coinbase blocks at heights 91,842 and 91,880 (`BIP30_DUPLICATE_TXID_EXCEPTIONS` in `crates/consensus/src/bip30.rs`).
 - `check_bip34` in `crates/chain/src/connect.rs` runs when `network.is_bip34_active(height)` and delegates to `bip34::check_bip34` in `crates/consensus/src/bip34.rs`, which minimally-encodes the height and compares it to the coinbase scriptSig prefix.
 
-Error precedence here is fixed by call order: the early `check_bip34` in `crates/chain/src/connect.rs` runs before the combined check, so a block that violates both BIP34 and BIP30 reports the BIP34 error first; inside the combined check, the duplicate-txid error precedes the second BIP34 check (both in `crates/chain/src/connect.rs`). Accept and reject outcomes are unaffected by this ordering; only the reported error string differs. Both checks run only at `ApplyIntent::Commit` for the early path and the combined path is unconditional within `BlockRules::check`.
+In `crates/chain/src/connect.rs`, `BlockRules::check` runs an early `check_bip34` only for `ApplyIntent::Commit`. A block that violates both BIP34 and BIP30 therefore reports BIP34 first on commit. The combined BIP30/BIP34 scan runs for every intent and checks duplicate txids before BIP34. The order changes the reported error, not the verdict.
 
 ## Undo records
 
@@ -69,7 +69,7 @@ A reorg is a planned disconnect-then-connect. `plan_reorg` in `crates/chain/src/
 4. `finish_reorg_attempt` in `crates/chain/src/reorg.rs`: if the connect side failed with a `Permanent` disposition after some disconnects and zero connects, `restore_disconnected_branch` in `crates/chain/src/reorg.rs` replays the undo records and puts the old branch back. Restoration failure wraps the error in `RestorationFailed`.
 5. Settle (`settle_reorg_transition` in `crates/chain/src/reorg.rs`): run the caller's `settle` callback, then, if `ReorgError::requires_recovery`, call `fail_closed_for_recovery` defined in `crates/chain/src/lib.rs`.
 
-`invalidate_block` in `crates/chain/src/reorg.rs` is the same machinery plus subtree poisoning: after a clean disconnect to below the target, `invalidate_and_republish` in `crates/chain/src/reorg.rs` marks the subtree invalid in the block tree and republishes the best remaining tip.
+`invalidate_block` (defined in `crates/chain/src/reorg/operator.rs` and re-exported from `crates/chain/src/reorg.rs`) persists the operator invalidation (via `DisconnectMode::Invalidate` during disconnect when on the active chain, or `invalidate_side_branch` for a side branch), marks the subtree with `operator_invalidate`, republishes the remaining tip, records an `OperatorInvalidated` block rejection, and activates the best available branch. Automatic consensus-failure poisoning uses `invalidate_and_republish` in `crates/chain/src/reorg.rs`.
 
 ## Fatal versus Operational settlement
 
@@ -84,7 +84,7 @@ A reorg is a planned disconnect-then-connect. `plan_reorg` in `crates/chain/src/
 
 The window treats them asymmetrically (`apply_window_admitted` in `crates/chain/src/window.rs`): a `Fatal` error abandons the epoch and returns immediately; a `Permanent` error first commits the epoch through the block before the failure, then invalidates the offending subtree; an `Operational` error commits the epoch and reports how many blocks landed in `WindowApplyError.applied`. An epoch commit failure is inherently ambiguous (the durable head may or may not name the batch), so `apply_window_admitted` in `crates/chain/src/window.rs` always converts it to `Fatal`.
 
-`ReorgError::requires_recovery` in `crates/chain/src/reorg.rs` maps the same rule: `Fatal`, `RestorationFailed`, `TransitionSettlement`, and a `ConnectFailed` whose inner disposition is `Fatal` latch the chainstate closed via `fail_closed_for_recovery`; everything else leaves the node retryable. This is the code side of clause `SYNC-04` in `docs/contracts/synchronization.md`: failed undo, body, UTXO, or durable-head writes settle `Fatal` and the event loop shuts the node down; transient failures hand over to the caller.
+`ReorgError::requires_recovery` in `crates/chain/src/reorg.rs` maps the same rule: `Fatal`, `OperatorInvalidation`, `OperatorPublication`, `RestorationFailed`, `BodyPersist`, `TransitionSettlement`, a `ConnectFailed` whose inner disposition is `Fatal`, and an `InvalidatedCleanup` whose inner error requires recovery latch the chainstate closed via `fail_closed_for_recovery`; everything else leaves the node retryable. This is the code side of clause `SYNC-04` in `docs/contracts/synchronization.md`: failed undo, body, UTXO, or durable-head writes settle `Fatal` and the event loop shuts the node down; transient failures hand over to the caller.
 
 ## Where this is proven
 

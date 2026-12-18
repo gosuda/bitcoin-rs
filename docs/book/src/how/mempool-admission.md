@@ -1,67 +1,67 @@
 # Mempool admission
 
-Every transaction enters the pool through one owner, `MempoolGateway`. RPC `sendrawtransaction`, Esplora broadcast, peer relay, package relay, and reorg reconsideration all call the same preparation, verification, and commit code; producers do not re-implement policy. A submission is prepared against a captured chain generation, mempool sequence, and policy stamp, and it commits only if all three still match.
+`MempoolGateway` handles RPC `sendrawtransaction`, Esplora broadcast, peer and package relay, and reorg reconsideration. Each submission can commit only if its captured chain generation, mempool sequence, and policy stamp still match.
 
 The operator-facing policy, persistence, and RPC surface are in [mempool policy](../use/mempool-and-policy.md) and [the mempool chapter](mempool.md). Contracts are [docs/contracts/mempool-policy.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/mempool-policy.md) (`POL-*`) and [docs/contracts/mempool-mutations.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/mempool-mutations.md) (`MPL-*`).
 
 ## One owner, five modes
 
-`AdmissionMode` selects how much of the graph a submission may change (`crates/mempool/src/gateway.rs:147`):
+`AdmissionMode` selects the checks for each path (`crates/mempool/src/gateway.rs`):
 
 | Mode | Caller | Replacement | Time floor |
 | :--- | :--- | :--- | :--- |
 | `Single` | preview and non-submitting checks | allowed | applied |
 | `SingleSubmit` | `submit_transaction` | allowed | expire before trim |
 | `PackageTest` | multi-row `testmempoolaccept` | disabled | none |
-| `PackageSubmit` | native and peer package submission | disabled | none |
-| `PackageRpcSubmit(max)` | RPC `submitpackage` | disabled | none, per-member max feerate |
+| `PackageSubmit` | native and peer package submission | singleton or connected parent and child | expire before trim |
+| `PackageRpcSubmit(max)` | RPC `submitpackage` | singleton or connected parent and child | expire before trim, per-member max feerate |
 
-Two public entries cover local use:
+Local transactions and peer packages enter through different methods:
 
-- `submit_local_transaction` returns `MutationResult` for a commit, an empty result for `AlreadyKnown`, and a policy error for `AlreadyConfirmed` or `Held` (`crates/mempool/src/admission.rs:401`).
-- `submit_peer_package` reorders the batch into ancestor-first order, checks the ancestor-package shape, and submits atomically as a peer (`crates/mempool/src/submit_package.rs:270`).
+- `submit_local_transaction` returns `MutationResult` for a commit, an empty result for `AlreadyKnown`, and a policy error for `AlreadyConfirmed` or `Held` (`crates/mempool/src/admission.rs`).
+- `submit_peer_package` reorders the batch into ancestor-first order, checks the ancestor-package shape, and submits atomically as a peer (`crates/mempool/src/submit_package.rs`).
 
 ## Preparation and the stamp
 
-`submit_transaction_claimed` runs at most `MAX_ADMISSION_RETRIES` attempts, which is 4 (`crates/mempool/src/admission.rs:13`, `:465`). Each attempt:
+`submit_transaction_claimed` runs at most `MAX_ADMISSION_RETRIES` attempts, which is 4 (`crates/mempool/src/admission.rs`). Each attempt:
 
 1. Reads the pool sequence and checks the expected generation, sequence, and stamp.
 2. Resolves mempool parents for the inputs, then asks the chain view for confirmed outputs when some are missing.
-3. Builds an `AdmissionRequest` carrying the transaction, resolved prevouts, prevout metadata (height, MTP, coinbase), locktime cutoff, CSV activation, next-block script flags, fee cap, origin, and the captured generation and sequence (`crates/mempool/src/gateway.rs:98`).
+3. Builds an `AdmissionRequest` carrying the transaction, resolved prevouts, prevout metadata (height, MTP, coinbase), locktime cutoff, CSV activation, next-block script flags, fee cap, origin, and the captured generation and sequence (`crates/mempool/src/gateway.rs`).
 4. Calls `admit_transaction_claimed`, which prepares the admission under the read lock, runs policy and scripts outside the write lock, then commits under the same lock with a recheck.
 
-`check_admission_state` is the fence (`crates/mempool/src/gateway.rs:859`): a generation change (new block or reorg), a sequence change (membership or fee overlay), or a policy-stamp change returns `GenerationChanged` or `MempoolChanged`. The attempt loop retries those; four failures return `SubmitError::RetryExhausted`. The stamp records the enforced limits and standardness policy, so changing them mid-flight invalidates prepared work rather than admitting it under mixed rules.
+`check_admission_state` (`crates/mempool/src/gateway.rs`) returns `GenerationChanged` if the chain generation changes. A changed membership sequence or policy stamp returns `MempoolChanged`. The stamp covers fee deltas as well as policy settings, so a fee change invalidates prepared work without advancing the public sequence. Four failed attempts return `SubmitError::RetryExhausted`.
 
 Preparation and script execution happen before the write lock. The script cache key is inserted only after a committed result, so a rejected transaction cannot seed the cache.
 
 ## The check order
 
-The order is deliberate: cheap facts first, scripts last, and the caller fee cap after verification. `prepare_admission` and `evaluate_one` implement it (`crates/mempool/src/gateway.rs:879`, `crates/mempool/src/standardness.rs:246`).
+For a single submission, `prepare_admission` and `evaluate_one` collect the facts below (`crates/mempool/src/gateway.rs`, `crates/mempool/src/standardness.rs`). The list groups checks by topic. The gateway checks transaction standardness before reporting unresolved inputs. The gateway captures the graph and checks ephemeral spends before scripts. The caller's fee cap comes after scripts for a single submission. RPC package submission checks each new member before scripts.
 
 1. Already in the pool returns `txn-already-in-mempool` before any resolution.
-2. Missing inputs covers a coinbase transaction, an unresolved outpoint, and an invalid mempool outpoint: `missing-inputs` (`POL-07`).
-3. Transaction standardness runs `is_standard_tx`: version 1 through 3, weight at most 400,000 WU, push-only scriptSigs at most 1,652 bytes, output rules (datacarrier budget, dust, bare multisig shapes, and, under the regtest `bip360-p2mr-v0.13.0-pqsig` profile, P2MR outputs), and a 65-byte non-witness minimum (`crates/mempool/src/standardness.rs:101`).
+2. A coinbase transaction returns `coinbase`. An unresolved outpoint or an invalid mempool outpoint returns `missing-inputs` (`POL-07`).
+3. Transaction standardness runs `is_standard_tx`: version 1 through 3, weight at most 400,000 WU, push-only scriptSigs at most 1,652 bytes, output rules (datacarrier budget, dust, bare multisig shapes, and, under the regtest `bip360-p2mr-v0.13.0-pqsig` profile, P2MR outputs), and a 65-byte non-witness minimum (`crates/mempool/src/standardness.rs`).
 4. Dust outputs are refused unless the base and modified fees are both zero, the ephemeral dust case.
-5. Input and witness standardness runs only when every input resolved: `is_standard_spend` classifies each prevout script, checks P2SH redeem sigops and legacy sigops, then checks witness programs, P2WSH limits, taproot shape, and, under the regtest `bip360-p2mr-v0.13.0-pqsig` profile, P2MR shape (`standardness.rs:114`, `POL-07`). The mempool rejects depth-zero spends even when the leaf script would pass block validation.
+5. Input and witness standardness runs only when every input resolved: `is_standard_spend` classifies each prevout script, checks P2SH redeem sigops and legacy sigops, then checks witness programs, P2WSH limits, taproot shape, and, under the regtest `bip360-p2mr-v0.13.0-pqsig` profile, P2MR shape (`standardness.rs`, `POL-07`). The mempool rejects depth-zero spends even when the leaf script would pass block validation.
 6. Sigop cost above 16,000 is `too-many-sigops`. The gateway computes BIP141 cost from copied resolved outputs; a caller-supplied count never reaches an entry (`POL-04`).
 7. Minimum fee compares the modified fee with the required fee at `min_fee_sat_per_kvb(now)`: `min relay fee not met`.
-8. Caller maximum fee compares the base fee with `CFeeRate::GetFee(vsize)`: `max-fee-exceeded`.
+8. After script verification, the caller's maximum fee check compares the base fee with `CFeeRate::GetFee(vsize)`: `max-fee-exceeded`.
 9. BIP68 finality evaluates relative locks at tip plus one: `non-BIP68-final`.
 10. Consensus non-script checks run inside `verify_policy`, including coinbase maturity over the prevout metadata. A failure is `consensus-verification-failed` at the submission boundary.
-11. Scripts execute with `VerifyFlags::STANDARD` together with the next-block script flags; failure is `script-verify-flag-failed`. A witness-strippable failure is scoped to the witness so a later valid-witness version is not blocked (`crates/mempool/src/gateway.rs:273`).
-12. Graph policy (replacement or TRUC) is captured before verification, then verified with the scripts and committed under the fence.
-13. Ephemeral spends are checked after graph policy: `missing-ephemeral-spends`.
+11. Scripts execute with `VerifyFlags::STANDARD` together with the next-block script flags; failure is `script-verify-flag-failed`. A witness-strippable failure is scoped to the witness so a later valid-witness version is not blocked (`crates/mempool/src/gateway.rs`).
+12. Graph policy (replacement or TRUC) is captured before verification, checked in `verify_policy` before scripts and committed under the fence.
+13. Ephemeral spends are checked after graph capture and before scripts: `missing-ephemeral-spends`.
 
 A rejection is recorded in the peer lifecycle with a scope. A transaction-scoped rejection also rejects other witness variants of the same txid; a witness-scoped rejection blocks only that wtxid.
 
 ## TRUC
 
-`truc_conflicts` runs for every non-package submission, after fee and finality checks and before scripts verify (`crates/mempool/src/truc.rs:24`). The rules:
+`truc_conflicts` runs for every non-package submission, after fee and finality checks and before scripts verify (`crates/mempool/src/truc.rs`). The rules:
 
 - A transaction may not spend a parent whose version-3 status differs from its own (`TRUC-violation`).
 - A version-3 root is at most 10,000 vbytes.
 - A version-3 child has at most one unconfirmed parent, that parent has no unconfirmed ancestor, and the child is at most 1,000 vbytes.
-- A parent with a resident child refuses a second child unless sibling eviction is allowed. The single-submission path allows it only when there is exactly one descendant and that descendant has exactly one ancestor; the victim joins the conflict set and the error string gains the sibling suffix. Package submission forbids sibling eviction and refuses.
+- A parent with a resident child refuses a second child unless sibling eviction is allowed. The single-submission path allows it only when there is exactly one descendant and that descendant has exactly one ancestor; the victim joins the conflict set and the error string gains the sibling suffix. Multi-transaction preview and snapshot restore forbid sibling eviction. An eligible sibling can join the conflict set during package submission.
 
 A real regtest refusal of the root size rule, from a version-3 transaction with a 60,000-byte witness item:
 
@@ -76,20 +76,22 @@ The txid and wtxid differ because the witness is not part of the txid. The node 
 
 ## Packages
 
-`submit_local_package` orders a child-with-independent-parents batch: the child is moved to the end, parents are sorted by txid, and `check_structure` enforces count, weight, uniqueness, and topology (`crates/mempool/src/submit_package.rs:246`, `crates/mempool/src/package.rs:12`). `submit_peer_package` additionally requires that every submitted transaction is an ancestor of the subject and that the batch is already ancestor-first.
+`submit_local_package` orders a child-with-independent-parents batch: the child is moved to the end, parents are sorted by txid, and `check_structure` enforces count, weight, uniqueness, and topology (`crates/mempool/src/submit_package.rs`, `crates/mempool/src/package.rs`). `submit_peer_package` orders ancestors before the subject and checks that every other transaction is its ancestor.
 
-`submit_package_attempt` then (`crates/mempool/src/submit_package.rs:320`):
+`submit_package_attempt` then (`crates/mempool/src/submit_package.rs`):
 
 1. Drops residents, and reports `DifferentWitness` when a resident txid has another wtxid.
 2. Prepares every pending member under one stamp and one sequence.
 3. Computes package entries and aggregate checks.
-4. Commits the whole plan in one `commit_package` call, which inserts every accepted member or none (`crates/mempool/src/pool/package.rs:122`; the plan is built by `prepare_package` at `:16`).
+4. Commits the whole plan in one `commit_package` call, which inserts every accepted member or none (`crates/mempool/src/pool/package.rs`; `capture_package` builds the plan).
 
-Limits are 25 transactions and 404,000 weight units per package. A package pays one aggregate relay and pressure floor for its new members; resident parents and their fees are excluded, so a resident parent cannot subsidize a child. Package admission performs no replacement and no capacity eviction; a conflict inside a package is `conflict-in-package`, and a wider RPC package is refused before any member runs.
+A package can contain up to 25 transactions and weigh up to 404,000 weight units. Only new members contribute to the aggregate relay and pressure floors. A resident parent's fee cannot subsidize a child. Two members spending the same input cause `conflict-in-package`.
 
-The RPC `submitpackage` path uses the same atomic operation for a singleton or one parent and one child, with Core's individual-first partial acceptance: a member that passes alone is committed first, then fee or missing-input failures are retried together (`POL-02`). Wider packages are refused with `package submission supports at most one parent and one child`.
+Replacement is limited to a singleton or one connected parent and child. Removing residents does not make a wider package eligible. Capacity trimming can remove lower-ranked resident chunks. If it would remove a new member, the attempt fails before insertion.
 
-Real refusal for a three-row package on regtest:
+RPC `submitpackage` accepts a singleton or a child after up to 24 independent parents. It commits each member that passes alone. If the child and at least one parent qualify, it retries them together unless another rejection rules out the retry (`POL-02`). An accepted parent stays in the pool if the child fails.
+
+This historical regtest response predates support for multiple parents. It no longer describes the package limit:
 
 ```text
 submitpackage -> {"code":-25,"message":"package submission supports at most one parent and one child"}
@@ -107,7 +109,7 @@ Replacement is full-RBF: BIP125 signaling and the old new-unconfirmed-input rule
 
 Failures surface as `insufficient fee`, `replacement-failed`, `too many potential replacements`, `TRUC-violation`, or `too-large-cluster`. Sibling-eviction cases append ` (including sibling eviction)`.
 
-The pool keeps a chunk index for mining and eviction. `ChunkKey` orders chunks by exactly these keys, in order (`crates/mempool/src/chunk_index.rs:36`, `:45`):
+The pool keeps a chunk index for mining and eviction. `ChunkKey` orders chunks by exactly these keys, in order (`crates/mempool/src/chunk_index.rs`):
 
 1. Modified fee per charged weight, compared by cross multiplication so integer precision is kept.
 2. Prefix weight within an equal-rate run.
@@ -121,35 +123,35 @@ The exact solver does not emulate Core's bounded history-dependent SFL work or t
 
 ## Rolling minimum fee
 
-The rolling minimum starts at zero and only moves on evidence (`crates/mempool/src/rolling_min_fee.rs:19`).
+The rolling minimum starts at zero (`crates/mempool/src/rolling_min_fee.rs`).
 
-- Eviction raises it to the removed chunk's fee rate via `track_package_removed`. A bump takes effect only after a block connects; before that, `current` returns the bumped rate unchanged.
+- `track_package_removed` raises the floor immediately if the removed chunk's fee rate plus the incremental relay fee exceeds the floor. Until a block connects, `current` returns that rate without decay.
 - After a block stamp, decay begins only once more than 10 seconds have passed since the stamp.
 - The half-life is 12 hours, divided by 4 when usage is below one quarter of the limit and by 2 when below one half.
 - When the decayed rate falls below half the incremental relay fee, it resets to zero.
-- The published floor is `max(rolling, min_relay_fee_sat_per_kvb)`, which defaults to 1,000 sat/kvB (`crates/mempool/src/pool.rs:530`).
+- The published floor is `max(rolling, min_relay_fee_sat_per_kvb)`. The minimum relay fee defaults to 100 sat/kvB (`MempoolLimits::default` in `crates/mempool/src/policy.rs`).
 
 The decay mirrors Core's `GetMinFee` arithmetic, including the double-precision rate and the usage thresholds. `mempool_min_fee_holds_until_a_block_connects_then_halves_each_half_life` pins the schedule, and `mempool_min_fee_remembers_a_capacity_eviction_and_the_preview_enforces_it` pins that a preview sees a raised floor.
 
 ## Eviction and memory
 
-The pool is bounded by dynamic memory, not virtual size. `MempoolLimits::max_total_bytes` defaults to 300,000,000 (`crates/mempool/src/policy.rs:13`). `dynamic_memory_usage` sums, per entry, the heap of the transaction, one record in each index, the link records, and the chunk-index allowance (`crates/mempool/src/pool.rs:1110`, `entry_memory_usage` at `:2351`).
+The pool is bounded by dynamic memory, not virtual size. `MempoolLimits::max_total_bytes` defaults to 300,000,000 (`crates/mempool/src/policy.rs`). `dynamic_memory_usage` sums, per entry, the heap of the transaction, one record in each index, the link records, and the chunk-index allowance (`crates/mempool/src/pool.rs`, `entry_memory_usage`).
 
-When usage exceeds the cap, `capture_eviction` walks chunks from the lowest fee rate upward, adds each member to the removal set, and subtracts its memory until the projected total fits (`crates/mempool/src/eviction.rs:36`). The highest removed chunk rate becomes the rolling bump. Removals are ordered parents before children so the graph stays consistent while the batch applies. If the walk cannot reach the target, the operation fails rather than over-evicting.
+When usage exceeds the cap, `capture_eviction` walks chunks from the lowest fee rate upward, adds each member to the removal set, and subtracts its memory until the projected total fits (`crates/mempool/src/eviction.rs`). The highest removed chunk rate plus the incremental relay fee sets the proposed increase. Removals are ordered parents before children so the graph stays consistent while the batch applies. If the walk cannot reach the target, the operation fails rather than over-evicting.
 
 `getmempoolinfo.usage` reports the same number the limit bounds. `bytes`, fee rates, and package rates keep their virtual-size meaning.
 
 ## Fee estimator history
 
-The estimator's samples outlive the process in `fee-estimator-history.dat`. `fee_history::load` refuses a path that is not a regular file or is larger than 64 MiB, decodes the bytes through `FeeEstimator::from_history_bytes`, and adopts them only on success (`crates/mempool/src/fee_history.rs:35`). A missing file logs at debug level; an unreadable or rejected file logs a warning and leaves the file in place, so the node starts with insufficient data instead of deleting evidence.
+The estimator's samples outlive the process in `fee-estimator-history.dat`. `fee_history::load` refuses a path that is not a regular file or is larger than 64 MiB, decodes the bytes through `FeeEstimator::from_history_bytes`, and adopts them only on success (`crates/mempool/src/fee_history.rs`). A missing file logs at debug level; an unreadable or rejected file logs a warning and leaves the file in place, so the node starts with insufficient data instead of deleting evidence.
 
-`fee_history::save` writes `fee-estimator-history.dat.tmp`, sends the bytes, syncs, and renames over the live file (`fee_history.rs:72`). It first re-reads the live file and refuses to replace one it cannot decode, so a corrupt history is preserved rather than overwritten. The node calls `save` during teardown, including startup-abort teardown; the estimator parameters and the RPC surface are in [mempool policy](../use/mempool-and-policy.md).
+`fee_history::save` writes and syncs `fee-estimator-history.dat.tmp`, then renames it over the live file (`fee_history.rs`). It first re-reads the live file and refuses to replace one it cannot decode, so a corrupt history is preserved rather than overwritten. The node calls `save` once commit producers have stopped, even on a startup abort; the estimator parameters and the RPC surface are in [mempool policy](../use/mempool-and-policy.md).
 
 ## Orphan handling
 
-Only peer submissions can hold an orphan. `can_hold_orphan` requires a standard transaction without a null or invalid mempool input; local submissions never enter the hold path (`crates/mempool/src/admission.rs:78`).
+Only peer submissions can hold an orphan. `can_hold_orphan` requires a standard transaction without a null or invalid mempool input; local submissions never enter the hold path (`crates/mempool/src/admission.rs`).
 
-The orphan pool defaults (`crates/mempool/src/orphan.rs:6`):
+The orphan pool defaults (`crates/mempool/src/orphan.rs`):
 
 | Limit | Value |
 | :--- | :--- |
@@ -166,13 +168,13 @@ Readiness is event-driven. When the chain changes, `chain_changed(parent_txids)`
 
 ## Peer ingress
 
-`crates/node/src/tx_ingress.rs` is the only bridge from P2P bodies to the gateway (`crates/node/src/tx_ingress.rs:88`).
+`crates/node/src/tx_ingress.rs` passes P2P transaction bodies to the gateway.
 
 - A single transaction calls `submit_transaction` with `AdmissionOrigin::Peer`. A `Committed` result is announced to the relay queue with its mutation sequence, and mining generation advances. `AlreadyConfirmed` forgets the peer's known-transaction entry. A `Held` result requests missing parents, or asks for an ancestor package when the peer advertised package relay.
 - A package calls `submit_peer_package`. Accepted members are announced once each; the subject determines whether the package counts as useful traffic.
-- `process_retries` runs orphan maintenance and retries before reading the next body (`crates/node/src/tx_ingress.rs:194`). The loop polls every 100 ms (`TX_INGRESS_POLL`) when there is no work.
+- `process_retries` runs orphan maintenance and retries before reading the next body (`crates/node/src/tx_ingress.rs`). The loop polls every 100 ms (`TX_INGRESS_POLL`) when there is no work.
 
-A failed admission does not answer success to the peer. `POL-05` owns the acknowledgement boundary for the pool; for relay, the absence of an announce is the refusal.
+The node does not announce a rejected transaction. `POL-05` governs replacement, cluster limits, and package admission.
 
 ## Worked traces
 
@@ -201,7 +203,7 @@ testmempoolaccept -> [{"allowed":false,
   "reject-reason":"aggregate nulldata script bytes exceed the policy limit", ...}]
 ```
 
-The pool still reports its enforced snapshot:
+The [default relay rates](../use/mempool-and-policy.md) are each 0.000001 BTC/kvB (100 sat/kvB). In this regtest run, `getmempoolinfo` reported ten times that rate for both fees:
 
 ```json
 {"bytes":0,"fullrbf":true,"incrementalrelayfee":1e-05,"limitclustercount":64,
@@ -243,7 +245,7 @@ The eviction test sets a three-unit memory cap, inserts 1,000, 3,000, and 2,000 
 | `max-fee-exceeded` | base fee above the caller's cap | policy error |
 | `non-BIP68-final` | relative lock not satisfied at tip plus one | policy error |
 | `TRUC-violation` | version, size, ancestor, or sibling rule | `-26` at RPC |
-| `bip125-replacement-disallowed` | conflict inside a package or package RBF | policy error |
+| `bip125-replacement-disallowed` | resident conflict in a multi-row preview or outside the allowed replacement shapes | policy error |
 | `too-many-potential-replacements` | more than 100 direct-conflict clusters | policy error |
 | `replacement-failed` | affected fee diagram does not improve | policy error |
 | `too-large-cluster` | post-change cluster above 64 transactions or 101,000 vbytes | policy error |
@@ -291,4 +293,4 @@ Tests that pin these rules, verified in the tree:
 
 ## Differences from Core
 
-Full RBF is unconditional, so BIP125 metadata is reported but never gates replacement. Package admission is limited to a child with independent parents (native) or one parent and one child (RPC), refuses replacement and capacity eviction, and reports multi-row `testmempoolaccept` without aggregation. The graph linearization is exact-optimal and does not reproduce Core's bounded SFL tie history. The pool's memory bound is dynamic bytes, not virtual size. These differences are recorded in [docs/policies/mempool-policy.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md); the tests above compare named cases, not default equivalence.
+Full RBF ignores BIP125 signaling but still reports it. Native packages commit atomically. RPC can admit individual parents first. Multi-row `testmempoolaccept` does not aggregate fees. Exact graph ordering does not reproduce Core's bounded SFL tie history. Memory limits use dynamic bytes, not virtual size. See [docs/policies/mempool-policy.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/mempool-policy.md); the tests above compare named cases, not default equivalence.

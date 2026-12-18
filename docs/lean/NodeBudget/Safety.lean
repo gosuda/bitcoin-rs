@@ -44,6 +44,7 @@ structure State where
   ingressRefused : Bool
   consensusInvalid : Bool
   isMdbx : Bool
+deriving DecidableEq
 
 def totalCharges (s : State) : Nat :=
   s.coinCache + s.engineCache + s.factsQueue + s.indexBuilder + s.stagedImages + s.queryViews +
@@ -68,6 +69,10 @@ def nonReceiveCommitted (s : State) : Nat :=
 def backgroundCommitted (s : State) : Nat :=
   s.factsQueue + s.indexBuilder + s.queryViews +
   s.reservedFactsQueue + s.reservedIndexBuilder + s.reservedQueryViews
+
+private abbrev backgroundFits (s : State) (amt : Nat) : Prop :=
+  backgroundCommitted s + amt ≤ totalBudget - foregroundReserve ∧
+  nonReceiveCommitted s + amt ≤ totalBudget - receiveCap
 
 def init (isMdbx : Bool) : State :=
   { coinCache := 0,
@@ -127,17 +132,17 @@ def step (s : State) : Action → State
        s.stagedImages + s.reservedStagedImages + amt ≤ imageIngressCap then
       { s with reservedStagedImages := s.reservedStagedImages + amt }
     else s
-  | .refuseIngress amt =>
-    if totalBudget < totalCommitted s + amt ∨
-       totalBudget - receiveCap < nonReceiveCommitted s + amt ∨
-       imageIngressCap < s.stagedImages + s.reservedStagedImages + amt then
-      { s with ingressRefused := true }
-    else s
   | .reserveStagedExecution amt =>
     if totalCommitted s + amt ≤ totalBudget ∧
        nonReceiveCommitted s + amt ≤ totalBudget - receiveCap ∧
        s.stagedImages + s.reservedStagedImages + amt ≤ imageCap then
       { s with reservedStagedImages := s.reservedStagedImages + amt }
+    else s
+  | .refuseIngress amt =>
+    if totalBudget < totalCommitted s + amt ∨
+       totalBudget - receiveCap < nonReceiveCommitted s + amt ∨
+       imageIngressCap < s.stagedImages + s.reservedStagedImages + amt then
+      { s with ingressRefused := true }
     else s
   | .allocateIngress amt | .allocateStagedExecution amt =>
     if amt ≤ s.reservedStagedImages then
@@ -149,8 +154,7 @@ def step (s : State) : Action → State
       { s with stagedImages := s.stagedImages - amt }
     else s
   | .reserveFactsQueue amt =>
-    if totalCommitted s + amt ≤ totalBudget - foregroundReserve ∧
-       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap then
+    if backgroundFits s amt then
       { s with reservedFactsQueue := s.reservedFactsQueue + amt }
     else s
   | .allocateFactsQueue amt =>
@@ -163,8 +167,7 @@ def step (s : State) : Action → State
       { s with factsQueue := s.factsQueue - amt }
     else s
   | .reserveIndexBuilder amt =>
-    if totalCommitted s + amt ≤ totalBudget - foregroundReserve ∧
-       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap then
+    if backgroundFits s amt then
       { s with reservedIndexBuilder := s.reservedIndexBuilder + amt }
     else s
   | .allocateIndexBuilder amt =>
@@ -177,8 +180,7 @@ def step (s : State) : Action → State
       { s with indexBuilder := s.indexBuilder - amt }
     else s
   | .reserveQueryViews amt =>
-    if totalCommitted s + amt ≤ totalBudget - foregroundReserve ∧
-       nonReceiveCommitted s + amt ≤ totalBudget - receiveCap then
+    if backgroundFits s amt then
       { s with reservedQueryViews := s.reservedQueryViews + amt }
     else s
   | .allocateQueryViews amt =>
@@ -265,12 +267,49 @@ theorem safety_inductive (s : State) (a : Action) (h : safety s) :
     dsimp only [step]
     try split
   all_goals
-    dsimp [safety, totalCommitted, totalCharges, totalReserved, backgroundCommitted, receiveCommitted, nonReceiveCommitted, totalBudget, foregroundReserve, receiveCap, stagedBudget, imageCap, imageForegroundReserve, imageIngressCap] at *
+    dsimp [safety, totalCommitted, totalCharges, totalReserved, backgroundFits, backgroundCommitted, receiveCommitted, nonReceiveCommitted, totalBudget, foregroundReserve, receiveCap, stagedBudget, imageCap, imageForegroundReserve, imageIngressCap] at *
     refine ⟨by omega, by omega, hInv, ?_, by omega, by omega, by omega⟩
   all_goals
     first
       | exact hMdbx
       | (intro h1; exfalso; rename_i he; exact he.1 h1)
+
+-- BUD-01, BUD-02, BUD-03, BUD-05, BUD-06, BUD-07
+theorem safety_after_actions (actions : List Action) (s : State) (h : safety s) :
+    safety (actions.foldl step s) := by
+  induction actions generalizing s with
+  | nil => exact h
+  | cons a rest ih => exact ih (step s a) (safety_inductive s a h)
+
+-- BUD-05
+theorem staged_execution_restores_accounting (s : State) (amt : Nat)
+    (room : nonReceiveCommitted s + amt ≤ totalBudget - receiveCap)
+    (images : s.stagedImages + s.reservedStagedImages + amt ≤ imageCap)
+    (safe : safety s) :
+    let reserved := step s (.reserveStagedExecution amt)
+    let allocated := step reserved (.allocateStagedExecution amt)
+    reserved.reservedStagedImages = s.reservedStagedImages + amt ∧
+    allocated.stagedImages = s.stagedImages + amt ∧
+    allocated.reservedStagedImages = s.reservedStagedImages ∧
+    step allocated (.releaseStagedExecution amt) = s := by
+  have receive := safe.2.2.2.2.1
+  have total : totalCommitted s + amt ≤ totalBudget := by
+    dsimp [totalCommitted, totalCharges, totalReserved, nonReceiveCommitted, receiveCommitted,
+      totalBudget, receiveCap, stagedBudget] at *
+    omega
+  simp [step, total, room, images, Nat.le_add_left]
+
+-- BUD-05
+theorem background_capacity_is_independent_of_receive (s : State) (amt : Nat)
+    (room : nonReceiveCommitted s + amt ≤ totalBudget - receiveCap) :
+    step s (.reserveFactsQueue amt) = { s with reservedFactsQueue := s.reservedFactsQueue + amt } ∧
+    step s (.reserveIndexBuilder amt) = { s with reservedIndexBuilder := s.reservedIndexBuilder + amt } ∧
+    step s (.reserveQueryViews amt) = { s with reservedQueryViews := s.reservedQueryViews + amt } := by
+  have fits : backgroundFits s amt := by
+    refine ⟨?_, room⟩
+    dsimp [backgroundCommitted, nonReceiveCommitted, totalBudget, foregroundReserve, receiveCap, stagedBudget] at *
+    omega
+  simp only [step, ite_eq_left fits, and_self]
 
 -- BUD-05
 theorem staged_execution_uses_foreground_reserve (isMdbx : Bool) :
@@ -289,5 +328,15 @@ theorem refusal_preserves_consensus_validity (s : State) (h : safety s) :
     s.ingressRefused → ¬s.consensusInvalid := by
   intro _
   exact h.2.2.1
+
+theorem execution_uses_foreground_reserve (mdbx : Bool) :
+    let s := step (init mdbx) (.reserveIngress imageIngressCap)
+    let reserved := step s (.reserveStagedExecution imageForegroundReserve)
+    let allocated := step reserved (.allocateStagedExecution imageForegroundReserve)
+    step s (.reserveIngress imageForegroundReserve) = s ∧
+    reserved.reservedStagedImages = imageCap ∧
+    allocated.stagedImages = imageForegroundReserve ∧
+    step allocated (.releaseStagedExecution imageForegroundReserve) = s := by
+  cases mdbx <;> decide
 
 end NodeBudget

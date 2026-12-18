@@ -67,9 +67,6 @@ pub(crate) fn submitpackage(ctx: &Arc<Context>, params: &Value) -> Result<Value,
                         .to_owned(),
                 )
             }
-            SubmitError::Policy(AcceptanceRejectReason::PackageUnsupported) => {
-                RpcError::TxVerifyError(error.to_string())
-            }
             other => submit_error_to_rpc_error(other),
         })?;
     render_submission(&txs, facts)
@@ -135,6 +132,10 @@ fn render_submission(txs: &[Tx], facts: PackageSubmission) -> Result<Value, RpcE
     typed_to_sonic_omitting_nulls(&v31::SubmitPackage {
         package_msg: message,
         tx_results: rows,
-        replaced_transactions: Vec::new(),
+        replaced_transactions: facts
+            .replaced_transactions
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     })
 }

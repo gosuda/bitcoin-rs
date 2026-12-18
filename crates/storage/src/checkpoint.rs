@@ -619,7 +619,7 @@ mod tests {
         let dir = tempdir()?;
         let data = open_root(dir.path())?;
         ensure_current_schema(&data)?;
-        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"8\n");
+        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"9\n");
         let mut oversized = data.create("oversized")?;
         oversized.write_all(&[0_u8; 17])?;
         oversized.sync_all()?;
@@ -629,7 +629,7 @@ mod tests {
         ));
         data.remove_file(CURRENT_SCHEMA_FILE)?;
         for epoch in [
-            b"0\n", b"1\n", b"2\n", b"3\n", b"4\n", b"5\n", b"6\n", b"7\n",
+            b"0\n", b"1\n", b"2\n", b"3\n", b"4\n", b"5\n", b"6\n", b"7\n", b"8\n",
         ] {
             let mut stale_schema = data.create(CURRENT_SCHEMA_FILE)?;
             stale_schema.write_all(epoch)?;
@@ -659,7 +659,7 @@ mod tests {
             lock.sync_all()?;
         }
         ensure_current_schema(&data)?;
-        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"8\n");
+        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"9\n");
         {
             let mut other = data.create("other")?;
             other.write_all(b"data")?;
@@ -959,8 +959,26 @@ mod tests {
         let store = crate::RocksDbStore::open(live_temp.path().join("db"))?;
         {
             use crate::KvStore as _;
+            use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+            use bitcoin_rs_consensus::primitives::Hash256;
+            let txid = Hash256::from_le_bytes(&[7; 32]);
+            let coin = UtxoRecord::from_owned_outputs(
+                txid,
+                &[OwnedUtxoOut {
+                    vout: 0,
+                    value: 1,
+                    script_pubkey: vec![0x51],
+                    coinbase: false,
+                    height: 1,
+                }],
+            )
+            .map_err(|error| crate::StorageError::IncompatibleData(error.to_string()))?;
             let mut batch = store.new_batch();
-            batch.put(crate::ColumnFamily::Coins, &[7u8; 32], &[9u8; 16]);
+            batch.put(
+                crate::ColumnFamily::Coins,
+                &txid.to_le_bytes(),
+                coin.bytes(),
+            );
             store.write(batch)?;
         }
         let image_temp = tempfile::tempdir()?;

@@ -1,4 +1,7 @@
+use std::sync::OnceLock;
+
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 
 use crate::primitives::{
     Amount, BlockHash, Hash256, Header, LockTime, OutPoint, Script, Sequence, Tx, TxIn, TxOut,
@@ -59,13 +62,22 @@ impl Block {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BlockImage {
     bytes: Bytes,
     layout: BlockLayout,
     identities: Box<[TxIdentity]>,
     hash: BlockHash,
+    wire_digest: OnceLock<[u8; 32]>,
 }
+
+impl PartialEq for BlockImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for BlockImage {}
 
 /// The backing allocation is dropped before its receipt.
 struct OwnedBlockBacking<T> {
@@ -167,6 +179,7 @@ impl BlockImage {
             layout,
             identities,
             hash,
+            wire_digest: OnceLock::new(),
         })
     }
     pub fn from_prefix(raw: Bytes) -> Result<(Self, usize), DecodeError> {
@@ -184,6 +197,7 @@ impl BlockImage {
                 layout,
                 identities,
                 hash,
+                wire_digest: OnceLock::new(),
             },
             consumed,
         ))
@@ -212,6 +226,7 @@ impl BlockImage {
             layout,
             identities,
             hash,
+            wire_digest,
         } = self;
         let (bytes, receipt) = match bytes.try_into_mut() {
             Ok(bytes) => {
@@ -232,12 +247,19 @@ impl BlockImage {
             layout,
             identities,
             hash,
+            wire_digest,
         })
     }
 
     #[must_use]
     pub fn bytes(&self) -> &Bytes {
         &self.bytes
+    }
+
+    #[must_use]
+    pub fn wire_digest(&self) -> &[u8; 32] {
+        self.wire_digest
+            .get_or_init(|| Sha256::digest(&self.bytes).into())
     }
 
     #[must_use]
@@ -1168,6 +1190,11 @@ mod tests {
 
         let left_payload = BlockImage::from_local(left.clone());
         let right_payload = BlockImage::from_local(right.clone());
+        assert_eq!(left_payload.block_hash(), right_payload.block_hash());
+        assert_ne!(left_payload.wire_digest(), right_payload.wire_digest());
+        let independent = BlockImage::from_local(left.clone());
+        assert_eq!(left_payload, independent);
+        assert_eq!(left_payload.wire_digest(), independent.wire_digest());
         assert_ne!(
             left_payload.bytes().as_ref(),
             right_payload.bytes().as_ref()

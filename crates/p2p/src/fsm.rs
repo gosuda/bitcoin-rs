@@ -36,6 +36,15 @@ pub(crate) fn step<S>(peer: &mut Peer<S>, message: &Message) -> Result<(), PeerE
             peer.compact_blocks.record_remote_preference(send_cmpct);
             Ok(())
         }
+        Message::Unknown { command, payload }
+            if command.as_ref() == "sendtxrcncl" && peer.state != PeerState::Ready =>
+        {
+            ensure_version_to_verack_window(peer)?;
+            if payload.len() != 12 || payload[..4] == [0; 4] {
+                return Err(PeerError::Misbehavior("invalid sendtxrcncl payload"));
+            }
+            Ok(())
+        }
         Message::Addr(_)
         | Message::Inv(_)
         | Message::GetData(_)

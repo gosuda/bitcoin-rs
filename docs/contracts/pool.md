@@ -7,6 +7,8 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, **SHOULD NOT**, 
 | Operator configuration | `crates/node/src/options.rs`, `crates/node/src/config.rs` | Owner-local configuration refusal tests. |
 | Composition and shutdown | `crates/node/src/lifecycle.rs`, `crates/node/src/pool.rs::composed_core_config` | Lifecycle and pool composition tests; no deployment certification. |
 | Jobs and SV1 | `crates/wire/src/mining/pool/job.rs`, `crates/wire/src/mining/pool/core.rs`, `crates/wire/src/mining/pool/stratum/sv1.rs` | In-tree job and SV1 protocol tests. |
+| Solo SV1 | `crates/node/src/pool.rs`, `crates/wire/src/mining/pool/job.rs`, `crates/wire/src/mining/pool/core.rs` | Candidate checks and regtest cases in `bin/bitcoin-rs/tests/pool_solo.rs`. |
+| SV1 share difficulty | `crates/wire/src/mining/pool/stratum/sv1/vardiff.rs`, `crates/node/src/pool.rs` | Session rate, decimal bounds, and in-flight target cases. |
 | SV2 protocol | `crates/wire/src/mining/pool/stratum/sv2.rs` | `crates/wire/tests.rs` (`mod mining_pool_sv2`, `pool-sv2`); no external miner interoperability claim. |
 | Node SV2 adapter | `crates/node/src/pool/sv2.rs`, `crates/node/src/pool/authority.rs` | Adapter and authority-file refusal tests. |
 | Accounting | `crates/wire/src/mining/pool/ledger.rs`, `crates/node/src/pool/ledger/store.rs`, `crates/node/src/pool/ledger/kv.rs` | Shared ledger cases and the independent backend crash-worker target. |
@@ -16,14 +18,21 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, **SHOULD NOT**, 
 Source owners in the table use repository-relative paths.
 
 ## Clauses
+
+Both modes use the same mining control. Requirements for the ledger, durable accounting, reconciliation, payouts, and SV2 apply only to PPLNS.
+
 ### `POOL-01`: Explicit enablement and operator configuration
 - The pool is off by default.
 - The `pool` feature MUST NOT enable the runtime implicitly.
-- SV2 additionally requires `pool-sv2`.
-- Enabling MUST require a nonempty pool datadir and at least one explicit listener.
-- Enabling MUST require an exact plain-decimal share difficulty and a positive work window.
-- Enabling MUST require a reward script.
-- When a node mining payout address is present with the pool enabled, its scriptPubKey and the ledger reward script MUST be consistent.
+- To enable Stratum, the operator MUST select either `--pool` for PPLNS or `--pool-solo ADDRESS` for solo SV1.
+- Both modes MUST require an explicit listener and an exact plain-decimal share difficulty.
+- Solo mode MUST require `--pool-v1-bind` and an address valid for the selected network.
+- With `--pool-solo`, the node MUST reject any explicit `--pool` value, the SV2 bind, the authority key, and the pool data directory.
+- It MUST also reject explicit PPLNS work window, reward script, fee, maturity, confirmation, reorg watch, and payout limit settings.
+- These exclusions MUST apply across configuration sources, even for explicit default values.
+- PPLNS MUST require a nonempty pool data directory, a positive work window, and a reward script.
+- SV2 MUST require PPLNS and the `pool-sv2` feature.
+- If the operator sets `--mining-payout-address`, its scriptPubKey MUST match the selected mode's reward script.
 - The ledger MUST NOT infer ownership or redirect a coinbase.
 - Ports MUST be nonzero.
 - SV1 and SV2 addresses MUST differ.
@@ -35,6 +44,20 @@ Source owners in the table use repository-relative paths.
 - The node MUST reject a reorg watch shorter than maturity, payout-confirmation depth, or the fixed 6-confirmation abandon depth.
 - Reward scripts MUST be nonempty, at most 10,000 bytes, minimally encoded, and not `OP_RETURN`.
 - Passing these checks MUST NOT be represented as proof of spendability or control.
+
+#### Solo rewards and restart
+
+- The node MUST derive the reward script from the solo address. The address check does not prove control of that script.
+- Each job MUST pay the full subsidy and transaction fees to that script. The node MUST reject a different destination or a split reward.
+- A zero-value witness commitment MAY accompany the reward.
+- Solo logins MUST have one nonempty label and MAY have one nonempty worker suffix after a dot.
+- Each part MUST contain only ASCII letters, digits, underscores, or hyphens.
+- The node MUST NOT require account registration or use the password for solo admission. A login MUST NOT change the destination.
+- The node MUST validate shares. It MUST submit found blocks through mining control. Solo success MUST NOT imply a ledger credit.
+- Solo mode MUST NOT open a pool directory or ledger, allocate a ledger epoch, or publish an accounting operator handle.
+- It MUST NOT record shares, rounds, balances, or payouts in durable pool storage. Pool accounting RPCs MUST remain disabled.
+- The node MUST NOT restore solo sessions, jobs, or duplicate history on restart. Normal node chain storage still applies.
+
 ### `POOL-02`: Schema consent, storage, and immutable policy
 - The additive `PoolLedger` family has explicit approval.
 - This approval does not authorize deployment or existing-data cutover.
@@ -56,26 +79,31 @@ Source owners in the table use repository-relative paths.
 - Owner sessions and TCP connections are distinct budgets.
 - The deferred share-ledger outbox MUST use `MAX_OUTBOX_RECORDS` and `MAX_OUTBOX_BYTES`.
 - Outbox exhaustion MUST reject work pre-validation.
-- SV1 MUST withhold success until accounting completion.
+- In PPLNS mode, SV1 MUST withhold success until accounting completion.
 - When a Stratum V2 connection ends, the host MUST release every owned session to keep the bounded session table available.
 - Found-block processing MUST reserve capacity before feed or validation emits record-requiring work.
 - The capacity reservation provides 8 slots shared by reservations and recovery records, with 4,000,000 bytes per slot.
 - Failed writes MUST keep the compact projection, not full blocks.
 - Per-connection limits stay in force.
-- The SV1 connection thread connects a found block and can run script validation of that block.
-- The stack of each SV1 connection thread MUST be at least 2 MiB, and the default is 2 MiB.
+- An SV1 worker that submits a found block can run script validation. Each worker MUST have a stack of at least 2 MiB. The default is 2 MiB.
 - Proof: `crates/wire/tests.rs` (`connection_stack_default_and_minimum_are_two_mib`) checks the 2 MiB default and minimum. `crates/node/src/mining.rs` (`submit_block_on_half_the_sv1_default_stack_connects_a_consensus_limit_tapscript_block`) connects a block with a maximum-depth tapscript spend through `MiningCoordinator::submit_block` on a thread with half the default stack. That test does not run an SV1 session. It does not measure the stack that the session frames use.
-- The SV2 connection thread uses the default thread stack size. This requirement does not apply to it.
+- The SV2 listener MUST distribute sockets across two shared workers. These workers use the default thread stack size.
+- Each SV2 worker MUST queue at most 32 incoming sockets. Queued sockets MUST retain their admission permits.
+- If both queues are full, the listener MUST drop the new socket.
+- Each SV2 worker MUST process at most 64 ready sockets per batch. It MUST check for cancellation before each turn.
+- The node MUST limit each SV2 frame payload to 8 KiB and each transport's encrypted output queue to 1 MiB.
 - No single bound claims a total-process memory bound.
 ### `POOL-04`: Authority-key handling
 - The SV2 authority MUST be a matching BIP340 x-only public and secret pair.
 - The authority authenticates transport and MUST NOT be treated as payout custody.
 - On Unix, the file MUST be a regular file with bits exactly `0600`.
-- The file MUST be opened `RDONLY|CLOEXEC|NOFOLLOW|NONBLOCK` with descriptor-metadata validation.
-- A final-component symlink or special file MUST NOT bypass the check.
+- On Unix, the loader MUST open the file with `RDONLY|CLOEXEC|NOFOLLOW|NONBLOCK` and check metadata on the opened descriptor.
+- On Windows, the loader MUST check the opened handle before reading. The node process user MUST own the regular disk file.
+- The Windows DACL MUST be protected. It MUST contain exactly one explicit allow entry for that user with exactly `FILE_GENERIC_READ | FILE_GENERIC_WRITE`.
+- A final-component symlink, Windows reparse point, or special file MUST NOT bypass the check.
 - Content MUST be exactly two ASCII-whitespace-separated 64-hex-digit fields, with public first and secret second.
 - Input over 256 bytes or extra fields MUST be rejected.
-- Non-Unix systems MUST fail closed with an unsupported operation error.
+- On other platforms, the loader MUST fail closed with an unsupported operation error.
 - File, decoded-secret, and stored-secret buffers MUST use zeroizing ownership.
 - `Debug` MUST redact the secret.
 - Parse errors MUST NOT include key input.
@@ -93,14 +121,20 @@ Source owners in the table use repository-relative paths.
 - Work on a retired job is stale.
 - A byte-identical replay keeps duplicate identity (SV1 21 vs 22; SV2 `stale-share` vs `duplicate-share`).
 - A duplicate or stale share MUST NOT receive a second credit.
-- After a difficulty change, the easier of the old and new target MUST judge in-flight shares until the configured grace period ends.
+- For both modes, the node MUST use the configured share difficulty as the initial SV1 difficulty and minimum per session.
+- The SV1 maximum MUST equal 1,024 times the minimum, rounded down to fit 19 decimal digits and capped at `9999999999999999999`.
+- Automatic changes MUST occur only on new jobs, at least 60 seconds apart. The rate MUST use accepted shares and elapsed time for that session.
+- For SV1, difficulty doubles above eight accepted shares per minute. It halves below four. The result MUST stay within the limits.
+- SV1 MUST reject out-of-range `mining.suggest_difficulty` values. A valid suggestion MAY change the next job, not work already issued.
+- When difficulty changes, SV1 MUST send `mining.set_difficulty` before the `mining.notify` that uses the new value.
+- Each SV1 job MUST retain its issued target. During the grace period, in-flight work at the previous difficulty MUST use the easier target. The default grace period is 10 seconds.
 - Miners MUST discard all earlier work when a job sets the clean-jobs flag.
-- An exact `inconclusive-not-best-prevblk` receipt on an in-flight sibling MUST complete its durable record and answer nonfatal stale.
+- An exact `inconclusive-not-best-prevblk` receipt on an in-flight sibling MUST give a nonfatal stale response. PPLNS MUST complete the durable record first.
 - Any other rejection MUST NOT be answered stale.
 - SV2 `SubmitShares.Success` MUST wait for host confirmation of the durable outcome.
 - An idempotent record MAY satisfy this confirmation.
 - Queued or failed work MUST NOT present as committed.
-- SV1 success MUST wait for a completion token covering the share write, plus block-record write for found blocks.
+- PPLNS SV1 success MUST wait for a completion token covering the share write, plus block-record write for found blocks.
 - Failed inline writes MAY sit in the bounded outbox, but queueing MUST NOT complete the response.
 - Each SV1 session MUST keep at most one pending accounting response.
 - Sessions MUST shed extra work pre-validation as retryable and poll only after completion.
@@ -155,7 +189,7 @@ Source owners in the table use repository-relative paths.
 - Cancellation MUST require a prepared batch plus an explicit `never_handed_to_signer`/`signer_revoked` basis established by the operator.
 - Missing txindex or script-index observer errors MUST NOT become nonpayment or safe-abandonment evidence.
 ### `POOL-09`: Lifecycle and protocol scope
-- Composition MUST build the ledger and operator handle before RPC publication.
+- In PPLNS mode, composition MUST build the ledger and operator handle before RPC publication.
 - Listeners MUST start only after RPC bind plus an initial template.
 - Reconciliation MUST NOT hold shutdown hostage to a future generation.
 - Shutdown MUST stop admission, cancel and join workers, and drain bounded deferred work within the deadline.

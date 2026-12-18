@@ -290,6 +290,10 @@ pub trait KvStore: Send + Sync + 'static {
 
     fn delete_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> Result<(), StorageError>;
 
+    fn compact_range(&self, _cf: ColumnFamily, _start: &[u8], _end: &[u8]) -> bool {
+        false
+    }
+
     fn checkpoint(&self, dir: &Path) -> Result<(), StorageError>;
 
     fn engine_cache_bytes(&self) -> u64;

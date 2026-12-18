@@ -21,7 +21,10 @@ const INDEX_FAMILIES: [ColumnFamily; 13] = [
     ColumnFamily::Filters,
 ];
 
-const WIPE_SCAN_ROWS: usize = 10_000;
+const WIPE_PAGE: PrefixScanLimit = PrefixScanLimit {
+    max_rows: 10_000,
+    max_bytes: 1 << 20,
+};
 
 const SNAPSHOT_PROVENANCE_KEY: &[u8] = &[0x00, b'P'];
 
@@ -87,26 +90,58 @@ pub fn reset_offline(store: &dyn KvStore) -> Result<IndexResetReport, IndexError
 }
 
 fn wipe_family(store: &dyn KvStore, cf: ColumnFamily) -> Result<u64, IndexError> {
+    let mut start = Vec::new();
     let mut removed = 0_u64;
-    let limit = PrefixScanLimit {
-        max_rows: WIPE_SCAN_ROWS,
-        max_bytes: usize::MAX,
-    };
     loop {
-        let scan = store
-            .scan_prefix_bounded(cf, &[], limit)
-            .map_err(IndexError::from)?;
-        if scan.rows.is_empty() {
-            return Ok(removed);
-        }
+        let mut scan = store.scan_prefix_from_bounded(cf, &[], &start, WIPE_PAGE)?;
         let len = u64::try_from(scan.rows.len()).map_err(|_| IndexError::MutationSizeOverflow)?;
+        let Some((last, _)) = scan.rows.pop() else {
+            return Ok(removed);
+        };
         removed = removed
             .checked_add(len)
             .ok_or(IndexError::MutationSizeOverflow)?;
         let mut batch = store.new_batch();
-        for (key, _) in &scan.rows {
-            batch.delete(cf, key);
+        if let Some((first, _)) = scan.rows.first() {
+            batch.delete_range(cf, first, &last);
         }
-        store.write_durable(batch).map_err(IndexError::from)?;
+        batch.delete(cf, &last);
+        store.write_durable(batch)?;
+        if scan.complete {
+            return Ok(removed);
+        }
+        start = last;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portable::TestError;
+    use bitcoin_rs_storage::RocksDbStore;
+
+    #[test]
+    fn reset_counts_prefix_extensions_and_singleton_pages() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let cf = ColumnFamily::TxDir;
+        let store = RocksDbStore::open(dir.path())?;
+        let mut batch = store.new_batch();
+        for n in 0..10_000_u32 {
+            batch.put(cf, &n.to_be_bytes(), b"x");
+        }
+        batch.put(cf, &[0, 0, 39, 15, 0], &vec![0; WIPE_PAGE.max_bytes]);
+        batch.put(cf, &[255; 32], b"last");
+        batch.put(ColumnFamily::Funding, b"keep", b"other");
+        store.write_durable(batch)?;
+        assert_eq!(wipe_family(&store, cf)?, 10_002);
+        drop(store);
+        let reopened = RocksDbStore::open(dir.path())?;
+        assert!(reopened.iter_prefix(cf, &[])?.next().is_none());
+        assert_eq!(wipe_family(&reopened, cf)?, 0);
+        assert_eq!(
+            reopened.get(ColumnFamily::Funding, b"keep")?.as_deref(),
+            Some(b"other".as_slice())
+        );
+        Ok(())
     }
 }

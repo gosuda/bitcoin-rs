@@ -33,6 +33,14 @@ impl DerivedIndexWorker {
         shutdown: impl Into<bitcoin_rs_consensus::latch::LatchReader>,
         wake_rx: Receiver<()>,
     ) -> std::io::Result<Self> {
+        if spec
+            .enabled
+            .contains(crate::IndexCapability::CompactFilters)
+        {
+            runtime.disconnected_filters.get_or_init(|| {
+                super::disconnected_filters::Disconnects::new(spec.rollback_rebuild_cutover)
+            });
+        }
         let shutdown = shutdown.into();
         let namespace_key =
             NamespaceRegistry::validate_child(&spec.canonical_data_root, spec.namespace).ok();

@@ -493,8 +493,6 @@ mod bip30_rollback {
         }
     }
 
-    /// The chainstate view while the later block is disconnected: the coin that
-    /// the duplicate overwrote comes back at its original height and value.
     struct RestoredCoin;
 
     impl SpentCoins for RestoredCoin {
@@ -1320,6 +1318,28 @@ mod compact_filters {
             ),
             Err(IndexError::MissingSpentScripts)
         ));
+        let child_hash = child.block_hash().to_byte_array();
+        let child_filter = writer
+            .snapshot()?
+            .compact_filter(1, &child_hash)?
+            .ok_or("missing child filter")?;
+        store.fail_next_fenced_write.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+                fence,
+                IndexCapabilities::COMPACT_FILTERS,
+                mark,
+                &serialize(&child),
+                ConsumerCursorUpdate::Keep,
+                &NoSpends,
+            ),
+            Err(IndexError::Storage(_))
+        ));
+        assert_eq!(writer.snapshot()?.stale_compact_filter(&child_hash)?, None);
+        assert_eq!(
+            writer.snapshot()?.compact_filter(1, &child_hash)?,
+            Some(child_filter.clone())
+        );
         writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
             fence,
             IndexCapabilities::COMPACT_FILTERS,
@@ -1328,12 +1348,7 @@ mod compact_filters {
             ConsumerCursorUpdate::Keep,
             &NoSpends,
         )?;
-        assert!(
-            writer
-                .snapshot()?
-                .compact_filter(1, &child.block_hash().to_byte_array())?
-                .is_none()
-        );
+        assert!(writer.snapshot()?.compact_filter(1, &child_hash)?.is_none());
         assert_eq!(
             writer.snapshot()?.compact_filter(0, &hash)?,
             Some(original.clone())
@@ -1345,6 +1360,16 @@ mod compact_filters {
             reopened.snapshot()?.compact_filter(0, &hash)?,
             Some(original)
         );
+        assert_eq!(
+            reopened.snapshot()?.stale_compact_filter(&child_hash)?,
+            Some(child_filter)
+        );
+        reopened.reset_capabilities(IndexCapabilities::COMPACT_FILTERS)?;
+        assert_eq!(
+            reopened.snapshot()?.stale_compact_filter(&child_hash)?,
+            None
+        );
+        assert_eq!(reopened.watermarks()?.tx_lookup, mark);
         Ok(())
     }
 
@@ -6474,6 +6499,7 @@ mod live_handoff {
             storage_backend: StorageBackend::RocksDb,
             epoch: 1,
             enabled: IndexCapabilities::TX_LOOKUP,
+            silent_payments: None,
             rollback_rebuild_cutover: u32::MAX,
             canonical_data_root: data_dir.to_path_buf(),
             open_store: Arc::new(move |dir| {
@@ -7892,6 +7918,7 @@ mod portable_bundle {
                 storage_backend: StorageBackend::RocksDb,
                 epoch,
                 enabled: IndexCapabilities::TX_LOOKUP,
+                silent_payments: None,
                 rollback_rebuild_cutover: u32::MAX,
                 canonical_data_root: data_dir.to_path_buf(),
                 open_store: Arc::new(move |dir| {
@@ -10618,8 +10645,6 @@ mod script_live {
     }
 
     impl FixtureCoin {
-        /// A coin the fixture chain paid to `script` at `height`; the canonical
-        /// value of fixture coinbase outputs is 50 sat.
         fn paying(script: &ScriptBuf, height: u32) -> Self {
             Self {
                 script: script.to_bytes(),
@@ -12969,10 +12994,6 @@ mod tail_group_rollback {
         coinbase_txids: Vec<[u8; 32]>,
     }
 
-    /// Each block is a coinbase plus, from height 1, a spend of the previous
-    /// coinbase's output. The committed facts mirror what the writer derives from
-    /// each body: the coinbase's null prevout, and the spent coin resolved from
-    /// `Coins`.
     fn build_chain() -> Result<Chain, TestError> {
         let mut chain = Chain {
             bodies: Vec::new(),

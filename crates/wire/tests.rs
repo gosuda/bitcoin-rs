@@ -1200,7 +1200,21 @@ mod core_parity {
         Ok((node, server))
     }
 
-    fn as_tuple(response: RawResponse) -> HttpTuple {
+    fn replay_tuple(
+        mut response: RawResponse,
+        auth: RequestAuth,
+    ) -> support::GateResult<HttpTuple> {
+        if auth == RequestAuth::Valid {
+            let policies = response
+                .headers
+                .extract_if(.., |(name, _)| name.eq_ignore_ascii_case("cache-control"))
+                .map(|(_, value)| value);
+            if !policies.eq(["no-store"]) {
+                return Err(support::fail(
+                    "authenticated RPC requires exactly one Cache-Control: no-store header",
+                ));
+            }
+        }
         let body = if response.body.is_empty() {
             BodyForm::Empty
         } else if let Ok(value) = sonic_rs::from_slice::<Value>(&response.body) {
@@ -1210,12 +1224,12 @@ mod core_parity {
                 text: String::from_utf8_lossy(&response.body).into_owned(),
             }
         };
-        HttpTuple {
+        Ok(HttpTuple {
             status: response.status,
             headers: response.headers,
             body_len: Some(u64::try_from(response.body.len()).unwrap_or(u64::MAX)),
             body,
-        }
+        })
     }
 
     fn assert_typed_chaininfo(
@@ -1285,8 +1299,9 @@ mod core_parity {
                 &fixture.request.body,
                 fixture.request.fragment_at,
             )?;
-            compare::compare(fixture, &as_tuple(response.clone()), &live)?;
             assert_typed_chaininfo(fixture, &response)?;
+            let tuple = replay_tuple(response, fixture.request.auth)?;
+            compare::compare(fixture, &tuple, &live)?;
         }
 
         let rejected = server.replay(
@@ -1369,6 +1384,7 @@ mod core_parity {
     }
 
     fn replay_during_chain_transition(
+        node: &NodeHarness,
         server: &ServerHarness,
         body: &str,
     ) -> Result<RawResponse, support::TestError> {
@@ -1395,20 +1411,24 @@ mod core_parity {
             connection.read_response()
         }
 
-        let barrier = server.chain_transition();
-        let guard = barrier.lock();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(1);
         let address = server.address();
         let authorization = ServerHarness::basic_token();
         let owned_body = body.to_owned();
-        let worker = std::thread::spawn(move || {
-            let _ignored = sender.send(request(address, authorization, owned_body));
-        });
-        let outcome = receiver.recv_timeout(DEADLOCK_WATCHDOG);
-        drop(guard);
-        if worker.join().is_err() {
-            return Err(support::fail("the request worker panicked").into());
-        }
+        let (worker, outcome) = node
+            .state
+            .chainstate()
+            .prune_at_applied_tip(|_| {
+                let worker = std::thread::spawn(move || {
+                    sender.send(request(address, authorization, owned_body))
+                });
+                (worker, receiver.recv_timeout(DEADLOCK_WATCHDOG))
+            })
+            .map_err(support::fail)?;
+        worker
+            .join()
+            .map_err(|_| support::fail("the request worker panicked"))?
+            .map_err(support::fail)?;
         match outcome {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(support::fail(error).into()),
@@ -1468,6 +1488,7 @@ mod core_parity {
         let live = node.live_chain()?;
 
         let response = replay_during_chain_transition(
+            &node,
             &server,
             r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
         )?;
@@ -1492,6 +1513,7 @@ mod core_parity {
         let seeded_count = seeded_chain_tx_count(&node)?;
 
         let response = replay_during_chain_transition(
+            &node,
             &server,
             r#"{"jsonrpc":"2.0","id":2,"method":"getchaintxstats","params":[0]}"#,
         )?;
@@ -1596,7 +1618,7 @@ mod esplora_fee_estimates {
     use bitcoin_rs_wire::Handler;
     use bitcoin_rs_wire::context::Context;
     use bitcoin_rs_wire::esplora::{Surface, route};
-    use sonic_rs::JsonValueTrait as _;
+    use sonic_rs::{JsonValueTrait as _, json};
 
     const VSIZE: u32 = 100;
     const HIGH_FEE_SATS: u64 = 10_000;
@@ -1622,28 +1644,28 @@ mod esplora_fee_estimates {
         }
     }
 
-    fn admit_batch(ctx: &Context, fee_sats: u64, entry_height: u32) -> Vec<Tx> {
-        let pool = ctx.mempool.gateway.pool();
-        let mut guard = pool.write();
-        let mut txs = Vec::new();
-        for index in 0_u64..2 {
-            let tx = spend(1_000 + u64::from(entry_height) * 16 + index);
-            txs.push(tx.clone());
-            if guard
+    fn admit_batch<const N: usize>(
+        ctx: &Context,
+        fees: [u64; N],
+        entry_height: u32,
+    ) -> [Arc<Tx>; N] {
+        let mut guard = ctx.mempool.gateway.pool().write();
+        let mut output = 1_000 + u64::from(entry_height) * 16;
+        fees.map(|fee| {
+            let tx = Arc::new(spend(output));
+            output += 1;
+            guard
                 .insert_entry(MempoolEntry::new(
-                    Arc::new(tx),
+                    Arc::clone(&tx),
                     VSIZE,
-                    fee_sats,
+                    fee,
                     1,
                     entry_height,
                     0,
                 ))
-                .is_err()
-            {
-                panic!("seeded entries must be admissible");
-            }
-        }
-        txs
+                .unwrap_or_else(|error| panic!("seeded entry must be admissible: {error}"));
+            tx
+        })
     }
 
     fn connect_block(ctx: &Context, confirmed: &[&Tx], height: u32) {
@@ -1684,10 +1706,10 @@ mod esplora_fee_estimates {
 
     fn confirmed_history(fee: u64, delay: u32) -> Arc<Context> {
         let ctx = Arc::new(Context::new());
-        admit_batch(&ctx, fee / 2, ENTRY_HEIGHT);
+        admit_batch(&ctx, [fee / 2; 2], ENTRY_HEIGHT);
         connect_block(&ctx, &[], ENTRY_HEIGHT + delay);
-        let txs = admit_batch(&ctx, fee, ENTRY_HEIGHT + delay);
-        let refs: Vec<_> = txs.iter().collect();
+        let txs = admit_batch(&ctx, [fee; 2], ENTRY_HEIGHT + delay);
+        let refs = txs.each_ref().map(Arc::as_ref);
         connect_block(&ctx, &refs, ENTRY_HEIGHT + 2 * delay);
         ctx
     }
@@ -1750,8 +1772,125 @@ mod esplora_fee_estimates {
         }
         assert!(parsed.get("6").is_some_and(|rate| *rate > 1.0));
         for target in ["144", "504", "1008"] {
-            assert_eq!(parsed.get(target), parsed.get("25"));
+            assert!(parsed.get(target).is_some_and(|rate| *rate > 0.0));
         }
+    }
+
+    // API-26
+    #[test]
+    fn fee_estimates_resolve_delays_beyond_twenty_five_blocks() {
+        for delay in [144, 504, 1008] {
+            let ctx = Arc::new(Context::new());
+            let txs = admit_batch(&ctx, [HIGH_FEE_SATS; 2], ENTRY_HEIGHT);
+            let refs = txs.each_ref().map(Arc::as_ref);
+            connect_block(&ctx, &refs, ENTRY_HEIGHT + delay);
+            let parsed = fee_estimates(&ctx);
+            assert_eq!(parsed, rpc_estimates(&ctx));
+            for target in (1..=25).chain([144, 504, 1008]) {
+                let rate = parsed.get(&target.to_string());
+                if target < delay {
+                    assert!(rate.is_none(), "delay {delay}, target {target}: {parsed:?}");
+                } else {
+                    assert!(
+                        rate.is_some_and(|fee| *fee > 0.0),
+                        "delay {delay}: {parsed:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // API-26
+    #[test]
+    fn fee_estimates_apply_mode_and_threshold_to_partial_success()
+    -> Result<(), bitcoin_rs_wire::RpcError> {
+        let ctx = Arc::new(Context::new());
+        let txs = admit_batch(&ctx, [HIGH_FEE_SATS; 10], ENTRY_HEIGHT);
+        let refs = txs.each_ref().map(Arc::as_ref);
+        connect_block(&ctx, &refs[..9], ENTRY_HEIGHT + 2);
+        let handler = Handler::new(Arc::clone(&ctx));
+        let projected = fee_estimates(&ctx);
+        for params in [
+            json!([2]),
+            json!([2, null]),
+            json!([2, "UNSET"]),
+            json!([2, "eCoNoMiCaL"]),
+        ] {
+            let estimate = handler.dispatch("estimatesmartfee", &params)?;
+            let Some(rate) = estimate.get("feerate").and_then(|value| value.as_f64()) else {
+                panic!("nine confirmations in ten must qualify for {params:?}: {estimate:?}");
+            };
+            assert_eq!(projected.get("2"), Some(&(rate * 100_000.0)));
+        }
+        let conservative = handler.dispatch(
+            "estimatesmartfee",
+            &json!({"conf_target": 2, "estimate_mode": "CoNsErVaTiVe"}),
+        )?;
+        assert!(conservative.get("feerate").is_none());
+        assert!(conservative.get("errors").is_some());
+
+        for params in [
+            json!([2]),
+            json!([2, null]),
+            json!([2, 0.95]),
+            json!([2, 1]),
+        ] {
+            let raw = handler.dispatch("estimaterawfee", &params)?;
+            assert!(raw.get("short").is_none(), "{params:?}: {raw:?}");
+            assert!(raw.get("medium").is_none(), "{params:?}: {raw:?}");
+            assert!(
+                raw.get("long").get("feerate").is_some(),
+                "{params:?}: {raw:?}"
+            );
+        }
+        for threshold in [0.0, 0.85] {
+            let raw = handler.dispatch(
+                "estimaterawfee",
+                &json!({"conf_target": 2, "threshold": threshold}),
+            )?;
+            for name in ["short", "medium", "long"] {
+                assert!(raw.get(name).get("feerate").is_some(), "{raw:?}");
+            }
+        }
+        Ok(())
+    }
+
+    // API-26
+    #[test]
+    fn estimaterawfee_uses_independent_horizons_and_omits_unsupported_targets()
+    -> Result<(), bitcoin_rs_wire::RpcError> {
+        let ctx = Arc::new(Context::new());
+        let fees = [10_000, 10_000, 5_000, 5_000, 2_000, 2_000];
+        let txs = admit_batch(&ctx, fees, ENTRY_HEIGHT);
+        let refs = txs.each_ref().map(Arc::as_ref);
+        connect_block(&ctx, &refs[..2], ENTRY_HEIGHT + 1);
+        connect_block(&ctx, &refs[2..4], ENTRY_HEIGHT + 2);
+        connect_block(&ctx, &refs[4..], ENTRY_HEIGHT + 3);
+        let handler = Handler::new(ctx);
+        let raw = handler.dispatch("estimaterawfee", &json!([1]))?;
+        let horizons = [
+            ("short", 1, 0.962_f64),
+            ("medium", 2, 0.9952),
+            ("long", 24, 0.99931),
+        ];
+        let [short, medium, long] = horizons.map(|(name, scale, decay)| {
+            let horizon = raw.get(name);
+            assert_eq!(horizon.get("scale").as_u64(), Some(scale));
+            assert_eq!(horizon.get("decay").as_f64(), Some(decay));
+            horizon
+                .get("feerate")
+                .as_f64()
+                .unwrap_or_else(|| panic!("missing {name} rate: {raw:?}"))
+        });
+        assert!(short > medium && medium > long && long > 0.0, "{raw:?}");
+
+        for target in [12, 13, 48, 49, 1008] {
+            let raw = handler.dispatch("estimaterawfee", &json!([target]))?;
+            for (name, max) in [("short", 12), ("medium", 48), ("long", 1008)] {
+                assert_eq!(raw.get(name).is_some(), target <= max, "{target}: {raw:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3278,6 +3417,28 @@ mod manifest_coverage {
         assert!(matches!(result, Err(RpcError::MethodNotFound(_))));
     }
 
+    #[test]
+    fn snapshot_controls_reject_non_array_args_before_accessing_the_snapshot() {
+        let handler = handler();
+        for method in ["savemempool", "importmempool"] {
+            for params in [
+                json!({"args": "other.dat"}),
+                json!({"args": {"filename": "other.dat"}}),
+                json!({"args": null}),
+                json!({"args": false}),
+                json!({"args": 1}),
+            ] {
+                assert!(
+                    matches!(
+                        handler.dispatch(method, &params),
+                        Err(RpcError::InvalidType(_))
+                    ),
+                    "{method} must not ignore a malformed positional prefix: {params}"
+                );
+            }
+        }
+    }
+
     fn shipped(kind: SurfaceKind) -> impl Iterator<Item = &'static Entry> {
         manifest::entries_of_kind(kind).filter(|entry| entry.shipped())
     }
@@ -3936,6 +4097,7 @@ mod policy_contract {
         let cheap_txid = rpc_txid(&cheap);
         {
             let mut pool = ctx.mempool.gateway.pool().write();
+            pool.limits.incremental_relay_fee_sat_per_kvb = 1_000;
             pool.limits.max_total_bytes = bitcoin_rs_mempool::entry_memory_usage(&cheap) + 2 * unit;
             pool.insert_entry(seeded_entry(Arc::new(cheap), 300, 300))?;
             let middle = tx(staged_outpoint(0x86), 1_000, 0xffff_ffff);
@@ -4802,6 +4964,7 @@ mod policy_contract {
         };
         let (high_txid, low_txid, mid_txid) = {
             let mut pool = ctx.mempool.gateway.pool().write();
+            pool.limits.incremental_relay_fee_sat_per_kvb = 1_000;
             let unit = bitcoin_rs_mempool::entry_memory_usage(&tx(root(0x90), 1_000, 0xffff_ffff));
             let heavy = |label: u8| {
                 let mut heavy = tx(root(label), 1_000, 0xffff_ffff);
@@ -5087,7 +5250,6 @@ mod policy_contract {
                 p2p: state.p2p(),
                 local_services: state.p2p().local_services().to_u64(),
                 user_agent: state.p2p().user_agent().to_owned(),
-                v2_transport: state.config().p2p.v2_transport,
             },
             mining: MiningHandles {
                 mining_control: None,
@@ -5481,10 +5643,8 @@ mod reorg_notifications {
         Ok(observed)
     }
 
-    fn assert_post_switch_recovery(core: &mut ProcessNode, mut node: ProcessNode) -> Result<()> {
-        let datadir = node.take_datadir()?;
-        node.send_sigkill();
-        drop(node);
+    fn assert_post_switch_recovery(core: &mut ProcessNode, node: ProcessNode) -> Result<()> {
+        let datadir = node.kill_keep_datadir()?;
         let mut recovered =
             ProcessNode::spawn_in_datadir(Kind::BitcoinRs, &SpawnOptions::default(), datadir)?;
         assert_eq!(
@@ -5576,8 +5736,9 @@ mod scantxoutset_lifecycle {
     }
 
     fn check_scan_cancellation(mode: CancellationMode) -> TestResult {
-        let transition = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
-        let context = Arc::new(Context::new().with_chain_transition(transition.clone()));
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let context = Arc::new(Context::new().with_chain_transition(domain.stable_read()));
         let handler = Arc::new(Handler::new(Arc::clone(&context)));
         let server = RpcServer::bind(
             "127.0.0.1:0",
@@ -5597,7 +5758,7 @@ mod scantxoutset_lifecycle {
                 call(&mut control, "getblockcount", json!([]))?["result"],
                 json!(0)
             );
-            let held = transition.lock();
+            let held = authority.lock();
             let scan = std::thread::spawn(move || {
                 call(
                     &mut Connection::new(address),
@@ -19140,14 +19301,12 @@ mod support {
             address: SocketAddr,
             shutdown: bitcoin_rs_consensus::latch::LatchWriter,
             join: Option<JoinHandle<()>>,
-            transition: bitcoin_rs_chain::chain::StableRead,
         }
 
         impl ServerHarness {
             pub(crate) fn start(node: &NodeHarness) -> GateResult<Self> {
                 let state = &node.state;
                 let chainstate = state.chainstate();
-                let transition = state.stable_read();
                 let ctx = Context::from_handles(ContextHandles {
                     chain: ChainHandles {
                         chain_tip: chainstate.header_tip_reader(),
@@ -19160,7 +19319,7 @@ mod support {
                         block_tree: chainstate.block_tree_reader(),
                         chain_network: state.config().network,
                         closed_for_recovery: chainstate.closed_for_recovery_reader(),
-                        chain_transition: transition.clone(),
+                        chain_transition: state.stable_read(),
                         ..ChainHandles::default()
                     },
                     mempool: MempoolHandles {
@@ -19179,7 +19338,6 @@ mod support {
                         p2p: state.p2p(),
                         local_services: state.p2p().local_services().to_u64(),
                         user_agent: state.p2p().user_agent().to_owned(),
-                        v2_transport: state.config().p2p.v2_transport,
                     },
                     mining: bitcoin_rs_wire::context::MiningHandles {
                         mining_control: None,
@@ -19207,18 +19365,12 @@ mod support {
                     address,
                     shutdown,
                     join: Some(join),
-                    transition,
                 })
             }
 
             #[must_use]
             pub(crate) fn address(&self) -> SocketAddr {
                 self.address
-            }
-
-            #[must_use]
-            pub(crate) fn chain_transition(&self) -> bitcoin_rs_chain::chain::StableRead {
-                self.transition.clone()
             }
 
             #[must_use]

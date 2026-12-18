@@ -12,9 +12,7 @@ Each line is one JSON object with a timestamp, a level, a message, and a target.
 
 Every line has the same shape: `timestamp`, `level`, `fields`, and `target`. The interesting text is usually `fields.message`; structured fields sit beside it. The line `opened storage backend with effective cache capacities` carries `backend`, `chainstate_dir`, and the cache byte counts. The line `bitcoin-rs node booting` carries the fully resolved `NodeConfig` in `config`.
 
-`debug` output includes backend detail, for example an `Opening LSM-tree at ...` line with target `lsm_tree::tree`.
-
-Two recurring lines are worth knowing. `sync progress` appears every 60 seconds and reports applied and header heights separately as `name=value` pairs inside `fields.message`. `bitcoin-rs node booting` prints the fully resolved `NodeConfig`, which is the check described in [Configuration](configuration.md).
+One recurring line is worth knowing: `sync progress` appears every 60 seconds and reports applied and header heights separately as `name=value` pairs inside `fields.message`. For the startup `NodeConfig` check, see [Configuration](configuration.md).
 
 Logs go to stderr, not stdout. Redirecting only stdout leaves you with an empty file.
 

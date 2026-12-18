@@ -132,12 +132,11 @@ describe('Bitcoin Exposure Map UI', () => {
   it('resets a script filter absent from the loaded report', async () => {
     window.history.replaceState(null, '', '/?type=bogus');
     await renderReport();
-    await waitFor(() =>
-      expect(screen.getByLabelText('Filter by script type')).toHaveValue('ALL'),
-    );
     expect(
-      screen.getByRole('img', { name: 'Interactive BIP 362 UTXO exposure treemap' }),
+      await screen.findByRole('img', { name: 'Interactive BIP 362 UTXO exposure treemap' }),
     ).toBeInTheDocument();
+    expect(screen.getByLabelText('Filter by script type')).toHaveValue('ALL');
+    await waitFor(() => expect(new URLSearchParams(window.location.search).has('type')).toBe(false));
   });
 
   it('shows zero-valued canonical script types only on request', async () => {

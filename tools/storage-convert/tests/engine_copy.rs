@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
+use bitcoin_rs_consensus::primitives::Hash256;
 #[cfg(feature = "mdbx")]
 use bitcoin_rs_storage::MdbxStore;
 #[cfg(feature = "surrealkv")]
@@ -17,10 +18,12 @@ use bitcoin_rs_storage::checkpoint::{
     EngineArtifactV1, HEADER_CODEC, HEADERS_FILE, HISTORICAL_CHECKPOINT_ROOT, HeadersArtifactV1,
     MANIFEST_FILE, MANIFEST_FORMAT, digest_engine_dir, verify_engine_artifact,
 };
+use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore, StorageBackend};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 
+use super::epoch8_to_9::legacy_coin_value;
 use super::support::error::{TestError, TestResult};
 use super::support::harness::{
     NamespaceReport, compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
@@ -145,6 +148,20 @@ fn make_test_datasets() -> (Vec<FamilyRows>, Vec<FamilyRows>) {
     (chainstate_data, txindex_data)
 }
 
+fn checkpoint_coin(coin_key: &[u8; 32]) -> TestResult<UtxoRecord> {
+    UtxoRecord::from_owned_outputs(
+        Hash256::from_le_bytes(coin_key),
+        &[OwnedUtxoOut {
+            vout: 3,
+            value: 27_001,
+            script_pubkey: vec![0x51],
+            coinbase: false,
+            height: 1,
+        }],
+    )
+    .map_err(|error| TestError::Assertion(error.to_string()))
+}
+
 /// Literal rows for nested checkpoint images: independent of make_test_datasets,
 /// multiple column families, parameterized by tag so every generation differs.
 fn checkpoint_image_rows(tag: &str) -> TestResult<Vec<FamilyRows>> {
@@ -152,8 +169,8 @@ fn checkpoint_image_rows(tag: &str) -> TestResult<Vec<FamilyRows>> {
         .map_err(|_| TestError::Assertion("checkpoint image tag too long".into()))?;
     let mut meta_key = b"ckpt:meta:".to_vec();
     meta_key.extend_from_slice(tag.as_bytes());
-    let mut coin_key = b"ckpt:coin:".to_vec();
-    coin_key.extend_from_slice(tag.as_bytes());
+    let coin_key: [u8; 32] = Sha256::digest(tag.as_bytes()).into();
+    let coin_value = checkpoint_coin(&coin_key)?.bytes().to_vec();
     let mut header_key = b"ckpt:header:".to_vec();
     header_key.extend_from_slice(tag.as_bytes());
     Ok(vec![
@@ -161,10 +178,7 @@ fn checkpoint_image_rows(tag: &str) -> TestResult<Vec<FamilyRows>> {
             ColumnFamily::UtxoMeta,
             vec![(meta_key, vec![0xA5u8, 0x5A, tag_len, 7])],
         ),
-        (
-            ColumnFamily::Coins,
-            vec![(coin_key, vec![0xC0u8, 0xDE, tag_len])],
-        ),
+        (ColumnFamily::Coins, vec![(coin_key.to_vec(), coin_value)]),
         (
             ColumnFamily::BlockHeaders,
             vec![(header_key, vec![0x80u8; 80])],
@@ -290,7 +304,11 @@ fn stage_generation(
         let store = open_engine_store(&staging_path, backend)?;
         for (family, rows) in &image_rows {
             for (key, value) in rows {
-                store.put(*family, key, value)?;
+                if *family == ColumnFamily::Coins && source_epoch < 9 {
+                    store.put(*family, key, &legacy_coin_value(key, value))?;
+                } else {
+                    store.put(*family, key, value)?;
+                }
             }
         }
         store.flush()?;
@@ -686,18 +704,14 @@ fn copy_memory_fixture_tree(from: &Path, to: &Path) -> TestResult<()> {
 // RCV-09, RCV-10
 #[test]
 fn engine_copy_preserves_memory_checkpoint_for_historical_restore() -> TestResult<()> {
-    for epoch in [4, 5, 6, 7, 8] {
+    for epoch in 4..=9 {
         check_memory_checkpoint_for_historical_restore(epoch)?;
     }
     Ok(())
 }
 
 fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> {
-    use bitcoin_rs_consensus::primitives::Hash256;
-    use bitcoin_rs_storage::assumeutxo::HistoricalCheckpointRef;
-    use bitcoin_rs_storage::checkpoint::CheckpointReference;
     use bitcoin_rs_storage::memory_kv::{MEMORY_KV_FILE, MemoryKvStore};
-    use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 
     let temporary = tempdir()?;
     let legacy = temporary.path().join("legacy");
@@ -744,28 +758,9 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
         historical_root.join(CURRENT_FILE),
         sonic_rs::to_vec(&historical_current)?,
     )?;
-    let reference = HistoricalCheckpointRef {
-        checkpoint: CheckpointReference {
-            generation: current.generation,
-            manifest_sha256: Sha256::digest(&manifest_bytes).into(),
-        },
-        height: manifest.applied_tip.height,
-        hash: Hash256::from_str_be(&manifest.applied_tip.hash)
-            .map_err(|error| TestError::Assertion(error.to_string()))?,
-    };
     let memory = MemoryKvStore::new();
-    let coin_key = [0x67; 32];
-    let record = UtxoRecord::from_owned_outputs(
-        Hash256::from_le_bytes(&coin_key),
-        &[OwnedUtxoOut {
-            vout: 3,
-            value: 27_001,
-            script_pubkey: vec![0x51],
-            coinbase: false,
-            height: 1,
-        }],
-    )
-    .map_err(|error| TestError::Assertion(error.to_string()))?;
+    let coin_key: [u8; 32] = Sha256::digest(b"historical memory coin").into();
+    let record = checkpoint_coin(&coin_key)?;
     let undo_hash = Hash256::from_le_bytes(&[0x38; 32]);
     let spent = bitcoin_rs_consensus::primitives::OutPoint::new(
         bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[0x92; 32])),
@@ -803,13 +798,14 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
     } else {
         target_undo.clone()
     };
+    let coin_value = if epoch < 9 {
+        legacy_coin_value(&coin_key, record.bytes())
+    } else {
+        record.bytes().to_vec()
+    };
     let mut rows = vec![
         (ColumnFamily::UndoData, undo_key(2, 0x38), undo_value),
-        (
-            ColumnFamily::Coins,
-            coin_key.to_vec(),
-            record.bytes().to_vec(),
-        ),
+        (ColumnFamily::Coins, coin_key.to_vec(), coin_value),
         (
             ColumnFamily::UtxoMeta,
             b"memory:identity".to_vec(),
@@ -834,7 +830,7 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
     let backend = "mdbx";
     #[cfg(not(feature = "mdbx"))]
     let backend = "surrealkv";
-    parse_report(&run_converter(&[
+    let report = parse_report(&run_converter(&[
         "--from",
         &path_text(&source)?,
         "--to",
@@ -842,15 +838,17 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
         "--to-engine",
         backend,
     ])?)?;
+    assert_eq!((report.source_epoch, report.target_epoch), (epoch, 9));
+    assert_eq!(fs::read(destination.join("CURRENT_SCHEMA"))?, b"9\n");
     assert_eq!(recursive_dir_digest(&source)?, source_digest);
     let restored_generation = destination
         .join(HISTORICAL_CHECKPOINT_ROOT)
         .join(&current.directory);
-    if epoch == 8 {
-        assert_eq!(
-            fs::read(restored_generation.join("chainstate").join(MEMORY_KV_FILE))?,
-            memory_bytes,
-        );
+    let restored_bytes = fs::read(restored_generation.join("chainstate").join(MEMORY_KV_FILE))?;
+    if epoch == 9 {
+        assert_eq!(restored_bytes, memory_bytes);
+    } else if epoch == 8 {
+        assert_eq!(restored_bytes.len() + coin_key.len(), memory_bytes.len());
     }
     for artifact in [HEADERS_FILE, COINSTATS_FILE] {
         assert_eq!(
@@ -865,6 +863,9 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
             .join(HISTORICAL_CHECKPOINT_ROOT)
             .join(CURRENT_FILE),
     )?)?;
+    assert_eq!(published_current.generation, current.generation);
+    assert_eq!(published.applied_tip.height, manifest.applied_tip.height);
+    assert_eq!(published.applied_tip.hash, manifest.applied_tip.hash);
     assert_eq!(
         published_current.manifest_sha256,
         hex_lower(&Sha256::digest(&published_bytes)),
@@ -879,16 +880,23 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
             .ok_or_else(|| TestError::Assertion("missing engine digest".into()))?,
     )
     .map_err(|error| TestError::Assertion(error.to_string()))?;
-    let restored = MemoryKvStore::from_bytes(&fs::read(
-        restored_generation.join("chainstate").join(MEMORY_KV_FILE),
-    )?)?;
+    let restored = MemoryKvStore::from_bytes(&restored_bytes)?;
     for (family, key, value) in &rows {
-        let expected = if *family == ColumnFamily::UndoData {
-            target_undo.as_slice()
-        } else {
-            value.as_slice()
+        let expected = match family {
+            ColumnFamily::Coins => record.bytes(),
+            ColumnFamily::UndoData => target_undo.as_slice(),
+            _ => value.as_slice(),
         };
-        assert_eq!(restored.get(*family, key)?.as_deref(), Some(expected));
+        let actual = restored
+            .get(*family, key)?
+            .ok_or_else(|| TestError::Assertion(format!("missing {} row", family.name())))?;
+        assert_eq!(actual.as_slice(), expected);
+        if *family == ColumnFamily::Coins {
+            let key = bitcoin_rs_storage::CoinKey::from_slice(key)?;
+            let decoded = UtxoRecord::from_encoded(&key, actual.into_boxed_slice())
+                .map_err(|error| TestError::Assertion(error.to_string()))?;
+            assert_eq!(decoded, record);
+        }
     }
     let restored_undo = restored
         .get(ColumnFamily::UndoData, &undo_key(2, 0x38))?
@@ -915,23 +923,34 @@ fn check_memory_checkpoint_for_historical_restore(epoch: u32) -> TestResult<()> 
             rows.iter().filter(|(cf, _, _)| *cf == family).count()
         );
     }
-    fs::write(
-        generation.join("chainstate").join("foreign-engine"),
-        b"unknown",
-    )?;
-    let mixed_source_digest = recursive_dir_digest(&source)?;
-    let refused = temporary.path().join("refused");
-    let output = run_converter(&[
-        "--from",
-        &path_text(&source)?,
-        "--to",
-        &path_text(&refused)?,
-        "--to-engine",
-        backend,
-    ])?;
-    assert!(!output.status.success());
-    assert!(!refused.join("CURRENT_SCHEMA").exists());
-    assert_eq!(recursive_dir_digest(&source)?, mixed_source_digest);
+    let assert_refused = |name: &str| -> TestResult<()> {
+        let before = recursive_dir_digest(&source)?;
+        let refused = temporary.path().join(name);
+        let output = run_converter(&[
+            "--from",
+            &path_text(&source)?,
+            "--to",
+            &path_text(&refused)?,
+            "--to-engine",
+            backend,
+        ])?;
+        assert!(!output.status.success(), "accepted {name}");
+        assert!(!refused.join("CURRENT_SCHEMA").exists());
+        assert_eq!(recursive_dir_digest(&source)?, before);
+        Ok(())
+    };
+    let image = generation.join("chainstate");
+    let foreign = image.join("foreign-engine");
+    fs::write(&foreign, b"unknown")?;
+    assert_refused("mixed-engines")?;
+    if epoch == 8 {
+        fs::remove_file(foreign)?;
+        let mut mismatched = legacy_coin_value(&coin_key, record.bytes());
+        mismatched[31] ^= 1;
+        memory.put(ColumnFamily::Coins, &coin_key, &mismatched)?;
+        memory.checkpoint(&image)?;
+        assert_refused("mismatched-coin-prefix")?;
+    }
     Ok(())
 }
 #[cfg(feature = "mdbx")]
@@ -1014,7 +1033,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     }
 
     let report1 = parse_report(&output1)?;
-    if report1.source_epoch != 4 || report1.target_epoch != 8 {
+    if report1.source_epoch != 4 || report1.target_epoch != 9 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 1 report".into(),
         ));
@@ -1052,8 +1071,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report1, &txindex_data, &oracle_digests, "hop 1 tx")?;
 
     let dest_schema1 = fs::read_to_string(mdbx_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema1 != "8\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 1".into()));
+    if dest_schema1 != "9\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 9 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&mdbx_path, &independent_files)?;
     assert_block_reads_in_current_format(&mdbx_path)?;
@@ -1094,7 +1113,7 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     }
 
     let report2 = parse_report(&output2)?;
-    if report2.source_epoch != 8 || report2.target_epoch != 8 {
+    if report2.source_epoch != 9 || report2.target_epoch != 9 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 2 report".into(),
         ));
@@ -1132,8 +1151,8 @@ fn engine_copy_rocksdb_to_mdbx_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "8\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 2".into()));
+    if dest_schema2 != "9\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 9 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
     assert_block_reads_in_current_format(&final_path)?;
@@ -1247,7 +1266,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     }
 
     let report1 = parse_report(&output1)?;
-    if report1.source_epoch != 4 || report1.target_epoch != 8 {
+    if report1.source_epoch != 4 || report1.target_epoch != 9 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 1 report".into(),
         ));
@@ -1284,8 +1303,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report1, &txindex_data, &oracle_digests, "hop 1 tx")?;
 
     let dest_schema1 = fs::read_to_string(surrealkv_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema1 != "8\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 1".into()));
+    if dest_schema1 != "9\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 9 in hop 1".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&surrealkv_path, &independent_files)?;
     assert_block_reads_in_current_format(&surrealkv_path)?;
@@ -1326,7 +1345,7 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     }
 
     let report2 = parse_report(&output2)?;
-    if report2.source_epoch != 8 || report2.target_epoch != 8 {
+    if report2.source_epoch != 9 || report2.target_epoch != 9 {
         return Err(TestError::Assertion(
             "epoch mismatch in hop 2 report".into(),
         ));
@@ -1364,8 +1383,8 @@ fn engine_copy_rocksdb_to_surrealkv_and_back_is_identical() -> TestResult<()> {
     verify_namespace_families(tx_report2, &txindex_data, &oracle_digests, "hop 2 tx")?;
 
     let dest_schema2 = fs::read_to_string(final_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema2 != "8\n" {
-        return Err(TestError::Assertion("CURRENT_SCHEMA != 8 in hop 2".into()));
+    if dest_schema2 != "9\n" {
+        return Err(TestError::Assertion("CURRENT_SCHEMA != 9 in hop 2".into()));
     }
     assert_independent_files_copied_and_ignored_skipped(&final_path, &independent_files)?;
     assert_block_reads_in_current_format(&final_path)?;
@@ -1398,7 +1417,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
     let dest_temp = tempdir()?;
     let from_path = source_temp.path();
     let to_path = dest_temp.path().join("converted_mdbx");
-    write_schema_marker(from_path, 8)?;
+    write_schema_marker(from_path, 9)?;
     let chainstate_data = vec![
         (
             ColumnFamily::UtxoMeta,
@@ -1441,7 +1460,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         )));
     }
     let report = parse_report(&output)?;
-    if report.source_epoch != 8 || report.target_epoch != 8 {
+    if report.source_epoch != 9 || report.target_epoch != 9 {
         return Err(TestError::Assertion(
             "epoch mismatch in current-epoch copy".into(),
         ));
@@ -1459,9 +1478,9 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
         .ok_or_else(|| TestError::Assertion("missing txindex report".into()))?;
     verify_namespace_families(tx_report, &txindex_data, &oracle_digests, "current tx")?;
     let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "8\n" {
+    if dest_schema != "9\n" {
         return Err(TestError::Assertion(
-            "CURRENT_SCHEMA != 8 in current-epoch copy".into(),
+            "CURRENT_SCHEMA != 9 in current-epoch copy".into(),
         ));
     }
     assert_independent_files_copied_and_ignored_skipped(&to_path, &independent_files)?;
@@ -1471,7 +1490,7 @@ fn engine_copy_current_epoch_undo_row_copies_verbatim() -> TestResult<()> {
 
 #[cfg(feature = "surrealkv")]
 #[test]
-fn epoch5_nested_images_reopen_as_rocksdb_with_schema8_undo() -> TestResult<()> {
+fn epoch5_nested_images_reopen_as_rocksdb_with_current_coins_and_undo() -> TestResult<()> {
     let source = tempdir()?;
     let destination = tempdir()?;
     let from = source.path();
@@ -1603,8 +1622,8 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema8_undo() -> TestResult<()> 
     );
     assert_eq!(recursive_dir_digest(from)?, before);
     let report = parse_report(&output)?;
-    assert_eq!((report.source_epoch, report.target_epoch), (5, 8));
-    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"8\n");
+    assert_eq!((report.source_epoch, report.target_epoch), (5, 9));
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, b"9\n");
     verify_final_rocksdb_data(
         &to,
         "chainstate",
@@ -1656,7 +1675,7 @@ fn epoch5_nested_images_reopen_as_rocksdb_with_schema8_undo() -> TestResult<()> 
             root,
             &fixture,
             StorageBackend::RocksDb,
-            "epoch 5 to 8",
+            "epoch 5 to 9",
         )?;
     }
     Ok(())

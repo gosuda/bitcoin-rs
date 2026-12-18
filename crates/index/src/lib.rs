@@ -50,6 +50,8 @@ pub use query_api::{
     VerificationState,
 };
 pub use reconcile::{CURSOR_BYTE_LEN, ConsumerCursor, CursorDecodeError};
+#[cfg(feature = "silent-payments")]
+pub use types::TweakIndexError;
 pub use types::{
     HASH_PREFIX_ROW_SIZE, HEADER_ROW_SIZE, HashPrefixRow, INDEX_FORMAT_VERSION_KEY,
     INDEX_FORMAT_VERSION_VALUE, ScriptHash, ScriptHashRow, ScriptHistoryOccurrence, ScriptLiveCoin,

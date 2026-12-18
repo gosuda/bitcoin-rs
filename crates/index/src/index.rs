@@ -12,6 +12,8 @@ mod write;
 
 pub(crate) use block::NoSpentScripts;
 pub(crate) use block::PROJECTION_LAYOUT_BYTES_PER_ELEMENT;
+#[cfg(feature = "silent-payments")]
+pub(crate) use block::committed_tweak_block;
 #[cfg(test)]
 pub(crate) use block::{BodyFacts, committed_block_from_image, parse_body};
 pub use block::{MAX_LIVE_SCRIPT_SIZE, SpentCoin, SpentCoins, live_admission};
@@ -34,9 +36,6 @@ pub(crate) use write::tail_rollback_group;
 
 #[cfg(test)]
 mod filter_build_tests {
-    //! The live commit path builds each block's compact filter exactly once: the
-    //! prepare step builds it, and the tail append consumes the prepared copy.
-
     use std::sync::Arc;
 
     use bitcoin_rs_storage::{CommittedBlock, CreatedOutput, FactsScript, RocksDbStore, TxFacts};
@@ -688,7 +687,7 @@ mod tail_gate_tests {
             Err(crate::IndexError::CorruptTailLog { height: 0 })
         ));
         let snapshot = store.snapshot()?;
-        let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0);
+        let result = crate::segment::tail::plan_prefix_cut(snapshot.as_ref(), 0, None);
         let Err(crate::IndexError::CorruptTailLog { height }) = result else {
             return Err("plan must refuse".into());
         };

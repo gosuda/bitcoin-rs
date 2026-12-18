@@ -1,6 +1,6 @@
 # Mempool policy
 
-The node's mempool policy is compiled in and has no operator tuning flags. The only mempool options are persistence: `--persist-mempool` and the two snapshot limits.
+Use `getmempoolinfo` to check the policy that the node enforces. The example and limits below show the defaults. [Persistence](#persistence) covers automatic restart snapshots and the authenticated RPCs for saving and importing transactions.
 
 ## What the node enforces
 
@@ -11,14 +11,14 @@ $ curl -s --user book:bookpass --data-binary '{"jsonrpc":"2.0","id":30,"method":
 {
   "bytes": 0,
   "fullrbf": true,
-  "incrementalrelayfee": 0.00001,
+  "incrementalrelayfee": 0.000001,
   "limitclustercount": 64,
   "limitclustersize": 101000,
   "loaded": true,
   "maxdatacarriersize": 83,
   "maxmempool": 300000000,
-  "mempoolminfee": 0.00001,
-  "minrelaytxfee": 0.00001,
+  "mempoolminfee": 0.000001,
+  "minrelaytxfee": 0.000001,
   "optimal": true,
   "permitbaremultisig": true,
   "size": 0,
@@ -28,13 +28,15 @@ $ curl -s --user book:bookpass --data-binary '{"jsonrpc":"2.0","id":30,"method":
 }
 ```
 
+`getnetworkinfo` reports the same configured minimum and incremental fees in BTC/kvB.
+
 Those values come from `MempoolLimits::default()` and the enforced standardness policy:
 
 | Limit | Value |
 | --- | --- |
 | Total pool capacity | 300,000,000 bytes of estimated usage. |
-| Minimum relay fee | 1,000 sat/kvB, charged on modified fees with integer truncation. |
-| Incremental relay fee | 1,000 sat/kvB. |
+| Minimum relay fee | 100 sat/kvB, charged on modified fees with integer truncation. |
+| Incremental relay fee | 100 sat/kvB. |
 | Cluster count | 64 transactions per connected component. |
 | Cluster size | 101,000 vbytes, equal to 404,000 sigop-adjusted weight units. |
 | Replacement work bound | At most 100 direct-conflict clusters. |
@@ -44,9 +46,9 @@ Those values come from `MempoolLimits::default()` and the enforced standardness 
 | Full RBF | Always on; signaling does not decide admission. |
 | Ordering | Exact graph ordering, reported as `optimal: true`. |
 
-Sigops are bounded per transaction at 16,000 BIP141 cost. Policy weight is `max(wire_weight, sigops * 20)`, and policy vsize is that weight divided by four, rounded up. TRUC rules apply to versions 1 through 3: a root is at most 10,000 adjusted vbytes, a child at most 1,000, and at most one unconfirmed ancestor and one descendant are allowed. Ephemeral dust allows one dust output only when both base and modified fees are zero, and a child must spend all of it.
+Sigops are bounded per transaction at 16,000 BIP141 cost. Policy weight is `max(wire_weight, sigops * 20)`, and policy vsize is that weight divided by four, rounded up. An unconfirmed parent and child must agree on whether they use version 3. For version 3, a root is at most 10,000 adjusted vbytes, a child at most 1,000, and at most one unconfirmed ancestor and one descendant are allowed. Ephemeral dust allows one dust output only when both base and modified fees are zero, and a child must spend all of it.
 
-Packages are scoped. `submitpackage` accepts a singleton or one parent and one child, with Core individual-first partial acceptance. Wider packages, replacement inside a package, and capacity eviction are refused. `testmempoolaccept` previews without mutating membership, the estimator, or relay state.
+`submitpackage` accepts a singleton or one child after up to 24 independent direct parents (at most 25 transactions), with Core individual-first partial acceptance. Package replacement is limited to singletons and one-parent, one-child packages (including eligible TRUC siblings), not multi-parent packages. Capacity trimming can evict lower-ranked resident chunks and refuses before insertion if trimming would remove a new member. `testmempoolaccept` previews without mutating membership, the estimator, or relay state.
 
 ## Where this differs from Core
 
@@ -66,22 +68,31 @@ Replacement errors include `insufficient fee`, `replacement-failed`, `too many p
 
 `--persist-mempool` defaults to `true`. The TOML key is `persist_mempool`; the environment name is `BITCOIN_RS_PERSIST_MEMPOOL`.
 
-The snapshot lives at `<data-dir>/mempool-snapshot.dat`. The node writes it only during a clean shutdown, and only when teardown has recorded no error. It also saves fee-estimator history in the same data directory at shutdown.
+With persistence enabled, the node reads `<data-dir>/mempool-snapshot.dat` at startup. It saves the live pool automatically on clean shutdown if teardown has not failed and the node is not closed for recovery. There is no periodic save. Fee-estimator history is stored separately in `fee-estimator-history.dat`.
 
-At startup the node restores the snapshot within two bounds:
+Two settings control the file size and the time available to restore or import transactions:
 
 - `--mempool-snapshot-max-mb` caps the file at 64 MiB by default.
-- `--mempool-snapshot-restore-timeout-secs` caps restore time, defaulting to `max(60, max_mb)` seconds, which is 64 with the default size.
+- `--mempool-snapshot-restore-timeout-secs` sets a cooperative deadline for startup restore and live import. The default is `max(60, max_mb)` seconds, or 64 seconds at the default size.
 
-Restored entries are revalidated against the chain before admission. If the snapshot is larger than the budget, the node saves complete transaction families that fit and logs `mempool snapshot capacity reached; saving complete families within the budget`. A snapshot that fails to decode is moved to a `mempool-snapshot-rejected-*` directory and the node starts with an empty pool. A fresh node logs:
+The node revalidates saved transactions against the chain. If not all transactions fit when saving, the node keeps complete families within the budget. If startup cannot decode a snapshot, the node leaves it in place and starts with an empty pool. A later save moves an invalid regular file to a `mempool-snapshot-rejected-*` directory before replacing it. A fresh node logs:
 
 ```
 INFO bitcoin_rs_node::state::open: no mempool snapshot; starting with an empty pool status="missing"
 ```
 
-> **Warning**: This snapshot is not a durable transaction store. A crash or `kill -9` skips the save, and a node that starts empty does not rebroadcast transactions it no longer holds. Submit important transactions through a path that can retry.
+> **Warning**: This snapshot is not a durable transaction store. A crash or `kill -9` skips the shutdown save, and a node that starts empty does not rebroadcast transactions it no longer holds. Submit important transactions through a path that can retry.
 
-The `savemempool` RPC is unimplemented; persistence is a startup and shutdown behavior. The snapshot format is native and is not Core's `mempool.dat`.
+### Save or import while the node runs
+
+Use the authenticated management listener with persistence enabled. With `--persist-mempool=false`, both methods return `-32603` and leave the file untouched. Send `"params":[]` for either method. Both use the same native `mempool-snapshot.dat` in the node's data directory. Neither accepts a filename, path, or options. The format is not compatible with Core's `mempool.dat`.
+
+- `savemempool` writes a snapshot of the live pool with a cooperative 10-second deadline. Its result is `{"filename":"mempool-snapshot.dat"}`, not an absolute path.
+- `importmempool` reads that file without clearing the live pool. It checks eligible transactions individually, parents first. It does not apply saved fee deltas or restore pending broadcast flags. A missing file returns `-5`.
+
+Only one save or import can run at a time. If another snapshot operation is in progress, the call returns `-1` without waiting.
+
+Check the import report before retrying. `candidates` counts the saved transactions. `imported` counts new admissions. `skipped` counts all other candidates, including `limited` candidates that exhausted admission retries. If `timed_out` is true, the node keeps the transactions it already admitted. A retry skips transactions already in the pool.
 
 ## Inspect and test
 

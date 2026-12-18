@@ -150,6 +150,10 @@ impl EvidenceIdentity {
 }
 
 fn describe_node_metrics() {
+    metrics::describe_counter!(
+        "node.log.write_failures",
+        "diagnostic records or flushes that failed on stderr"
+    );
     metrics::describe_gauge!(
         "rpc.esplora.expensive.active",
         "admitted address and scripthash projections across all node listeners"

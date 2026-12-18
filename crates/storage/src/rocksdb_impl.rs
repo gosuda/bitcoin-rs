@@ -2,9 +2,10 @@ use crate::batch::{BatchOp, BufferedWriteBatch};
 use bytes::Bytes;
 use rust_rocksdb::checkpoint::Checkpoint;
 use rust_rocksdb::{
-    BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    Direction, FlushOptions, IngestExternalFileOptions, IteratorMode, Options, PrefixRange,
-    ReadOptions, SstFileWriter, WriteBatch as RocksWriteBatch, WriteBufferManager, WriteOptions,
+    BlockBasedIndexType, BlockBasedOptions, BlockBasedPinningTier, BottommostLevelCompaction,
+    Cache, ColumnFamilyDescriptor, CompactOptions, DBCompressionType, Direction, FlushOptions,
+    IngestExternalFileOptions, IteratorMode, Options, PrefixRange, ReadOptions, SstFileWriter,
+    WriteBatch as RocksWriteBatch, WriteBufferManager, WriteOptions,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -28,33 +29,78 @@ const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
     }
 }
 
-const fn point_read(cf: ColumnFamily) -> bool {
-    matches!(
-        cf,
-        ColumnFamily::Coins
-            | ColumnFamily::ScriptLive
-            | ColumnFamily::IdxMeta
-            | ColumnFamily::TxDir
-            | ColumnFamily::ScriptDict
-            | ColumnFamily::ScriptPost
-            | ColumnFamily::SpendDir
-            | ColumnFamily::ScriptStats
-            | ColumnFamily::Filters
-    )
+const COIN_BLOCK_SIZE: usize = 8 * 1024;
+const GENERATION_FAMILIES: [ColumnFamily; 6] = [
+    ColumnFamily::TxDir,
+    ColumnFamily::ScriptDict,
+    ColumnFamily::ScriptPost,
+    ColumnFamily::SpendDir,
+    ColumnFamily::ScriptStats,
+    ColumnFamily::Filters,
+];
+const TAIL_LOG_START: &[u8] = b"tail/log/";
+const TAIL_LOG_END: &[u8] = b"tail/log0";
+const TAIL_COMPACTION_INTERVAL: u64 = 8;
+const MAX_GENERATIONS_PER_COMPACTION: u64 = 16;
+
+fn generation_range(cf: ColumnFamily, start: &[u8], end: &[u8]) -> Option<(u64, u64)> {
+    if !GENERATION_FAMILIES.contains(&cf) {
+        return None;
+    }
+    let start = u64::from_be_bytes(start.try_into().ok()?);
+    let end = u64::from_be_bytes(end.try_into().ok()?);
+    (start < end && end - start <= MAX_GENERATIONS_PER_COMPACTION).then_some((start, end))
 }
 
-const fn partitioned(cf: ColumnFamily) -> bool {
-    matches!(
-        cf,
-        ColumnFamily::ScriptLive
-            | ColumnFamily::IdxMeta
-            | ColumnFamily::TxDir
-            | ColumnFamily::ScriptDict
-            | ColumnFamily::ScriptPost
-            | ColumnFamily::SpendDir
-            | ColumnFamily::ScriptStats
-            | ColumnFamily::Filters
-    )
+fn tail_log_range(cf: ColumnFamily, start: &[u8], end: &[u8]) -> bool {
+    cf == ColumnFamily::IdxMeta && start >= TAIL_LOG_START && start < end && end <= TAIL_LOG_END
+}
+
+#[derive(Default)]
+struct IndexDeletes {
+    tail: bool,
+    retired: Vec<(ColumnFamily, u64, u64)>,
+}
+
+impl IndexDeletes {
+    fn record(&mut self, cf: ColumnFamily, start: &[u8], end: &[u8]) {
+        if let Some((first, limit)) = generation_range(cf, start, end) {
+            if first == 0 && limit == 1 {
+                self.tail = true;
+            } else {
+                self.retired.push((cf, first, limit));
+            }
+        } else if tail_log_range(cf, start, end) {
+            self.tail = true;
+        }
+    }
+
+    fn reclaim(mut self, store: &RocksDbStore) {
+        if self.tail
+            && store.tail_cuts.fetch_add(1, Ordering::SeqCst) % TAIL_COMPACTION_INTERVAL
+                == TAIL_COMPACTION_INTERVAL - 1
+        {
+            for cf in GENERATION_FAMILIES {
+                store.compact_range(cf, &0_u64.to_be_bytes(), &1_u64.to_be_bytes());
+            }
+            store.compact_range(ColumnFamily::IdxMeta, TAIL_LOG_START, TAIL_LOG_END);
+        }
+
+        if self.retired.is_empty() {
+            return;
+        }
+        self.retired
+            .sort_unstable_by_key(|&(cf, start, end)| (cf.index(), start, end));
+        let mut ranges = self.retired.into_iter().peekable();
+        while let Some((cf, first, mut limit)) = ranges.next() {
+            while let Some((_, _, end)) = ranges.next_if(|&(family, start, end)| {
+                family == cf && start <= limit && end - first <= MAX_GENERATIONS_PER_COMPACTION
+            }) {
+                limit = limit.max(end);
+            }
+            store.compact_range(cf, &first.to_be_bytes(), &limit.to_be_bytes());
+        }
+    }
 }
 
 /// The table format of every SST file, from a flush, a compaction, or `ingest_sorted`.
@@ -63,14 +109,22 @@ const fn partitioned(cf: ColumnFamily) -> bool {
 /// positive rate of a Bloom filter at `FILTER_BITS_PER_KEY`.
 fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
     let mut table_options = BlockBasedOptions::default();
-    table_options.set_block_size(if point_read(cf) {
-        POINT_READ_BLOCK_SIZE
-    } else {
-        DEFAULT_BLOCK_SIZE
+    let partitioned = matches!(
+        cf,
+        ColumnFamily::Coins | ColumnFamily::ScriptLive | ColumnFamily::IdxMeta
+    ) || GENERATION_FAMILIES.contains(&cf);
+    table_options.set_block_size(match cf {
+        ColumnFamily::Coins => COIN_BLOCK_SIZE,
+        _ if partitioned => POINT_READ_BLOCK_SIZE,
+        _ => DEFAULT_BLOCK_SIZE,
     });
-    if partitioned(cf) {
+    if partitioned {
         table_options.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
         table_options.set_partition_filters(true);
+    }
+    if cf == ColumnFamily::Coins {
+        table_options.set_partition_pinning_tier(BlockBasedPinningTier::FlushAndSimilar);
+        table_options.set_unpartitioned_pinning_tier(BlockBasedPinningTier::FlushAndSimilar);
     }
     table_options.set_hybrid_ribbon_filter(FILTER_BITS_PER_KEY, BLOOM_BEFORE_LEVEL);
     table_options.set_block_cache(cache);
@@ -119,6 +173,7 @@ impl Drop for RocksDbResources {
 pub struct RocksDbStore {
     db: rust_rocksdb::DB,
     write_lock: parking_lot::Mutex<()>,
+    tail_cuts: AtomicU64,
     cache: Cache,
     resources: Option<Arc<RocksDbResources>>,
     #[cfg(any(test, feature = "test-seam"))]
@@ -185,6 +240,9 @@ impl RocksDbStore {
         db_options.create_missing_column_families(true);
         db_options.set_compression_type(DBCompressionType::Lz4);
         db_options.set_atomic_flush(false);
+        if std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() >= 4) {
+            db_options.set_max_background_jobs(4);
+        }
         #[cfg(target_os = "linux")]
         {
             const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994;
@@ -205,6 +263,11 @@ impl RocksDbStore {
             let mut options = Options::default();
             options.set_compression_type(DBCompressionType::Lz4);
             options.set_write_buffer_size(write_buffer_size);
+            options.set_level_compaction_dynamic_level_bytes(true);
+            if cf == ColumnFamily::IdxMeta || GENERATION_FAMILIES.contains(&cf) {
+                options.add_compact_on_deletion_collector_factory(4096, 1024, 0.25);
+                options.set_memtable_max_range_deletions(16);
+            }
             options.set_block_based_table_factory(&table_options(cf, &cache));
             options
         };
@@ -230,6 +293,7 @@ impl RocksDbStore {
         Ok(Self {
             db,
             write_lock: parking_lot::Mutex::new(()),
+            tail_cuts: AtomicU64::new(0),
             cache,
             resources,
             #[cfg(any(test, feature = "test-seam"))]
@@ -244,8 +308,12 @@ impl RocksDbStore {
             .ok_or(StorageError::UnknownColumnFamily(cf))
     }
 
-    fn rocks_batch(&self, batch: BufferedWriteBatch) -> Result<RocksWriteBatch, StorageError> {
+    fn rocks_batch(
+        &self,
+        batch: BufferedWriteBatch,
+    ) -> Result<(RocksWriteBatch, IndexDeletes), StorageError> {
         let mut rocks_batch = RocksWriteBatch::default();
+        let mut deletes = IndexDeletes::default();
         let mut handles = [None; ColumnFamily::ALL.len()];
         for op in batch.ops {
             match op {
@@ -256,6 +324,7 @@ impl RocksDbStore {
                     rocks_batch.delete_cf(cached_cf_handle(self, &mut handles, cf)?, key);
                 }
                 BatchOp::DeleteRange { cf, start, end } => {
+                    deletes.record(cf, &start, &end);
                     rocks_batch.delete_range_cf(
                         cached_cf_handle(self, &mut handles, cf)?,
                         start,
@@ -264,13 +333,14 @@ impl RocksDbStore {
                 }
             }
         }
-        Ok(rocks_batch)
+        Ok((rocks_batch, deletes))
     }
 
     fn write_with_durability(
         &self,
         batch: BufferedWriteBatch,
         durability: WriteDurability,
+        guard: parking_lot::MutexGuard<'_, ()>,
     ) -> Result<(), StorageError> {
         count_write(durability.label(), batch.encoded_bytes);
         #[cfg(any(test, feature = "test-seam"))]
@@ -287,7 +357,7 @@ impl RocksDbStore {
         let effective_sync = sync_fault.is_none() && durability.syncs();
         #[cfg(not(any(test, feature = "test-seam")))]
         let effective_sync = durability.syncs();
-        let rocks_batch = self.rocks_batch(batch)?;
+        let (rocks_batch, deletes) = self.rocks_batch(batch)?;
         let outcome = if effective_sync {
             let mut write_options = WriteOptions::default();
             write_options.set_sync(true);
@@ -302,6 +372,9 @@ impl RocksDbStore {
         if let Some(fault) = sync_fault {
             return Err(fault.strike());
         }
+        drop(guard);
+        drop(rocks_batch);
+        deletes.reclaim(self);
         Ok(())
     }
 }
@@ -389,18 +462,15 @@ impl KvStore for RocksDbStore {
     }
 
     fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
-        let _guard = self.write_lock.lock();
-        self.write_with_durability(batch, WriteDurability::Default)
+        self.write_with_durability(batch, WriteDurability::Default, self.write_lock.lock())
     }
 
     fn write_deferred(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
-        let _guard = self.write_lock.lock();
-        self.write_with_durability(batch, WriteDurability::Deferred)
+        self.write_with_durability(batch, WriteDurability::Deferred, self.write_lock.lock())
     }
 
     fn write_durable(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
-        let _guard = self.write_lock.lock();
-        self.write_with_durability(batch, WriteDurability::Durable)
+        self.write_with_durability(batch, WriteDurability::Durable, self.write_lock.lock())
     }
 
     fn write_durable_if(
@@ -408,7 +478,7 @@ impl KvStore for RocksDbStore {
         conditions: &[WriteCondition<'_>],
         batch: BufferedWriteBatch,
     ) -> Result<bool, StorageError> {
-        let _guard = self.write_lock.lock();
+        let guard = self.write_lock.lock();
         let mut handles = [None; ColumnFamily::ALL.len()];
         for condition in conditions {
             let (cf, key) = condition.location();
@@ -418,7 +488,7 @@ impl KvStore for RocksDbStore {
                 return Ok(false);
             }
         }
-        self.write_with_durability(batch, WriteDurability::Durable)?;
+        self.write_with_durability(batch, WriteDurability::Durable, guard)?;
         Ok(true)
     }
 
@@ -590,7 +660,7 @@ impl KvStore for RocksDbStore {
         if start >= end {
             return Ok(());
         }
-        let _guard = self.write_lock.lock();
+        let guard = self.write_lock.lock();
         let cf_handle = self.cf_handle(cf)?;
 
         #[cfg(any(test, feature = "test-seam"))]
@@ -616,7 +686,24 @@ impl KvStore for RocksDbStore {
             return Err(fault.strike());
         }
 
+        drop(guard);
+        self.compact_range(cf, start, end);
         Ok(())
+    }
+
+    fn compact_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> bool {
+        if !tail_log_range(cf, start, end) && generation_range(cf, start, end).is_none() {
+            return false;
+        }
+        let Ok(handle) = self.cf_handle(cf) else {
+            return false;
+        };
+        let mut options = CompactOptions::default();
+        options.set_exclusive_manual_compaction(false);
+        options.set_bottommost_level_compaction(BottommostLevelCompaction::ForceOptimized);
+        self.db
+            .compact_range_cf_opt(handle, Some(start), Some(end), &options);
+        true
     }
 
     fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
@@ -1446,6 +1533,137 @@ mod tests {
         assert_rows_stored_below_seven_eighths(&store, &rows)
     }
 
+    fn live_ssts(store: &RocksDbStore, cf: ColumnFamily) -> Result<Vec<String>, StorageError> {
+        Ok(store
+            .db
+            .live_files()
+            .map_err(StorageError::backend)?
+            .into_iter()
+            .filter(|file| file.column_family_name == cf.name())
+            .map(|file| file.name)
+            .collect())
+    }
+
+    // IDX-10
+    #[test]
+    fn dense_point_deletes_reclaim_filter_ssts_without_a_manual_cut() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::Filters;
+        let key = |height: u32| [0_u64.to_be_bytes().as_slice(), &height.to_be_bytes()].concat();
+        let mut rows = (0..=1024).map(|height| (key(height), vec![1]));
+        store.ingest_sorted(cf, &mut rows, scratch.path())?;
+        let before = live_ssts(&store, cf)?;
+        assert!(!before.is_empty());
+
+        let mut batch = store.new_batch();
+        for height in 0..1024 {
+            batch.delete(cf, &key(height));
+        }
+        store.write_deferred(batch)?;
+        store
+            .db
+            .flush_cf(store.cf_handle(cf)?)
+            .map_err(StorageError::backend)?;
+        let mut wait = rust_rocksdb::WaitForCompactOptions::default();
+        wait.set_timeout(5_000_000);
+        store
+            .db
+            .wait_for_compact(&wait)
+            .map_err(StorageError::backend)?;
+        let after = live_ssts(&store, cf)?;
+        assert!(before.iter().all(|name| !after.contains(name)));
+        assert_eq!(store.get(cf, &key(1023))?, None);
+        assert_eq!(store.get(cf, &key(1024))?, Some(vec![1]));
+        Ok(())
+    }
+
+    // IDX-03, IDX-10, REO-04
+    #[test]
+    fn retired_generations_reclaim_live_ssts_and_preserve_snapshot_rows() -> Result<(), StorageError>
+    {
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        for cf in [ColumnFamily::TxDir, ColumnFamily::Filters] {
+            let key = |id: u64| [id.to_be_bytes().as_slice(), b"row"].concat();
+            for id in 1..=17_u64 {
+                let mut rows = std::iter::once((key(id), id.to_be_bytes().to_vec()));
+                store.ingest_sorted(cf, &mut rows, scratch.path())?;
+            }
+            let before = live_ssts(&store, cf)?;
+            assert!(before.len() >= 17);
+            let mut batch = store.new_batch();
+            for id in (1..=16_u64).rev() {
+                batch.delete_range(cf, &id.to_be_bytes(), &(id + 1).to_be_bytes());
+            }
+            assert!(store.write_durable_if(&[], batch)?);
+            let after = live_ssts(&store, cf)?;
+            assert!(
+                after.len() < before.len(),
+                "{cf:?}: {before:?} -> {after:?}"
+            );
+            for id in 1..=16 {
+                assert_eq!(store.get(cf, &key(id))?, None);
+            }
+            let snapshot = store.snapshot()?;
+            store.delete_range(cf, &17_u64.to_be_bytes(), &18_u64.to_be_bytes())?;
+            assert_eq!(store.get(cf, &key(17))?, None);
+            assert_eq!(
+                snapshot.get(cf, &key(17))?,
+                Some(17_u64.to_be_bytes().to_vec())
+            );
+        }
+        Ok(())
+    }
+
+    // IDX-03, IDX-10
+    #[test]
+    fn tail_cuts_reclaim_filter_and_log_ssts_without_crossing_live_keys() -> Result<(), StorageError>
+    {
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let filters = ColumnFamily::Filters;
+        let meta = ColumnFamily::IdxMeta;
+        let key = |prefix: &[u8], height: u32| [prefix, &height.to_be_bytes()].concat();
+        let zero = 0_u64.to_be_bytes();
+        for (cf, prefix) in [(filters, zero.as_slice()), (meta, b"tail/log/".as_slice())] {
+            let mut rows = (0..=8).map(|height| (key(prefix, height), vec![1]));
+            store.ingest_sorted(cf, &mut rows, scratch.path())?;
+        }
+        let old_filters = live_ssts(&store, filters)?;
+        let old_logs = live_ssts(&store, meta)?;
+        assert!(!old_filters.is_empty() && !old_logs.is_empty());
+        for height in 0..8 {
+            let mut batch = store.new_batch();
+            batch.delete(filters, &key(&zero, height));
+            let log = key(b"tail/log/", height);
+            let mut end = log.clone();
+            end.push(0);
+            batch.delete_range(meta, &log, &end);
+            store.write_durable(batch)?;
+        }
+        for (cf, prefix, old) in [
+            (filters, zero.as_slice(), old_filters),
+            (meta, b"tail/log/".as_slice(), old_logs),
+        ] {
+            let files = live_ssts(&store, cf)?;
+            assert!(
+                old.iter().all(|name| !files.contains(name)),
+                "{cf:?}: {files:?}"
+            );
+            assert_eq!(store.get(cf, &key(prefix, 7))?, None);
+            assert_eq!(store.get(cf, &key(prefix, 8))?, Some(vec![1]));
+        }
+        assert!(!store.compact_range(meta, b"tail/", b"tail0"));
+        assert!(!store.compact_range(ColumnFamily::Coins, &zero, &1_u64.to_be_bytes()));
+        assert!(!store.compact_range(filters, &zero, &17_u64.to_be_bytes()));
+        assert!(!store.compact_range(filters, &zero, &zero));
+        Ok(())
+    }
+
     const FILTER_KEYS: u32 = 200_000;
 
     fn filter_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -1454,8 +1672,12 @@ mod tests {
             .collect()
     }
 
-    fn table_property(store: &RocksDbStore, name: &str) -> Result<Option<u64>, StorageError> {
-        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+    fn table_property(
+        store: &RocksDbStore,
+        family: ColumnFamily,
+        name: &str,
+    ) -> Result<Option<u64>, StorageError> {
+        let cf = store.cf_handle(family)?;
         let properties = store
             .db
             .property_value_cf(cf, "rocksdb.aggregated-table-properties")
@@ -1467,8 +1689,27 @@ mod tests {
         }))
     }
 
+    #[test]
+    fn coin_sst_partitions_metadata_and_bounds_point_read_blocks() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir()?;
+        let scratch = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::Coins;
+        let mut rows = (0..4096_u32).map(|id| (id.to_be_bytes().to_vec(), vec![1; 128]));
+        store.ingest_sorted(cf, &mut rows, scratch.path())?;
+        let blocks = table_property(&store, cf, "# data blocks")?;
+        assert!(
+            blocks.is_some_and(|count| (60..=80).contains(&count)),
+            "{blocks:?}"
+        );
+        assert!(table_property(&store, cf, "# index partitions")?.is_some_and(|n| n > 0));
+        assert!(table_property(&store, cf, "filter block size")?.is_some_and(|n| n > 0));
+        assert_eq!(store.get(cf, &4095_u32.to_be_bytes())?, Some(vec![1; 128]));
+        Ok(())
+    }
+
     fn assert_filter_below_one_byte_for_each_key(store: &RocksDbStore) -> Result<(), StorageError> {
-        let filter_bytes = table_property(store, "filter block size")?;
+        let filter_bytes = table_property(store, ColumnFamily::UndoData, "filter block size")?;
         assert!(
             filter_bytes.is_some_and(|bytes| bytes > 0 && bytes < u64::from(FILTER_KEYS)),
             "{filter_bytes:?} filter bytes for {FILTER_KEYS} keys"
@@ -1513,7 +1754,10 @@ mod tests {
             scratch.path(),
         )?;
 
-        assert_eq!(table_property(&store, "# data blocks")?, Some(1));
+        assert_eq!(
+            table_property(&store, ColumnFamily::UndoData, "# data blocks")?,
+            Some(1)
+        );
         assert_filter_below_one_byte_for_each_key(&store)
     }
 

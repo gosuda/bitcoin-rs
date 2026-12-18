@@ -1,122 +1,184 @@
-use super::{Mempool, PreparedInsert, fee_policy};
-use crate::EntryId;
-use crate::rbf::LimitEnforcement;
+use super::{Mempool, PreparedInsert, entry_memory_usage, link_memory_usage};
+use crate::rbf::{
+    FeeEstimation, LimitEnforcement, PreparedPoolChange, Refusal, RemovalInputs, ReplacementFees,
+};
 use crate::standardness::AcceptanceRejectReason;
-use crate::{MempoolEntry, MempoolError, MutationResult, PolicyError};
+use crate::{EntryId, MempoolEntry, MempoolError, MutationResult, PolicyError, RbfError};
 use alloc::vec::Vec;
 use bitcoin_rs_consensus::primitives::Txid;
 use hashbrown::HashSet;
 
-pub(crate) struct PreparedPackage {
-    stamp: fee_policy::PolicyStamp,
+pub(crate) struct PackageInputs {
+    removals: RemovalInputs,
     inserts: Vec<PreparedInsert>,
-    expiry_time: u64,
+    below_floor: bool,
+    modified_fee: i128,
+    vsize: u32,
+}
+
+pub(crate) struct PreparedPackage {
+    pub(crate) change: PreparedPoolChange,
+    pub(crate) effective_fee_rate: Option<u64>,
+    inserts: Vec<PreparedInsert>,
+}
+
+fn package_error(error: RbfError) -> AcceptanceRejectReason {
+    match error {
+        RbfError::Mempool(MempoolError::Policy(
+            PolicyError::ClusterCountLimit | PolicyError::ClusterSizeLimit,
+        )) => AcceptanceRejectReason::PackageCluster,
+        RbfError::Mempool(error) => error.into(),
+        other => other.into(),
+    }
+}
+
+impl PackageInputs {
+    pub(crate) fn verify(self) -> Result<PreparedPackage, AcceptanceRejectReason> {
+        let change = match self.removals.verify() {
+            Err(Refusal::Full(_)) => return Err(MempoolError::Full.into()),
+            _ if self.below_floor => return Err(AcceptanceRejectReason::MinRelayFeeNotMet),
+            Err(Refusal::Reject(error)) => return Err(package_error(error)),
+            Ok(change) => change,
+        };
+        Ok(PreparedPackage {
+            change,
+            effective_fee_rate: self
+                .modified_fee
+                .max(0)
+                .checked_mul(1_000)
+                .and_then(|fee| fee.checked_div(i128::from(self.vsize)))
+                .and_then(|rate| u64::try_from(rate).ok()),
+            inserts: self.inserts,
+        })
+    }
 }
 
 impl Mempool {
+    pub(crate) fn admission_projection(
+        &self,
+        entries: &[MempoolEntry],
+        enforcement: LimitEnforcement,
+        expired: &HashSet<EntryId>,
+        removed: &HashSet<EntryId>,
+    ) -> Result<(u64, HashSet<Txid>), RbfError> {
+        let cutoff = match enforcement {
+            LimitEnforcement::ExpireBeforeTrim(now) => {
+                now.saturating_sub(crate::policy::MEMPOOL_EXPIRY_SECS)
+            }
+            _ => 0,
+        };
+        let mut expired_pending = HashSet::new();
+        let mut members = HashSet::new();
+        let mut added = 0_u64;
+        for entry in entries {
+            let parents = self.in_pool_parents(&entry.tx);
+            if entry.time < cutoff
+                || parents.iter().any(|id| expired.contains(id))
+                || (!expired_pending.is_empty()
+                    && entry
+                        .tx
+                        .inputs
+                        .iter()
+                        .any(|input| expired_pending.contains(&input.previous_output.txid)))
+            {
+                expired_pending.insert(entry.txid);
+                continue;
+            }
+            let children = self.in_pool_children(entry.txid);
+            let mut edges =
+                parents.len() + children.iter().filter(|id| !removed.contains(*id)).count();
+            if entries.len() > 1 {
+                edges += entry
+                    .tx
+                    .inputs
+                    .iter()
+                    .map(|input| input.previous_output.txid)
+                    .filter(|parent| members.contains(parent))
+                    .collect::<HashSet<Txid>>()
+                    .len();
+                members.insert(entry.txid);
+            }
+            added = added
+                .checked_add(entry_memory_usage(&entry.tx))
+                .and_then(|size| size.checked_add(link_memory_usage(edges, 2)))
+                .ok_or(RbfError::ArithmeticOverflow)?;
+        }
+        Ok((added, expired_pending))
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepare_package(
         &self,
         entries: Vec<MempoolEntry>,
         now: u64,
     ) -> Result<PreparedPackage, AcceptanceRejectReason> {
+        self.capture_package(entries, now, Vec::new(), false)?
+            .verify()
+    }
+
+    pub(crate) fn capture_package(
+        &self,
+        entries: Vec<MempoolEntry>,
+        now: u64,
+        conflicts: Vec<EntryId>,
+        sibling_eviction: bool,
+    ) -> Result<PackageInputs, AcceptanceRejectReason> {
         let expiry_time = entries.iter().map(|entry| entry.time).max().unwrap_or(0);
-        let members: HashSet<Txid> = entries.iter().map(|entry| entry.txid).collect();
-        let size = entries.iter().enumerate().try_fold(
-            self.dynamic_memory_usage(),
-            |sum, (index, entry)| {
-                sum.checked_add(self.admission_memory(entry))
-                    .and_then(|sum| {
-                        sum.checked_add(super::link_memory_usage(
-                            package_parent_edges(&entries[index], &members),
-                            2,
-                        ))
-                    })
-                    .ok_or(PolicyError::FeeArithmetic)
-            },
-        )?;
-        let cutoff = expiry_time.saturating_sub(crate::policy::MEMPOOL_EXPIRY_SECS);
-        let expired_ids = self.expired_entry_ids(expiry_time);
-        let expired_set: HashSet<EntryId> = expired_ids.iter().copied().collect();
-        let mut expired_txids: HashSet<Txid> = expired_ids
-            .iter()
-            .filter_map(|id| self.entry(*id).map(|e| e.txid))
-            .collect();
-        let mut expired_memory = self
-            .removal_memory_release(&expired_ids, &expired_set)
-            .ok_or(PolicyError::InconsistentGraph)?;
-
-        let mut expired_pending_indices = HashSet::new();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (idx, entry) in entries.iter().enumerate() {
-                if expired_pending_indices.contains(&idx) {
-                    continue;
-                }
-                let is_expired_root = entry.time < cutoff;
-                let spends_expired = entry
-                    .tx
-                    .inputs
-                    .iter()
-                    .any(|input| expired_txids.contains(&input.previous_output.txid));
-                if is_expired_root || spends_expired {
-                    expired_pending_indices.insert(idx);
-                    expired_txids.insert(entry.txid);
-                    expired_memory = expired_memory
-                        .checked_add(self.admission_memory(entry))
-                        .and_then(|sum| {
-                            sum.checked_add(super::link_memory_usage(
-                                package_parent_edges(entry, &members),
-                                2,
-                            ))
-                        })
-                        .ok_or(PolicyError::FeeArithmetic)?;
-                    changed = true;
-                }
-            }
+        let mut modified_fee = 0_i128;
+        let mut vsize = 0_u32;
+        for entry in &entries {
+            modified_fee = modified_fee
+                .checked_add(self.modified_fee_for(entry.txid, entry.fee)?)
+                .ok_or(PolicyError::FeeArithmetic)?;
+            vsize = vsize
+                .checked_add(entry.vsize)
+                .ok_or(PolicyError::FeeArithmetic)?;
         }
-
-        let size = size
-            .checked_sub(expired_memory)
-            .ok_or(PolicyError::FeeArithmetic)?;
-        if self.limits.max_total_bytes != 0 && size > self.limits.max_total_bytes {
-            return Err(MempoolError::Full.into());
-        }
+        let floor = self.min_fee_sat_per_kvb(now);
+        let below_floor = modified_fee < crate::rbf::required_fee(floor, vsize)?;
+        let removals = self
+            .capture_removals(
+                &entries,
+                ReplacementFees {
+                    conflicts,
+                    sibling_eviction,
+                    modified_fee,
+                    vsize,
+                    incremental_fee_rate: self.policy_snapshot().incremental_relay_fee_sat_per_kvb,
+                },
+                FeeEstimation::Skip,
+                LimitEnforcement::ExpireBeforeTrim(expiry_time),
+            )
+            .map_err(package_error)?;
+        let available = self.entries.free.len() + removals.evicted.len();
         if self
             .entries
             .capacity()
-            .checked_add(entries.len().saturating_sub(self.entries.free.len()))
+            .checked_add(entries.len().saturating_sub(available))
             .and_then(|capacity| capacity.checked_sub(1))
             .and_then(|last| u32::try_from(last).ok())
             .is_none()
         {
             return Err(MempoolError::TooManyEntries.into());
         }
-        let floor = self.min_fee_sat_per_kvb(now);
-        let mut fee = 0_i128;
-        let mut vsize = 0_u32;
-        for entry in &entries {
-            fee = fee
-                .checked_add(
-                    self.modified_fee_for(entry.txid, entry.fee)
-                        .map_err(|_| PolicyError::FeeArithmetic)?,
-                )
-                .ok_or(PolicyError::FeeArithmetic)?;
-            vsize = vsize
-                .checked_add(entry.vsize)
-                .ok_or(PolicyError::FeeArithmetic)?;
-        }
-        if fee < crate::rbf::required_fee(floor, vsize).map_err(|_| PolicyError::FeeArithmetic)? {
-            return Err(AcceptanceRejectReason::MinRelayFeeNotMet);
-        }
+        let single = entries.len() == 1;
         let inserts = entries
             .into_iter()
-            .map(|entry| self.prepare_insert(entry, &HashSet::new(), LimitEnforcement::Deferred))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(PreparedPackage {
-            stamp: self.policy_stamp(),
+            .map(|entry| {
+                if single {
+                    self.validate_insert(entry, &removals.evicted, LimitEnforcement::Deferred)
+                } else {
+                    self.prepare_insert(entry, &removals.evicted, LimitEnforcement::Deferred)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| package_error(error.into()))?;
+        Ok(PackageInputs {
+            removals,
             inserts,
-            expiry_time,
+            below_floor,
+            modified_fee,
+            vsize,
         })
     }
 
@@ -124,27 +186,7 @@ impl Mempool {
         &mut self,
         prepared: PreparedPackage,
     ) -> Result<MutationResult, MempoolError> {
-        if !prepared.stamp.matches(self) {
-            return Err(MempoolError::StalePolicy);
-        }
-        let mut changes = Vec::new();
-        let mut dirty = Vec::with_capacity(prepared.inserts.len());
-        for entry in prepared.inserts {
-            changes.extend(self.commit_insert(entry, Some(&mut dirty)).changes);
-        }
-        self.flush_relinearize(&dirty);
-        changes.extend(self.expire(prepared.expiry_time).changes);
-        Ok(self.finish_mutation(changes))
+        self.commit_with_inserts(prepared.change, prepared.inserts)
+            .map_err(RbfError::into_pool_error)
     }
-}
-
-fn package_parent_edges(entry: &MempoolEntry, members: &HashSet<Txid>) -> usize {
-    entry
-        .tx
-        .inputs
-        .iter()
-        .map(|input| input.previous_output.txid)
-        .filter(|parent| *parent != entry.txid && members.contains(parent))
-        .collect::<HashSet<Txid>>()
-        .len()
 }

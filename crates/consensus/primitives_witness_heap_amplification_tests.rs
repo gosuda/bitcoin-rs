@@ -10,6 +10,7 @@ use bitcoin::{
 };
 use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_consensus::primitives::layout::decode_reservation;
+use bitcoin_rs_consensus::script::{PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags};
 use bytes::Bytes;
 
 struct CountingAllocator;
@@ -195,6 +196,56 @@ fn assert_decode_heap_stays_bounded(label: &str, wire: Vec<u8>) {
         "{label}: block retains {retained} bytes for {wire_len} wire bytes; the independent oracle \
          allows at most {WIRE_FACTOR_CEILING}x wire"
     );
+}
+
+// SCR-01, SCR-02
+#[test]
+fn block_input_verification_does_not_materialize_witness_payloads_or_offsets() {
+    use bitcoin_rs_consensus::primitives as native;
+
+    let _lock = lock_test();
+    let annex = vec![0x50; 256 * 1024];
+    for (version, witness, expected) in [
+        (
+            0x51,
+            Witness::from_slice(&[&[][..], annex.as_slice()]),
+            Err(ScriptError::Invalid {
+                code: ScriptErrCode::SchnorrSigSize,
+            }),
+        ),
+        (0x53, empty_item_witness(65_536), Ok(true)),
+    ] {
+        let wire = wire_of(vec![transaction(
+            vec![dummy_input(0, Witness::new()), dummy_input(1, witness)],
+            vec![empty_output()],
+        )]);
+        let image = BlockImage::from_raw(wire.into())
+            .unwrap_or_else(|error| panic!("witness block must decode: {error}"));
+        let view = image.tx(0);
+        let mut script = vec![version, 32];
+        script.extend_from_slice(&[1; 32]);
+        let prevout = native::TxOut {
+            value: native::Amount::from_sat(10_000),
+            script_pubkey: script.into(),
+        };
+        let prepared = PreparedTransaction::from_view(
+            view,
+            vec![
+                (view.input_outpoint(0), prevout.clone()),
+                (view.input_outpoint(1), prevout),
+            ],
+        )
+        .unwrap_or_else(|error| panic!("ordered prevouts must match: {error}"));
+        let baseline = LIVE.load(Ordering::SeqCst);
+        PEAK.store(baseline, Ordering::SeqCst);
+        let result = prepared.verify_input(1, VerifyFlags::MANDATORY, None);
+        let peak = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
+        assert_eq!(result, expected);
+        assert!(
+            peak < 64 * 1024,
+            "witness verification peak grew by {peak} bytes"
+        );
+    }
 }
 
 #[test]

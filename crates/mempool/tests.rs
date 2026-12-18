@@ -191,6 +191,67 @@ mod admission {
         Ok(())
     }
 
+    // MPL-01, MPL-04
+    #[test]
+    fn admission_reaches_install_gate_and_commits_once() -> Result<(), TestError> {
+        let pool = Arc::new(parking_lot::RwLock::new(Mempool::new(
+            MempoolLimits::default(),
+        )));
+        let gateway = Arc::new(MempoolGateway::new(
+            pool,
+            None,
+            ValidationEngine::Native,
+            None,
+        ));
+        let prev = outpoint(1, 0);
+        let tx = tx_one_input(
+            prev,
+            true_redeem_script_sig(),
+            Vec::new(),
+            99_000,
+            P2PKH_SCRIPT.to_vec(),
+        );
+        let txid = tx.txid();
+        let context = PackageTxContext {
+            fee: 1_000,
+            vsize: u32::try_from(tx.vsize())?,
+            sigop_cost: 0,
+            missing_inputs: false,
+        };
+        let prevouts = vec![(
+            prev,
+            TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: Script::from_bytes(p2sh_true_script()),
+            },
+        )];
+        let request = admission_request(&gateway, &tx, context, prevouts);
+        let gate = bitcoin_rs_consensus::test_gate::arm("mempool::before_install");
+        let controller =
+            thread::spawn(move || gate.wait_reached(std::time::Duration::from_secs(10)));
+        let result = gateway.admit_transaction(request);
+        controller
+            .join()
+            .map_err(|_| "install gate controller panicked")?
+            .map_err(|_| "admission did not reach the install gate")?;
+
+        let AdmitOutcome::Committed(committed) = result? else {
+            return Err("expected a new transaction".into());
+        };
+        assert!(
+            committed
+                .changes
+                .iter()
+                .map(|change| change.txid)
+                .eq([Hash256::from(txid)])
+        );
+        let pool = gateway.read();
+        assert_eq!(pool.sequence_number(), 1);
+        assert_eq!(pool.len(), 1);
+        assert!(pool.contains_txid(&txid));
+        Ok(())
+    }
+
     // POL-04
     #[test]
     fn p2sh_sigop_cost_exceeds_standard_limit() {
@@ -1321,6 +1382,7 @@ mod policy_contract {
         StandardnessPolicy {
             dust_relay_fee: DUST_RELAY_FEE_SAT_PER_KVB,
             max_datacarrier_bytes: Some(83),
+            permit_bare_multisig: true,
         }
     }
 
@@ -1382,23 +1444,24 @@ mod policy_contract {
     }
 
     #[test]
-    fn below_min_relay_fee_rejects_at_the_same_floor() -> Result<(), TestError> {
+    fn default_min_relay_fee_rejects_one_sat_below_the_floor() -> Result<(), TestError> {
         let mut pool = Mempool::new(MempoolLimits::default());
+        assert_eq!(pool.min_relay_fee_sat_per_kvb(), 100);
         let low = tx(outpoint(1, 0), 1_000, 0xFF_FF_FF_FF);
         let err = pool
-            .insert_entry(entry(low, 4_000, 3_999))
+            .insert_entry(entry(low, 4_000, 399))
             .err()
             .ok_or("expected BelowMinRelayFee rejection")?;
         assert_eq!(
             err,
             MempoolError::Policy(PolicyError::BelowMinRelayFee {
-                tx_rate: 999,
-                min_rate: 1_000,
+                tx_rate: 99,
+                min_rate: 100,
             })
         );
 
         let boundary = tx(outpoint(2, 0), 1_000, 0xFF_FF_FF_FF);
-        pool.insert_entry(entry(boundary, 4_000, 4_000))?;
+        pool.insert_entry(entry(boundary, 4_000, 400))?;
         assert_eq!(pool.len(), 1);
         Ok(())
     }
@@ -1982,6 +2045,8 @@ mod policy_contract {
 
     const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
+    const CAPACITY_INCREMENT_SAT_PER_KVB: u64 = 500;
+
     const CAPACITY_EVICTION: MutationOutcome =
         MutationOutcome::Removed(RemovalReason::PolicyEviction);
 
@@ -2042,6 +2107,7 @@ mod policy_contract {
             wide
         };
         let limits = MempoolLimits {
+            incremental_relay_fee_sat_per_kvb: CAPACITY_INCREMENT_SAT_PER_KVB,
             max_total_bytes: 2 * unit()
                 + bitcoin_rs_mempool::entry_memory_usage(&wide(3))
                 + unit() / 4,
@@ -2081,6 +2147,26 @@ mod policy_contract {
     }
 
     #[test]
+    fn preview_charges_at_least_one_sat_unless_the_relay_rate_is_zero() -> Result<(), TestError> {
+        for (rate, fee, expected) in [
+            (0, 0, None),
+            (1, 0, Some(AcceptanceRejectReason::MinRelayFeeNotMet)),
+            (1, 1, None),
+        ] {
+            let gateway = gateway_over(Mempool::new(MempoolLimits {
+                min_relay_fee_sat_per_kvb: rate,
+                ..MempoolLimits::default()
+            }));
+            assert_eq!(
+                preview_spend(&gateway, 0x30, fee)?,
+                expected,
+                "rate={rate}, fee={fee}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mempool_min_fee_stays_at_the_relay_floor_while_nothing_has_been_evicted()
     -> Result<(), TestError> {
         let limits = MempoolLimits {
@@ -2116,10 +2202,7 @@ mod policy_contract {
         let relay_floor = pool.min_relay_fee_sat_per_kvb();
 
         let floor = pool.min_fee_sat_per_kvb(T0);
-        assert_eq!(
-            floor,
-            EVICTED_RATE + pool.policy_snapshot().incremental_relay_fee_sat_per_kvb
-        );
+        assert_eq!(floor, EVICTED_RATE + CAPACITY_INCREMENT_SAT_PER_KVB);
         assert!(floor > relay_floor, "the eviction raised the floor");
 
         let gateway = gateway_over(pool);
@@ -2146,7 +2229,7 @@ mod policy_contract {
     -> Result<(), TestError> {
         const EVICTED_RATE: u64 = 7_000;
         let mut pool = pool_after_capacity_eviction(EVICTED_RATE)?;
-        let floor = EVICTED_RATE + pool.policy_snapshot().incremental_relay_fee_sat_per_kvb;
+        let floor = EVICTED_RATE + CAPACITY_INCREMENT_SAT_PER_KVB;
 
         assert_eq!(pool.min_fee_sat_per_kvb(T0), floor);
         assert_eq!(pool.min_fee_sat_per_kvb(T0 + 30 * 24 * 60 * 60), floor);

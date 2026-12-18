@@ -18,6 +18,7 @@ use bitcoin_rs_chain::chain::ChainError;
 use bitcoin_rs_chain::chain::NodeId;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_p2p::PeerInfo;
+use bitcoin_rs_p2p::PeerRemote;
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::peer_info::PeerRole;
 use std::sync::Arc;
@@ -141,12 +142,22 @@ const MAX_OUTBOUND_PEERS_TO_PROTECT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChainSyncAction {
+    Ready,
     Probe,
     Evict,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReadyExchange {
+    #[default]
+    AwaitingReady,
+    Pending,
+    Complete,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ChainSyncState {
+    ready_exchange: ReadyExchange,
     timeout_start: Option<Instant>,
     benchmark: Option<u32>,
     probe_sent: bool,
@@ -225,22 +236,30 @@ pub(super) fn consider_eviction(
 }
 
 impl BlockSync {
-    pub fn on_peer_ready(&self, source: bitcoin_rs_p2p::PeerSource) {
-        if !self.peer_table.is_current(source) {
+    pub fn on_peer_ready(&self, source: PeerSource) {
+        if self.peer_table.ready_source(PeerRemote::from(source)) != Some(source) {
             return;
         }
-        self.release_unowned_sessions();
+        self.release_unowned_sessions(Some(source));
     }
 
     pub(super) fn reconcile_peer_sessions(&self) {
         self.peer_table
             .disconnect_matching(|_, lease| lease.is_cancelled());
-        self.release_unowned_sessions();
+        self.release_unowned_sessions(None);
     }
 
-    fn release_unowned_sessions(&self) {
-        self.peer_table
-            .with_live_sessions(|live| self.scheduler.lock().release_unowned(live));
+    fn release_unowned_sessions(&self, ready: Option<PeerSource>) {
+        self.peer_table.with_live_sessions(|live| {
+            let mut scheduler = self.scheduler.lock();
+            scheduler.release_unowned(live);
+            if let Some(source) = ready.filter(|source| live.contains(source)) {
+                let state = scheduler.chain_sync.entry(source).or_default();
+                if state.ready_exchange == ReadyExchange::AwaitingReady {
+                    state.ready_exchange = ReadyExchange::Pending;
+                }
+            }
+        });
     }
 
     pub(super) fn reconcile_window_recovery(&self, chain: &ChainFrontier, now: Instant) {
@@ -510,6 +529,17 @@ impl BlockSync {
                 .count();
             let mut outcomes = Vec::new();
             for peer in &frontier.usable_peers {
+                let prior = scheduler.chain_sync.get(&peer.source).copied();
+                if let Some(mut state) = prior
+                    && state.ready_exchange == ReadyExchange::Pending
+                {
+                    state.ready_exchange = ReadyExchange::Complete;
+                    scheduler.chain_sync.insert(peer.source, state);
+                    if !scheduler.headers_sync.contains_key(&peer.source) {
+                        outcomes.push((peer, prior, ChainSyncAction::Ready));
+                    }
+                    continue;
+                }
                 if scheduler
                     .headers_sync
                     .get(&peer.source)
@@ -523,7 +553,6 @@ impl BlockSync {
                 if !chain_sync_subject(peer, now) {
                     continue;
                 }
-                let prior = scheduler.chain_sync.get(&peer.source).copied();
                 let mut next = prior.unwrap_or_default();
                 let action = consider_eviction(peer, &mut next, tip_height, now, &mut protected);
                 match action {
@@ -534,23 +563,30 @@ impl BlockSync {
                         scheduler.chain_sync.insert(peer.source, next);
                     }
                 }
-                outcomes.push((peer.source, prior, action));
+                if let Some(action) = action {
+                    outcomes.push((peer, prior, action));
+                }
             }
             outcomes
         };
 
         let mut peers_changed = false;
-        for (source, prior, action) in outcomes {
-            match action {
-                Some(ChainSyncAction::Probe) if !self.probe_chain_sync(source, frontier) => {
-                    peers_changed |= !self.peer_table.is_current(source);
-                    self.scheduler.lock().restore_chain_sync(source, prior);
+        for (peer, prior, action) in outcomes {
+            let source = peer.source;
+            let failed = match action {
+                ChainSyncAction::Ready => {
+                    self.request_ready_headers(peer, tip_height) == GetheadersOutcome::Failed
                 }
-                Some(ChainSyncAction::Evict) => {
+                ChainSyncAction::Probe => !self.probe_chain_sync(source, frontier),
+                ChainSyncAction::Evict => {
                     self.retire_chain_sync_peer(source);
                     peers_changed = true;
+                    continue;
                 }
-                Some(ChainSyncAction::Probe) | None => {}
+            };
+            if failed {
+                peers_changed |= !self.peer_table.is_current(source);
+                self.scheduler.lock().restore_chain_sync(source, prior);
             }
         }
         peers_changed

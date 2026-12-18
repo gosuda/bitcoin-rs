@@ -10,10 +10,13 @@ fn normalize_loopback_port(address: &mut SocketAddr) {
     }
 }
 
-pub(crate) fn print(mut config: NodeConfig, offline: bool) -> std::io::Result<()> {
+fn normalize_config(config: &mut NodeConfig, offline: bool) {
     config.data_dir = PathBuf::from("<data-dir>");
     if !offline {
         normalize_loopback_port(&mut config.rpc.bind);
+        for address in &mut config.rpc.additional_binds {
+            normalize_loopback_port(address);
+        }
         if let Some(address) = &mut config.observability.metrics_bind {
             normalize_loopback_port(address);
         }
@@ -27,6 +30,10 @@ pub(crate) fn print(mut config: NodeConfig, offline: bool) -> std::io::Result<()
             }
         }
     }
+}
+
+pub(crate) fn print(mut config: NodeConfig, offline: bool) -> std::io::Result<()> {
+    normalize_config(&mut config, offline);
     let identity = EvidenceIdentity::of_process(&config)?;
     let features = format!(
         "binary:{};node:{}",
@@ -56,4 +63,28 @@ pub(crate) fn print(mut config: NodeConfig, offline: bool) -> std::io::Result<()
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // IBD-02
+    #[test]
+    fn only_live_loopback_rpc_ports_are_ignored_by_benchmark_identity()
+    -> Result<(), std::net::AddrParseError> {
+        let mut config = NodeConfig::default_for_network(bitcoin_rs_node::Network::Regtest);
+        config.rpc.additional_binds = vec!["[::1]:48900".parse()?, "192.0.2.1:48901".parse()?];
+        normalize_config(&mut config, true);
+        assert!(
+            config
+                .rpc
+                .binds()
+                .map(|addr| addr.port())
+                .eq([18443, 48900, 48901])
+        );
+        normalize_config(&mut config, false);
+        assert!(config.rpc.binds().map(|addr| addr.port()).eq([0, 0, 48901]));
+        Ok(())
+    }
 }
