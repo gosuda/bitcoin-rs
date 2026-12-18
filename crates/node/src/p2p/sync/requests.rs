@@ -15,6 +15,7 @@ use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_p2p::Message;
 use bitcoin_rs_p2p::connection::PeerSource;
+use bitcoin_rs_p2p::dispatch::{BlockFetchError, BlockFetcher};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,6 +104,70 @@ fn release_unavailable_body(
     true
 }
 
+impl BlockFetcher for BlockSync {
+    fn fetch_block_from_peer(&self, hash: Hash256, peer_id: u64) -> Result<(), BlockFetchError> {
+        let _dispatch = self
+            .getdata_dispatch
+            .try_lock()
+            .ok_or(BlockFetchError::Busy)?;
+        let _exclude_apply = self.open_epoch.try_lock().ok_or(BlockFetchError::Busy)?;
+        if self.chain.closed_for_recovery() {
+            return Err(BlockFetchError::SyncUnavailable);
+        }
+        let tree = self.chain.block_tree();
+        let node = tree
+            .node_by_hash(hash)
+            .ok_or(BlockFetchError::HeaderMissing)?;
+        if node.status == bitcoin_rs_chain::chain::NodeStatus::Invalid {
+            return Err(BlockFetchError::InvalidHeader);
+        }
+        let tip = self
+            .chain
+            .chain_tip()
+            .ok_or(BlockFetchError::SyncUnavailable)?;
+        let connected = self
+            .chain
+            .connected_tip()
+            .ok_or(BlockFetchError::SyncUnavailable)?;
+        let required = Self::required_body_from_tips(&tree, connected.hash, tip.tip_id)
+            .ok_or(BlockFetchError::UnsupportedTarget)?;
+        if node.height < required.height || tree.active_height_of(tip.tip_id, hash).is_none() {
+            return Err(BlockFetchError::UnsupportedTarget);
+        }
+        self.peer_table
+            .with_ready_node_id(peer_id, |source, lease, info| {
+                if info.services & bitcoin::p2p::ServiceFlags::WITNESS.to_u64() == 0 {
+                    return Err(BlockFetchError::PeerCannotServe);
+                }
+                let mut scheduler = self.scheduler.lock();
+                if scheduler.owned_body_fetches.iter().any(|(_, h)| *h == hash) {
+                    return Err(BlockFetchError::Busy);
+                }
+                let SchedulerState { window, stager, .. } = &mut *scheduler;
+                window.retarget_request_branch(
+                    stager,
+                    &tip,
+                    required.height,
+                    &tree,
+                    Instant::now(),
+                );
+                window.enqueue_on_demand(stager, source, node, required.hash, || {
+                    let block = bitcoin::BlockHash::from_byte_array(*hash.as_byte_array());
+                    lease
+                        .send(Message::GetData(vec![Inventory::WitnessBlock(block)]))
+                        .map_err(|refusal| {
+                            if refusal.is_saturated() {
+                                BlockFetchError::Busy
+                            } else {
+                                BlockFetchError::SendFailed
+                            }
+                        })
+                })
+            })
+            .ok_or(BlockFetchError::PeerNotFound)?
+    }
+}
+
 impl BlockSync {
     pub(crate) fn block_not_found(&self, source: PeerSource, items: &[Inventory]) -> bool {
         if !items
@@ -172,6 +237,7 @@ impl BlockSync {
     }
 
     pub(super) fn send_prefix_probes(&self, probe_peers: &[SyncPeer], now: Instant) {
+        let _dispatch = self.getdata_dispatch.lock();
         let Some((owner, hashes, required_height)) =
             self.scheduler.lock().window.prefix_probe_plan()
         else {
@@ -269,6 +335,7 @@ impl BlockSync {
         peer_best_height: u32,
         frontier: &ChainFrontier,
     ) -> GetdataRequestOutcome {
+        let _dispatch = self.getdata_dispatch.lock();
         let now = Instant::now();
         let Some(request) = self.plan_peer_getdata_request(
             source,
@@ -410,6 +477,16 @@ impl BlockSync {
         front_height: u32,
         now: Instant,
     ) -> Option<PeerSource> {
+        let _dispatch = self.getdata_dispatch.lock();
+        if self
+            .scheduler
+            .lock()
+            .window
+            .pending_owner(&front_hash)
+            .is_some_and(|current| current != owner)
+        {
+            return None;
+        }
         let sessions = self.peer_table.usable_peers();
         let tree = self.chain.block_tree();
         let active_tip = self.chain.chain_tip()?.tip_id;

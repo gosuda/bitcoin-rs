@@ -60,6 +60,8 @@ fn-dsa-kgen.workspace = true
 fn-dsa-sign.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc.workspace = true
 
 [[test]]
 name = "suite"

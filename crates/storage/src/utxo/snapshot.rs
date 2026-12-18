@@ -771,8 +771,8 @@ fn read_snapshot_output(reader: &mut impl Read) -> Result<OwnedUtxoOut, UtxoErro
 
 /// Computes Core's `hash_serialized_3` from a consistent engine snapshot.
 ///
-/// Coin rows must have strictly ascending full little-endian txid keys matching
-/// their records. Outputs are sorted numerically within each record. Hash-owned
+/// Coin keys are the full little-endian txids and must be strictly ascending.
+/// Outputs are sorted numerically within each record. Hash-owned
 /// buffering retains only one decoded record and its borrowed output descriptors;
 /// backend snapshot and iterator backing storage are excluded from this bound.
 /// If supplied, `snapshot_height` bounds every coin's creation height.
@@ -792,15 +792,11 @@ pub fn hash_serialized_3_snapshot(
             .into());
         }
         previous = Some(key);
-        let record = UtxoRecord::from_encoded(value.into_boxed_slice())?;
-        let txid_le = record.txid().to_le_bytes();
-        if key.as_bytes() != &txid_le {
-            return Err(UtxoError::CorruptRecord);
-        }
+        let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
         let mut outputs: Vec<_> = record.outputs().collect();
         outputs.sort_unstable_by_key(|output| output.vout);
         for output in outputs {
-            hasher.add(txid_le, output, snapshot_height)?;
+            hasher.add(key.0, output, snapshot_height)?;
         }
     }
     Ok(hasher.finish())
@@ -1433,10 +1429,7 @@ mod engine_commitment_tests {
         ));
         snapshot.rows.swap(0, 1);
         snapshot.rows[0].0[31] ^= 1;
-        assert!(matches!(
-            hash_serialized_3_snapshot(&snapshot, None),
-            Err(UtxoError::CorruptRecord)
-        ));
+        assert_ne!(hash_serialized_3_snapshot(&snapshot, None)?, expected);
         snapshot.rows[0].0.pop();
         assert!(matches!(
             hash_serialized_3_snapshot(&snapshot, None),

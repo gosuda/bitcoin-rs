@@ -23,9 +23,11 @@ positive harness and one `should_panic` negative control.
 
 ## TLA+ window model
 
-The window holds a reserved head pool and releases it only on proof. A
-bounded head rescue (hedge, conviction, idle release, backstop) moves a
-stuck head. A bound limits a received head that apply never takes.
+Planner reservations and admissions use at most C - MaxW credit. The
+remaining MaxW stays reserved for the head, which does not draw on
+planner credit. A bounded head rescue (hedge, conviction, idle release,
+backstop) moves a stuck head. A bound limits a received head that apply
+never takes.
 
 Heights 1..N have four states:
 

@@ -1,5 +1,9 @@
 use bitcoin_hashes::hash160;
-use bitcoin_rs_consensus::primitives::{BlockHash, Script, Tx, TxIn, Txid, consensus_bytes};
+use bitcoin_rs_consensus::primitives::{
+    BlockHash, BlockImage, Hash256, OutPoint, Script, Tx, TxView, Txid,
+};
+use bitcoin_rs_consensus::{BlockRuleContext, check_image_body_binding};
+use bitcoin_rs_storage::CommittedBlock;
 use bitcoin_rs_storage::utxo::contract::{BlockSpends, BlockSpendsError};
 use secp256k1::{PublicKey, Scalar};
 use sha2::{Digest as _, Sha256};
@@ -55,7 +59,7 @@ pub fn transaction_tweak(
     if tx.total_size() > MAX_BODY_BYTES {
         return Err(TweakError::ResourceLimit);
     }
-    if tx.inputs.len() == 1 && tx.inputs[0].previous_output.is_null() {
+    if tx.is_coinbase() {
         return Ok(None);
     }
     if prevouts.len() != tx.inputs.len() {
@@ -72,12 +76,19 @@ pub fn transaction_tweak(
     if !taproot_active {
         return Ok(None);
     }
-    let outputs = tx
-        .outputs
-        .iter()
-        .enumerate()
-        .filter_map(|(vout, output)| {
-            taproot_key(&output.script_pubkey).map(|output_key| {
+    derive_tweak(
+        tx.into(),
+        prevouts.iter().flatten().map(|script| script.as_bytes()),
+    )
+}
+
+fn derive_tweak<'a>(
+    tx: TxView<'_>,
+    scripts: impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<TransactionTweak>, TweakError> {
+    let outputs = (0..tx.output_count())
+        .filter_map(|vout| {
+            taproot_key(tx.output_script(vout)).map(|output_key| {
                 u32::try_from(vout)
                     .map(|vout| TaprootCandidate { vout, output_key })
                     .map_err(|_| TweakError::ResourceLimit)
@@ -88,12 +99,11 @@ pub fn transaction_tweak(
         return Ok(None);
     }
     let mut keys = Vec::new();
-    for (index, (input, script)) in tx.inputs.iter().zip(prevouts).enumerate() {
-        let script = script.ok_or(TweakError::Unavailable { input: index })?;
+    for (index, script) in scripts.enumerate() {
         if future_witness(script) {
             return Ok(None);
         }
-        if let Some(key) = input_key(input, script, index)? {
+        if let Some(key) = input_key(tx, script, index)? {
             keys.push(key);
         }
     }
@@ -101,10 +111,11 @@ pub fn transaction_tweak(
     let Ok(sum) = PublicKey::combine_keys(&refs) else {
         return Ok(None);
     };
-    let Some(lowest) = tx
-        .inputs
-        .iter()
-        .map(|input| consensus_bytes(&input.previous_output))
+    let Some((lowest_txid, lowest_vout)) = (0..tx.input_count())
+        .map(|index| {
+            let outpoint = tx.input_outpoint(index);
+            (*outpoint.txid.as_bytes(), outpoint.vout.to_le_bytes())
+        })
         .min()
     else {
         return Ok(None);
@@ -113,7 +124,8 @@ pub fn transaction_tweak(
     let mut hash = Sha256::new();
     hash.update(tag);
     hash.update(tag);
-    hash.update(lowest);
+    hash.update(lowest_txid);
+    hash.update(lowest_vout);
     hash.update(sum.serialize());
     let input_hash: [u8; 32] = hash.finalize().into();
     let scalar = Scalar::from_be_bytes(input_hash).map_err(|_| TweakError::InvalidInputHash)?;
@@ -125,7 +137,10 @@ pub fn transaction_tweak(
         .map_err(|_| TweakError::InvalidInputHash)?
         .serialize();
     Ok(Some(TransactionTweak {
-        txid: tx.txid(),
+        txid: match tx {
+            TxView::Owned(tx) => tx.txid(),
+            TxView::View(tx) => tx.txid(),
+        },
         input_public_key_sum: sum.serialize(),
         input_hash,
         tweak,
@@ -149,55 +164,105 @@ pub fn block_tweaks(
             "silent payment spent transaction count differs",
         ));
     }
-    let bytes = spent.iter().flatten().fold(0_usize, |bytes, coin| {
-        bytes.saturating_add(coin.txout.script_pubkey.len())
-    });
-    if bytes > MAX_PREVOUT_BYTES {
-        return Err(BlockSpendsError::ResourceLimit);
-    }
-    if !taproot_active {
-        return Ok(BlockTweaks {
-            hash: view.block.block_hash(),
-            transactions: Vec::new(),
-        });
-    }
+    let mut bytes = 0;
     let mut transactions = Vec::new();
     for (tx, coins) in view.block.txs.iter().zip(spent) {
-        if tx.inputs.len() == 1 && tx.inputs[0].previous_output.is_null() {
-            if !coins.is_empty() {
-                return Err(BlockSpendsError::Corrupt("coinbase has spent inputs"));
-            }
-            continue;
-        }
-        if tx.inputs.len() != coins.len()
-            || tx
-                .inputs
-                .iter()
-                .zip(coins)
-                .any(|(input, coin)| input.previous_output != coin.outpoint)
-        {
-            return Err(BlockSpendsError::Corrupt(
-                "silent payment prevout order differs",
-            ));
-        }
-        let scripts: Vec<_> = coins
+        let inputs = coins
             .iter()
-            .map(|coin| Some(&coin.txout.script_pubkey))
-            .collect();
-        match transaction_tweak(tx, &scripts, true) {
-            Ok(Some(tweak)) => transactions.push(tweak),
-            Ok(None) => {}
-            Err(TweakError::ResourceLimit) => return Err(BlockSpendsError::ResourceLimit),
-            Err(_) => {
-                return Err(BlockSpendsError::Corrupt(
-                    "invalid silent payment input material",
-                ));
-            }
-        }
+            .map(|coin| (coin.outpoint, coin.txout.script_pubkey.as_bytes()));
+        transactions.extend(spend_tweak(tx.into(), inputs, taproot_active, &mut bytes)?);
     }
     Ok(BlockTweaks {
         hash: view.block.block_hash(),
         transactions,
+    })
+}
+
+pub fn committed_block_tweaks(
+    block: &CommittedBlock,
+    image: &BlockImage,
+    rules: BlockRuleContext,
+    taproot_active: bool,
+) -> Result<BlockTweaks, BlockSpendsError> {
+    if image.bytes().len() > MAX_BODY_BYTES {
+        return Err(BlockSpendsError::ResourceLimit);
+    }
+    let hash = image.block_hash();
+    if block.hash != *hash.as_bytes()
+        || block.header != image.header_bytes()
+        || block.parent_hash != *image.header().prev_blockhash.as_bytes()
+        || block.txs.len() != image.tx_count()
+    {
+        return Err(BlockSpendsError::Corrupt(
+            "silent payment block identity differs",
+        ));
+    }
+    check_image_body_binding(image, rules)
+        .map_err(|_| BlockSpendsError::Corrupt("silent payment body commitment differs"))?;
+
+    let mut bytes = 0;
+    let mut transactions = Vec::new();
+    for (index, facts) in block.txs.iter().enumerate() {
+        let tx = image.tx(index);
+        if facts.txid != *tx.txid().as_bytes() {
+            return Err(BlockSpendsError::Corrupt(
+                "silent payment transaction identity differs",
+            ));
+        }
+        let inputs: &[_] = match facts.inputs.as_slice() {
+            [marker]
+                if tx.is_coinbase()
+                    && marker.txid == [0; 32]
+                    && marker.vout == u32::MAX
+                    && marker.coinbase
+                    && marker.value == 0
+                    && marker.script.is_empty() =>
+            {
+                &[]
+            }
+            inputs => inputs,
+        };
+        let spent = inputs.iter().map(|input| {
+            (
+                OutPoint::new(Txid(Hash256::from_le_bytes(&input.txid)), input.vout),
+                input.script.as_ref(),
+            )
+        });
+        transactions.extend(spend_tweak(tx.into(), spent, taproot_active, &mut bytes)?);
+    }
+    Ok(BlockTweaks { hash, transactions })
+}
+
+fn spend_tweak<'a>(
+    tx: TxView<'_>,
+    spent: impl ExactSizeIterator<Item = (OutPoint, &'a [u8])> + Clone,
+    taproot_active: bool,
+    bytes: &mut usize,
+) -> Result<Option<TransactionTweak>, BlockSpendsError> {
+    let coinbase = tx.is_coinbase();
+    let expected = if coinbase { 0 } else { tx.input_count() };
+    if spent.len() != expected {
+        return Err(BlockSpendsError::Corrupt(
+            "silent payment prevout count differs",
+        ));
+    }
+    for (index, (outpoint, script)) in spent.clone().enumerate() {
+        if tx.input_outpoint(index) != outpoint {
+            return Err(BlockSpendsError::Corrupt(
+                "silent payment prevout order differs",
+            ));
+        }
+        *bytes = bytes.saturating_add(script.len());
+        if *bytes > MAX_PREVOUT_BYTES {
+            return Err(BlockSpendsError::ResourceLimit);
+        }
+    }
+    if coinbase || !taproot_active {
+        return Ok(None);
+    }
+    derive_tweak(tx, spent.map(|(_, script)| script)).map_err(|error| match error {
+        TweakError::ResourceLimit => BlockSpendsError::ResourceLimit,
+        _ => BlockSpendsError::Corrupt("invalid silent payment input material"),
     })
 }
 
@@ -223,8 +288,7 @@ fn is_p2wpkh(script: &[u8]) -> bool {
     script.len() == 22 && script[..2] == [0x00, 0x14]
 }
 
-fn redeem_script(input: &TxIn) -> Option<&[u8]> {
-    let bytes = input.script_sig.as_bytes();
+fn redeem_script(bytes: &[u8]) -> Option<&[u8]> {
     let (&len, program) = bytes.split_first()?;
     (usize::from(len) == program.len() && len <= 75).then_some(program)
 }
@@ -235,27 +299,31 @@ fn compressed_key(bytes: &[u8]) -> Option<PublicKey> {
         .flatten()
 }
 
-fn input_key(input: &TxIn, script: &[u8], index: usize) -> Result<Option<PublicKey>, TweakError> {
+fn taproot_key_eligible(tx: TxView<'_>, index: usize) -> Result<bool, TweakError> {
+    let mut len = tx.witness_item_count(index);
+    if len > 1 && tx.witness_item(index, len - 1).first() == Some(&0x50) {
+        len -= 1;
+    }
+    if len == 0 {
+        return Err(TweakError::InvalidInput { input: index });
+    }
+    if len == 1 {
+        return Ok(true);
+    }
+    let control = tx.witness_item(index, len - 1);
+    if control.len() < 33
+        || control.len() > 33 + 32 * 128
+        || !(control.len() - 33).is_multiple_of(32)
+    {
+        return Err(TweakError::InvalidInput { input: index });
+    }
+    Ok(control[1..33] != NUMS_H)
+}
+
+fn input_key(tx: TxView<'_>, script: &[u8], index: usize) -> Result<Option<PublicKey>, TweakError> {
     if let Some(xonly) = taproot_key(script) {
-        let witness = &input.witness;
-        let mut len = witness.len();
-        if len > 1 && witness[len - 1].first() == Some(&0x50) {
-            len -= 1;
-        }
-        if len == 0 {
-            return Err(TweakError::InvalidInput { input: index });
-        }
-        if len > 1 {
-            let control = &witness[len - 1];
-            if control.len() < 33
-                || control.len() > 33 + 32 * 128
-                || !(control.len() - 33).is_multiple_of(32)
-            {
-                return Err(TweakError::InvalidInput { input: index });
-            }
-            if control[1..33] == NUMS_H {
-                return Ok(None);
-            }
+        if !taproot_key_eligible(tx, index)? {
+            return Ok(None);
         }
         let mut encoded = [0x02; 33];
         encoded[1..].copy_from_slice(&xonly);
@@ -263,15 +331,24 @@ fn input_key(input: &TxIn, script: &[u8], index: usize) -> Result<Option<PublicK
             .map(Some)
             .map_err(|_| TweakError::InvalidInput { input: index });
     }
-    if is_p2wpkh(script) || (is_p2sh(script) && redeem_script(input).is_some_and(is_p2wpkh)) {
-        return Ok(input.witness.last().and_then(compressed_key));
+    if is_p2wpkh(script)
+        || (is_p2sh(script) && redeem_script(tx.input_script_sig(index)).is_some_and(is_p2wpkh))
+    {
+        return Ok(tx
+            .witness_item_count(index)
+            .checked_sub(1)
+            .and_then(|last| compressed_key(tx.witness_item(index, last))));
     }
     if script.len() == 25 && script[..3] == [0x76, 0xa9, 0x14] && script[23..] == [0x88, 0xac] {
-        return Ok(input.script_sig.windows(33).rev().find_map(|bytes| {
-            (hash160::Hash::hash(bytes).as_byte_array()[..] == script[3..23])
-                .then(|| compressed_key(bytes))
-                .flatten()
-        }));
+        return Ok(tx
+            .input_script_sig(index)
+            .windows(33)
+            .rev()
+            .find_map(|bytes| {
+                (hash160::Hash::hash(bytes).as_byte_array()[..] == script[3..23])
+                    .then(|| compressed_key(bytes))
+                    .flatten()
+            }));
     }
     Ok(None)
 }

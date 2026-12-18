@@ -20,14 +20,18 @@ fn read_history(path: &Path) -> io::Result<Option<Vec<u8>>> {
         return Err(io::Error::other("history is not a regular file"));
     }
     if metadata.len() > MAX_HISTORY_FILE_BYTES {
-        return Err(io::Error::other("exceeds the version-1 size bound"));
+        return Err(io::Error::other(
+            "exceeds the fee-estimator history size bound",
+        ));
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_HISTORY_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_HISTORY_FILE_BYTES {
-        return Err(io::Error::other("exceeds the version-1 size bound"));
+        return Err(io::Error::other(
+            "exceeds the fee-estimator history size bound",
+        ));
     }
     Ok(Some(bytes))
 }
@@ -239,6 +243,81 @@ mod tests {
             "the saved history must survive the datadir round trip"
         );
         assert!(!dir.path().join(HISTORY_TEMP).exists());
+    }
+
+    #[test]
+    fn v1_upgrade_preserves_deadlines_pending_entries_and_reconnects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(HISTORY_FILE);
+        let mut bytes = b"BRSEFEES".to_vec();
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&100_u32.to_le_bytes());
+        let bounds: Vec<_> = std::iter::successors(Some(1_000_u64), |rate| Some(rate * 105 / 100))
+            .take_while(|rate| *rate <= 1_000_000)
+            .collect();
+        bytes.extend_from_slice(
+            &u32::try_from(bounds.len())
+                .expect("bucket count")
+                .to_le_bytes(),
+        );
+        for rate in bounds {
+            bytes.extend_from_slice(&rate.to_le_bytes());
+            for target in 1..=25 {
+                let successes: f64 = if rate == 1_000 && target >= 13 {
+                    5.0
+                } else {
+                    0.0
+                };
+                bytes.extend_from_slice(&successes.to_le_bytes());
+            }
+            for _ in 1..=25 {
+                let resolved: f64 = if rate == 1_000 { 5.0 } else { 0.0 };
+                bytes.extend_from_slice(&resolved.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&2_u32.to_le_bytes());
+        for tag in [1_u8, 2] {
+            bytes.extend_from_slice(&[tag; 32]);
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.extend_from_slice(&98_u32.to_le_bytes());
+            bytes.extend_from_slice(&2_u32.to_le_bytes());
+        }
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&[3_u8; 32]);
+        bytes.extend_from_slice(&100_u32.to_le_bytes());
+        std::fs::write(&path, &bytes).expect("v1 history");
+
+        let pool = open_pool();
+        load(dir.path(), &pool);
+        assert_eq!(std::fs::read(&path).expect("unchanged v1"), bytes);
+        save_pool(dir.path(), &pool);
+        let upgraded = std::fs::read(&path).expect("upgraded history");
+        assert_eq!(&upgraded[8..12], &2_u32.to_le_bytes());
+        let mut est = FeeEstimator::from_history_bytes(&upgraded).expect("read v2");
+        assert_eq!(est.estimate(12), None);
+        for target in 13..=25 {
+            assert_eq!(
+                est.estimate(target).map(crate::FeeRate::as_sat_per_kvb),
+                Some(1_000)
+            );
+        }
+        assert_eq!(est.estimate(26), None);
+        let replay = Txid(Hash256::from_le_bytes(&[3; 32]));
+        est.tx_entered(replay, 100, 99);
+        est.block_connected(&[replay], 100);
+        assert_eq!(est.to_history_bytes(), upgraded);
+        let mined = [1_u8, 2].map(|tag| Txid(Hash256::from_le_bytes(&[tag; 32])));
+        est.block_connected(&mined, 101);
+        assert_eq!(est.estimate(2), None);
+        assert_eq!(
+            est.estimate(3).map(crate::FeeRate::as_sat_per_kvb),
+            Some(1_050)
+        );
+        assert_eq!(
+            est.estimate(1008).map(crate::FeeRate::as_sat_per_kvb),
+            Some(1_050)
+        );
     }
 
     #[test]

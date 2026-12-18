@@ -13,7 +13,7 @@ See the normative contract in [`../contracts/ibd-performance.md`](../contracts/i
 5. Rust toolchain and build profile (`release` for measured runs).
 6. Hardware model, core count, OS, and disk-backed filesystem mount (`tools/benchmark-support/disk_backed_tmpdir.rs`).
 
-The in-process harness records the output of `rustc --version` at run time. This identifies the available compiler, not the compiler that built the executable. Keep that limit separate from the binary campaign's build-identity probe.
+The in-process harness records the compiler and source revision at build time. A prebuilt harness keeps that identity when another checkout runs it. The binary campaign reads the corresponding fields through the node's build-identity probe.
 
 ## Reporting and comparison rules
 

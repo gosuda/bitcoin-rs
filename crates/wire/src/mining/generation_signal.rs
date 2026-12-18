@@ -15,6 +15,8 @@ use crate::mining::MiningControl;
 pub struct MiningGenerationSignal {
     coordinator: RwLock<Option<Weak<dyn MiningControl>>>,
     sequence_wake: RwLock<Option<Weak<dyn MempoolSequenceWake>>>,
+    #[cfg(feature = "pool")]
+    pool_worker: RwLock<Weak<std::thread::Thread>>,
 }
 
 impl MiningGenerationSignal {
@@ -31,15 +33,32 @@ impl MiningGenerationSignal {
         *self.sequence_wake.write() = Some(Arc::downgrade(wake));
     }
 
+    #[cfg(feature = "pool")]
+    pub fn attach_pool_worker(&self, worker: &Arc<std::thread::Thread>) {
+        *self.pool_worker.write() = Arc::downgrade(worker);
+    }
+
+    #[cfg(feature = "pool")]
+    fn wake_pool(&self) {
+        let worker = self.pool_worker.read().upgrade();
+        if let Some(worker) = worker {
+            worker.unpark();
+        }
+    }
+
     pub fn publish_generation(&self) {
         if let Some(coordinator) = self.coordinator.read().as_ref().and_then(Weak::upgrade) {
             coordinator.publish_generation();
         }
+        #[cfg(feature = "pool")]
+        self.wake_pool();
     }
 
     pub fn publish_generation_from(&self, sequence: u64) {
         if let Some(wake) = self.sequence_wake.read().as_ref().and_then(Weak::upgrade) {
             wake.publish_generation_from(sequence);
+            #[cfg(feature = "pool")]
+            self.wake_pool();
         } else {
             self.publish_generation();
         }
@@ -54,6 +73,8 @@ impl MiningGenerationSignal {
     pub fn publish_block_generation(&self, tip_hash: Hash256, removals: &MutationResult) {
         if let Some(wake) = self.sequence_wake.read().as_ref().and_then(Weak::upgrade) {
             wake.publish_block_generation(tip_hash, removals);
+            #[cfg(feature = "pool")]
+            self.wake_pool();
         } else {
             self.publish_generation();
         }

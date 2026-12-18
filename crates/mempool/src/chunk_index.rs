@@ -70,13 +70,13 @@ impl PartialOrd for ChunkKey {
 }
 
 #[derive(Default)]
-struct PrefixRun {
+pub(crate) struct PrefixRun {
     rate: Option<FeeWeight>,
     weight: u64,
 }
 
 impl PrefixRun {
-    fn extend(&mut self, total: FeeWeight) -> u64 {
+    pub(crate) fn extend(&mut self, total: FeeWeight) -> u64 {
         let weight = u64::from(total.weight);
         self.weight = match self.rate {
             Some(rate) if rate.rate_cmp(total) == Ordering::Equal => {
@@ -358,6 +358,30 @@ impl ChunkIndex {
             charged_weight: key.charged_weight,
             confirmed,
         }
+    }
+
+    pub(crate) fn cluster_chunks<'a>(
+        &'a self,
+        pool: &'a Mempool,
+        component: ComponentId,
+    ) -> Option<impl ExactSizeIterator<Item = ChunkView<'a>> + 'a> {
+        let state = self.components.get(component_index(component))?;
+        Some(
+            state
+                .chunks
+                .iter()
+                .map(move |slot| self.view(pool, &slot.key)),
+        )
+    }
+
+    pub(crate) fn eviction_order<'a>(
+        &'a self,
+        pool: &'a Mempool,
+    ) -> impl Iterator<Item = (ChunkKey, &'a [EntryId])> + 'a {
+        self.order
+            .iter()
+            .rev()
+            .map(move |key| (*key, self.view(pool, key).members))
     }
 
     pub(crate) fn chunks_descending<'a>(

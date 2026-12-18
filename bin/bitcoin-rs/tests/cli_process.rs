@@ -270,21 +270,35 @@ fn base64(input: &[u8]) -> String {
 // IBD-02
 #[test]
 fn benchmark_identity_reports_the_build_checkout_commit() -> Result<(), TestError> {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let expected = if repository.join(".git").exists() {
-        let head = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repository)
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repository = package.join("../..");
+    let mut expected = None;
+    if repository.join(".git").exists() {
+        let manifests = Command::new("git")
+            .args([
+                "ls-files",
+                "--full-name",
+                "--with-tree=HEAD",
+                "--",
+                "../../Cargo.toml",
+                "Cargo.toml",
+            ])
+            .current_dir(package)
             .output()?;
-        assert!(
-            head.status.success(),
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&head.stderr)
-        );
-        Some(String::from_utf8(head.stdout)?)
-    } else {
-        None
-    };
+        assert!(manifests.status.success(), "cannot inspect the source tree");
+        if manifests.stdout == b"Cargo.toml\nbin/bitcoin-rs/Cargo.toml\n" {
+            let head = Command::new("git")
+                .args(["rev-parse", "--verify", "HEAD"])
+                .current_dir(package)
+                .output()?;
+            assert!(
+                head.status.success(),
+                "git rev-parse HEAD failed: {}",
+                String::from_utf8_lossy(&head.stderr)
+            );
+            expected = Some(String::from_utf8(head.stdout)?);
+        }
+    }
     let root = tempfile::tempdir()?;
     let mut command = build(
         root.path(),
@@ -310,6 +324,10 @@ fn benchmark_identity_reports_the_build_checkout_commit() -> Result<(), TestErro
     assert_eq!(
         report["revision"]["commit"].as_str(),
         expected.as_deref().map(str::trim)
+    );
+    assert_eq!(
+        report["revision"]["dirty"].as_bool().is_some(),
+        expected.is_some()
     );
     Ok(())
 }

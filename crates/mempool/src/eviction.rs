@@ -33,6 +33,13 @@ impl EvictionInputs {
 }
 
 impl Mempool {
+    pub(crate) fn eviction_release(&self, id: EntryId) -> Result<u64, crate::FeeDiagramError> {
+        let entry = self.entry(id).ok_or(crate::FeeDiagramError::Dependencies)?;
+        crate::pool::entry_memory_usage(&entry.tx)
+            .checked_add(crate::pool::link_memory_usage(self.parents_of(id).len(), 2))
+            .ok_or(crate::FeeDiagramError::Arithmetic)
+    }
+
     pub(crate) fn capture_eviction(
         &self,
         target: u64,
@@ -45,7 +52,7 @@ impl Mempool {
                 rolling_fee_bump: None,
             });
         }
-        let incremental = self.policy_snapshot().incremental_relay_fee_sat_per_kvb;
+        let incremental = self.limits.incremental_relay_fee_sat_per_kvb;
         let mut projected = size;
         let mut selected = Vec::new();
         let mut bump = None;
@@ -60,9 +67,7 @@ impl Mempool {
             ));
             for &member in chunk.members {
                 selected.push(member);
-                let released = self
-                    .entry_memory(member)
-                    .ok_or(crate::FeeDiagramError::Dependencies)?;
+                let released = self.eviction_release(member)?;
                 projected = projected
                     .checked_sub(released)
                     .ok_or(crate::FeeDiagramError::Arithmetic)?;
@@ -81,7 +86,7 @@ impl Mempool {
     }
 }
 
-fn order_removals<'a>(
+pub(crate) fn order_removals<'a>(
     selected: &[EntryId],
     parents: &dyn Fn(EntryId) -> &'a [EntryId],
 ) -> Result<Vec<EntryId>, crate::MempoolError> {
@@ -191,6 +196,25 @@ mod tests {
         Ok(())
     }
 
+    // POL-03, POL-05
+    #[test]
+    fn eviction_releases_both_link_sides_when_a_parent_stays() -> Result<(), crate::MempoolError> {
+        let mut pool = Mempool::new(MempoolLimits::default());
+        let parent = tx(8);
+        let id = parent.txid();
+        pool.insert_entry(MempoolEntry::new(Arc::new(parent), 100, 5_000, 1, 1, 0))?;
+        let target = pool.dynamic_memory_usage();
+        let mut child = tx(9);
+        child.inputs[0].previous_output = OutPoint::new(id, 0);
+        let victim = child.txid();
+        pool.insert_entry(MempoolEntry::new(Arc::new(child), 100, 1_000, 1, 1, 0))?;
+        evict_lowest_fee_packages(&mut pool, target)?;
+        assert_eq!(pool.dynamic_memory_usage(), target);
+        assert!(pool.contains_txid(&id));
+        assert!(!pool.contains_txid(&victim));
+        Ok(())
+    }
+
     #[test]
     fn insertion_preflight_keeps_the_same_lowest_first_removal_order()
     -> Result<(), crate::MempoolError> {
@@ -210,6 +234,7 @@ mod tests {
     fn eviction_bumps_rolling_min_fee() {
         let mut pool = Mempool::new(MempoolLimits {
             min_relay_fee_sat_per_kvb: 1_000,
+            incremental_relay_fee_sat_per_kvb: 1_000,
             max_total_bytes: 2 * unit(1),
             ..MempoolLimits::default()
         });

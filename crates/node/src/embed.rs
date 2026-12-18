@@ -1,3 +1,4 @@
+use bitcoin_rs_consensus::latch::{LatchReader, LatchWriter};
 use bitcoin_rs_consensus::primitives::{
     Block, BlockHash, Hash256, OutPoint, Tx, Txid, deserialize, unix_time_secs,
 };
@@ -11,6 +12,9 @@ use bitcoin_rs_mempool::{FeeRate, LocalOrigin, MempoolStats, MutationResult};
 pub(crate) use bitcoin_rs_wire::context::SyncProgress;
 use bitcoin_rs_wire::context::{ChainAdmissionView, DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB};
 use std::sync::Arc;
+use std::task::{Poll, Waker};
+use std::thread;
+use std::time::Instant;
 use thiserror::Error;
 
 use crate::lifecycle::{NodeServices, TeardownMode, start_node};
@@ -40,13 +44,178 @@ pub struct Node {
     pub(crate) context: Arc<bitcoin_rs_wire::context::Context>,
 }
 
-// Synchronous embedding work is deferred until the returned future is polled.
+type Job = Box<dyn FnOnce() + Send>;
+
+pub(crate) struct EmbeddingWorker {
+    jobs: crossbeam_channel::Sender<Job>,
+    cancellation: LatchWriter,
+    finished: crossbeam_channel::Receiver<()>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl EmbeddingWorker {
+    const MAX_PENDING: usize = 16;
+
+    fn start(context: Arc<bitcoin_rs_wire::context::Context>) -> std::io::Result<Self> {
+        let (jobs, receiver) = crossbeam_channel::bounded::<Job>(Self::MAX_PENDING);
+        let cancellation = LatchWriter::new();
+        let stop = cancellation.reader();
+        let (exit, finished) = crossbeam_channel::bounded(0);
+        let thread = thread::Builder::new()
+            .name("bitcoin-rs-embed".into())
+            .spawn(move || {
+                for job in receiver {
+                    if stop.is_triggered() {
+                        break;
+                    }
+                    job();
+                }
+                drop(context);
+                drop(exit);
+            })?;
+        Ok(Self {
+            jobs,
+            cancellation,
+            finished,
+            thread,
+        })
+    }
+
+    fn submit(&self, job: Job) -> Result<(), NodeError> {
+        self.jobs.try_send(job).map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(_) => {
+                NodeError::Unavailable("embedded request queue is full".into())
+            }
+            crossbeam_channel::TrySendError::Disconnected(_) => {
+                NodeError::Unavailable("embedded request worker stopped".into())
+            }
+        })
+    }
+
+    async fn request<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&LatchReader) -> Result<T, NodeError> + Send + 'static,
+    ) -> Result<T, NodeError> {
+        let stop = self.cancellation.reader();
+        Placement::Request(self).run(move || work(&stop)).await
+    }
+
+    pub(crate) fn stop(
+        self,
+        deadline: Instant,
+    ) -> Result<thread::Result<()>, thread::JoinHandle<()>> {
+        self.cancellation.trigger();
+        drop(self.jobs);
+        if matches!(
+            self.finished.recv_deadline(deadline),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ) {
+            return Err(self.thread);
+        }
+        Ok(self.thread.join())
+    }
+}
+
+fn check_request(stop: &LatchReader) -> Result<(), NodeError> {
+    if stop.is_triggered() {
+        return Err(NodeError::Unavailable("embedded request cancelled".into()));
+    }
+    Ok(())
+}
+
+enum Placement<'a> {
+    Startup,
+    Shutdown,
+    Request(&'a EmbeddingWorker),
+}
+
+struct Completion<T> {
+    result: Option<thread::Result<Result<T, NodeError>>>,
+    waker: Option<Waker>,
+}
+
+impl Placement<'_> {
+    async fn run<T: Send + 'static>(
+        self,
+        work: impl FnOnce() -> Result<T, NodeError> + Send + 'static,
+    ) -> Result<T, NodeError> {
+        let reply = Arc::new(parking_lot::Mutex::new(Completion {
+            result: None,
+            waker: None,
+        }));
+        let receiver = Arc::downgrade(&reply);
+        let cancellable = !matches!(self, Self::Shutdown);
+        let job = move || {
+            if cancellable && receiver.strong_count() == 0 {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            if let Some(reply) = receiver.upgrade() {
+                let waker = {
+                    let mut state = reply.lock();
+                    state.result = Some(result);
+                    state.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        };
+        match self {
+            Self::Request(worker) => worker.submit(Box::new(job))?,
+            Self::Startup | Self::Shutdown => {
+                thread::Builder::new()
+                    .name("bitcoin-rs-embed-lifecycle".into())
+                    .spawn(job)
+                    .map_err(|error| {
+                        if matches!(self, Self::Startup) {
+                            NodeError::Startup(error.to_string())
+                        } else {
+                            NodeError::Shutdown(error.to_string())
+                        }
+                    })?;
+            }
+        }
+        let result = std::future::poll_fn(|cx| {
+            let mut state = reply.lock();
+            if let Some(result) = state.result.take() {
+                return Poll::Ready(result);
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
 impl Node {
     pub async fn start(
         config: crate::NodeConfig,
         runtime: crate::RuntimeInputs,
     ) -> Result<Self, NodeError> {
-        start_node(config, runtime, false).map_err(|error| NodeError::Startup(error.to_string()))
+        Placement::Startup
+            .run(move || {
+                let mut node = start_node(config, runtime, false)
+                    .map_err(|error| NodeError::Startup(error.to_string()))?;
+                let services = node
+                    .services
+                    .as_mut()
+                    .ok_or_else(|| NodeError::Startup("node services unavailable".into()))?;
+                services.embedding = Some(
+                    EmbeddingWorker::start(Arc::clone(&node.context))
+                        .map_err(|error| NodeError::Startup(error.to_string()))?,
+                );
+                Ok(node)
+            })
+            .await
+    }
+
+    fn worker(&self) -> Result<&EmbeddingWorker, NodeError> {
+        self.services
+            .as_ref()
+            .and_then(|services| services.embedding.as_ref())
+            .ok_or_else(|| NodeError::Unavailable("embedded request worker is not running".into()))
     }
 
     #[must_use]
@@ -78,32 +247,39 @@ impl Node {
     }
 
     pub async fn block_by_hash(&self, hash: BlockHash) -> Result<Option<Block>, NodeError> {
-        let hash = Hash256::from(hash);
-        let Some(record) = self.context.chain.block_by_hash(hash) else {
-            return Ok(None);
-        };
-        let bytes = match self.context.chain.block_body_bytes(&record) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                return Err(NodeError::Unavailable(format!(
-                    "block body pruned for {hash}"
-                )));
-            }
-            Err(error) => {
-                return Err(NodeError::Unavailable(format!(
-                    "block body unreadable for {hash}: {error}"
-                )));
-            }
-        };
-        let block = deserialize::<Block>(&bytes).map_err(|error| {
-            NodeError::Unavailable(format!("block body decode failed: {error}"))
-        })?;
-        if block.block_hash() != record.hash {
-            return Err(NodeError::Unavailable(format!(
-                "block body identity mismatch for {hash}"
-            )));
-        }
-        Ok(Some(block))
+        let context = Arc::clone(&self.context);
+        self.worker()?
+            .request(move |stop| {
+                let hash = Hash256::from(hash);
+                let Some(record) = context.chain.block_by_hash(hash) else {
+                    return Ok(None);
+                };
+                check_request(stop)?;
+                let bytes = match context.chain.block_body_bytes(&record) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        return Err(NodeError::Unavailable(format!(
+                            "block body pruned for {hash}"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(NodeError::Unavailable(format!(
+                            "block body unreadable for {hash}: {error}"
+                        )));
+                    }
+                };
+                check_request(stop)?;
+                let block = deserialize::<Block>(&bytes).map_err(|error| {
+                    NodeError::Unavailable(format!("block body decode failed: {error}"))
+                })?;
+                if block.block_hash() != record.hash {
+                    return Err(NodeError::Unavailable(format!(
+                        "block body identity mismatch for {hash}"
+                    )));
+                }
+                Ok(Some(block))
+            })
+            .await
     }
 
     pub fn transaction_at_prefix(
@@ -143,24 +319,30 @@ impl Node {
     }
 
     pub async fn tx_by_id(&self, txid: Txid) -> Result<Tx, NodeError> {
-        let pooled = self
-            .state
-            .mempool_reader()
-            .read()
-            .transaction_by_txid(&txid);
-        if let Some(tx) = pooled {
-            return Ok((*tx).clone());
-        }
-        let Some(query) = self.state.esplora_derived_index_query() else {
-            return Err(NodeError::Unavailable(
-                "confirmed transaction lookup requires txindex or scriptindex".to_owned(),
-            ));
-        };
-        match query.transaction(&txid) {
-            Ok(Some(tx)) => Ok(tx),
-            Ok(None) => Err(NodeError::NotFound(format!("transaction {txid}"))),
-            Err(error) => Err(NodeError::Unavailable(error.to_string())),
-        }
+        let pool = self.state.mempool_reader();
+        let index = self.state.esplora_derived_index_query();
+        self.worker()?
+            .request(move |stop| {
+                let pooled = pool
+                    .read_until_cancelled(stop)
+                    .ok_or_else(|| NodeError::Unavailable("embedded request cancelled".into()))?
+                    .transaction_by_txid(&txid);
+                check_request(stop)?;
+                if let Some(tx) = pooled {
+                    return Ok((*tx).clone());
+                }
+                let Some(query) = index else {
+                    return Err(NodeError::Unavailable(
+                        "confirmed transaction lookup requires txindex or scriptindex".to_owned(),
+                    ));
+                };
+                match query.transaction(&txid) {
+                    Ok(Some(tx)) => Ok(tx),
+                    Ok(None) => Err(NodeError::NotFound(format!("transaction {txid}"))),
+                    Err(error) => Err(NodeError::Unavailable(error.to_string())),
+                }
+            })
+            .await
     }
 
     #[must_use]
@@ -178,48 +360,60 @@ impl Node {
 
     pub async fn broadcast(&self, tx: Tx) -> Result<MutationResult, NodeError> {
         let chainstate = self.state.chainstate();
-        let chain = ChainAdmissionView::new(
-            chainstate.utxo_reader(),
-            chainstate.applied_tip_reader(),
-            chainstate.block_tree_reader(),
-            chainstate.network(),
-            chainstate.rule_profile(),
-        );
-        self.state
-            .mempool_gateway()
-            .submit_local_transaction(
-                Arc::new(tx),
-                LocalOrigin::Rpc,
-                Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
-                unix_time_secs(),
-                &chain,
-            )
-            .map_err(|error| NodeError::Broadcast(error.to_string()))
+        let gateway = self.state.mempool_gateway();
+        self.worker()?
+            .request(move |stop| {
+                let chain = ChainAdmissionView::new(
+                    chainstate.utxo_reader(),
+                    chainstate.applied_tip_reader(),
+                    chainstate.block_tree_reader(),
+                    chainstate.network(),
+                    chainstate.rule_profile(),
+                );
+                check_request(stop)?;
+                gateway
+                    .submit_local_transaction(
+                        Arc::new(tx),
+                        LocalOrigin::Rpc,
+                        Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
+                        unix_time_secs(),
+                        &chain,
+                    )
+                    .map_err(|error| NodeError::Broadcast(error.to_string()))
+            })
+            .await
     }
 
     pub async fn broadcast_package(&self, txs: Vec<Tx>) -> Result<MutationResult, NodeError> {
         let chainstate = self.state.chainstate();
-        let chain = ChainAdmissionView::new(
-            chainstate.utxo_reader(),
-            chainstate.applied_tip_reader(),
-            chainstate.block_tree_reader(),
-            chainstate.network(),
-            chainstate.rule_profile(),
-        );
-        self.state
-            .mempool_gateway()
-            .submit_local_package(
-                txs,
-                LocalOrigin::Rpc,
-                Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
-                unix_time_secs(),
-                &chain,
-            )
-            .map_err(|error| NodeError::Broadcast(error.to_string()))
+        let gateway = self.state.mempool_gateway();
+        self.worker()?
+            .request(move |stop| {
+                let chain = ChainAdmissionView::new(
+                    chainstate.utxo_reader(),
+                    chainstate.applied_tip_reader(),
+                    chainstate.block_tree_reader(),
+                    chainstate.network(),
+                    chainstate.rule_profile(),
+                );
+                check_request(stop)?;
+                gateway
+                    .submit_local_package(
+                        txs,
+                        LocalOrigin::Rpc,
+                        Some(DEFAULT_MAX_RAW_TX_FEE_RATE_SAT_PER_KVB),
+                        unix_time_secs(),
+                        &chain,
+                    )
+                    .map_err(|error| NodeError::Broadcast(error.to_string()))
+            })
+            .await
     }
 
     pub async fn shutdown(self) -> Result<(), NodeError> {
-        self.shutdown_blocking()
+        Placement::Shutdown
+            .run(move || self.shutdown_blocking())
+            .await
     }
 
     pub(crate) fn shutdown_blocking(mut self) -> Result<(), NodeError> {
@@ -272,12 +466,21 @@ mod tests {
         use std::task::{Context, Poll, Waker};
 
         let mut future = std::pin::pin!(future);
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
+
+        struct Caller(thread::Thread);
+
+        impl std::task::Wake for Caller {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(Caller(thread::current())));
+        let mut cx = Context::from_waker(&waker);
         loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(output) => return output,
-                Poll::Pending => std::thread::yield_now(),
+                Poll::Pending => thread::park(),
             }
         }
     }
@@ -328,47 +531,188 @@ mod tests {
         config
     }
 
-    // EMB-05
+    // EMB-02, EMB-07
     #[test]
-    fn broadcast_publishes_one_ordered_a_event_through_the_shared_gateway() {
+    fn cancelled_queued_requests_never_run_and_overload_does_not_park() {
+        use std::time::Duration;
+
+        let worker = EmbeddingWorker::start(Arc::default()).expect("spawn worker");
+        let (release, gate) = crossbeam_channel::bounded::<()>(1);
+        let (started, entered) = crossbeam_channel::bounded(1);
+        worker
+            .submit(Box::new(move || {
+                started.send(()).expect("start");
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }))
+            .expect("hold worker");
+        entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        let (published, results) = crossbeam_channel::bounded(EmbeddingWorker::MAX_PENDING);
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        for _ in 0..EmbeddingWorker::MAX_PENDING {
+            let published = published.clone();
+            let mut queued = std::pin::pin!(Placement::Request(&worker).run(move || {
+                published.try_send(()).expect("queued mutation");
+                Ok(())
+            }));
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+        }
+        {
+            let mut overflow = std::pin::pin!(Placement::Request(&worker).run(|| Ok(())));
+            assert!(matches!(
+                overflow.as_mut().poll(&mut cx),
+                Poll::Ready(Err(NodeError::Unavailable(_)))
+            ));
+        }
+        release.send(()).expect("release worker");
+        worker
+            .stop(Instant::now() + Duration::from_secs(5))
+            .expect("worker stopped before the deadline")
+            .expect("drain worker");
+        assert!(results.is_empty(), "cancelled work must not publish");
+    }
+
+    // EMB-01, EMB-07
+    #[test]
+    fn stopping_a_running_request_cancels_it_and_retains_an_overdue_worker() {
+        use std::time::Duration;
+
+        let context = Arc::new(bitcoin_rs_wire::context::Context::new());
+        let owner = Arc::downgrade(&context);
+        let worker = EmbeddingWorker::start(context).expect("spawn worker");
+        let (started, entered) = crossbeam_channel::bounded(1);
+        let (release, gate) = crossbeam_channel::bounded(1);
+        let (cancelled, observed) = crossbeam_channel::bounded(1);
+        let bound = Duration::from_secs(2);
+        {
+            let mut request = std::pin::pin!(worker.request(move |stop| {
+                started.send(()).expect("start");
+                let _ = stop.closed().recv_timeout(bound);
+                cancelled.send(stop.is_triggered()).expect("cancellation");
+                let _ = gate.recv_timeout(bound);
+                Ok(())
+            }));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            entered.recv_timeout(bound).expect("worker started");
+        }
+        let overdue = worker
+            .stop(Instant::now())
+            .expect_err("worker still blocked");
+        assert!(observed.recv_timeout(bound).expect("wake running request"));
+        assert!(owner.upgrade().is_some());
+        release.send(()).expect("release");
+        overdue.join().expect("join overdue work");
+        assert!(owner.upgrade().is_none());
+    }
+
+    // EMB-01, EMB-06
+    #[test]
+    fn stopping_a_lookup_interrupts_the_mempool_lock_wait() {
+        use std::time::Duration;
+
+        let worker = EmbeddingWorker::start(Arc::default()).expect("spawn worker");
+        let pool = bitcoin_rs_mempool::MempoolReader::new(Arc::new(parking_lot::RwLock::new(
+            bitcoin_rs_mempool::Mempool::new(bitcoin_rs_mempool::MempoolLimits::default()),
+        )));
+        let reader = pool.clone();
+        let lock = pool.write();
+        let (started, entered) = crossbeam_channel::bounded(1);
+        let (result, cancelled) = crossbeam_channel::bounded(1);
+        {
+            let mut future = std::pin::pin!(worker.request(move |stop| {
+                started.send(()).expect("signal entry");
+                result
+                    .send(reader.read_until_cancelled(stop).is_none())
+                    .expect("report lookup");
+                Ok(())
+            }));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            entered
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker entered lookup");
+        }
+        let joined = worker.stop(Instant::now() + Duration::from_secs(2));
+        drop(lock);
+        joined
+            .expect("lookup must stop before the writer exits")
+            .expect("join lookup");
+        assert_eq!(cancelled.try_recv(), Ok(true));
+    }
+
+    // EMB-02, EMB-06
+    #[test]
+    fn pending_lookup_yields_and_wakes_the_callers_executor() {
+        use std::time::Duration;
+
         let dir = tempfile::tempdir().expect("tempdir");
-        let publisher = Arc::new(RecordingSequencePublisher::default());
-        let recording: Arc<dyn bitcoin_rs_wire::zmq::ZmqPublisher> = publisher.clone();
-        let observer: Arc<dyn MempoolObserver> = Arc::new(MempoolSequenceObserver::new(recording));
         let config = embedded_config(&dir.path().join("node"));
+        let node = block_on(Node::start(config, crate::RuntimeInputs::default()))
+            .expect("embedded node starts");
 
-        let node = block_on(Node::start(
-            config,
-            crate::RuntimeInputs::default().with_mempool_observer(observer),
-        ))
-        .expect("embedded node starts");
+        let pool = node.state.mempool();
+        let writer = pool.write();
+        let txid = Txid(Hash256::from_le_bytes(&[0x82; 32]));
 
+        struct Notify(std::sync::mpsc::SyncSender<()>);
+
+        impl std::task::Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.try_send(());
+            }
+        }
+
+        std::thread::scope(|scope| {
+            let (first_poll_tx, first_poll_rx) = std::sync::mpsc::sync_channel(1);
+            let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
+            let node = &node;
+
+            let handle = scope.spawn(move || {
+                let waker = std::task::Waker::from(Arc::new(Notify(wake_tx)));
+                let mut cx = std::task::Context::from_waker(&waker);
+                let mut future = std::pin::pin!(node.tx_by_id(txid));
+                let poll = future.as_mut().poll(&mut cx);
+                let _ = first_poll_tx.send(poll.is_pending());
+                match poll {
+                    std::task::Poll::Pending => {
+                        wake_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .expect("pending lookup must wake its caller");
+                        block_on(future)
+                    }
+                    std::task::Poll::Ready(result) => result,
+                }
+            });
+
+            let first_poll = first_poll_rx.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+            assert_eq!(
+                first_poll,
+                Ok(true),
+                "lookup must yield Pending while the mempool write lock is held"
+            );
+
+            let result = handle.join().expect("lookup thread must not panic");
+            assert!(
+                matches!(result, Err(NodeError::Unavailable(_))),
+                "a missing transaction without a confirmed index must be Unavailable"
+            );
+        });
+
+        block_on(node.shutdown()).expect("clean shutdown");
+    }
+
+    fn fund_spends(node: &Node, prevouts: &[OutPoint]) -> impl Fn(OutPoint) -> Tx + use<> {
         let mut op_true_p2wsh = vec![0x00, 0x20];
         op_true_p2wsh.extend_from_slice(&[
             0x4a, 0xe8, 0x15, 0x72, 0xf0, 0x6e, 0x1b, 0x88, 0xfd, 0x5c, 0xed, 0x7a, 0x1a, 0x00,
             0x09, 0x45, 0x43, 0x2e, 0x83, 0xe1, 0x55, 0x1e, 0x6f, 0x72, 0x1e, 0xe9, 0xc0, 0x0b,
             0x8c, 0xc3, 0x32, 0x60,
         ]);
-        let spending = |previous_output: OutPoint| Tx {
-            version: 2,
-            lock_time: LockTime::ZERO,
-            inputs: vec![TxIn {
-                previous_output,
-                script_sig: Script::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::from_stack(vec![vec![0x51]]),
-            }],
-            outputs: vec![TxOut {
-                value: Amount::from_sat(92_000),
-                script_pubkey: Script::from_bytes(op_true_p2wsh.clone()),
-            }],
-        };
-
-        let broadcast_prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5A; 32])), 0);
-        let direct_prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5B; 32])), 0);
-        let package_prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5D; 32])), 0);
         let mut changes = BlockChanges::default();
-        for prevout in [broadcast_prevout, direct_prevout, package_prevout] {
+        for &prevout in prevouts {
             changes.add(UtxoAdd::new(
                 prevout,
                 TxOut {
@@ -385,6 +729,198 @@ mod tests {
         )
         .map_err(|error| format!("fixture utxo commit failed: {error}"))
         .expect("fixture utxo commit");
+        move |previous_output: OutPoint| Tx {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output,
+                script_sig: Script::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::from_stack(vec![vec![0x51]]),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(92_000),
+                script_pubkey: Script::from_bytes(op_true_p2wsh.clone()),
+            }],
+        }
+    }
+
+    // EMB-01, EMB-05, EMB-07
+    #[test]
+    fn shutdown_times_out_but_keeps_the_directory_locked_during_broadcast() {
+        use std::time::Duration;
+
+        use bitcoin_rs_storage::data_dir_lock::{DataDirLock, DataDirLockError};
+        use crossbeam_channel::bounded;
+
+        struct BlockedObserver {
+            entered: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+        }
+
+        impl MempoolObserver for BlockedObserver {
+            fn on_mutation(&self, _: &bitcoin_rs_mempool::MutationEnvelope) {
+                let _ = self.entered.try_send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(30));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = embedded_config(&dir.path().join("node"));
+        config.persist_mempool = true;
+        let (entered, stalled) = bounded(1);
+        let (resume, release) = bounded::<()>(1);
+        let observer = Arc::new(BlockedObserver { entered, release });
+        let node = block_on(Node::start(
+            config.clone(),
+            crate::RuntimeInputs::default().with_mempool_observer(observer),
+        ))
+        .expect("embedded node starts");
+        assert!(
+            node.state
+                .publish_checkpoint()
+                .expect("seed checkpoint")
+                .is_some()
+        );
+        let current = config.data_dir.join("chainstate-checkpoints/CURRENT");
+        let previous = std::fs::read(&current).expect("checkpoint generation");
+        let prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5A; 32])), 0);
+        let tx = fund_spends(&node, &[prevout])(prevout);
+        let txid = tx.txid();
+        let bound = Duration::from_secs(5);
+        {
+            let mut broadcast = std::pin::pin!(node.broadcast(tx));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(broadcast.as_mut().poll(&mut cx).is_pending());
+            stalled.recv_timeout(bound).expect("observer entered");
+            assert!(node.state.mempool_reader().read().contains_txid(&txid));
+        }
+
+        let (completed, result) = bounded(1);
+        let shutdown = thread::spawn(move || {
+            let _ = completed.send(block_on(node.shutdown()));
+        });
+        let outcome = result.recv_timeout(crate::lifecycle::DRAIN_DEADLINE + bound);
+        let locked = matches!(
+            DataDirLock::acquire(&config.data_dir),
+            Err(DataDirLockError::InUse { .. })
+        );
+        drop(resume);
+        shutdown.join().expect("shutdown thread");
+        let error = outcome.expect("shutdown waited for the blocked observer");
+        assert!(matches!(
+            error,
+            Err(NodeError::Shutdown(reason)) if reason.contains("embedded requests")
+        ));
+        assert!(locked, "the running broadcast must still own its stores");
+
+        let deadline = Instant::now() + bound;
+        loop {
+            match DataDirLock::acquire(&config.data_dir) {
+                Err(DataDirLockError::InUse { .. }) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(_) => break,
+                Err(error) => panic!("broadcast did not release the directory: {error}"),
+            }
+        }
+        assert_eq!(std::fs::read(current).expect("checkpoint"), previous);
+        assert!(!config.data_dir.join("fee-estimator-history.dat").exists());
+        assert!(
+            !config
+                .data_dir
+                .join(bitcoin_rs_mempool::snapshot::FILE_NAME)
+                .exists()
+        );
+        let reopened = block_on(Node::start(config, crate::RuntimeInputs::default()))
+            .expect("reopen after the callback exits");
+        block_on(reopened.shutdown()).expect("clean restart");
+    }
+
+    // EMB-05, EMB-07, MPL-04
+    #[test]
+    fn expired_broadcast_cannot_commit_after_shutdown_returns() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct ResetPark;
+        impl Drop for ResetPark {
+            fn drop(&mut self) {
+                bitcoin_rs_mempool::reset_admission_park();
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = embedded_config(&dir.path().join("node"));
+        let publisher = Arc::new(RecordingSequencePublisher::default());
+        let observer = Arc::new(MempoolSequenceObserver::new(publisher.clone()));
+        let node = block_on(Node::start(
+            config,
+            crate::RuntimeInputs::default().with_mempool_observer(observer),
+        ))
+        .expect("embedded node starts");
+        let prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5a; 32])), 0);
+        let tx = fund_spends(&node, &[prevout])(prevout);
+        let txid = tx.txid();
+        let gateway = node.state.mempool_gateway();
+        let sequence = gateway.read().sequence_number();
+        let finished = node.worker().expect("request worker").finished.clone();
+        let (parked, entered) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let bound = Duration::from_secs(5);
+        {
+            bitcoin_rs_mempool::arm_admission_park(
+                Arc::as_ptr(&gateway).expose_provenance(),
+                parked,
+                resume,
+            );
+            let _reset = ResetPark;
+            let mut broadcast = std::pin::pin!(node.broadcast(tx));
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            assert!(broadcast.as_mut().poll(&mut cx).is_pending());
+            entered.recv_timeout(bound).expect("verified before commit");
+            assert!(!gateway.read().contains_txid(&txid));
+        }
+        let (done, returned) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            let _ = done.send(block_on(node.shutdown()));
+        });
+        let result = returned.recv_timeout(crate::lifecycle::DRAIN_DEADLINE + bound);
+        drop(release);
+        shutdown.join().expect("shutdown thread");
+        assert!(matches!(result, Ok(Err(NodeError::Shutdown(_)))));
+        assert_eq!(
+            finished.recv_timeout(bound),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        let pool = gateway.read();
+        assert!(
+            !pool.contains_txid(&txid),
+            "a verified but uncommitted broadcast changed the pool after shutdown"
+        );
+        assert_eq!(pool.sequence_number(), sequence);
+        assert!(publisher.sequence_events.lock().is_empty());
+    }
+
+    // EMB-05
+    #[test]
+    fn broadcast_publishes_one_ordered_a_event_through_the_shared_gateway() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let publisher = Arc::new(RecordingSequencePublisher::default());
+        let recording: Arc<dyn bitcoin_rs_wire::zmq::ZmqPublisher> = publisher.clone();
+        let observer: Arc<dyn MempoolObserver> = Arc::new(MempoolSequenceObserver::new(recording));
+        let config = embedded_config(&dir.path().join("node"));
+
+        let node = block_on(Node::start(
+            config,
+            crate::RuntimeInputs::default().with_mempool_observer(observer),
+        ))
+        .expect("embedded node starts");
+
+        let broadcast_prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5A; 32])), 0);
+        let direct_prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5B; 32])), 0);
+        let package_prevout = OutPoint::new(Txid(Hash256::from_le_bytes(&[0x5D; 32])), 0);
+        let spending = fund_spends(&node, &[broadcast_prevout, direct_prevout, package_prevout]);
 
         let broadcast_tx = spending(broadcast_prevout);
         let broadcast_txid = broadcast_tx.txid();

@@ -694,19 +694,22 @@ fn mempool_recent(ctx: &Context) -> Response {
     )
 }
 fn fee_estimates(ctx: &Context) -> Response {
+    const TARGETS: [u32; 28] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        144, 504, 1008,
+    ];
     let estimates = {
         let pool = ctx.mempool.gateway.read();
-        (1_u32..=25)
-            .chain([144, 504, 1008])
-            .filter_map(|target| pool.estimate_fee_rate(target).map(|rate| (target, rate)))
-            .collect::<Vec<_>>()
+        TARGETS.map(|target| pool.estimate_smart_fee(target, false))
     };
     #[cfg(test)]
     crate::esplora::tests::gate_pure_mempool_read_for_tests();
     let mut values = sonic_rs::Object::new();
-    for (target, rate) in estimates {
-        let fee = fee_rate_sat_per_vbyte(convert::sat_to_btc(rate.as_sat_per_kvb()));
-        values.insert(&target.to_string(), json!(fee));
+    for (target, rate) in TARGETS.into_iter().zip(estimates) {
+        if let Some(rate) = rate {
+            let fee = fee_rate_sat_per_vbyte(convert::sat_to_btc(rate.as_sat_per_kvb()));
+            values.insert(&target.to_string(), json!(fee));
+        }
     }
     json_ok(values.into_value())
 }

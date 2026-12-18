@@ -1,6 +1,7 @@
 use std::fs;
 use tempfile::tempdir;
 
+use bitcoin_rs_storage::checkpoint::{CURRENT_SCHEMA_VERSION, current_schema_bytes};
 use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
 
 use super::support::error::{TestError, TestResult};
@@ -62,12 +63,10 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
         ));
     }
 
-    let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "8\n" {
-        return Err(TestError::Assertion(format!(
-            "expected destination CURRENT_SCHEMA '8\\n', got '{dest_schema}'"
-        )));
-    }
+    assert_eq!(
+        fs::read(to_path.join("CURRENT_SCHEMA"))?,
+        current_schema_bytes()
+    );
 
     let actual_cs = read_rocksdb_all_rows(&to_path.join("chainstate"))?;
     for (cf, expected_rows) in &chainstate_data {
@@ -112,12 +111,7 @@ fn epoch5_rocksdb_to_rocksdb_copies_current_epoch_verbatim() -> TestResult<()> {
             report.source_epoch
         )));
     }
-    if report.target_epoch != 8 {
-        return Err(TestError::Assertion(format!(
-            "expected report target_epoch 8, got {}",
-            report.target_epoch
-        )));
-    }
+    assert_eq!(report.target_epoch, CURRENT_SCHEMA_VERSION);
 
     let cs_report = report
         .namespaces
@@ -194,12 +188,10 @@ fn epoch5_rocksdb_empty_key_empty_value_row_copies_exactly() -> TestResult<()> {
         ));
     }
 
-    let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "8\n" {
-        return Err(TestError::Assertion(format!(
-            "expected destination CURRENT_SCHEMA '8\\n', got '{dest_schema}'"
-        )));
-    }
+    assert_eq!(
+        fs::read(to_path.join("CURRENT_SCHEMA"))?,
+        current_schema_bytes()
+    );
 
     let dest_store = RocksDbStore::open_with_cache(to_path.join("chainstate"), 0)?;
     let dest_snapshot = dest_store.snapshot()?;
