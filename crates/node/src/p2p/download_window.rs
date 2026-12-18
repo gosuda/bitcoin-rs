@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bitcoin_rs_chain::chain::{BlockTree, TipSnapshot};
+use bitcoin_rs_consensus::primitives::layout::decode_reservation;
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256};
 use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
@@ -287,6 +288,9 @@ const _: () = assert!(PREFIX_PROBE_WIN_BLOCKS <= PREFIX_PROBE_BLOCK_LIMIT);
 const _: () = assert!(PREFIX_PROBE_BLOCK_LIMIT <= 8);
 const PREFIX_PROBE_WIN_MASK: u8 = (1_u8 << PREFIX_PROBE_WIN_BLOCKS) - 1;
 const PREFIX_PROBE_ESTIMATED_BYTES: usize = 2 * 1024 * 1024;
+const PERMILLE: usize = 1000;
+/// Retained bytes per wire byte assumed until a staged block shows the real ratio.
+const INITIAL_RETAINED_PER_WIRE_PERMILLE: usize = 2 * PERMILLE;
 
 fn count_stall_episode_cleared(reason: &'static str) {
     metrics::counter!("node.sync.stall_episodes_cleared", "reason" => reason).increment(1);
@@ -302,6 +306,8 @@ pub(crate) struct DownloadWindow {
     apply_idle_since: Option<Instant>,
     download_blocked_by_apply_since: Option<Instant>,
     ewma_block_bytes: usize,
+    retained_per_wire_permille: usize,
+    staged_image_charge: usize,
     next_request_height: u32,
     next_request_order: u64,
     request_tip: Option<(Hash256, u32)>,
@@ -391,6 +397,8 @@ impl DownloadWindow {
             apply_idle_since: None,
             download_blocked_by_apply_since: None,
             ewma_block_bytes: 256 * 1024,
+            retained_per_wire_permille: INITIAL_RETAINED_PER_WIRE_PERMILLE,
+            staged_image_charge: 0,
             next_request_height: 1,
             next_request_order: 0,
             request_tip: None,
@@ -485,13 +493,63 @@ impl DownloadWindow {
 
     fn staged_byte_headroom(&self, stager: &BlockStager) -> usize {
         let staged_bytes = stager.received_bytes();
+        let retained_headroom = self.retained_wire_headroom(stager);
         if staged_bytes == 0 {
-            return usize::MAX;
+            return retained_headroom;
         }
         self.budget
             .max_received_bytes
             .saturating_sub(staged_bytes)
             .saturating_sub(self.pending_bytes)
+            .min(retained_headroom)
+    }
+
+    /// Wire bytes the window can still request without the staged-image ledger evicting a
+    /// staged block. The ledger charges a staged block its wire bytes and its decoded heap,
+    /// charges the open epoch its drained blocks and records, and charges each block that a
+    /// peer decodes a transient `decode_reservation`. Pending blocks count at the
+    /// retained-to-wire ratio of the staged blocks, and the headroom keeps one decode
+    /// reservation for each peer with blocks in flight.
+    fn retained_wire_headroom(&self, stager: &BlockStager) -> usize {
+        let ratio = self.retained_per_wire_permille;
+        let pending_retained = self.pending_bytes.saturating_mul(ratio) / PERMILLE;
+        let held = stager
+            .retained_attributed_bytes()
+            .max(self.staged_image_charge);
+        self.retained_staging_limit()
+            .saturating_sub(held)
+            .saturating_sub(pending_retained)
+            .saturating_mul(PERMILLE)
+            / ratio
+    }
+
+    /// Retained bytes that staged and pending blocks may fill: the retained budget less one
+    /// decode reservation per downloading peer, at most a quarter of the budget.
+    fn retained_staging_limit(&self) -> usize {
+        let per_decode =
+            decode_reservation(self.ewma_block_bytes).saturating_sub(self.ewma_block_bytes);
+        let decode_reserve = per_decode
+            .saturating_mul(self.active_downloading_peers().max(1))
+            .min(self.budget.max_retained_bytes / 4);
+        self.budget
+            .max_retained_bytes
+            .saturating_sub(decode_reserve)
+    }
+
+    /// Records the bytes the staged-image ledger holds, which include the open epoch and the
+    /// decodes in progress as well as the staged blocks.
+    pub(crate) const fn observe_staged_image_charge(&mut self, bytes: usize) {
+        self.staged_image_charge = bytes;
+    }
+
+    fn record_retained_ratio(&mut self, stager: &BlockStager) {
+        if let Some(ratio) = stager
+            .retained_attributed_bytes()
+            .saturating_mul(PERMILLE)
+            .checked_div(stager.received_bytes())
+        {
+            self.retained_per_wire_permille = ratio.max(PERMILLE);
+        }
     }
 
     fn staged_count_headroom(&self, stager: &BlockStager, expired_pending_blocks: usize) -> usize {
@@ -843,7 +901,7 @@ impl DownloadWindow {
             return None;
         }
         if stager.received_len() < self.budget.max_received_blocks / 2
-            && stager.retained_attributed_bytes() < self.budget.max_retained_bytes / 2
+            && stager.retained_attributed_bytes() < self.retained_staging_limit() / 2
         {
             return None;
         }
@@ -1966,6 +2024,7 @@ impl DownloadWindow {
             delivery.credit,
         );
         if let StagedBlock::Memory { bytes, .. } = &staged {
+            self.record_retained_ratio(stager);
             let answered =
                 self.mark_received_from(delivery.hash, *bytes, delivery.source, delivery.now);
             if *bytes > own_estimated || own_pending.is_none() {
@@ -3129,8 +3188,11 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_keeps_full_request_window_for_large_blocks() {
-        let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
+    fn default_pending_byte_budget_keeps_full_request_window_for_large_blocks() {
+        let mut window = DownloadWindow::new(SyncBudget {
+            max_retained_bytes: usize::MAX,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         let stager = test_stager(&window);
         window.ewma_block_bytes = 2 * 1024 * 1024;
         window.pending_bytes = window
@@ -3139,6 +3201,82 @@ mod tests {
             .saturating_sub(1)
             .saturating_mul(window.ewma_block_bytes);
 
+        assert!(window.has_request_capacity(&stager));
+    }
+
+    fn local_peer(port: u16) -> bitcoin_rs_p2p::PeerEndpoint {
+        bitcoin_rs_p2p::PeerEndpoint::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], 9000 + port)))
+    }
+
+    fn retained_budget_window() -> DownloadWindow {
+        let mut window = DownloadWindow::new(SyncBudget {
+            max_retained_bytes: 64 * 1024 * 1024,
+            ..test_budget()
+        });
+        window.ewma_block_bytes = 64 * 1024;
+        window
+    }
+
+    // BUD-07
+    #[test]
+    fn requests_stop_while_staged_and_pending_blocks_would_fill_the_retained_budget() {
+        let mut window = retained_budget_window();
+        let mut stager = test_stager(&window);
+        stage_body(&mut stager, hash(0x02), 64 * 1024, None, Instant::now());
+        window.record_retained_ratio(&stager);
+        let ratio = window.retained_per_wire_permille;
+        assert_eq!(
+            ratio,
+            stager.retained_attributed_bytes() * 1000 / stager.received_bytes()
+        );
+        let room = window
+            .retained_staging_limit()
+            .saturating_sub(stager.retained_attributed_bytes());
+        window.pending_bytes = room * 1000 / ratio;
+
+        assert!(!window.has_request_capacity(&stager));
+
+        window.pending_bytes -= 2 * window.ewma_block_bytes;
+        assert!(window.has_request_capacity(&stager));
+    }
+
+    // BUD-07
+    #[test]
+    fn requests_keep_one_decode_reservation_per_downloading_peer() {
+        let mut window = retained_budget_window();
+        let per_decode =
+            bitcoin_rs_consensus::primitives::layout::decode_reservation(64 * 1024) - 64 * 1024;
+        let retained = window.budget.max_retained_bytes;
+        let now = Instant::now();
+
+        assert_eq!(window.retained_staging_limit(), retained - per_decode);
+
+        for port in 0..3 {
+            window
+                .owner_downloading_since
+                .insert(test_source(local_peer(port)), now);
+        }
+        assert_eq!(window.retained_staging_limit(), retained - 3 * per_decode);
+
+        for port in 3..64 {
+            window
+                .owner_downloading_since
+                .insert(test_source(local_peer(port)), now);
+        }
+        assert_eq!(window.retained_staging_limit(), retained - retained / 4);
+    }
+
+    // BUD-07
+    #[test]
+    fn requests_stop_while_the_staged_image_ledger_holds_the_retained_budget() {
+        let mut window = retained_budget_window();
+        let stager = test_stager(&window);
+        assert!(window.has_request_capacity(&stager));
+
+        window.observe_staged_image_charge(window.retained_staging_limit());
+        assert!(!window.has_request_capacity(&stager));
+
+        window.observe_staged_image_charge(window.retained_staging_limit() / 2);
         assert!(window.has_request_capacity(&stager));
     }
 

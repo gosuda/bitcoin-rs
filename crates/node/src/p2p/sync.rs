@@ -465,6 +465,11 @@ impl BlockSync {
 
         let now = Instant::now();
         self.close_idle_epoch(now);
+        let staged_image_charge = self.chain.staged_image_charge();
+        self.scheduler
+            .lock()
+            .window
+            .observe_staged_image_charge(staged_image_charge);
         let chain = self.observe_chain_frontier();
         self.reconcile_window_recovery(&chain, now);
         self.reconcile_peer_sessions();

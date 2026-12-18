@@ -74,6 +74,16 @@ impl SyncEndpoint {
         self.minimum_chain_work
     }
 
+    /// Bytes charged to the staged-image ledger: staged and drained blocks, the open epoch's
+    /// records, resolved prevouts, and the decodes in progress.
+    pub(crate) fn staged_image_charge(&self) -> usize {
+        usize::try_from(
+            self.budget
+                .committed_bytes(bitcoin_rs_storage::budget::BudgetOwner::StagedImages),
+        )
+        .unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn connect_window(&self, payloads: &[&BlockImage]) -> Result<usize, WindowStop> {
         let mut slot = self.epoch.lock();
         let epoch = match slot.as_mut() {
