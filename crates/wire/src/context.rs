@@ -163,8 +163,6 @@ pub enum LoggingError {
 }
 
 pub trait LoggingControl: Send + Sync {
-    /// Validate both lists before changing any flags. Apply exclusions last and
-    /// return all current flags. Two empty lists are a read-only query.
     fn logging(
         &self,
         include: &[&str],
@@ -172,13 +170,9 @@ pub trait LoggingControl: Send + Sync {
     ) -> Result<std::collections::BTreeMap<&'static str, bool>, LoggingError>;
 }
 
-/// The node serializes both operations on its fixed snapshot file, bounds
-/// their size and duration, and imports through live mempool admission.
 pub trait MempoolSnapshotControl: Send + Sync {
     fn save(&self, cancellation: &LatchReader) -> std::io::Result<()>;
 
-    /// A missing file returns `None`. A timeout during admission returns the
-    /// partial report, including transactions already committed.
     fn import(
         &self,
         cancellation: &LatchReader,

@@ -8,6 +8,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use rustix::process::{Pid, test_kill_process};
+
 use bitcoin_rs_e2e::helpers::{
     COINBASE_MATURITY, REGTEST_SUBSIDY_SATS, assemble_block_from_template,
 };
@@ -192,7 +195,7 @@ fn assert_broadcast_rejections(client: &Client, spend: &Transaction) -> TestResu
 #[test]
 fn startup_child_kills_the_process_unless_handed_off() -> TestResult {
     let failed = spawn_held_child()?;
-    let failed_pid = failed.id();
+    let failed_pid = Pid::from_child(&failed);
     drop(StartupChild::new(failed));
     assert!(
         wait_until_dead(failed_pid),
@@ -200,10 +203,10 @@ fn startup_child_kills_the_process_unless_handed_off() -> TestResult {
     );
 
     let started = spawn_held_child()?;
-    let started_pid = started.id();
+    let started_pid = Pid::from_child(&started);
     let mut live = StartupChild::new(started).into_inner()?;
     assert!(
-        pid_is_alive(started_pid),
+        test_kill_process(started_pid).is_ok(),
         "handoff must leave the child running (pid {started_pid})"
     );
     let _ignored = live.kill();
@@ -222,25 +225,14 @@ fn spawn_held_child() -> TestResult<Child> {
 }
 
 #[cfg(unix)]
-fn pid_is_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(unix)]
-fn wait_until_dead(pid: u32) -> bool {
+fn wait_until_dead(pid: Pid) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if !pid_is_alive(pid) {
+        if test_kill_process(pid) == Err(rustix::io::Errno::SRCH) {
             return true;
         }
         if Instant::now() >= deadline {
-            return !pid_is_alive(pid);
+            return false;
         }
         thread::sleep(Duration::from_millis(10));
     }

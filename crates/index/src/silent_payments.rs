@@ -178,8 +178,6 @@ pub fn block_tweaks(
     })
 }
 
-/// The committed state transition supplies complete spent scripts. The matching
-/// image supplies scriptSigs and witnesses. Transaction IDs do not bind witness data.
 pub fn committed_block_tweaks(
     block: &CommittedBlock,
     image: &BlockImage,

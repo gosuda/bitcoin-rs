@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process};
 use sonic_rs::{JsonValueTrait as _, Value};
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
@@ -29,8 +30,6 @@ enum TestError {
     ExitTimeout(Duration, String),
     #[error("rpc reply is not a JSON-RPC result: HTTP {status} {body}")]
     RpcNotJson { status: u16, body: String },
-    #[error("signal delivery failed: {0}")]
-    Signal(ExitStatus),
 }
 
 struct Run {
@@ -218,23 +217,11 @@ impl Node {
     }
 
     fn terminate(&mut self) -> Result<ExitStatus, TestError> {
-        self.send_sigterm()?;
+        kill_process(Pid::from_child(&self.child), Signal::TERM).map_err(std::io::Error::from)?;
         let Some(status) = await_exit(&mut self.child, EXIT_DEADLINE)? else {
             return Err(TestError::ExitTimeout(EXIT_DEADLINE, read_log(&self.log)?));
         };
         Ok(status)
-    }
-
-    fn send_sigterm(&self) -> Result<(), TestError> {
-        let pid = self.child.id().to_string();
-        let status = Command::new("kill")
-            .args(["-TERM", pid.as_str()])
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(TestError::Signal(status))
-        }
     }
 
     fn stop(mut self) -> Result<(), TestError> {
