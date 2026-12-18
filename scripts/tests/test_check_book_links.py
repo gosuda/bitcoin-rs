@@ -97,7 +97,6 @@ class FixtureBook:
         )
         self.repo_write("CONTRIBUTING.md", "# Contributing\n")
         self.repo_write(".github/workflows/ci.yml", "name: ci\n")
-        self.repo_write(".depot/workflows/ci.yml", "name: ci\n")
 
     def repo_write(self, rel: str, text: str) -> Path:
         path = self.root / rel
@@ -476,7 +475,7 @@ class ActionCreditTests(unittest.TestCase):
         _, visible = checker.visible_lines(
             "# Guide\n\nUses `.github/actions/test-deps` for lanes.\n"
         )
-        findings = checker.uncredited_action_findings(visible, ("uses: scripts/ci-setup.sh",))
+        findings = checker.uncredited_action_findings(visible, "uses: scripts/ci-setup.sh")
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_credited_action_is_clean(self) -> None:
@@ -484,81 +483,81 @@ class ActionCreditTests(unittest.TestCase):
             "# Guide\n\nUses `.github/actions/test-deps` for lanes.\n"
         )
         findings = checker.uncredited_action_findings(
-            visible, ("uses: .github/actions/test-deps", "other lane")
+            visible, "uses: .github/actions/test-deps\nother lane\n"
         )
         self.assertEqual(findings, [])
 
     def test_no_action_mention_is_clean(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `scripts/ci-setup.sh`.\n")
-        self.assertEqual(checker.uncredited_action_findings(visible, ("lane",)), [])
+        self.assertEqual(checker.uncredited_action_findings(visible, "lane"), [])
 
     def test_renamed_action_does_not_credit_stale_path(self) -> None:
         _, visible = checker.visible_lines(
             "# Guide\n\nUses `.github/actions/test-deps` for lanes.\n"
         )
         findings = checker.uncredited_action_findings(
-            visible, ("uses: .github/actions/test-deps-v2",)
+            visible, "uses: .github/actions/test-deps-v2"
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_file_path_use_does_not_credit_the_parent_action(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
-        findings = checker.uncredited_action_findings(visible, ("uses: .github/actions/test-deps/action.yml",))
+        findings = checker.uncredited_action_findings(visible, "uses: .github/actions/test-deps/action.yml")
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_commented_out_use_does_not_credit_an_action(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("# uses: .github/actions/test-deps\n",)
+            visible, "# uses: .github/actions/test-deps\n"
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_nested_action_use_does_not_credit_its_parent(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("uses: .github/actions/test-deps/extra",)
+            visible, "uses: .github/actions/test-deps/extra"
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_use_inside_a_run_command_does_not_credit_an_action(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("run: |\n  echo uses: .github/actions/test-deps\n",)
+            visible, "run: |\n  echo uses: .github/actions/test-deps\n"
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_bare_use_inside_a_run_block_does_not_credit_an_action(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("run: |\n  uses: .github/actions/test-deps\n",)
+            visible, "run: |\n  uses: .github/actions/test-deps\n"
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_use_inside_a_with_block_does_not_credit_an_action(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("steps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/test-deps\n",)
+            visible, "steps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/test-deps\n"
         )
         self.assertEqual(findings, [(3, ".github/actions/test-deps")])
 
     def test_live_use_after_run_and_with_blocks_still_credits(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("run: |\n  uses: .github/actions/evil\nsteps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/evil2\n- uses: .github/actions/test-deps\n",)
+            visible, "run: |\n  uses: .github/actions/evil\nsteps:\n  - uses: actions/checkout@v4\n    with:\n      uses: .github/actions/evil2\n- uses: .github/actions/test-deps\n"
         )
         self.assertEqual(findings, [])
 
     def test_inline_comment_after_use_keeps_the_credit(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("uses: .github/actions/test-deps # pinned by dependabot",)
+            visible, "uses: .github/actions/test-deps # pinned by dependabot"
         )
         self.assertEqual(findings, [])
 
     def test_dotted_local_use_credits_the_action(self) -> None:
         _, visible = checker.visible_lines("# Guide\n\nUses `.github/actions/test-deps` for lanes.\n")
         findings = checker.uncredited_action_findings(
-            visible, ("- uses: ./.github/actions/test-deps\n",)
+            visible, "- uses: ./.github/actions/test-deps\n"
         )
         self.assertEqual(findings, [])
 
@@ -584,6 +583,13 @@ class FailOpenTests(unittest.TestCase):
             self.assertTrue(
                 any("clippy lane drift is unverifiable" in message for message in messages)
             )
+            self.assertTrue(
+                any(
+                    finding.path == checker.GITHUB_CI_REL
+                    and "action credits are unverifiable" in finding.message
+                    for finding in findings
+                )
+            )
 
     def test_unparseable_evidence_index_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -598,31 +604,15 @@ class FailOpenTests(unittest.TestCase):
                 any("no clause counts" in finding.message for finding in findings)
             )
 
-    def test_missing_depot_workflow_does_not_disable_credit_check(self) -> None:
+    def test_github_only_workflow_still_rejects_false_credits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            book = self.make_book(root)
-            (root / "CONTRIBUTING.md").write_text(
-                "# Contributing\n\nUses `.github/actions/test-deps` for lanes.\n",
-                encoding="utf-8",
+            fixture = FixtureBook(Path(tmp))
+            fixture.repo_write(
+                "CONTRIBUTING.md", "# Guide\n\nUses `.github/actions/test-deps`.\n"
             )
-            workflows = root / ".github" / "workflows"
-            workflows.mkdir(parents=True)
-            (workflows / "ci.yml").write_text("name: ci\n", encoding="utf-8")
-            findings: list[checker.Finding] = []
-            checker.check_repo_doc_lints(book, root, findings)
             self.assertEqual(
-                sorted(
-                    (finding.path, finding.line)
-                    for finding in findings
-                    if finding.path
-                    in (
-                        checker.CONTRIBUTING_REL,
-                        checker.GITHUB_CI_REL,
-                        checker.DEPOT_CI_REL,
-                    )
-                ),
-                sorted([(checker.DEPOT_CI_REL, 1), (checker.CONTRIBUTING_REL, 3)]),
+                [(f.path, f.line) for f in checker.check(str(fixture.book))],
+                [(checker.CONTRIBUTING_REL, 3)],
             )
 
     def test_missing_contributing_guide_is_reported(self) -> None:
@@ -634,11 +624,6 @@ class FailOpenTests(unittest.TestCase):
             (github_workflows / "ci.yml").write_text(
                 "uses: .github/actions/test-deps\n", encoding="utf-8"
             )
-            depot_workflows = root / ".depot" / "workflows"
-            depot_workflows.mkdir(parents=True)
-            (depot_workflows / "ci.yml").write_text(
-                "uses: .github/actions/test-deps\n", encoding="utf-8"
-            )
             findings: list[checker.Finding] = []
             checker.check_repo_doc_lints(book, root, findings)
             self.assertEqual(
@@ -649,7 +634,6 @@ class FailOpenTests(unittest.TestCase):
                     in (
                         checker.CONTRIBUTING_REL,
                         checker.GITHUB_CI_REL,
-                        checker.DEPOT_CI_REL,
                     )
                 ),
                 [(checker.CONTRIBUTING_REL, 1)],
@@ -660,11 +644,22 @@ class FailOpenTests(unittest.TestCase):
             root = Path(tmp)
             book = self.make_book(root)
             (root / "CONTRIBUTING.md").write_bytes(b"# Contributing\xff\n")
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_bytes(b"name: ci\xff\n")
             findings: list[checker.Finding] = []
             checker.check_repo_doc_lints(book, root, findings)
             self.assertTrue(
                 any(
                     finding.path == checker.CONTRIBUTING_REL
+                    and finding.line == 1
+                    and "action credits are unverifiable" in finding.message
+                    for finding in findings
+                )
+            )
+            self.assertTrue(
+                any(
+                    finding.path == checker.GITHUB_CI_REL
                     and finding.line == 1
                     and "action credits are unverifiable" in finding.message
                     for finding in findings

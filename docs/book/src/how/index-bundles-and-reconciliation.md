@@ -6,7 +6,7 @@ The operator surface is [transaction and script-hash indexes](../use/indexes.md)
 
 ## What a watermark pins
 
-Four capabilities share one store namespace at `<data-dir>/txindex`: `TxLookup`, `ScriptHistory`, `ScriptLive`, and `CompactFilters` (`crates/index/src/index/capability.rs:33`). Each has its own watermark key in the `UtxoMeta` column family:
+Four capabilities share one store namespace at `<data-dir>/txindex`: `TxLookup`, `ScriptHistory`, `ScriptLive`, and `CompactFilters` (`crates/index/src/index/capability.rs`). Each has its own watermark key in the `UtxoMeta` column family:
 
 | Capability | Key | Rows it covers |
 | :--- | :--- | :--- |
@@ -37,7 +37,7 @@ The state revision is an ordinary counter under key `[0x00, b'O']`. It exists so
 
 A selective reset deletes rows across several column families. That takes more than one batch, so the store needs a visible claim that a reset is in progress.
 
-The marker under `[0x00, b'R']` has two shapes (`crates/index/src/index/state.rs:43`):
+The marker under `[0x00, b'R']` has two shapes (`crates/index/src/index/state.rs`):
 
 ```text
 Idle  (9 bytes):  0xFF | version u64
@@ -66,12 +66,12 @@ stale index watermark exceeds the rollback cutover; rebuilding selected capabili
 
 and resets those capabilities instead of walking back block by block (`IDX-06`).
 
-Otherwise `rollback_one` loads the body at the watermark height, derives the same rows a forward commit would have written, and asks `commit_rollback_one_for_with_cursor_with_spent_scripts` to delete exactly those rows and set each grouped capability's watermark to the previous block (`crates/index/src/runtime/rollback.rs:261`, `crates/index/src/index/write.rs`). The call first expands the request to the tail group (`tail_rollback_group`, `crates/index/src/index/write.rs`), so a rollback of one tail-bound capability moves every tail-bound capability at that height, releases the shared header identity unless an unselected capability still needs it, and refuses a second rollback for an already-moved member (`group_rollback_releases_identity_and_refuses_a_second_member`, `crates/index/tests.rs`). Two details matter:
+Otherwise `rollback_one` (`crates/index/src/runtime/rollback.rs`) derives the rows for the watermark block. `commit_rollback_one_for_with_cursor_with_spent_scripts` removes them and moves the grouped watermarks back one block. `tail_rollback_group` in `crates/index/src/index/write.rs` includes all tail-bound capabilities at that height. A second rollback of a member already moved is refused (`group_rollback_releases_identity_and_refuses_a_second_member`, `crates/index/tests.rs`).
 
 - Header rows are deleted only when no unselected capability still needs an identity at that height. `unselected_keeps_identity` checks sibling watermarks; when a sibling is also at or above the height, only the selected family's rows are deleted (`crates/index/src/index/write.rs`).
 - `ScriptLive` and `CompactFilters` need spent-output scripts to rebuild their rows. Those come from the block's undo record (`live_anchor`, `crates/index/src/runtime/rollback.rs`). A missing undo record raises `UndoUnavailable`; `ScriptHistory` and `CompactFilters` become unavailable for the run, and when `ScriptLive` was part of the selection it is reset for a fresh seed (`crates/index/src/runtime/reconciliation.rs`).
 
-The consumer cursor is recomputed, not replayed: `cursor_for_result` rebuilds it from the previous watermark and the capabilities that remain (`crates/index/src/runtime/cursor.rs:104`).
+`cursor_for_result` rebuilds the consumer cursor from the previous watermark and the capabilities that remain (`crates/index/src/runtime/cursor.rs`).
 
 ### 3. Catch up forward
 
@@ -79,7 +79,7 @@ The consumer cursor is recomputed, not replayed: `cursor_for_result` rebuilds it
 
 | Bound | Value | Constant |
 | :--- | :--- | :--- |
-| Block identities collected per chunk | 65,536 | `IDENTITY_CHUNK_BLOCKS` |
+| Block identities collected per chunk | 4,096 | `IDENTITY_CHUNK_BLOCKS` |
 | Blocks prepared per sub-chunk | 256 | `PREPARE_CHUNK_BLOCKS` |
 | Bytes prepared per sub-chunk | 32 MiB | `PREPARE_CHUNK_BYTES` |
 | Rows per durable batch | 1,000,000 | `DEFAULT_BATCH_LIMITS.max_rows` |
@@ -96,15 +96,15 @@ When nothing is left to roll back or replay, `reconcile_once` publishes the `For
 
 ## Capability states you can observe
 
-`getcapabilities` exposes one `txindex` row built by `DerivedIndexCapability::report` (`crates/index/src/runtime/capability.rs:34`). The mapping, in evaluation order, is:
+`getcapabilities` exposes one `txindex` row built by `DerivedIndexCapability::report` (`crates/index/src/runtime/capability.rs`). The mapping, in evaluation order, is:
 
-1. Worker failure message, or lifecycle `Opening`, `Failed`, `ShutdownAbandoned` map to the same state.
+1. A worker failure message means `Failed`. Otherwise `Opening`, `Failed`, and `ShutdownAbandoned` each report the matching `CapabilityState`.
 2. A rolling-back leg maps to `RollingBack { from_height, to_height }`.
 3. A script-capability outage with no servable capability left maps to `Failed`.
 4. A rebuilding leg maps to `Rebuilding { processed_height, target_height }`.
 5. Otherwise progress against the applied tip decides `Ready` or `CatchingUp { processed_height, target_height }`.
 
-`Ready` means the durable watermark equals the applied tip height and hash. It does not mean the worker thread exists.
+`Ready` means no worker failure or blocking lifecycle state is active and the required capability watermarks equal the applied tip height and hash.
 
 On a regtest node with `--txindex true`, mined blocks arrive faster than the worker commits:
 
@@ -121,7 +121,7 @@ Once the worker catches up:
 
 The same moment shows in `getindexinfo` as `{"best_block_height":20,"synced":true}`.
 
-A panic inside the worker is caught in the thread wrapper, logged as `txindex worker panicked`, and published as `Failed` through `fail_worker` (`crates/index/src/runtime/lifecycle.rs:45`). Block validation and UTXO commits do not wait for the index.
+A panic inside the worker is caught in the thread wrapper, logged as `txindex worker panicked`, and published as `Failed` through `fail_worker` (`crates/index/src/runtime/lifecycle.rs`). Block validation and UTXO commits do not wait for the index.
 
 ## The portable bundle
 
@@ -131,7 +131,7 @@ A bundle moves `TxLookup` rows only. It is a request, not a mode: the worker run
 
 A bundle directory contains `txlookup-v1.dat` and `manifest.json`. Export writes the artifact first, fsyncs it, fsyncs the directory, then publishes the manifest with create-new and its own fsync (`crates/index/src/portable/export.rs`). Files are created with `create_new`, so an existing `manifest.json` is refused as `ExistingBundle` and never overwritten.
 
-The artifact starts with a 73-byte `BRSIXART` header (`crates/index/src/portable/artifact.rs:35`):
+The artifact starts with a 73-byte `BRSIXART` header (`crates/index/src/portable/artifact.rs`):
 
 ```text
  0..8    magic "BRSIXART"
@@ -160,11 +160,11 @@ Header from a 20-block regtest export. The capture is from index format 9, so it
 
 `restore` validates before it writes (`crates/index/src/portable/restore.rs`). The order is fixed by `IDX-11` because the first failure a caller sees should be the cheapest one to explain:
 
-1. The manifest: format string, version, exactly one `tx_lookup` capability, exactly one artifact named `txlookup-v1.dat`, base marked `validated: true`, floor at or below base plus one, and no `script_history` capability (`crates/index/src/portable/manifest.rs:166`). Unknown JSON fields are denied. A manifest over 1 MiB is refused unread.
+1. The manifest: format string, version, exactly one `tx_lookup` capability, exactly one artifact named `txlookup-v1.dat`, base marked `validated: true`, floor at or below base plus one, and no `script_history` capability (`crates/index/src/portable/manifest.rs`). Unknown JSON fields are denied. A manifest over 1 MiB is refused unread.
 2. Artifact length against the manifest.
 3. SHA-256 and the artifact header (`check_header`, `crates/index/src/portable/restore.rs`). The header must repeat the family, artifact version, index format, network magic, base, record count, and payload length.
 4. Record framing: declared count and payload length, no trailing bytes, 1 to 255 positions per record, heights inside `[floor, base]`, strictly ascending non-overlapping positions inside one serialized block of at most 4,000,000 bytes.
-5. Chain identity (`check_identity`, `crates/index/src/portable/restore.rs`): same network, same index format version, a receiver tip exists, same genesis, the base hash at that height on the tip's ancestry, equal chainwork, base not invalid, and equal cumulative transaction count at the base. `ChainBase::capture` walks the ancestry from the applied tip to the base and refuses a base above the tip (`crates/index/src/portable/chain.rs:29`). The count comes from the receiver's block tree and bodies, never from the manifest.
+5. Chain identity (`check_identity`, `crates/index/src/portable/restore.rs`): same network, same index format version, a receiver tip exists, same genesis, the base hash at that height on the tip's ancestry, equal chainwork, base not invalid, and equal cumulative transaction count at the base. `ChainBase::capture` walks the ancestry from the applied tip to the base and refuses a base above the tip (`crates/index/src/portable/chain.rs`). The count comes from the receiver's block tree and bodies, never from the manifest.
 6. Freshness: `TxLookup` must have no watermark (`ensure_fresh`, `crates/index/src/portable/restore.rs`). A ready index is never reset by an import.
 7. Locators: every record must resolve through the receiver's block body at that position to a transaction whose full 32-byte id matches. A prefix match never resolves a locator.
 
@@ -186,9 +186,9 @@ A bundle has no signature. SHA-256 detects a changed artifact, and the locator c
 
 ### Partial rows never become queryable
 
-Import decodes the artifact into spill runs, verifies the SHA-256 digest against the manifest before attachment, performs an ordered merge, and attaches the sorted rows through streamed segment attachment into generation rows (`crates/index/src/portable/restore.rs:99-187`). The `TxLookup` watermark and floor appear only in the final commit.
+Import decodes the artifact into spill runs and checks its SHA-256 digest against the manifest. It merges the runs in order and streams the rows into a new segment generation (`crates/index/src/portable/restore.rs`). The `TxLookup` watermark and floor appear only in the final commit.
 
-On failure, `discard_partial_rows` clears written rows immediately when the capability still has no watermark (`crates/index/src/portable/restore.rs:2113`). If the process dies before cleanup, the next start with `TxLookup` enabled runs `reset_interrupted_import` before any bundle or derivation work (`crates/index/src/runtime/startup.rs:275`, `crates/index/src/portable/restore.rs:1589`). That is why a crash mid-import costs the import, not the index.
+On failure, `discard_partial_rows` clears written rows immediately when the capability still has no watermark (`crates/index/src/portable/restore.rs`). If the process dies before cleanup, the next start with `TxLookup` enabled runs `reset_interrupted_import` before any bundle or derivation work (`crates/index/src/runtime/startup.rs`, `crates/index/src/portable/restore.rs`).
 
 ## Worked trace: export, restore, refuse
 
@@ -272,7 +272,7 @@ The read differs from the first run: `records` counts artifact records, `rows` c
 | Body missing during rollback | `ScriptHistory` and `CompactFilters` unavailable, `ScriptLive` reseeded | `IDX-07` |
 | Body missing during forward pass | returns `Stalled` and skips that height for the pass | `ForwardLeg::BodyAbsent` |
 | Another writer moved the fence | `StaleIndexState`, pending batch dropped, pass retried | `commit_ordinary` |
-| Worker panics | logs `txindex worker panicked`, publishes `Failed` | `lifecycle.rs:45` |
+| Worker panics | logs `txindex worker panicked`, publishes `Failed` | `lifecycle.rs` |
 | Export lags the tip | refusal logged, reconciliation proceeds | `export refused, index not ready` |
 | Import artifact damaged | refusal logged before any write | `ArtifactHash`, `ArtifactHeader` |
 
@@ -306,8 +306,8 @@ Tests that pin the behavior, all verified in the tree:
 | history is never a bundle capability | `script_live_is_never_a_capability_and_script_history_is_refused` | `crates/index/src/portable/manifest.rs` |
 | artifact framing refuses each violation | `framing_refuses_each_violation` | `crates/index/src/portable/artifact.rs` |
 
-The direct query surface, including the covered prefix carried by `Answer<T>.coverage` (`CoveredPrefix`) and historical query errors (`TxQueryError`), is in [use/indexes.md](../use/indexes.md). `CoveredPrefix`, `Answer`, and `TxQueryError` are defined in `crates/index/src/query_api.rs`. Server-side history paging semantics are owned by `IDX-03` and `IDX-12` and are not restated here.
+See [use/indexes.md](../use/indexes.md) for `Answer<T>.coverage` and historical query errors. `crates/index/src/query_api.rs` defines `CoveredPrefix`, `Answer`, and `TxQueryError`. `IDX-03` and `IDX-12` specify history paging.
 
 ## What is stricter than Core
 
-Core has no portable index bundle and no equivalent import path, so there is no parity claim to make. Inside this codebase, export is stricter than a plain copy: it refuses unless the `TxLookup` watermark equals the applied tip exactly, so a lagging index is never exported as if it were complete. Restore is stricter than a file copy in the same way: every record must resolve in the receiver's own chain before any row is written.
+Core has no equivalent portable bundle. Export requires the `TxLookup` watermark to match the applied tip exactly. Restore verifies each locator against the receiver's chain before writing any index rows.

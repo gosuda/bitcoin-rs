@@ -358,6 +358,36 @@ fn check_position(span: ByteSpan) -> Result<(), IndexError> {
     Ok(())
 }
 
+#[cfg(feature = "silent-payments")]
+pub(crate) fn committed_tweak_block(
+    height: u32,
+    hash: [u8; 32],
+    image: &BlockImage,
+    spent_coins: &dyn SpentCoins,
+) -> Result<bitcoin_rs_storage::CommittedBlock, IndexError> {
+    let actual = *image.block_hash().as_bytes();
+    if actual != hash {
+        return Err(IndexError::BlockIdentityMismatch {
+            height,
+            expected: hash,
+            actual,
+        });
+    }
+    spent_coins
+        .bind_block(image)
+        .map_err(|source| IndexError::BlockTransactionCommitment { height, source })?;
+    committed_block_from_image(
+        image,
+        hash,
+        *image.header().prev_blockhash.as_bytes(),
+        &BodyFacts {
+            height,
+            needs_scripts: true,
+            spent_coins,
+        },
+    )
+}
+
 pub(crate) fn committed_block_from_image(
     image: &BlockImage,
     hash: [u8; 32],
@@ -520,6 +550,187 @@ mod tests {
                     script: FactsScript::copy_from_slice(&[0x51]),
                 }],
             }],
+        }
+    }
+
+    #[cfg(feature = "silent-payments")]
+    mod tweak_inputs {
+        use super::super::{CommittedBlockSpentCoins, NoSpentScripts, committed_tweak_block};
+        use super::block_with_spend;
+        use crate::IndexError;
+        use crate::portable::TestError;
+        use crate::silent_payments::committed_block_tweaks;
+        use bitcoin::hex::FromHex as _;
+        use bitcoin_rs_chain::chain::regtest_fixture::{coinbase, mined_block_with_prev_hash};
+        use bitcoin_rs_consensus::primitives::{
+            Amount, Block, BlockImage, Hash256, OutPoint, Tx, TxIn, TxOut, Txid, Witness,
+            encode::double_sha256,
+        };
+        use bitcoin_rs_consensus::{BlockRuleContext, compute_merkle_root};
+        use bitcoin_rs_storage::utxo::contract::BlockSpendsError;
+
+        const SEGWIT: BlockRuleContext = BlockRuleContext {
+            segwit_active: true,
+        };
+
+        fn witness_spend() -> Result<(Block, [u8; 33]), TestError> {
+            let key = <[u8; 33]>::from_hex(
+                "025a1e61f898173040e20616d43e9f496fba90338a39faa1ed98fcbaeee4dd9be5",
+            )?;
+            let funding = Tx {
+                inputs: vec![TxIn {
+                    previous_output: OutPoint::new(Txid(Hash256::from_le_bytes(&[7; 32])), 0),
+                    ..TxIn::default()
+                }],
+                outputs: vec![
+                    TxOut {
+                        value: Amount::from_sat(3),
+                        script_pubkey: Vec::from_hex(
+                            "001419c2f3ae0ca3b642bd3e49598b8da89f50c14161",
+                        )?
+                        .into(),
+                    },
+                    TxOut {
+                        value: Amount::from_sat(1),
+                        ..TxOut::default()
+                    },
+                ],
+                ..Tx::default()
+            };
+            let spend = Tx {
+                inputs: vec![
+                    TxIn {
+                        previous_output: OutPoint::new(funding.txid(), 0),
+                        witness: vec![vec![1; 71], key.to_vec()].into(),
+                        ..TxIn::default()
+                    },
+                    TxIn {
+                        previous_output: OutPoint::new(funding.txid(), 1),
+                        script_sig: vec![0x51].into(),
+                        ..TxIn::default()
+                    },
+                ],
+                outputs: vec![TxOut {
+                    value: Amount::from_sat(2),
+                    script_pubkey: [vec![0x51, 0x20], vec![0x11; 32]].concat().into(),
+                }],
+                ..Tx::default()
+            };
+            let mut leaves = vec![
+                [0; 32],
+                *funding.wtxid().as_bytes(),
+                *spend.wtxid().as_bytes(),
+            ];
+            let mut preimage = [0; 64];
+            preimage[..32]
+                .copy_from_slice(&compute_merkle_root(&mut leaves).ok_or("witness root")?);
+            let commitment = double_sha256(&preimage).to_le_bytes();
+            let mut reward = coinbase(2);
+            reward.inputs[0].witness.push(&[0; 32]);
+            reward.outputs.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: [&[0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed][..], &commitment]
+                    .concat()
+                    .into(),
+            });
+            let block =
+                mined_block_with_prev_hash(Default::default(), 2, vec![reward, funding, spend])?;
+            Ok((block, key))
+        }
+
+        #[test]
+        fn committed_projection_binds_witness_and_same_block_spends() -> Result<(), TestError> {
+            let (mut block, key) = witness_spend()?;
+            let image = BlockImage::from_local(block.clone());
+            let hash = *image.block_hash().as_bytes();
+            let external = block_with_spend();
+            let source = CommittedBlockSpentCoins::new(&external);
+            let mut facts = committed_tweak_block(2, hash, &image, &source)?;
+            let result = committed_block_tweaks(&facts, &image, SEGWIT, true);
+            assert!(
+                matches!(&result, Ok(tweaks) if matches!(tweaks.transactions.as_slice(), [tx]
+                    if tx.txid == block.txs[2].txid() && tx.input_public_key_sum == key)),
+                "{result:?}"
+            );
+            facts.txs[0].inputs.clear();
+            assert_eq!(
+                committed_block_tweaks(&facts, &image, SEGWIT, true).ok(),
+                result.ok()
+            );
+            assert!(
+                committed_block_tweaks(&facts, &image, SEGWIT, false)
+                    .is_ok_and(|tweaks| tweaks.transactions.is_empty())
+            );
+            block.txs[2].inputs[0].witness.push(&[0x50]);
+            let swapped = BlockImage::from_local(block);
+            assert_eq!(swapped.block_hash(), image.block_hash());
+            assert!(matches!(
+                committed_block_tweaks(&facts, &swapped, SEGWIT, true),
+                Err(BlockSpendsError::Corrupt(_))
+            ));
+            Ok(())
+        }
+
+        // BLK-06, FLG-01
+        #[test]
+        fn pre_taproot_projection_enforces_segwit_even_when_witnesses_are_stripped()
+        -> Result<(), TestError> {
+            let (mut block, _) = witness_spend()?;
+            let image = BlockImage::from_local(block.clone());
+            let external = block_with_spend();
+            let source = CommittedBlockSpentCoins::new(&external);
+            let facts = committed_tweak_block(2, *image.block_hash().as_bytes(), &image, &source)?;
+            for input in block.txs.iter_mut().flat_map(|tx| &mut tx.inputs) {
+                input.witness = Witness::new();
+            }
+            let stripped = BlockImage::from_local(block);
+            assert_eq!(stripped.block_hash(), image.block_hash());
+            assert!(!stripped.has_witness());
+            let pre_segwit = BlockRuleContext {
+                segwit_active: false,
+            };
+            assert!(
+                committed_block_tweaks(&facts, &stripped, pre_segwit, false)
+                    .is_ok_and(|tweaks| tweaks.transactions.is_empty())
+            );
+            assert!(matches!(
+                committed_block_tweaks(&facts, &stripped, SEGWIT, false),
+                Err(BlockSpendsError::Corrupt(_))
+            ));
+            assert!(matches!(
+                committed_block_tweaks(&facts, &image, pre_segwit, false),
+                Err(BlockSpendsError::Corrupt(_))
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn incomplete_or_reordered_tweak_inputs_never_publish_empty_success()
+        -> Result<(), TestError> {
+            let (block, _) = witness_spend()?;
+            let image = BlockImage::from_local(block);
+            let hash = *image.block_hash().as_bytes();
+            assert!(matches!(
+                committed_tweak_block(2, hash, &image, &NoSpentScripts),
+                Err(IndexError::MissingSpentCoin { txid, vout: 0, height: 2 }) if txid == [7; 32]
+            ));
+            let external = block_with_spend();
+            let source = CommittedBlockSpentCoins::new(&external);
+            let mut facts = committed_tweak_block(2, hash, &image, &source)?;
+            facts.txs[2].inputs.reverse();
+            assert!(matches!(
+                committed_block_tweaks(&facts, &image, SEGWIT, true),
+                Err(BlockSpendsError::Corrupt(_))
+            ));
+            facts.txs[2].inputs.reverse();
+            facts.txs[1].inputs.clear();
+            for active in [false, true] {
+                assert!(matches!(
+                    committed_block_tweaks(&facts, &image, SEGWIT, active),
+                    Err(BlockSpendsError::Corrupt(_))
+                ));
+            }
+            Ok(())
         }
     }
 

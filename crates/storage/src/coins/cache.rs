@@ -11,6 +11,12 @@ use super::CoinKey;
 
 const SHARD_COUNT: usize = 256;
 
+struct Admission<'a> {
+    key: &'a CoinKey,
+    hash: u64,
+    value: Bytes,
+}
+
 struct ClockEntry {
     key: CoinKey,
     value: Bytes,
@@ -89,6 +95,14 @@ impl ShardState {
             }
         }
     }
+
+    fn evict_bytes(&mut self, needed: u64, hasher: &RandomState) -> u64 {
+        let mut freed = 0;
+        while freed < needed && !self.entries.is_empty() {
+            freed += self.evict(hasher);
+        }
+        freed
+    }
 }
 
 /// Resident clock cache in front of the `coins` keyspace.
@@ -108,20 +122,54 @@ impl ShardState {
 /// change values; `lookup` never returns bytes that did not enter through those
 /// two paths.
 ///
-/// Lock order: the node ledger is never held together with the resident or
-/// shard locks. A mutation charges the ledger before locking, adjusts the
-/// resident counter under the resident lock then the shard lock, and releases
-/// evicted or refused charges after unlocking. The ledger balance tracks the
-/// charged value and `note_bytes` bytes from an empty cache; retained vector
-/// and hash-table backing is budget-tracked but never ledger-charged, so clear
-/// and eviction release exactly the charged portion. Lookup takes only a shard
-/// lock. The charge handle is fixed at construction.
+/// Each mutation owns one shard. The atomic claim includes retained bytes
+/// and outstanding reservations for growth. A shard can reuse the bytes it
+/// just freed; only a positive shortfall competes for the shared budget.
+/// Relaxed operations suffice for this numeric limit: the shard mutexes
+/// publish entries and protect the lifetime of every reservation. Clear and
+/// exact accounting snapshots take all shards in ascending order.
+///
+/// The node ledger is never called under a shard lock. It charges values and
+/// `note_bytes`, not retained backing. Evicted or refused charges are released
+/// after unlocking, before any retry.
 pub struct CoinCache {
     budget_bytes: u64,
-    resident: Mutex<u64>,
+    claimed: AtomicU64,
     shards: Box<[ShardLock]>,
     hasher: RandomState,
     charge: Option<super::super::budget::ChargeHandle>,
+}
+
+struct Reservation<'a> {
+    cache: &'a CoinCache,
+    available: u64,
+}
+
+impl Reservation<'_> {
+    fn reserve(&mut self, bytes: u64) -> bool {
+        if bytes <= self.available {
+            return true;
+        }
+        let extra = bytes - self.available;
+        let claimed = self
+            .cache
+            .claimed
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(extra)
+                    .filter(|&total| total <= self.cache.budget_bytes)
+            });
+        if claimed.is_err() {
+            return false;
+        }
+        self.available = bytes;
+        true
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.cache.refund(self.available);
+    }
 }
 
 #[repr(align(64))]
@@ -133,6 +181,22 @@ struct ShardLock {
 impl ShardLock {
     fn lock(&self) -> parking_lot::MutexGuard<'_, ShardState> {
         self.state.lock()
+    }
+
+    fn vacant(
+        &self,
+        admission: &Admission<'_>,
+        expected_epoch: u64,
+    ) -> Option<parking_lot::MutexGuard<'_, ShardState>> {
+        let mut shard = self.lock();
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        if let Some(position) = shard.position(admission.key, admission.hash) {
+            shard.entries[position].referenced = true;
+            return None;
+        }
+        Some(shard)
     }
 }
 
@@ -162,7 +226,7 @@ impl CoinCache {
     ) -> Self {
         Self {
             budget_bytes,
-            resident: Mutex::new(0),
+            claimed: AtomicU64::new(0),
             shards: (0..SHARD_COUNT)
                 .map(|_| ShardLock {
                     epoch: AtomicU64::new(0),
@@ -204,7 +268,18 @@ impl CoinCache {
 
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
-        *self.resident.lock()
+        let _shards = self.lock_all();
+        self.claimed.load(Ordering::Relaxed)
+    }
+
+    fn lock_all(&self) -> [parking_lot::MutexGuard<'_, ShardState>; SHARD_COUNT] {
+        std::array::from_fn(|index| self.shards[index].lock())
+    }
+
+    fn refund(&self, bytes: u64) {
+        if bytes != 0 {
+            self.claimed.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     #[must_use]
@@ -224,213 +299,168 @@ impl CoinCache {
 
     pub fn fill_after_read_guarded(&self, key: &CoinKey, value: Bytes, expected_epoch: u64) {
         let shard_lock = &self.shards[usize::from(key.shard())];
-        {
-            let mut shard = shard_lock.lock();
-            if shard_lock.epoch.load(Ordering::Acquire) != expected_epoch {
-                return;
-            }
-            let hash = self.hasher.hash_one(key.0);
-            if let Some(position) = shard.position(key, hash) {
-                shard.entries[position].referenced = true;
-                return;
-            }
-        }
-        let value_bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        let Some(charged) = self.charge_with_eviction(shard_lock, Some(value_bytes)) else {
-            return;
+        let bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
+        let admission = Admission {
+            key,
+            hash: self.hasher.hash_one(key.0),
+            value,
         };
-        let (admitted, freed) = self.insert_fresh_locked(shard_lock, key, value, expected_epoch);
-        self.release_delta(freed);
-        if !admitted {
-            self.release_delta(charged);
+        let vacant = || shard_lock.vacant(&admission, expected_epoch);
+        if vacant().is_none() {
+            return;
+        }
+        if self.charge_with_eviction(bytes, vacant) {
+            self.insert_charged(shard_lock, admission, expected_epoch);
         }
     }
 
-    fn insert_fresh_locked(
+    fn insert_charged(
         &self,
         shard_lock: &ShardLock,
-        key: &CoinKey,
-        value: Bytes,
+        admission: Admission<'_>,
         expected_epoch: u64,
-    ) -> (bool, u64) {
-        let mut resident = self.resident.lock();
-        let mut shard = shard_lock.lock();
-        if shard_lock.epoch.load(Ordering::Acquire) != expected_epoch {
-            return (false, 0);
+    ) {
+        let bytes = u64::try_from(admission.value.len()).unwrap_or(u64::MAX);
+        let (inserted, evicted) = match shard_lock.vacant(&admission, expected_epoch) {
+            Some(mut shard) => self.admit_locked(&mut shard, 0, admission),
+            None => (false, 0),
+        };
+        self.release_delta(evicted);
+        if !inserted {
+            self.release_delta(bytes);
         }
-        let hash = self.hasher.hash_one(key.0);
-        if let Some(position) = shard.position(key, hash) {
-            shard.entries[position].referenced = true;
-            return (false, 0);
-        }
-        self.admit_locked(&mut shard, &mut resident, key, value, hash)
     }
 
     /// Replaces the entry for `key`. The old entry always leaves the cache
     /// and the shard epoch always advances, even when the new value is
     /// refused, so a stale read can never survive an install.
     pub fn install(&self, key: &CoinKey, record: Option<Bytes>) {
-        if self.charge.is_some() && record.is_some() {
-            let released_prior = self.remove_resident_locked(key);
-            self.release_delta(released_prior);
-        }
-        let wanted = record
+        let shard_lock = &self.shards[usize::from(key.shard())];
+        let hash = self.hasher.hash_one(key.0);
+        let bytes = record
             .as_ref()
-            .map(|value| u64::try_from(value.len()).unwrap_or(u64::MAX));
-        let charged = self.charge_with_eviction(&self.shards[usize::from(key.shard())], wanted);
-        let value = record.filter(|_| charged.is_some());
-        let (inserted, released) = self.replace_locked(key, value);
-        self.release_delta(released);
-        if let Some(bytes) = charged {
-            if !inserted {
-                self.release_delta(bytes);
-            }
-        }
-    }
+            .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX));
+        let record = record.filter(|_| bytes <= self.budget_bytes);
+        let retry = record.is_some() && !self.charge_delta(bytes);
+        let needed = if retry { self.shortfall(bytes) } else { 0 };
 
-    fn charge_with_eviction(&self, shard_lock: &ShardLock, wanted: Option<u64>) -> Option<u64> {
-        let bytes = wanted?;
-        if bytes > self.budget_bytes {
-            return None;
-        }
-        if !self.charge_delta(bytes) {
-            let available = self.charge.as_ref().map_or(0, |handle| handle.available());
-            let freed = self.evict_room_locked(shard_lock, bytes.saturating_sub(available));
+        let mut shard = shard_lock.lock();
+        let removed = shard
+            .position(key, hash)
+            .map_or(0, |position| shard.remove(position, &self.hasher));
+        let epoch = shard_lock
+            .epoch
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        let Some(value) = record else {
+            self.refund(removed);
+            drop(shard);
+            self.release_delta(removed);
+            return;
+        };
+        let admission = Admission { key, hash, value };
+        if retry {
+            let freed = removed + shard.evict_bytes(needed.saturating_sub(removed), &self.hasher);
+            self.refund(freed);
+            drop(shard);
             self.release_delta(freed);
-            if !self.charge_delta(bytes) {
-                return None;
+            if self.charge_delta(bytes) {
+                self.insert_charged(shard_lock, admission, epoch);
             }
+            return;
         }
-        Some(bytes)
+        let (inserted, evicted) = self.admit_locked(&mut shard, removed, admission);
+        drop(shard);
+        self.release_delta(removed + evicted);
+        if !inserted {
+            self.release_delta(bytes);
+        }
     }
 
-    fn evict_room_locked(&self, shard_lock: &ShardLock, needed: u64) -> u64 {
-        let mut resident = self.resident.lock();
-        let mut shard = shard_lock.lock();
-        let mut freed = 0_u64;
-        while freed < needed && !shard.entries.is_empty() {
-            let evicted = shard.evict(&self.hasher);
-            freed += evicted;
-            *resident -= evicted;
-        }
-        freed
+    fn shortfall(&self, bytes: u64) -> u64 {
+        bytes.saturating_sub(self.charge.as_ref().map_or(0, |handle| handle.available()))
     }
 
-    fn remove_resident_locked(&self, key: &CoinKey) -> u64 {
-        let shard_lock = &self.shards[usize::from(key.shard())];
-        let mut resident = self.resident.lock();
-        let mut shard = shard_lock.lock();
-        let hash = self.hasher.hash_one(key.0);
-        let Some(position) = shard.position(key, hash) else {
-            return 0;
+    fn charge_with_eviction<'a>(
+        &self,
+        bytes: u64,
+        lock_for_eviction: impl FnOnce() -> Option<parking_lot::MutexGuard<'a, ShardState>>,
+    ) -> bool {
+        if bytes > self.budget_bytes {
+            return false;
+        }
+        if self.charge_delta(bytes) {
+            return true;
+        }
+        let needed = self.shortfall(bytes);
+        let freed = {
+            let Some(mut shard) = lock_for_eviction() else {
+                return false;
+            };
+            let freed = shard.evict_bytes(needed, &self.hasher);
+            self.refund(freed);
+            freed
         };
-        let bytes = shard.remove(position, &self.hasher);
-        *resident -= bytes;
-        shard_lock.epoch.fetch_add(1, Ordering::Release);
-        bytes
-    }
-
-    fn replace_locked(&self, key: &CoinKey, value: Option<Bytes>) -> (bool, u64) {
-        let shard_lock = &self.shards[usize::from(key.shard())];
-        let mut resident = self.resident.lock();
-        let mut shard = shard_lock.lock();
-        let mut released = 0_u64;
-        let hash = self.hasher.hash_one(key.0);
-        if let Some(position) = shard.position(key, hash) {
-            let bytes = shard.remove(position, &self.hasher);
-            *resident -= bytes;
-            released += bytes;
-        }
-        shard_lock.epoch.fetch_add(1, Ordering::Release);
-        let Some(value) = value else {
-            return (false, released);
-        };
-        let (inserted, freed) = self.admit_locked(&mut shard, &mut resident, key, value, hash);
-        released += freed;
-        (inserted, released)
+        self.release_delta(freed);
+        self.charge_delta(bytes)
     }
 
     pub fn note_bytes(&self, shard_index: u8, bytes: usize) {
         let charge = u64::try_from(bytes).unwrap_or(u64::MAX);
         let shard_lock = &self.shards[usize::from(shard_index)];
-        let Some(charged) = self.charge_with_eviction(shard_lock, Some(charge)) else {
+        if !self.charge_with_eviction(charge, || Some(shard_lock.lock())) {
             return;
-        };
-        let (admitted, freed) = self.note_locked(shard_index, charged);
+        }
+        let (admitted, freed) = self.note_locked(shard_lock, charge);
         self.release_delta(freed);
         if !admitted {
-            self.release_delta(charged);
+            self.release_delta(charge);
         }
     }
 
-    fn note_locked(&self, shard_index: u8, charge: u64) -> (bool, u64) {
-        let mut resident = self.resident.lock();
-        let mut shard = self.shards[usize::from(shard_index)].lock();
-        let mut freed = 0_u64;
-        while *resident + charge > self.budget_bytes && !shard.entries.is_empty() {
+    fn note_locked(&self, shard_lock: &ShardLock, charge: u64) -> (bool, u64) {
+        let mut shard = shard_lock.lock();
+        let mut room = Reservation {
+            cache: self,
+            available: 0,
+        };
+        let mut freed = 0;
+        while !room.reserve(charge) {
+            if shard.entries.is_empty() {
+                return (false, freed);
+            }
             let evicted = shard.evict(&self.hasher);
             freed += evicted;
-            *resident -= evicted;
+            room.available += evicted;
         }
-        if *resident + charge > self.budget_bytes {
-            return (false, freed);
-        }
-        *resident += charge;
+        room.available -= charge;
         (true, freed)
     }
 
-    fn grow(&self, shard: &mut ShardState, resident: &mut u64, value_bytes: u64) {
+    fn grow(&self, shard: &mut ShardState, room: &mut Reservation<'_>, value_bytes: u64) {
         let Some(capacity) = shard.entries.capacity().max(1).checked_mul(2) else {
-            return;
-        };
-        let Some(bound) = table_reservation_bound(capacity).and_then(|table| {
-            capacity
-                .checked_mul(size_of::<ClockEntry>())?
-                .checked_add(table)
-        }) else {
-            return;
-        };
-        if u64::try_from(bound).unwrap_or(u64::MAX)
-            > self
-                .budget_bytes
-                .saturating_sub(*resident)
-                .saturating_sub(value_bytes)
-        {
-            return;
-        }
-        let mut entries = Vec::new();
-        if entries.try_reserve_exact(capacity).is_err() {
-            return;
-        }
-        let Some(vector_bytes) = entries.capacity().checked_mul(size_of::<ClockEntry>()) else {
             return;
         };
         let Some(table_bound) = table_reservation_bound(capacity) else {
             return;
         };
-        if u64::try_from(vector_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(u64::try_from(table_bound).unwrap_or(u64::MAX))
-            > self
-                .budget_bytes
-                .saturating_sub(*resident)
-                .saturating_sub(value_bytes)
-        {
+        let Some(peak) = capacity
+            .checked_mul(size_of::<ClockEntry>())
+            .and_then(|vector| vector.checked_add(table_bound))
+            .and_then(|backing| u64::try_from(backing).ok())
+            .and_then(|backing| backing.checked_add(value_bytes))
+        else {
+            return;
+        };
+        if !room.reserve(peak) {
+            return;
+        }
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(capacity).is_err() || entries.capacity() > capacity {
             return;
         }
         let mut index = HashTable::new();
-        if index.try_reserve(capacity, |_| 0).is_err() {
-            return;
-        }
-        let new_backing = u64::try_from(vector_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(u64::try_from(index.allocation_size()).unwrap_or(u64::MAX));
-        if new_backing
-            > self
-                .budget_bytes
-                .saturating_sub(*resident)
-                .saturating_sub(value_bytes)
-        {
+        if index.try_reserve(capacity, |_| 0).is_err() || index.allocation_size() > table_bound {
             return;
         }
         for (slot, entry) in shard.entries.iter().enumerate() {
@@ -438,92 +468,89 @@ impl CoinCache {
                 self.hasher.hash_one(shard.entries[slot].key.0)
             });
         }
-        *resident -= shard.backing_bytes();
+        let old_backing = shard.backing_bytes();
         entries.append(&mut shard.entries);
         shard.entries = entries;
         shard.index = index;
-        *resident += shard.backing_bytes();
+        room.available += old_backing;
+        room.available -= shard.backing_bytes();
     }
 
-    fn reindex(
-        &self,
-        shard: &mut ShardState,
-        resident: &mut u64,
-        value_bytes: u64,
-        released: &mut u64,
-    ) -> bool {
+    fn reindex(&self, shard: &mut ShardState, room: &mut Reservation<'_>, value_bytes: u64) -> u64 {
         let Some(needed) = shard.entries.len().checked_add(1) else {
-            return false;
+            return 0;
         };
         let Some(bound) = table_reservation_bound(needed) else {
-            return false;
+            return 0;
+        };
+        let Some(peak) = u64::try_from(bound)
+            .ok()
+            .and_then(|bytes| bytes.checked_add(value_bytes))
+        else {
+            return 0;
         };
         let old_index_bytes = u64::try_from(shard.index.allocation_size()).unwrap_or(u64::MAX);
-        let available = self
-            .budget_bytes
-            .saturating_sub(resident.saturating_sub(old_index_bytes))
-            .saturating_sub(value_bytes);
-        if u64::try_from(bound).unwrap_or(u64::MAX) > available {
-            return false;
+        if !room.reserve(peak.saturating_sub(old_index_bytes)) {
+            return 0;
         }
-        let old_index = std::mem::replace(&mut shard.index, HashTable::new());
-        *resident = resident.saturating_sub(old_index_bytes);
-        drop(old_index);
-        let mut index = HashTable::new();
-        if index.try_reserve(needed, |_| 0).is_err() {
+        shard.index = HashTable::new();
+        room.available += old_index_bytes;
+        if shard.index.try_reserve(needed, |_| 0).is_err() || shard.index.allocation_size() > bound
+        {
+            shard.index = HashTable::new();
+            let mut released = 0;
             for entry in shard.entries.drain(..) {
                 let bytes = u64::try_from(entry.value.len()).unwrap_or(u64::MAX);
-                *resident = resident.saturating_sub(bytes);
-                *released = released.saturating_add(bytes);
+                room.available += bytes;
+                released += bytes;
             }
             shard.hand = 0;
-            return false;
+            return released;
         }
+        room.available -= u64::try_from(shard.index.allocation_size()).unwrap_or(u64::MAX);
         for (slot, entry) in shard.entries.iter().enumerate() {
-            index.insert_unique(self.hasher.hash_one(entry.key.0), slot, |&slot| {
-                self.hasher.hash_one(shard.entries[slot].key.0)
-            });
+            shard
+                .index
+                .insert_unique(self.hasher.hash_one(entry.key.0), slot, |&slot| {
+                    self.hasher.hash_one(shard.entries[slot].key.0)
+                });
         }
-        *resident += u64::try_from(index.allocation_size()).unwrap_or(u64::MAX);
-        shard.index = index;
-        true
+        0
     }
 
-    /// Runs under the resident lock then the shard lock.
     fn admit_locked(
         &self,
         shard: &mut ShardState,
-        resident: &mut u64,
-        key: &CoinKey,
-        value: Bytes,
-        hash: u64,
+        removed: u64,
+        admission: Admission<'_>,
     ) -> (bool, u64) {
+        let Admission { key, hash, value } = admission;
+        let mut room = Reservation {
+            cache: self,
+            available: removed,
+        };
         let value_bytes = u64::try_from(value.len()).unwrap_or(u64::MAX);
-        if value_bytes > self.budget_bytes {
-            return (false, 0);
-        }
         if shard.entries.len() == shard.entries.capacity()
             || shard.index.capacity() == shard.entries.len()
         {
-            self.grow(shard, resident, value_bytes);
+            self.grow(shard, &mut room, value_bytes);
         }
         let mut freed = 0_u64;
         while !shard.entries.is_empty()
-            && (value_bytes > self.budget_bytes.saturating_sub(*resident)
-                || shard.entries.len() == shard.entries.capacity())
+            && (shard.entries.len() == shard.entries.capacity() || !room.reserve(value_bytes))
         {
             let evicted = shard.evict(&self.hasher);
             freed += evicted;
-            *resident -= evicted;
+            room.available += evicted;
         }
         if shard.entries.len() < shard.entries.capacity()
             && shard.index.capacity() <= shard.entries.len()
         {
-            self.reindex(shard, resident, value_bytes, &mut freed);
+            freed += self.reindex(shard, &mut room, value_bytes);
         }
-        if value_bytes > self.budget_bytes.saturating_sub(*resident)
-            || shard.entries.len() == shard.entries.capacity()
+        if shard.entries.len() == shard.entries.capacity()
             || shard.index.capacity() <= shard.entries.len()
+            || !room.reserve(value_bytes)
         {
             return (false, freed);
         }
@@ -536,84 +563,51 @@ impl CoinCache {
         shard.index.insert_unique(hash, slot, |&slot| {
             self.hasher.hash_one(shard.entries[slot].key.0)
         });
-        *resident += value_bytes;
+        room.available -= value_bytes;
         (true, freed)
     }
 
     pub fn evict_to_budget(&self) {
-        let charged_freed = {
-            let mut resident = self.resident.lock();
-            let freed = self.evict_value_bytes_above_budget(&mut resident);
-            self.release_retained_backing_above_budget(&mut resident);
-            freed
-        };
-        self.release_delta(charged_freed);
-    }
-
-    fn evict_value_bytes_above_budget(&self, resident: &mut u64) -> u64 {
-        let mut freed = 0_u64;
-        while *resident > self.budget_bytes {
-            let Some(index) = self.heaviest_value_shard() else {
+        if self.claimed.load(Ordering::Relaxed) <= self.budget_bytes {
+            return;
+        }
+        let mut shards = self.lock_all();
+        let mut resident = self.claimed.load(Ordering::Relaxed);
+        let mut freed = 0;
+        while resident > self.budget_bytes {
+            let Some(shard) = shards.iter_mut().max_by_key(|shard| shard.entry_bytes()) else {
                 break;
             };
-            let mut shard = self.shards[index].lock();
+            if shard.entry_bytes() == 0 {
+                break;
+            }
             let evicted = shard.evict(&self.hasher);
             freed += evicted;
-            *resident -= evicted;
+            resident -= evicted;
         }
-        freed
-    }
-
-    fn heaviest_value_shard(&self) -> Option<usize> {
-        let mut heaviest: Option<usize> = None;
-        let mut heaviest_bytes = 0_u64;
-        for (index, shard) in self.shards.iter().enumerate() {
-            let bytes = shard.lock().entry_bytes();
-            if bytes > heaviest_bytes {
-                heaviest_bytes = bytes;
-                heaviest = Some(index);
-            }
-        }
-        heaviest
-    }
-
-    fn release_retained_backing_above_budget(&self, resident: &mut u64) {
-        while *resident > self.budget_bytes {
-            let Some(backing) = self.drop_first_retained_backing() else {
+        for shard in &mut shards {
+            if resident <= self.budget_bytes {
                 break;
-            };
-            *resident -= backing;
-        }
-    }
-
-    fn drop_first_retained_backing(&self) -> Option<u64> {
-        for shard_lock in &self.shards {
-            let mut shard = shard_lock.lock();
-            let backing = shard.backing_bytes();
-            if backing == 0 {
-                continue;
             }
-            shard.entries = Vec::new();
-            shard.index = HashTable::new();
-            shard.hand = 0;
-            return Some(backing);
+            resident -= shard.backing_bytes();
+            **shard = ShardState::new();
         }
-        None
+        self.claimed.store(resident, Ordering::Relaxed);
+        drop(shards);
+        self.release_delta(freed);
     }
 
     pub fn clear(&self) {
-        let charged_bytes = {
-            let mut guard = self.resident.lock();
-            let mut backing_total = 0_u64;
-            for shard_lock in &self.shards {
-                let mut shard = shard_lock.lock();
-                backing_total += shard.backing_bytes();
-                *shard = ShardState::new();
-                shard_lock.epoch.fetch_add(1, Ordering::Release);
-            }
-            std::mem::replace(&mut *guard, 0).saturating_sub(backing_total)
-        };
-        self.release_delta(charged_bytes);
+        let mut shards = self.lock_all();
+        let mut backing = 0;
+        for (shard, lock) in shards.iter_mut().zip(&self.shards) {
+            backing += shard.backing_bytes();
+            **shard = ShardState::new();
+            lock.epoch.fetch_add(1, Ordering::Release);
+        }
+        let charged = self.claimed.swap(0, Ordering::Relaxed) - backing;
+        drop(shards);
+        self.release_delta(charged);
     }
 }
 
@@ -950,6 +944,7 @@ mod tests {
     #[derive(Default)]
     struct CappedLedger {
         outstanding: Mutex<u64>,
+        on_reserve: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         on_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -957,6 +952,10 @@ mod tests {
 
     impl BudgetCharge for CappedLedger {
         fn reserve_bytes(&self, _owner: BudgetOwner, bytes: u64) -> Result<(), BudgetError> {
+            let on_reserve = self.on_reserve.lock().take();
+            if let Some(publish) = on_reserve {
+                publish();
+            }
             let mut outstanding = self.outstanding.lock();
             let next = outstanding.saturating_add(bytes);
             if next > LEDGER_CAP {
@@ -1026,6 +1025,34 @@ mod tests {
         assert!(cache.lookup(&k1).is_none());
         assert!(cache.lookup(&k2).is_some());
         assert!(cache.lookup(&k3).is_some());
+    }
+
+    #[test]
+    fn superseded_reads_do_not_evict_residents_to_retry_a_charge() {
+        let publications: [fn(&CoinCache); 3] = [
+            |cache| cache.install(&key(1, 1), Some(value(60_000))),
+            |cache| cache.install(&key(1, 4), Some(value(60_000))),
+            |cache| cache.fill_after_read(&key(1, 1), value(60_000)),
+        ];
+        for publish in publications {
+            let (cache, ledger) = equal_cap_cache();
+            let cache = Arc::new(cache);
+            let retained = [key(1, 2), key(1, 3)];
+            for key in retained {
+                cache.fill_after_read(&key, value(100_000));
+            }
+            let writer = Arc::clone(&cache);
+            *ledger.on_reserve.lock() = Some(Box::new(move || publish(&writer)));
+            cache.fill_after_read(&key(1, 1), value(100_000));
+
+            for key in retained {
+                assert!(cache.lookup(&key).is_some());
+            }
+            assert_eq!(ledger_outstanding(&ledger), 260_000);
+            assert_eq!(cache.resident_bytes(), 260_000 + backing_of(&cache, 1));
+            cache.clear();
+            assert_eq!(ledger_outstanding(&ledger), 0);
+        }
     }
 
     #[test]
@@ -1105,6 +1132,153 @@ mod tests {
         assert_eq!(cache.lookup(&k1).map(|entry| entry.len()), Some(150_000));
         assert_eq!(cache.resident_bytes(), 250_000 + backing_of(&cache, 1));
         assert_eq!(ledger_outstanding(&ledger), 250_000);
+    }
+
+    #[test]
+    fn replacing_one_shard_does_not_block_an_unrelated_install() {
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        use std::time::Duration;
+
+        struct PausedDrop {
+            entered: SyncSender<()>,
+            resume: Receiver<()>,
+        }
+
+        impl AsRef<[u8]> for PausedDrop {
+            fn as_ref(&self) -> &[u8] {
+                b"prior"
+            }
+        }
+
+        impl Drop for PausedDrop {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.resume.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let cache = CoinCache::new(4_096);
+        let (entered, paused) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        let (installed, finished) = sync_channel(1);
+        let prior = Bytes::from_owner(PausedDrop { entered, resume });
+        cache.install(&key(1, 0), Some(prior));
+        std::thread::scope(|scope| {
+            scope.spawn(|| cache.install(&key(1, 0), Some(value(32))));
+            assert!(paused.recv_timeout(Duration::from_secs(2)).is_ok());
+            scope.spawn(|| {
+                cache.install(&key(2, 0), Some(value(64)));
+                let _ = installed.send(());
+            });
+            let progressed = finished.recv_timeout(Duration::from_secs(2));
+            let _ = release.send(());
+            assert!(progressed.is_ok());
+        });
+        assert_eq!(cache.lookup(&key(1, 0)), Some(value(32)));
+        assert_eq!(cache.lookup(&key(2, 0)), Some(value(64)));
+    }
+
+    // BUD-06, BUD-07
+    #[test]
+    fn notes_release_evicted_values_but_not_retained_backing() {
+        let (cache, ledger) = equal_cap_cache();
+        let k = key(1, 0);
+        cache.install(&k, Some(value(100_000)));
+        cache.note_bytes(1, 201_024);
+        assert_eq!(cache.lookup(&k), None);
+        assert_eq!(ledger_outstanding(&ledger), 201_024);
+        cache.note_bytes(2, 100_000);
+        assert_eq!(ledger_outstanding(&ledger), 201_024);
+        assert_eq!(cache.resident_bytes(), 201_024 + backing_of(&cache, 1));
+        cache.clear();
+        assert_eq!(ledger_outstanding(&ledger), 0);
+    }
+
+    // BUD-06
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn notes_cannot_wrap_past_the_shared_byte_limit() {
+        let cache = CoinCache::new(u64::MAX);
+        cache.note_bytes(1, usize::MAX - 1);
+        cache.note_bytes(2, 2);
+        assert_eq!(cache.resident_bytes(), u64::MAX - 1);
+        cache.note_bytes(2, 1);
+        assert_eq!(cache.resident_bytes(), u64::MAX);
+        cache.clear();
+        assert_eq!(cache.resident_bytes(), 0);
+    }
+
+    // BUD-06, BUD-07
+    #[test]
+    fn concurrent_shards_cannot_both_spend_the_last_slot() {
+        let cache = CoinCache::new(1_000);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for shard in [1, 2] {
+                let cache = &cache;
+                let start = &start;
+                scope.spawn(move || {
+                    let record = value(600);
+                    start.wait();
+                    cache.install(&key(shard, 0), Some(record));
+                });
+            }
+        });
+        let admitted = [1, 2]
+            .into_iter()
+            .filter(|&shard| cache.lookup(&key(shard, 0)).is_some())
+            .count();
+        assert_eq!(admitted, 1);
+        assert_eq!(
+            cache.resident_bytes(),
+            600 + backing_of(&cache, 1) + backing_of(&cache, 2)
+        );
+        assert!(cache.resident_bytes() <= cache.budget_bytes());
+    }
+
+    // BUD-06, BUD-07
+    #[test]
+    fn concurrent_replacements_evictions_and_clear_balance_the_ledger() {
+        let (cache, ledger) = equal_cap_cache();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for worker in 0..4_u8 {
+                let cache = &cache;
+                let start = &start;
+                scope.spawn(move || {
+                    let record = value(60_000 + usize::from(worker) * 10_000);
+                    start.wait();
+                    for round in 0..32 {
+                        let k = key(worker % 2, round % 3);
+                        cache.install(&k, Some(record.clone()));
+                        if round % 5 == 0 {
+                            cache.install(&k, None);
+                        }
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..8 {
+                cache.clear();
+            }
+        });
+        let mut live = 0_u64;
+        for shard in 0..2 {
+            for tail in 0..3 {
+                if let Some(record) = cache.lookup(&key(shard, tail)) {
+                    live += u64::try_from(record.len()).unwrap_or(u64::MAX);
+                }
+            }
+        }
+        assert_eq!(ledger_outstanding(&ledger), live);
+        assert_eq!(
+            cache.resident_bytes(),
+            live + backing_of(&cache, 0) + backing_of(&cache, 1)
+        );
+        assert!(cache.resident_bytes() <= LEDGER_CAP);
+        cache.clear();
+        assert_eq!(ledger_outstanding(&ledger), 0);
+        assert_eq!(cache.resident_bytes(), 0);
     }
 
     #[derive(Clone, Debug)]

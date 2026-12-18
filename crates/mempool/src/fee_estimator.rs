@@ -5,13 +5,15 @@ use hashbrown::HashMap;
 
 const BUCKET_GROWTH_NUM: u64 = 105;
 const BUCKET_GROWTH_DEN: u64 = 100;
-const MIN_FEE_RATE_SAT_PER_KVB: u64 = 1_000;
+const MIN_FEE_RATE_SAT_PER_KVB: u64 = 100;
+const V1_MIN_FEE_RATE: u64 = 1_000;
 const MAX_FEE_RATE_SAT_PER_KVB: u64 = 1_000_000;
-const MAX_CONF_TARGET: usize = 25;
-const SUCCESS_THRESHOLD: f64 = 0.85;
-const DECAY_FACTOR: f64 = 0.998;
+const ECONOMICAL_SUCCESS: f64 = 0.85;
+const CONSERVATIVE_SUCCESS: f64 = 0.95;
 const MIN_OBSERVATIONS: f64 = 1.0;
 const MAX_PENDING_ENTRIES: usize = 10_000;
+const MAX_CONFIRMED_RECORDS: usize = 1_000_000;
+const RECONNECT_WINDOW: u32 = 25;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct FeeRate(u64);
@@ -30,19 +32,71 @@ pub(crate) enum HistoryReject {
     Corrupt,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Sample {
+    confirmed: f64,
+    resolved: f64,
+}
+
 #[derive(Debug)]
 struct Bucket {
     fee_rate_sat_per_kvb: u64,
-    confirmed_within: [f64; MAX_CONF_TARGET],
-    resolved_within: [f64; MAX_CONF_TARGET],
+    windows: [Vec<Sample>; 3],
+}
+
+fn decay_weight(decay: f64, blocks: u32) -> f64 {
+    decay.powi(i32::try_from(blocks).unwrap_or(i32::MAX))
 }
 
 impl Bucket {
-    const fn new(fee_rate_sat_per_kvb: u64) -> Self {
-        Self {
-            fee_rate_sat_per_kvb,
-            confirmed_within: [0.0; MAX_CONF_TARGET],
-            resolved_within: [0.0; MAX_CONF_TARGET],
+    fn window_mut(&mut self, index: usize) -> &mut [Sample] {
+        let window = &mut self.windows[index];
+        if window.is_empty() {
+            let blocks = FeeEstimator::HORIZONS[index].1;
+            window.resize(usize::try_from(blocks).unwrap_or(0), Sample::default());
+        }
+        window
+    }
+
+    fn record_misses(&mut self, resolved: u32, missed: u32, waited: u32) {
+        for (index, (_, limit, decay, _)) in FeeEstimator::HORIZONS.into_iter().enumerate() {
+            let last = missed.min(limit);
+            if last <= resolved {
+                continue;
+            }
+            let mut weight = decay_weight(decay, waited - last + 1);
+            if weight <= 0.0 {
+                continue;
+            }
+            let start = usize::try_from(resolved).unwrap_or(0);
+            let end = usize::try_from(last).unwrap_or(0);
+            for sample in self.window_mut(index)[start..end].iter_mut().rev() {
+                sample.resolved += weight;
+                weight *= decay;
+            }
+        }
+    }
+
+    fn record_confirmation(&mut self, resolved: u32, waited: u32) {
+        self.record_misses(resolved, waited - 1, waited);
+        for (index, (_, limit, decay, _)) in FeeEstimator::HORIZONS.into_iter().enumerate() {
+            if waited > limit {
+                continue;
+            }
+            let first = usize::try_from(waited - 1).unwrap_or(0);
+            let through = usize::try_from(resolved.min(limit)).unwrap_or(0);
+            let samples = self.window_mut(index);
+            if first < through {
+                let mut weight = decay_weight(decay, resolved.saturating_sub(limit) + 1);
+                for sample in samples[first..through].iter_mut().rev() {
+                    sample.confirmed += weight;
+                    weight *= decay;
+                }
+            }
+            for sample in &mut samples[first.max(through)..] {
+                sample.confirmed += decay;
+                sample.resolved += decay;
+            }
         }
     }
 }
@@ -51,7 +105,7 @@ impl Bucket {
 struct PendingEntry {
     bucket_index: usize,
     entry_height: u32,
-    resolved_through: usize,
+    resolved_through: u32,
 }
 
 #[derive(Debug)]
@@ -63,6 +117,13 @@ pub struct FeeEstimator {
 }
 
 impl FeeEstimator {
+    pub const HORIZONS: [(&str, u32, f64, u32); 3] = [
+        ("short", 12, 0.962, 1),
+        ("medium", 48, 0.9952, 2),
+        ("long", 1008, 0.99931, 24),
+    ];
+    pub const MAX_TARGET: u32 = Self::HORIZONS[2].1;
+
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -78,6 +139,11 @@ impl FeeEstimator {
             return;
         }
         if self.pending.len() >= MAX_PENDING_ENTRIES {
+            return;
+        }
+        if self.confirmed_at.len() + self.pending.len() >= MAX_CONFIRMED_RECORDS
+            && !self.confirmed_at.contains_key(&txid)
+        {
             return;
         }
         let bucket_index = self.bucket_index_for_rate(fee_rate_sat_per_kvb);
@@ -96,84 +162,110 @@ impl FeeEstimator {
     }
 
     pub fn block_connected(&mut self, confirmed_txids: &[Txid], block_height: u32) {
-        let advances_height = match self.last_decayed_height {
-            Some(last_height) => block_height > last_height,
-            None => true,
-        };
-
-        if let Some(last_height) = self.last_decayed_height
-            && advances_height
-        {
-            for skipped_height in last_height.saturating_add(1)..block_height {
-                self.advance_height(skipped_height);
-            }
-        }
-        for txid in confirmed_txids {
-            if self.confirmed_at.get(txid) == Some(&block_height) {
-                self.pending.remove(txid);
-                continue;
-            }
-            if let Some(entry) = self.pending.remove(txid) {
-                self.confirmed_at.insert(*txid, block_height);
-                let blocks_waited = block_height.saturating_sub(entry.entry_height).max(1);
-                self.record_confirmation(&entry, blocks_waited);
-            }
+        let elapsed = self
+            .last_decayed_height
+            .map_or(1, |last| block_height.saturating_sub(last));
+        if elapsed != 0 {
+            self.apply_decay(elapsed);
+            self.confirmed_at
+                .retain(|_, height| block_height.saturating_sub(*height) <= RECONNECT_WINDOW);
+            self.last_decayed_height = Some(block_height);
         }
 
-        if advances_height {
-            self.advance_height(block_height);
+        self.record_confirmations(confirmed_txids, block_height, MAX_CONFIRMED_RECORDS);
+
+        if elapsed != 0 {
+            self.expire_targets(block_height);
         }
     }
 
-    fn advance_height(&mut self, block_height: u32) {
-        self.expire_targets(block_height);
-        self.last_decayed_height = Some(block_height);
-        self.apply_decay();
-        let prune_window = u32::try_from(MAX_CONF_TARGET).unwrap_or(u32::MAX);
-        self.confirmed_at.retain(|_, confirmed_height| {
-            block_height.saturating_sub(*confirmed_height) <= prune_window
-        });
+    fn record_confirmations(
+        &mut self,
+        confirmed_txids: &[Txid],
+        block_height: u32,
+        record_limit: usize,
+    ) {
+        for txid in confirmed_txids {
+            let Some(entry) = self.pending.remove(txid) else {
+                continue;
+            };
+            let previous = self.confirmed_at.get(txid);
+            if previous == Some(&block_height) {
+                continue;
+            }
+            let waited = block_height.saturating_sub(entry.entry_height).max(1);
+            if waited <= Self::MAX_TARGET {
+                if previous.is_none() && self.confirmed_at.len() >= record_limit {
+                    continue;
+                }
+                self.confirmed_at.insert(*txid, block_height);
+            }
+            self.buckets[entry.bucket_index].record_confirmation(entry.resolved_through, waited);
+        }
     }
 
     fn expire_targets(&mut self, block_height: u32) {
-        let mut outlived = Vec::new();
-        for (txid, entry) in &mut self.pending {
-            let waited = usize::try_from(block_height.saturating_sub(entry.entry_height))
-                .unwrap_or(usize::MAX)
-                .min(MAX_CONF_TARGET);
-            while entry.resolved_through < waited {
-                self.buckets[entry.bucket_index].resolved_within[entry.resolved_through] += 1.0;
-                entry.resolved_through += 1;
+        self.pending.retain(|_, entry| {
+            let waited = block_height.saturating_sub(entry.entry_height);
+            if waited > entry.resolved_through {
+                self.buckets[entry.bucket_index].record_misses(
+                    entry.resolved_through,
+                    waited,
+                    waited,
+                );
+                entry.resolved_through = waited;
             }
-            if entry.resolved_through == MAX_CONF_TARGET {
-                outlived.push(*txid);
-            }
-        }
-        for txid in outlived {
-            self.pending.remove(&txid);
-        }
+            waited < Self::MAX_TARGET
+        });
     }
 
     #[must_use]
     pub fn estimate(&self, conf_target_blocks: u32) -> Option<FeeRate> {
-        let target = usize::try_from(conf_target_blocks)
-            .unwrap_or(0)
-            .min(MAX_CONF_TARGET);
-        if target == 0 {
-            return None;
+        self.estimate_smart_fee(conf_target_blocks, false)
+    }
+
+    #[must_use]
+    pub fn estimate_smart_fee(&self, blocks: u32, conservative: bool) -> Option<FeeRate> {
+        let horizon = Self::HORIZONS
+            .iter()
+            .position(|&(_, limit, _, _)| blocks <= limit)?;
+        let threshold = if conservative {
+            CONSERVATIVE_SUCCESS
+        } else {
+            ECONOMICAL_SUCCESS
+        };
+        self.estimate_window(horizon, blocks, threshold)
+    }
+
+    #[must_use]
+    pub fn estimate_raw_fee(&self, blocks: u32, threshold: f64) -> [Option<FeeRate>; 3] {
+        if !(0.0..=1.0).contains(&threshold) {
+            return [None; 3];
         }
-        let target_idx = target - 1;
-        let mut cumulative_confirmed = 0.0_f64;
-        let mut cumulative_total = 0.0_f64;
+        core::array::from_fn(|index| {
+            let (_, limit, _, scale) = Self::HORIZONS[index];
+            if blocks > limit {
+                return None;
+            }
+            self.estimate_window(index, blocks.div_ceil(scale) * scale, threshold)
+        })
+    }
+
+    fn estimate_window(&self, index: usize, blocks: u32, threshold: f64) -> Option<FeeRate> {
+        let target = usize::try_from(blocks.checked_sub(1)?).ok()?;
+        let mut cumulative = Sample::default();
         let mut result = None;
         for bucket in self.buckets.iter().rev() {
-            cumulative_confirmed += bucket.confirmed_within[target_idx];
-            cumulative_total += bucket.resolved_within[target_idx];
-            if cumulative_total >= MIN_OBSERVATIONS {
-                let success_rate = cumulative_confirmed / cumulative_total;
-                if success_rate >= SUCCESS_THRESHOLD {
-                    result = Some(FeeRate(bucket.fee_rate_sat_per_kvb));
-                }
+            let Some(sample) = bucket.windows[index].get(target) else {
+                continue;
+            };
+            cumulative.confirmed += sample.confirmed;
+            cumulative.resolved += sample.resolved;
+            if sample.resolved > 0.0
+                && cumulative.resolved >= MIN_OBSERVATIONS
+                && cumulative.confirmed >= threshold * cumulative.resolved
+            {
+                result = Some(FeeRate(bucket.fee_rate_sat_per_kvb));
             }
         }
         result
@@ -192,41 +284,14 @@ impl FeeEstimator {
         idx.saturating_sub(1)
     }
 
-    fn record_confirmation(&mut self, entry: &PendingEntry, blocks_waited: u32) {
-        let bucket_index = entry.bucket_index;
-        let waited = usize::try_from(blocks_waited).unwrap_or(0);
-        if waited == 0 {
-            return;
-        }
-        let bucket = &mut self.buckets[bucket_index];
-        if waited > MAX_CONF_TARGET {
-            for count in bucket
-                .resolved_within
-                .iter_mut()
-                .skip(entry.resolved_through)
-            {
-                *count += 1.0;
-            }
-            return;
-        }
-        for target in entry.resolved_through.saturating_add(1)..waited {
-            bucket.resolved_within[target - 1] += 1.0;
-        }
-        for target in waited..=MAX_CONF_TARGET {
-            bucket.confirmed_within[target - 1] += 1.0;
-            if target > entry.resolved_through {
-                bucket.resolved_within[target - 1] += 1.0;
-            }
-        }
-    }
-
-    fn apply_decay(&mut self) {
+    fn apply_decay(&mut self, elapsed: u32) {
+        let weights = Self::HORIZONS.map(|(_, _, decay, _)| decay_weight(decay, elapsed));
         for bucket in &mut self.buckets {
-            for count in &mut bucket.confirmed_within {
-                *count *= DECAY_FACTOR;
-            }
-            for count in &mut bucket.resolved_within {
-                *count *= DECAY_FACTOR;
+            for (window, weight) in bucket.windows.iter_mut().zip(weights) {
+                for sample in window {
+                    sample.confirmed *= weight;
+                    sample.resolved *= weight;
+                }
             }
         }
     }
@@ -248,16 +313,16 @@ impl Default for FeeEstimator {
 
 mod history_codec {
     use super::{
-        Bucket, FeeEstimator, HistoryReject, MAX_CONF_TARGET, MAX_PENDING_ENTRIES, PendingEntry,
-        build_buckets,
+        Bucket, FeeEstimator, HistoryReject, MAX_CONFIRMED_RECORDS, MAX_PENDING_ENTRIES,
+        PendingEntry, V1_MIN_FEE_RATE, build_buckets,
     };
     use alloc::vec::Vec;
     use bitcoin_rs_consensus::primitives::Txid;
     use hashbrown::HashMap;
 
     pub(super) const HISTORY_MAGIC: [u8; 8] = *b"BRSEFEES";
-    pub(super) const HISTORY_VERSION: u32 = 1;
-    const MAX_CONFIRMED_RECORDS: usize = 1_000_000;
+    const HISTORY_VERSION: u32 = 2;
+    const V1_TARGETS: usize = 25;
 
     struct Reader<'a> {
         bytes: &'a [u8],
@@ -293,21 +358,52 @@ mod history_codec {
             Ok(u64::from_le_bytes(raw))
         }
 
-        fn counts<const N: usize>(&mut self) -> Result<[f64; N], HistoryReject> {
-            let raw = self.take(N * 8)?;
-            let (chunks, remainder) = raw.as_chunks::<8>();
-            if !remainder.is_empty() {
+        fn count(&mut self) -> Result<f64, HistoryReject> {
+            let value = f64::from_bits(self.u64_le()?);
+            if !value.is_finite() || value < 0.0 {
                 return Err(HistoryReject::Corrupt);
             }
-            let mut out = [0.0_f64; N];
-            for (slot, chunk) in out.iter_mut().zip(chunks) {
-                let value = f64::from_le_bytes(*chunk);
-                if !value.is_finite() || value < 0.0 {
-                    return Err(HistoryReject::Corrupt);
-                }
-                *slot = value;
+            Ok(value)
+        }
+
+        fn read_v1_bucket(&mut self, bucket: &mut Bucket) -> Result<(), HistoryReject> {
+            let mut confirmed = [0.0; V1_TARGETS];
+            for count in &mut confirmed {
+                *count = self.count()?;
             }
-            Ok(out)
+            let mut resolved = [0.0; V1_TARGETS];
+            for count in &mut resolved {
+                *count = self.count()?;
+            }
+            if !confirmed.iter().chain(&resolved).any(|value| *value > 0.0) {
+                return Ok(());
+            }
+            for index in 0..FeeEstimator::HORIZONS.len() {
+                for (sample, (confirmed, resolved)) in bucket
+                    .window_mut(index)
+                    .iter_mut()
+                    .zip(confirmed.iter().zip(&resolved))
+                {
+                    sample.confirmed = *confirmed;
+                    sample.resolved = *resolved;
+                }
+            }
+            Ok(())
+        }
+
+        fn read_bucket(&mut self, bucket: &mut Bucket) -> Result<(), HistoryReject> {
+            for index in 0..FeeEstimator::HORIZONS.len() {
+                match self.u8()? {
+                    0 => continue,
+                    1 => {}
+                    _ => return Err(HistoryReject::Corrupt),
+                }
+                for sample in bucket.window_mut(index) {
+                    sample.confirmed = self.count()?;
+                    sample.resolved = self.count()?;
+                }
+            }
+            Ok(())
         }
 
         fn txid(&mut self) -> Result<Txid, HistoryReject> {
@@ -319,28 +415,25 @@ mod history_codec {
                 bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&raw),
             ))
         }
-
-        fn finish(&self) -> Result<(), HistoryReject> {
-            if self.bytes.is_empty() {
-                Ok(())
-            } else {
-                Err(HistoryReject::Corrupt)
-            }
-        }
     }
 
     fn push_u32(out: &mut Vec<u8>, value: u32) {
         out.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn push_counts<const N: usize>(out: &mut Vec<u8>, counts: &[f64; N]) {
-        for count in counts {
-            out.extend_from_slice(&count.to_le_bytes());
-        }
-    }
-
     pub(super) fn encode(est: &FeeEstimator) -> Vec<u8> {
-        let mut out = Vec::new();
+        let samples: usize = est
+            .buckets
+            .iter()
+            .flat_map(|bucket| &bucket.windows)
+            .map(Vec::len)
+            .sum();
+        let mut out = Vec::with_capacity(
+            29 + est.buckets.len() * 11
+                + samples * 16
+                + est.pending.len() * 44
+                + est.confirmed_at.len() * 36,
+        );
         out.extend_from_slice(&HISTORY_MAGIC);
         push_u32(&mut out, HISTORY_VERSION);
         match est.last_decayed_height {
@@ -356,8 +449,13 @@ mod history_codec {
         );
         for bucket in &est.buckets {
             out.extend_from_slice(&bucket.fee_rate_sat_per_kvb.to_le_bytes());
-            push_counts(&mut out, &bucket.confirmed_within);
-            push_counts(&mut out, &bucket.resolved_within);
+            for window in &bucket.windows {
+                out.push(u8::from(!window.is_empty()));
+                for sample in window {
+                    out.extend_from_slice(&sample.confirmed.to_le_bytes());
+                    out.extend_from_slice(&sample.resolved.to_le_bytes());
+                }
+            }
         }
         let mut pending: Vec<_> = est.pending.iter().collect();
         pending.sort_unstable_by_key(|(txid, _)| **txid);
@@ -369,10 +467,7 @@ mod history_codec {
                 u32::try_from(entry.bucket_index).unwrap_or(u32::MAX),
             );
             out.extend_from_slice(&entry.entry_height.to_le_bytes());
-            push_u32(
-                &mut out,
-                u32::try_from(entry.resolved_through).unwrap_or(u32::MAX),
-            );
+            push_u32(&mut out, entry.resolved_through);
         }
         let mut confirmed: Vec<_> = est.confirmed_at.iter().collect();
         confirmed.sort_unstable_by_key(|(txid, _)| **txid);
@@ -390,7 +485,7 @@ mod history_codec {
             return Err(HistoryReject::BadMagic);
         }
         let version = reader.u32_le()?;
-        if version != HISTORY_VERSION {
+        if !matches!(version, 1 | HISTORY_VERSION) {
             return Err(HistoryReject::UnknownVersion(version));
         }
         let last_decayed_height = match reader.u8()? {
@@ -398,62 +493,69 @@ mod history_codec {
             1 => Some(reader.u32_le()?),
             _ => return Err(HistoryReject::Corrupt),
         };
-        let bucket_count = reader.u32_le()?.try_into().unwrap_or(usize::MAX);
-        let mut buckets = Vec::new();
-        for _ in 0..bucket_count {
-            let fee_rate_sat_per_kvb = reader.u64_le()?;
-            let confirmed_within = reader.counts::<MAX_CONF_TARGET>()?;
-            let resolved_within = reader.counts::<MAX_CONF_TARGET>()?;
-            buckets.push(Bucket {
-                fee_rate_sat_per_kvb,
-                confirmed_within,
-                resolved_within,
-            });
-        }
-        let expected = build_buckets();
-        if buckets.len() != expected.len()
-            || buckets
-                .iter()
-                .zip(expected.iter())
-                .any(|(bucket, expected_bucket)| {
-                    bucket.fee_rate_sat_per_kvb != expected_bucket.fee_rate_sat_per_kvb
-                })
-        {
+        let mut buckets = build_buckets();
+        let (offset, max_target) = if version == 1 {
+            let offset =
+                buckets.partition_point(|bucket| bucket.fee_rate_sat_per_kvb < V1_MIN_FEE_RATE);
+            (offset, u32::try_from(V1_TARGETS).unwrap_or(0))
+        } else {
+            (0, FeeEstimator::MAX_TARGET)
+        };
+        let bucket_count = usize::try_from(reader.u32_le()?).map_err(|_| HistoryReject::Corrupt)?;
+        if bucket_count != buckets.len() - offset {
             return Err(HistoryReject::Corrupt);
         }
-        let pending_count = reader.u32_le()?.try_into().unwrap_or(usize::MAX);
+        for bucket in &mut buckets[offset..] {
+            if reader.u64_le()? != bucket.fee_rate_sat_per_kvb {
+                return Err(HistoryReject::Corrupt);
+            }
+            if version == 1 {
+                reader.read_v1_bucket(bucket)?;
+            } else {
+                reader.read_bucket(bucket)?;
+            }
+        }
+        let pending_count =
+            usize::try_from(reader.u32_le()?).map_err(|_| HistoryReject::Corrupt)?;
         if pending_count > MAX_PENDING_ENTRIES {
             return Err(HistoryReject::Corrupt);
         }
-        let mut pending = HashMap::new();
+        let mut pending = HashMap::with_capacity(pending_count);
         for _ in 0..pending_count {
             let txid = reader.txid()?;
-            let bucket_index = reader.u32_le()?.try_into().unwrap_or(usize::MAX);
+            let index = usize::try_from(reader.u32_le()?).map_err(|_| HistoryReject::Corrupt)?;
             let entry_height = reader.u32_le()?;
-            let resolved_through = reader.u32_le()?.try_into().unwrap_or(usize::MAX);
-            if bucket_index >= buckets.len() || resolved_through > MAX_CONF_TARGET {
+            let resolved_through = reader.u32_le()?;
+            let elapsed = last_decayed_height
+                .unwrap_or(0)
+                .saturating_sub(entry_height);
+            if index >= bucket_count || resolved_through > max_target.min(elapsed) {
                 return Err(HistoryReject::Corrupt);
             }
-            pending.insert(
-                txid,
-                PendingEntry {
-                    bucket_index,
-                    entry_height,
-                    resolved_through,
-                },
-            );
+            let entry = PendingEntry {
+                bucket_index: offset + index,
+                entry_height,
+                resolved_through,
+            };
+            if pending.insert(txid, entry).is_some() {
+                return Err(HistoryReject::Corrupt);
+            }
         }
-        let confirmed_count = reader.u32_le()?.try_into().unwrap_or(usize::MAX);
-        if confirmed_count > MAX_CONFIRMED_RECORDS {
+        let confirmed_count =
+            usize::try_from(reader.u32_le()?).map_err(|_| HistoryReject::Corrupt)?;
+        if confirmed_count > MAX_CONFIRMED_RECORDS || reader.bytes.len() != confirmed_count * 36 {
             return Err(HistoryReject::Corrupt);
         }
-        let mut confirmed_at = HashMap::new();
+        let mut confirmed_at = HashMap::with_capacity(confirmed_count);
         for _ in 0..confirmed_count {
             let txid = reader.txid()?;
             let height = reader.u32_le()?;
-            confirmed_at.insert(txid, height);
+            if last_decayed_height.is_none_or(|last| height > last)
+                || confirmed_at.insert(txid, height).is_some()
+            {
+                return Err(HistoryReject::Corrupt);
+            }
         }
-        reader.finish()?;
         Ok(FeeEstimator {
             buckets,
             last_decayed_height,
@@ -467,12 +569,16 @@ fn build_buckets() -> Vec<Bucket> {
     let mut buckets = Vec::new();
     let mut lower = MIN_FEE_RATE_SAT_PER_KVB;
     while lower <= MAX_FEE_RATE_SAT_PER_KVB {
-        buckets.push(Bucket::new(lower));
-        let next = lower.saturating_mul(BUCKET_GROWTH_NUM) / BUCKET_GROWTH_DEN;
-        if next <= lower {
-            break;
-        }
-        lower = next;
+        buckets.push(Bucket {
+            fee_rate_sat_per_kvb: lower,
+            windows: Default::default(),
+        });
+        let next = lower * BUCKET_GROWTH_NUM / BUCKET_GROWTH_DEN;
+        lower = if lower < V1_MIN_FEE_RATE {
+            next.min(V1_MIN_FEE_RATE)
+        } else {
+            next
+        };
     }
     buckets
 }
@@ -503,8 +609,13 @@ mod tests {
                 left_bucket.fee_rate_sat_per_kvb,
                 right_bucket.fee_rate_sat_per_kvb
             );
-            assert_eq!(left_bucket.confirmed_within, right_bucket.confirmed_within);
-            assert_eq!(left_bucket.resolved_within, right_bucket.resolved_within);
+            for (actual, expected) in left_bucket.windows.iter().zip(&right_bucket.windows) {
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert!((actual.confirmed - expected.confirmed).abs() < 1e-9);
+                    assert!((actual.resolved - expected.resolved).abs() < 1e-9);
+                }
+            }
         }
 
         assert_eq!(left.pending.len(), right.pending.len());
@@ -565,13 +676,17 @@ mod tests {
 
         let bucket_index = jumped.bucket_index_for_rate(500_000);
         assert_eq!(
-            jumped.buckets[bucket_index].confirmed_within[3].to_bits(),
-            DECAY_FACTOR.to_bits(),
+            jumped.buckets[bucket_index].windows[0][3]
+                .confirmed
+                .to_bits(),
+            0.962_f64.to_bits(),
             "the final-height sample must receive only the final block's decay"
         );
         assert_eq!(
-            jumped.buckets[bucket_index].resolved_within[3].to_bits(),
-            DECAY_FACTOR.to_bits(),
+            jumped.buckets[bucket_index].windows[0][3]
+                .resolved
+                .to_bits(),
+            0.962_f64.to_bits(),
             "the final-height denominator must receive only the final block's decay"
         );
     }
@@ -651,20 +766,20 @@ mod tests {
         est.block_connected(&[txid], 105);
 
         let bucket_index = est.bucket_index_for_rate(10_000);
-        for target_idx in 0..4 {
+        for (target_idx, sample) in est.buckets[bucket_index].windows[0][..4].iter().enumerate() {
             assert!(
-                est.buckets[bucket_index].resolved_within[target_idx] > 0.5,
+                sample.resolved > 0.5,
                 "target {} was missed and must be sampled as resolved",
                 target_idx + 1
             );
             assert!(
-                est.buckets[bucket_index].confirmed_within[target_idx] < 1e-9,
+                sample.confirmed < 1e-9,
                 "target {} must not count as a success",
                 target_idx + 1
             );
         }
         assert!(
-            est.buckets[bucket_index].confirmed_within[4] > 0.5,
+            est.buckets[bucket_index].windows[0][4].confirmed > 0.5,
             "the five-block target is the first this confirmation satisfies"
         );
     }
@@ -686,13 +801,13 @@ mod tests {
 
         let bucket_index = once.bucket_index_for_rate(10_000);
         assert!(
-            (twice.buckets[bucket_index].confirmed_within[0]
-                - once.buckets[bucket_index].confirmed_within[0])
+            (twice.buckets[bucket_index].windows[0][0].confirmed
+                - once.buckets[bucket_index].windows[0][0].confirmed)
                 .abs()
                 < 1e-9,
             "repeating a height must not age the history: {} against {}",
-            twice.buckets[bucket_index].confirmed_within[0],
-            once.buckets[bucket_index].confirmed_within[0]
+            twice.buckets[bucket_index].windows[0][0].confirmed,
+            once.buckets[bucket_index].windows[0][0].confirmed
         );
     }
 
@@ -717,13 +832,138 @@ mod tests {
 
         let target_idx = 1;
         assert!(
-            twice.buckets[bucket_index].resolved_within[target_idx]
-                <= once.buckets[bucket_index].resolved_within[target_idx] + 1e-9,
+            twice.buckets[bucket_index].windows[0][target_idx].resolved
+                <= once.buckets[bucket_index].windows[0][target_idx].resolved + 1e-9,
             "one transaction must resolve the two-block target once, not twice: \
              {} against {}",
-            twice.buckets[bucket_index].resolved_within[target_idx],
-            once.buckets[bucket_index].resolved_within[target_idx]
+            twice.buckets[bucket_index].windows[0][target_idx].resolved,
+            once.buckets[bucket_index].windows[0][target_idx].resolved
         );
+    }
+
+    #[test]
+    fn smart_targets_distinguish_deadlines_until_the_last_block() {
+        for delay in [12, 13, 25, 26, 48, 49, 144, 504, 1008] {
+            let mut est = FeeEstimator::new();
+            let mined = [test_txid(1), test_txid(2)];
+            for txid in mined {
+                est.tx_entered(txid, 500, 100);
+            }
+            est.block_connected(&mined, 100 + delay);
+            assert_eq!(est.estimate(delay - 1), None, "early at {delay}");
+            let rate = est.estimate(delay).expect("confirmed by the deadline");
+            assert!((475..=500).contains(&rate.as_sat_per_kvb()));
+            assert_eq!(est.estimate(0), None);
+            assert_eq!(est.estimate(1009), None);
+        }
+    }
+
+    #[test]
+    fn mode_and_raw_threshold_select_only_observed_buckets() {
+        let mut est = FeeEstimator::new();
+        let txids: Vec<_> = (0..10).map(test_txid).collect();
+        for txid in &txids {
+            est.tx_entered(*txid, 100, 10);
+        }
+        est.block_connected(&txids[..9], 12);
+        let rate = Some(FeeRate(100));
+        assert_eq!(est.estimate_smart_fee(2, false), rate);
+        assert_eq!(est.estimate_smart_fee(2, true), None);
+        assert_eq!(est.estimate_raw_fee(2, 0.85), [rate; 3]);
+        assert_eq!(est.estimate_raw_fee(2, 0.95), [None, None, rate]);
+        assert_eq!(est.estimate_raw_fee(13, 0.95), [None, rate, rate]);
+        assert_eq!(est.estimate_raw_fee(49, 0.95), [None, None, rate]);
+        for threshold in [-1.0, 1.01, f64::NAN] {
+            assert_eq!(est.estimate_raw_fee(2, threshold), [None; 3]);
+        }
+        assert_eq!(est.estimate_raw_fee(0, 0.85), [None; 3]);
+        assert_eq!(est.estimate_raw_fee(1009, 0.85), [None; 3]);
+    }
+
+    #[test]
+    fn raw_horizons_age_independently_without_extrapolating_to_empty_buckets() {
+        let mut est = FeeEstimator::new();
+        let txids = [test_txid(1), test_txid(2)];
+        for txid in txids {
+            est.tx_entered(txid, 1_000, 100);
+        }
+        est.block_connected(&txids, 101);
+        let rate = Some(FeeRate(1_000));
+        assert_eq!(est.estimate_raw_fee(2, 1.0), [rate; 3]);
+        est.block_connected(&[], 121);
+        assert_eq!(est.estimate_raw_fee(2, 1.0), [None, rate, rate]);
+        est.block_connected(&[], 251);
+        assert_eq!(est.estimate_raw_fee(2, 1.0), [None, None, rate]);
+        est.block_connected(&[], 1110);
+        assert_eq!(est.estimate_raw_fee(2, 1.0), [None; 3]);
+    }
+
+    #[test]
+    fn higher_fees_supply_the_minimum_weight_only_for_still_observed_lower_rates() {
+        let cheap = Some(FeeRate(100));
+        let expensive = Some(FeeRate(1_000));
+        for (gap, short) in [(20, cheap), (20_000, expensive)] {
+            let mut est = FeeEstimator::new();
+            let low = [test_txid(1), test_txid(2)];
+            let high = [test_txid(3), test_txid(4)];
+            for txid in low {
+                est.tx_entered(txid, 100, 100);
+            }
+            est.block_connected(&low, 101);
+            est.block_connected(&[], 100 + gap);
+            assert_eq!(est.estimate(2), None);
+            for txid in high {
+                est.tx_entered(txid, 1_000, 100 + gap);
+            }
+            est.block_connected(&high, 101 + gap);
+            assert_eq!(est.estimate_raw_fee(2, 0.95), [short, cheap, cheap]);
+            assert_eq!(est.estimate(2), short);
+            assert_eq!(est.estimate(20), cheap);
+        }
+    }
+
+    #[test]
+    fn a_lower_bucket_with_only_misses_qualifies_at_the_combined_success_rate() {
+        let mut est = FeeEstimator::new();
+        let high: Vec<_> = (1..=9).map(test_txid).collect();
+        for txid in &high {
+            est.tx_entered(*txid, 1_000, 100);
+        }
+        est.tx_entered(test_txid(10), 100, 100);
+        est.block_connected(&high, 101);
+
+        let cheap = Some(FeeRate(100));
+        let expensive = Some(FeeRate(1_000));
+        assert_eq!(est.estimate_smart_fee(1, false), cheap);
+        assert_eq!(est.estimate_smart_fee(1, true), expensive);
+        assert_eq!(est.estimate_raw_fee(1, 0.85), [cheap, expensive, expensive]);
+    }
+
+    #[test]
+    fn a_zero_threshold_accepts_resolved_misses_but_not_unobserved_targets() {
+        let mut est = FeeEstimator::new();
+        for txid in [test_txid(1), test_txid(2)] {
+            est.tx_entered(txid, 1_000, 100);
+        }
+        est.block_connected(&[], 101);
+        let rate = Some(FeeRate(1_000));
+        assert_eq!(est.estimate_raw_fee(1, 0.0), [rate, None, None]);
+        assert_eq!(est.estimate_raw_fee(1, 0.01), [None; 3]);
+    }
+
+    #[test]
+    fn expiry_frees_slots_at_the_long_deadline_even_across_an_extreme_gap() {
+        let mut est = FeeEstimator::new();
+        est.block_connected(&[], 100);
+        est.tx_entered(test_txid(1), 1_000, 100);
+        est.block_connected(&[], 1107);
+        assert!(est.pending.contains_key(&test_txid(1)));
+        est.block_connected(&[], 1108);
+        assert!(est.pending.is_empty());
+        est.tx_entered(test_txid(2), 1_000, 1108);
+        est.block_connected(&[], u32::MAX);
+        assert!(est.pending.is_empty());
+        assert_eq!(est.estimate_raw_fee(1008, 0.0), [None; 3]);
     }
 
     #[test]
@@ -786,7 +1026,8 @@ mod tests {
     fn total_confirmations(est: &FeeEstimator) -> f64 {
         est.buckets
             .iter()
-            .flat_map(|bucket| bucket.confirmed_within.iter())
+            .flat_map(|bucket| bucket.windows.iter().flatten())
+            .map(|sample| sample.confirmed)
             .sum()
     }
 
@@ -854,7 +1095,10 @@ mod tests {
             let Some(entry) = expected.pending.remove(&txid) else {
                 panic!("{case} confirmation must start pending");
             };
-            expected.record_confirmation(&entry, height.saturating_sub(entry.entry_height).max(1));
+            expected.buckets[entry.bucket_index].record_confirmation(
+                entry.resolved_through,
+                height.saturating_sub(entry.entry_height).max(1),
+            );
             actual.block_connected(&[txid], height);
 
             assert_estimator_state_eq(&actual, &expected);
@@ -863,7 +1107,28 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_records_expire_with_the_target_window() {
+    fn a_full_reconnect_window_never_counts_an_unmarked_confirmation() {
+        let mut est = FeeEstimator::new();
+        let first = test_txid(1);
+        let overflow = test_txid(2);
+        est.block_connected(&[], 101);
+        for order in [[first, overflow], [overflow, first]] {
+            for txid in order {
+                est.tx_entered(txid, 1_000, 100);
+            }
+            est.record_confirmations(&order, 101, 1);
+            assert_eq!(est.estimate(1), None);
+            assert!(est.pending.is_empty());
+        }
+
+        est.block_connected(&[], 127);
+        est.tx_entered(overflow, 1_000, 126);
+        est.record_confirmations(&[overflow], 127, 1);
+        assert_eq!(est.estimate(1), Some(FeeRate(1_000)));
+    }
+
+    #[test]
+    fn confirmation_records_expire_with_the_reconnect_window() {
         let mut est = FeeEstimator::new();
         est.tx_entered(test_txid(1), 2_000, 100);
         est.block_connected(&[test_txid(1)], 105);
@@ -890,22 +1155,108 @@ mod tests {
             FeeEstimator::from_history_bytes(&bytes).expect("the encoder's own bytes must decode");
         assert_estimator_state_eq(&est, &restored);
         assert_eq!(est.confirmed_at, restored.confirmed_at);
-        for target in 1..=u32::try_from(MAX_CONF_TARGET).unwrap_or(u32::MAX) {
+        assert_eq!(restored.to_history_bytes(), bytes);
+        for target in 1..=FeeEstimator::MAX_TARGET {
             assert_eq!(est.estimate(target), restored.estimate(target));
+            assert_eq!(
+                est.estimate_raw_fee(target, 0.95),
+                restored.estimate_raw_fee(target, 0.95)
+            );
         }
     }
 
     #[test]
+    fn reorg_confirmations_restore_only_the_decayed_miss_weight() {
+        for (index, target) in [(0, 12), (1, 48)] {
+            let mut est = FeeEstimator::new();
+            let mined = test_txid(1);
+            let pending = test_txid(2);
+            for txid in [mined, pending] {
+                est.tx_entered(txid, 100, 100);
+            }
+            est.block_connected(&[], 100 + target);
+            est.block_connected(&[], 101 + target);
+            est.block_connected(&[mined], 100 + target);
+
+            let bytes = est.to_history_bytes();
+            let mut restored = FeeEstimator::from_history_bytes(&bytes).expect("first correction");
+            assert_eq!(restored.to_history_bytes(), bytes);
+            assert_eq!(restored.estimate_raw_fee(target, 0.501)[index], None);
+            assert_eq!(
+                restored.estimate_raw_fee(target, 0.499)[index],
+                Some(FeeRate(100))
+            );
+            restored.block_connected(&[pending], 100 + target);
+            let bytes = restored.to_history_bytes();
+            let restored = FeeEstimator::from_history_bytes(&bytes).expect("both corrections");
+            assert_eq!(restored.to_history_bytes(), bytes);
+            assert_eq!(
+                restored.estimate_raw_fee(target, 1.0)[index],
+                Some(FeeRate(100))
+            );
+        }
+    }
+
+    #[test]
+    fn history_bounds_resolutions_and_confirmations_by_the_highest_connected_block() {
+        let mut est = FeeEstimator::new();
+        let txid = test_txid(1);
+        est.tx_entered(txid, 100, 100);
+        let mut bytes = est.to_history_bytes();
+        let restored = FeeEstimator::from_history_bytes(&bytes).expect("before the first block");
+        assert_eq!(restored.to_history_bytes(), bytes);
+        let through = bytes.len() - 8;
+        bytes[through..through + 4].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+
+        est.block_connected(&[], 101);
+        let mut bytes = est.to_history_bytes();
+        let through = bytes.len() - 8;
+        bytes[through..through + 4].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+
+        est.block_connected(&[txid], 70);
+        est.tx_entered(txid, 100, 69);
+        est.tx_entered(test_txid(2), 100, 102);
+        let mut bytes = est.to_history_bytes();
+        let restored = FeeEstimator::from_history_bytes(&bytes).expect("backward reconnect");
+        assert_eq!(restored.to_history_bytes(), bytes);
+        let height = bytes.len() - 4;
+        bytes[height..].copy_from_slice(&102_u32.to_le_bytes());
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+
+        bytes[height..].fill(0);
+        let marker = HISTORY_MAGIC.len() + 4;
+        bytes[marker] = 0;
+        bytes.drain(marker + 1..marker + 5);
+        assert_eq!(
+            FeeEstimator::from_history_bytes(&bytes).err(),
+            Some(HistoryReject::Corrupt)
+        );
+    }
+
+    #[test]
     fn history_rejects_every_corrupt_payload_shape() {
-        let base = FeeEstimator::new().to_history_bytes();
+        let mut est = FeeEstimator::new();
+        est.tx_entered(test_txid(1), 100, 0);
+        est.block_connected(&[test_txid(1)], 1);
+        let base = est.to_history_bytes();
         let patch = |offset: usize, bytes: &[u8]| {
             let mut out = base.clone();
             out[offset..offset + bytes.len()].copy_from_slice(bytes);
             out
         };
-        let first_bound = HISTORY_MAGIC.len() + 4 + 1 + 4;
-        let bucket_bytes = 8 + 2 * MAX_CONF_TARGET * 8;
-        let pending_offset = first_bound + bucket_bytes * build_buckets().len();
+        let first_bound = HISTORY_MAGIC.len() + 4 + 1 + 4 + 4;
+        let pending_offset = base.len() - 8 - 36;
         let mut truncated = base.clone();
         truncated.pop();
         let mut trailing = base.clone();
@@ -922,7 +1273,7 @@ mod tests {
             ("trailing byte", trailing, HistoryReject::Corrupt),
             (
                 "non-finite confirmed count",
-                patch(first_bound + 8, &f64::NAN.to_le_bytes()),
+                patch(first_bound + 9, &f64::NAN.to_le_bytes()),
                 HistoryReject::Corrupt,
             ),
             (

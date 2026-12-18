@@ -416,19 +416,30 @@ impl NodeState {
         self.esplora_derived_index_query()
     }
 
+    #[cfg(feature = "silent-payments")]
+    #[must_use]
+    pub fn tweak_index_query(&self) -> Option<Arc<dyn bitcoin_rs_index::DerivedIndexQuery>> {
+        if !self.config.rpc.silent_payments {
+            return None;
+        }
+        Some(self.derived_index.adapter()?.clone())
+    }
+
     #[must_use]
     pub(crate) fn esplora_derived_index_query(
         &self,
     ) -> Option<Arc<dyn bitcoin_rs_wire::context::DerivedIndexQuery>> {
-        self.derived_index.adapter().map(|adapter| {
-            let q: Arc<dyn bitcoin_rs_wire::context::DerivedIndexQuery> = adapter.clone();
-            q
-        })
+        Some(self.historical_index_adapter()?)
     }
 
     pub(crate) fn historical_index_adapter(
         &self,
     ) -> Option<Arc<bitcoin_rs_index::runtime::DerivedIndexQueryAdapter>> {
+        if !derived_index_capabilities(&self.config)
+            .contains(bitcoin_rs_index::IndexCapability::TxLookup)
+        {
+            return None;
+        }
         self.derived_index.adapter().cloned()
     }
 
@@ -488,6 +499,7 @@ impl NodeState {
     }
 
     pub(crate) fn mark_commit_producer_abandoned(&mut self) {
+        self.mempool_gateway.stop_admission();
         self.commit_producer_abandoned = true;
     }
 
@@ -530,17 +542,24 @@ fn ready_at_target(
     index_ready(head.height, head.tip) && chain.ready_head() == Some(head)
 }
 
-fn build_derived_index_open_spec(
-    config: &NodeConfig,
+struct DerivedIndexStorage<'a> {
     cache: crate::storage_backend::EngineCache,
     epoch: u64,
-    guard: &bitcoin_rs_storage::StoreGuard,
-    budget: &Arc<crate::budget::NodeBudget>,
-) -> core::result::Result<Option<bitcoin_rs_index::runtime::DerivedIndexOpenSpec>, ConfigError> {
-    let enabled = derived_index_capabilities(config);
-    if enabled.is_empty() {
-        return Ok(None);
-    }
+    guard: &'a bitcoin_rs_storage::StoreGuard,
+    budget: &'a Arc<crate::budget::NodeBudget>,
+}
+
+fn build_derived_index_open_spec(
+    config: &NodeConfig,
+    enabled: bitcoin_rs_index::IndexCapabilities,
+    storage: DerivedIndexStorage<'_>,
+) -> core::result::Result<bitcoin_rs_index::runtime::DerivedIndexOpenSpec, ConfigError> {
+    let DerivedIndexStorage {
+        cache,
+        epoch,
+        guard,
+        budget,
+    } = storage;
     if config.storage.prune_target_mb > 0 {
         return Err(ConfigError::PruneWithIndexes);
     }
@@ -555,13 +574,14 @@ fn build_derived_index_open_spec(
     );
     let guard = Arc::clone(guard);
     let seal_scratch = config.data_dir.join("seal-scratch");
-    Ok(Some(bitcoin_rs_index::runtime::DerivedIndexOpenSpec {
+    Ok(bitcoin_rs_index::runtime::DerivedIndexOpenSpec {
         scripthash_limit: config.indexes.scripthash_limit,
         data_dir: config.data_dir.clone(),
         namespace: TXINDEX_NAMESPACE,
         storage_backend: config.storage.backend,
         epoch,
         enabled,
+        silent_payments: config.rpc.silent_payments.then_some(config.network),
         rollback_rebuild_cutover: bitcoin_rs_index::runtime::DEFAULT_ROLLBACK_REBUILD_CUTOVER,
         canonical_data_root,
         open_store: Arc::new(move |dir| {
@@ -587,7 +607,7 @@ fn build_derived_index_open_spec(
         )),
         facts_gap: None,
         cpu: None,
-    }))
+    })
 }
 
 fn index_bundle_directive(
@@ -966,7 +986,7 @@ mod tests {
             Ok(())
         }
 
-        // RCV-19
+        // RCV-22
         #[test]
         fn durable_head_replay_scans_coins_when_the_stats_row_is_absent() -> Result<(), TestError> {
             use bitcoin_rs_consensus::primitives::{Amount, OutPoint, Script, TxOut, Txid};
@@ -1788,15 +1808,17 @@ mod tests {
             ));
             let spec = crate::state::build_derived_index_open_spec(
                 &config,
-                crate::storage_backend::EngineCache {
-                    bytes: Some(32 << 20),
-                    ..crate::storage_backend::EngineCache::default()
+                derived_index_capabilities(&config),
+                DerivedIndexStorage {
+                    cache: crate::storage_backend::EngineCache {
+                        bytes: Some(32 << 20),
+                        ..crate::storage_backend::EngineCache::default()
+                    },
+                    epoch: 1,
+                    guard: &guard,
+                    budget: &budget,
                 },
-                1,
-                &guard,
-                &budget,
-            )?
-            .ok_or(TestError::Missing("txindex open spec"))?;
+            )?;
             drop(guard);
             assert_directory_locked(dir.path());
 
@@ -2534,6 +2556,88 @@ mod tests {
             Ok(())
         }
 
+        #[cfg(feature = "silent-payments")]
+        #[test]
+        fn silent_payments_only_replays_history_and_indexes_committed_blocks()
+        -> Result<(), TestError> {
+            use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
+            use bitcoin_rs_consensus::primitives::{BlockImage, Network};
+            use bitcoin_rs_index::runtime::FixtureIndexWork;
+            use bitcoin_rs_index::{
+                CapabilityState, IndexCapability, IndexWatermark, TxQueryError, TxUnavailableCause,
+            };
+            use bitcoin_rs_storage::budget::BudgetOwner;
+
+            let dir = tempfile::tempdir()?;
+            let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+            config.data_dir = dir.path().join("node");
+            config.p2p.listen.clear();
+            let genesis = config.network.genesis_block();
+            let first = mined_regtest_child_at(genesis.block_hash(), 1)?;
+            let second = mined_regtest_child_at(first.block_hash(), 2)?;
+            let txid = second.txs[0].txid();
+            let historical = {
+                let state = NodeState::open(config.clone(), None)?;
+                assert!(state.tweak_index_query().is_none());
+                state.apply_block(&BlockImage::from_local(genesis))?;
+                let tip = state.apply_block(&BlockImage::from_local(first))?;
+                state.publish_checkpoint()?;
+                tip
+            };
+
+            config.rpc.silent_payments = true;
+            let mut state = NodeState::open(config, None)?;
+            let query = state
+                .tweak_index_query()
+                .ok_or(TestError::Missing("tweak query"))?;
+            assert!(state.derived_index_query().is_none());
+            assert!(state.esplora_derived_index_query().is_none());
+            assert!(state.script_index_query().is_none());
+            assert!(state.compact_filter_query().is_none());
+            assert_eq!(
+                state.derived_index_status().capability().state,
+                CapabilityState::Disabled
+            );
+
+            let tip = state.apply_block(&BlockImage::from_local(second))?;
+            assert!(state.budget.charged_bytes(BudgetOwner::FactsQueue) > 0);
+            let (settled, ready) = crossbeam_channel::bounded(1);
+            let runtime = state
+                .followers
+                .derived_index()
+                .ok_or(TestError::Missing("tweak worker"))?;
+            assert!(runtime.fixture_observe_index_work(move |work| {
+                if matches!(work, FixtureIndexWork::CaughtUp(_)) {
+                    let _ = settled.try_send(());
+                }
+            }));
+            state.start_index_workers()?;
+            ready.recv_timeout(Duration::from_secs(10))?;
+            assert_eq!(state.budget.charged_bytes(BudgetOwner::FactsQueue), 0);
+            let mark = |tip: &TipSnapshot| IndexWatermark {
+                height: tip.height,
+                hash: tip.hash.to_le_bytes(),
+            };
+            for block in [&historical, &tip] {
+                let row = query
+                    .block_tweaks(
+                        mark(block),
+                        mark(&tip),
+                        Network::Regtest.is_taproot_active(block.height),
+                    )
+                    .map_err(|error| TestError::message(error.to_string()))?;
+                assert_eq!(row.hash.0, block.hash);
+                assert!(row.transactions.is_empty(), "coinbase-only block");
+            }
+            assert!(matches!(
+                query.transaction(&txid),
+                Err(TxQueryError::Unavailable(
+                    TxUnavailableCause::CapabilityDisabled(IndexCapability::TxLookup)
+                ))
+            ));
+            Ok(())
+        }
+
         #[test]
         fn script_index_builds_without_advertising_core_txindex() -> Result<(), TestError> {
             let dir = tempfile::tempdir()?;
@@ -2549,6 +2653,8 @@ mod tests {
             assert!(state.chain_followers().derived_index().is_some());
             assert!(state.derived_index_query().is_none());
             assert!(state.esplora_derived_index_query().is_some());
+            #[cfg(feature = "silent-payments")]
+            assert!(state.tweak_index_query().is_none());
             assert!(state.script_index_query().is_some());
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while !state.data_dir().join("txindex").exists() {
@@ -4048,7 +4154,7 @@ mod tests {
             Ok((dir, state, config))
         }
 
-        // RCV-19
+        // RCV-22
         #[test]
         fn gap_replay_keeps_the_coin_statistics_row_of_the_head() -> Result<(), TestError> {
             use bitcoin_rs_storage::ColumnFamily::UtxoMeta;
@@ -4597,6 +4703,17 @@ mod tests {
 
             let mut reopen = config;
             reopen.storage.prune_target_mb = 0;
+            #[cfg(feature = "silent-payments")]
+            {
+                let mut indexed = reopen.clone();
+                indexed.rpc.silent_payments = true;
+                assert!(matches!(
+                    NodeState::open(indexed, None),
+                    Err(NodeOpenError::Storage(
+                        bitcoin_rs_storage::StorageError::IncompatibleData(_)
+                    ))
+                ));
+            }
             let state = NodeState::open(reopen, None)?;
             assert_eq!(
                 state.storage.stored_prune_height(),

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
-use std::io::{self, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Read as _};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bitcoin_rs_consensus::latch::{LatchReader, LatchWriter};
 use bitcoin_rs_consensus::primitives::BlockHash;
 use bitcoin_rs_wire::mining::MiningControl;
 use bitcoin_rs_wire::mining::pool::ledger::MinerId;
@@ -15,15 +15,25 @@ use bitcoin_rs_wire::mining::pool::stratum::sv2::{
     ERROR_CODE_SUBMIT_SHARES_STALE_SHARE, Event, Limits, MAX_FEED_LEN, PendingBlock, ServerConfig,
 };
 use bitcoin_rs_wire::mining::pool::{BlockStatus, PoolCore, RecordOutcome, ShareTarget};
+use crossbeam_channel::{Receiver, Sender};
+use mio::net::{TcpListener, TcpStream};
+use mio::{Events, Interest, Poll, Token, Waker};
 
 use super::authority;
 use super::ledger::{BlockRecordOutcome, BlockRecordPermit, DeferredCharge, LedgerHost};
 use crate::config::PoolConfig;
-use crate::run::{RunError, loopback_connect_addr};
+use crate::run::RunError;
 
 const CERTIFICATE_VALIDITY: Duration = Duration::new(86_400, 0);
-const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SHARDS: usize = 2;
+const ADMISSION_QUEUE: usize = 32;
+const ADMISSION_BATCH: usize = 8;
+const READY_BATCH: usize = 64;
+const WRITE_QUANTUM: usize = 16 * 1024;
+const WAKE: Token = Token(0);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(100);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -40,7 +50,7 @@ const DEFERRED_RESUBMIT_ATTEMPTS: u32 = 5;
 
 struct BlockPipeline<'a> {
     permit: &'a mut Option<BlockRecordPermit>,
-    deferred: &'a mut Vec<DeferredBlock>,
+    deferred: &'a mut VecDeque<DeferredBlock>,
 }
 
 fn settle_one_deferred(
@@ -85,56 +95,39 @@ fn settle_one_deferred(
 }
 
 pub(crate) struct Sv2Service {
-    cancel: bitcoin_rs_consensus::latch::LatchWriter,
+    cancel: LatchWriter,
     listener: Option<JoinHandle<()>>,
-    connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    worker_panicked: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+    worker_panicked: bool,
 }
 
 impl Sv2Service {
     pub(crate) fn stop(&self) {
         self.cancel.trigger();
     }
+
     pub(crate) fn stop_join(&mut self, deadline: Instant) -> Result<(), RunError> {
         self.stop();
         wait_until_finished(self.listener.as_ref(), deadline, "SV2 listener")?;
-        if let Some(listener) = self.listener.take() {
-            listener
-                .join()
-                .map_err(|_| RunError::PoolSv2ListenerPanicked)?;
-        }
-
-        loop {
-            let all_finished = self
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .all(JoinHandle::is_finished);
-            if all_finished {
-                break;
-            }
+        while self.workers.iter().any(|worker| !worker.is_finished()) {
             if Instant::now() >= deadline {
                 return Err(RunError::PoolSv2ConnectionJoinTimeout);
             }
             thread::sleep(
-                ACCEPT_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                JOIN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
             );
         }
-        let mut panicked = self.worker_panicked.load(Ordering::Acquire);
-        for connection in self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-        {
-            if connection.join().is_err() {
-                panicked = true;
-                self.worker_panicked.store(true, Ordering::Release);
-                tracing::warn!("SV2 connection thread panicked");
+        let listener_panicked = self.listener.take().is_some_and(|h| h.join().is_err());
+        for worker in self.workers.drain(..) {
+            if worker.join().is_err() {
+                self.worker_panicked = true;
+                log::warn!("SV2 connection worker panicked");
             }
         }
-        if panicked {
+        if listener_panicked {
+            return Err(RunError::PoolSv2ListenerPanicked);
+        }
+        if self.worker_panicked {
             return Err(RunError::PoolSv2ConnectionPanicked);
         }
         Ok(())
@@ -143,10 +136,7 @@ impl Sv2Service {
     pub(crate) fn abandon(&mut self) {
         self.stop();
         let _listener = self.listener.take();
-        self.connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.workers.clear();
     }
 }
 
@@ -156,13 +146,8 @@ impl Drop for Sv2Service {
         if let Some(listener) = self.listener.take() {
             let _ = listener.join();
         }
-        for connection in self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-        {
-            let _ = connection.join();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
     }
 }
@@ -196,44 +181,38 @@ struct Sv2Services {
     control: Arc<dyn MiningControl>,
 }
 
-struct ConnectionWorkerArgs {
+struct Endpoint {
+    authority: AuthorityKeypair,
+    config: ServerConfig,
+    services: Sv2Services,
+}
+
+struct Incoming {
     stream: TcpStream,
     peer: SocketAddr,
     permit: ConnectionPermit,
-    authority: Arc<AuthorityKeypair>,
-    server_config: ServerConfig,
-    services: Sv2Services,
-    cancel: bitcoin_rs_consensus::latch::LatchReader,
 }
 
-fn spawn_connection_worker(
-    args: ConnectionWorkerArgs,
-    connections: &Arc<Mutex<Vec<JoinHandle<()>>>>,
-) {
-    let ConnectionWorkerArgs {
-        stream,
-        peer,
-        permit,
-        authority,
-        server_config,
-        services,
-        cancel,
-    } = args;
-    match thread::Builder::new()
-        .name(format!("pool-sv2-{}", peer.ip()))
-        .spawn(move || {
-            let _permit = permit;
-            if let Err(error) =
-                serve_connection(stream, &authority, server_config, &services, &cancel)
-            {
-                tracing::debug!(peer = %peer, %error, "SV2 connection closed");
+struct Ingress {
+    sender: Sender<Incoming>,
+    wake: Arc<Waker>,
+}
+
+impl Ingress {
+    fn dispatch(shards: &mut VecDeque<Self>, mut incoming: Incoming) {
+        shards.rotate_left(1);
+        for shard in shards {
+            match shard.sender.try_send(incoming) {
+                Ok(()) => {
+                    if let Err(error) = shard.wake.wake() {
+                        log::warn!("could not wake SV2 worker: {error}");
+                    }
+                    return;
+                }
+                Err(error) => incoming = error.into_inner(),
             }
-        }) {
-        Ok(handle) => connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(handle),
-        Err(error) => tracing::warn!(peer = %peer, %error, "could not spawn SV2 connection worker"),
+        }
+        log::debug!("SV2 admission queues full for {}", incoming.peer);
     }
 }
 
@@ -242,7 +221,7 @@ pub(crate) fn start(
     core: Arc<PoolCore>,
     ledger: Arc<LedgerHost>,
     control: Arc<dyn MiningControl>,
-    cancel: bitcoin_rs_consensus::latch::LatchReader,
+    cancel: LatchReader,
     limiter: Arc<ConnectionLimiter>,
 ) -> Result<Sv2Service, RunError> {
     let bind = config.sv2_bind.ok_or(RunError::PoolSv2BindMissing)?;
@@ -250,270 +229,541 @@ pub(crate) fn start(
         .sv2_authority_key
         .as_deref()
         .ok_or(RunError::PoolSv2AuthorityKeyMissing)?;
-    let authority = Arc::new(
-        authority::load(key_path).map_err(|source| RunError::PoolSv2AuthorityKey { source })?,
-    );
+    let authority =
+        authority::load(key_path).map_err(|source| RunError::PoolSv2AuthorityKey { source })?;
     let listener =
         TcpListener::bind(bind).map_err(|source| RunError::PoolSv2Bind { bind, source })?;
-    let local_addr = listener
-        .local_addr()
+    let server_config = make_server_config(Arc::clone(&ledger), config.share_target);
+    start_listener(
+        listener,
+        Endpoint {
+            authority,
+            config: server_config,
+            services: Sv2Services {
+                core,
+                ledger,
+                control,
+            },
+        },
+        cancel,
+        limiter,
+    )
+}
+
+fn start_listener(
+    mut listener: TcpListener,
+    endpoint: Endpoint,
+    cancel: LatchReader,
+    limiter: Arc<ConnectionLimiter>,
+) -> Result<Sv2Service, RunError> {
+    let mut service = Sv2Service {
+        cancel: cancel.child(),
+        listener: None,
+        workers: Vec::with_capacity(SHARDS),
+        worker_panicked: false,
+    };
+    let poll = Poll::new()?;
+    poll.registry()
+        .register(&mut listener, Token(1), Interest::READABLE)
         .map_err(|source| RunError::PoolSv2Nonblocking { source })?;
-    let connect_addr = loopback_connect_addr(local_addr);
-    let service_cancel = cancel.child();
-    let thread_cancel = service_cancel.reader();
-    let cancel_hook = thread_cancel.on_cancel(move || {
-        let _ = TcpStream::connect(connect_addr);
+    let wake = Arc::new(Waker::new(poll.registry(), WAKE)?);
+    let listener_wake = Arc::clone(&wake);
+    let cancel = service.cancel.reader();
+    let guard = cancel.on_cancel(move || {
+        let _ = wake.wake();
     });
-
-    let connections = Arc::new(Mutex::new(Vec::new()));
-    let thread_connections = Arc::clone(&connections);
-    let worker_panicked = Arc::new(AtomicBool::new(false));
-    let thread_panicked = Arc::clone(&worker_panicked);
-    let initial_target = config.share_target;
-
+    let endpoint = Arc::new(endpoint);
+    let mut shards = VecDeque::with_capacity(SHARDS);
+    for index in 0..SHARDS {
+        let (ingress, worker) = spawn_shard(index, Arc::clone(&endpoint), service.cancel.reader())?;
+        service.workers.push(worker);
+        shards.push_back(ingress);
+    }
     let listener_thread = thread::Builder::new()
         .name("pool-sv2-listener".to_owned())
         .spawn(move || {
-            let _guard = cancel_hook;
-            while !thread_cancel.is_triggered() {
-                match listener.accept() {
-                    Ok((stream, peer)) => {
-                        if thread_cancel.is_triggered() {
-                            break;
-                        }
-                        reap_finished(&thread_connections, &thread_panicked);
-                        let Ok(permit) = limiter.try_admit(peer.ip()) else {
-                            drop(stream);
-                            continue;
-                        };
-                        let server_config = make_server_config(Arc::clone(&ledger), initial_target);
-                        let conn_writer = thread_cancel.child();
-                        let cancel = conn_writer.reader();
-                        let services = Sv2Services {
-                            core: Arc::clone(&core),
-                            ledger: Arc::clone(&ledger),
-                            control: Arc::clone(&control),
-                        };
-                        spawn_connection_worker(
-                            ConnectionWorkerArgs {
-                                stream,
-                                peer,
-                                permit,
-                                authority: Arc::clone(&authority),
-                                server_config,
-                                services,
-                                cancel,
-                            },
-                            &thread_connections,
-                        );
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => {
-                        if !thread_cancel.is_triggered() {
-                            tracing::error!(%error, "SV2 listener failed");
-                        }
-                        break;
-                    }
-                }
+            let _wake = listener_wake;
+            let _guard = guard;
+            let admissions = Admissions { shards, limiter };
+            if let Err(error) = accept_clients(poll, || listener.accept(), admissions, &cancel) {
+                log::error!("SV2 listener failed: {error}");
             }
         })
         .map_err(|source| RunError::PoolSv2ListenerSpawn { source })?;
-
-    Ok(Sv2Service {
-        cancel: service_cancel,
-        listener: Some(listener_thread),
-        connections,
-        worker_panicked,
-    })
+    service.listener = Some(listener_thread);
+    Ok(service)
 }
 
-fn process_deferred_blocks(
-    deferred: &mut Vec<DeferredBlock>,
-    ledger: &LedgerHost,
-    control: &dyn MiningControl,
-    connection: &mut Connection,
-    core: &PoolCore,
-) -> bool {
-    let deferred_before = deferred.len();
-    let mut still_deferred = Vec::with_capacity(deferred.len());
-    for entry in std::mem::take(deferred) {
-        if let Some(waiter) = settle_one_deferred(entry, ledger, control, connection, core) {
-            still_deferred.push(waiter);
+fn spawn_shard(
+    index: usize,
+    endpoint: Arc<Endpoint>,
+    cancel: LatchReader,
+) -> Result<(Ingress, JoinHandle<()>), RunError> {
+    let poll = Poll::new()?;
+    let wake = Arc::new(Waker::new(poll.registry(), WAKE)?);
+    let (sender, receiver) = crossbeam_channel::bounded(ADMISSION_QUEUE);
+    let worker_wake = Arc::clone(&wake);
+    let guard = cancel.on_cancel(move || {
+        let _ = worker_wake.wake();
+    });
+    let worker = thread::Builder::new()
+        .name(format!("pool-sv2-{index}"))
+        .spawn(move || {
+            let _guard = guard;
+            if let Err(error) = serve_shard(poll, receiver, &endpoint, &cancel) {
+                log::error!("SV2 worker poll failed: {error}");
+            }
+        })
+        .map_err(|source| RunError::PoolSv2ListenerSpawn { source })?;
+    Ok((Ingress { sender, wake }, worker))
+}
+
+struct Admissions {
+    shards: VecDeque<Ingress>,
+    limiter: Arc<ConnectionLimiter>,
+}
+
+fn accept_needs_backoff(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+
+        return matches!(code, WSAEMFILE | WSAENOBUFS);
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        use rustix::io::Errno;
+
+        return [
+            Errno::PROTO,
+            Errno::NOPROTOOPT,
+            Errno::HOSTDOWN,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Errno::NONET,
+            Errno::OPNOTSUPP,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+        ]
+        .iter()
+        .any(|errno| errno.raw_os_error() == code);
+    }
+    false
+}
+
+fn accept_clients(
+    mut poll: Poll,
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    mut admissions: Admissions,
+    cancel: &LatchReader,
+) -> io::Result<()> {
+    use io::ErrorKind;
+
+    let mut events = Events::with_capacity(2);
+    while !cancel.is_triggered() {
+        match poll.poll(&mut events, Some(MAINTENANCE_INTERVAL)) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        }
+        while !cancel.is_triggered() {
+            let (stream, peer) = match accept() {
+                Ok(accepted) => accepted,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) if accept_needs_backoff(&error) => {
+                    log::warn!("SV2 accept failed; retrying after backoff: {error}");
+                    let _ = cancel.closed().recv_timeout(ACCEPT_ERROR_BACKOFF);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Ok(permit) = admissions.limiter.try_admit(peer.ip()) {
+                Ingress::dispatch(
+                    &mut admissions.shards,
+                    Incoming {
+                        stream,
+                        peer,
+                        permit,
+                    },
+                );
+            }
         }
     }
-    *deferred = still_deferred;
-    deferred.len() != deferred_before
-}
-
-fn flush_transmit(
-    transmit: &mut PendingTransmit,
-    connection: &mut Connection,
-    stream: &mut TcpStream,
-) -> Result<bool, RunError> {
-    transmit.fill(connection);
-    let pending_bytes = transmit.remaining();
-    transmit.flush(stream)?;
-    Ok(pending_bytes != transmit.remaining())
-}
-
-fn read_connection_input(
-    stream: &mut TcpStream,
-    connection: &Connection,
-    input: &mut [u8],
-) -> Result<Option<usize>, RunError> {
-    let read_len = connection.read_hint().clamp(1, MAX_FEED_LEN);
-    match stream.read(&mut input[..read_len]) {
-        Ok(0) => Ok(None),
-        Ok(length) => Ok(Some(length)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(Some(0))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn configure_connection_stream(stream: &TcpStream) -> Result<(), RunError> {
-    stream.set_nodelay(true)?;
-    stream
-        .set_read_timeout(Some(SOCKET_POLL_INTERVAL))
-        .map_err(|source| RunError::PoolSv2Nonblocking { source })?;
-    stream
-        .set_write_timeout(Some(SOCKET_POLL_INTERVAL))
-        .map_err(|source| RunError::PoolSv2Nonblocking { source })?;
     Ok(())
 }
 
-fn process_connection_turn(
-    connection: &mut Connection,
-    services: &Sv2Services,
-    accounts: &mut HashMap<u32, MinerId>,
-    pipeline: BlockPipeline<'_>,
-    input: &[u8],
-) -> Result<bool, RunError> {
-    services
-        .core
-        .with_job_book(|book| connection.feed(input, book))?;
-    let events_before = connection.session().pending_acks();
-    handle_events(
-        connection,
-        &services.core,
-        &services.ledger,
-        &*services.control,
-        accounts,
-        pipeline,
-    )?;
-    let expired = services.core.with_job_book(|book| {
-        connection
-            .session_mut()
-            .expire_tickets(book, Instant::now())
-    });
-    if !expired.is_empty() {
-        tracing::debug!(count = expired.len(), "SV2 pending tickets expired");
-    }
-    Ok(events_before != connection.session().pending_acks() || !expired.is_empty())
+struct Shard<'a> {
+    endpoint: &'a Endpoint,
+    clients: HashMap<Token, Client<'a>>,
+    next: usize,
+    ready: VecDeque<Token>,
+    maintenance: Instant,
 }
 
-fn serve_connection(
-    mut stream: TcpStream,
-    authority: &AuthorityKeypair,
-    config: ServerConfig,
-    services: &Sv2Services,
-    cancel: &bitcoin_rs_consensus::latch::LatchReader,
-) -> Result<(), RunError> {
-    configure_connection_stream(&stream)?;
-    let stream_clone = stream.try_clone()?;
-    let _guard = cancel.on_cancel(move || {
-        let _ = stream_clone.shutdown(std::net::Shutdown::Both);
-    });
-    let mut connection = services
-        .core
-        .with_job_book(|book| Connection::accept(authority, CERTIFICATE_VALIDITY, config, book))
-        .map_err(|source| RunError::PoolSv2ConnectionAccept { source })?;
-    let mut accounts = HashMap::new();
-    let mut input = vec![0; MAX_FEED_LEN];
-    let mut buffered_input = None;
-    let mut deferred: Vec<DeferredBlock> = Vec::new();
-    let mut transmit = PendingTransmit::default();
-    let start = Instant::now();
-    let mut last_progress = start;
-    let result = (|| -> Result<(), RunError> {
-        while !cancel.is_triggered() && !connection.is_closing() {
-            if !connection.session().is_open() && start.elapsed() >= HANDSHAKE_TIMEOUT {
-                return Err(RunError::PoolSv2HandshakeTimeout);
-            }
-            if last_progress.elapsed() >= IDLE_TIMEOUT {
-                return Err(RunError::PoolSv2IdleTimeout);
-            }
-            if process_deferred_blocks(
-                &mut deferred,
-                &services.ledger,
-                &*services.control,
-                &mut connection,
-                &services.core,
-            ) {
-                last_progress = Instant::now();
-            }
-            if close_for_consensus_quarantine(&mut connection, &services.core) {
-                let _ = flush_transmit(&mut transmit, &mut connection, &mut stream);
-                break;
-            }
-            announce_current_job(&mut connection, &services.core)?;
-            if flush_transmit(&mut transmit, &mut connection, &mut stream)? {
-                last_progress = Instant::now();
-            }
+impl Shard<'_> {
+    fn admit(&mut self, poll: &Poll, incoming: Incoming) -> Result<(), RunError> {
+        let token = Token(self.next);
+        self.next = self.next.wrapping_add(1).max(1);
+        if self.clients.contains_key(&token) {
+            return Ok(());
+        }
+        let mut client = Client::new(incoming, self.endpoint)?;
+        poll.registry()
+            .register(&mut client.stream, token, Interest::READABLE)?;
+        self.clients.insert(token, client);
+        Ok(())
+    }
 
-            if buffered_input.is_none() {
-                match read_connection_input(&mut stream, &connection, &mut input)? {
-                    None => break,
-                    Some(0) => continue,
-                    Some(length) => {
-                        buffered_input = Some(length);
-                        last_progress = Instant::now();
-                    }
-                }
-            }
-
-            let Some(block_permit) = services.ledger.try_reserve_block_slot() else {
-                crossbeam_channel::select! {
-                    recv(cancel.closed()) -> _ => break,
-                    recv(crossbeam_channel::after(SOCKET_POLL_INTERVAL)) -> _ => continue,
-                }
-            };
-            let mut block_permit = Some(block_permit);
-            let length = buffered_input
-                .take()
-                .ok_or(RunError::PoolSv2BufferedInputMissing)?;
-            let pipeline = BlockPipeline {
-                permit: &mut block_permit,
-                deferred: &mut deferred,
-            };
-            if process_connection_turn(
-                &mut connection,
-                services,
-                &mut accounts,
-                pipeline,
-                &input[..length],
-            )? {
-                last_progress = Instant::now();
-            }
-            if flush_transmit(&mut transmit, &mut connection, &mut stream)? {
-                last_progress = Instant::now();
+    fn schedule(&mut self, events: &Events) {
+        for event in events {
+            let token = event.token();
+            if let Some(client) = self.clients.get_mut(&token)
+                && client.interest.is_some()
+            {
+                client.readable |=
+                    event.is_readable() || event.is_read_closed() || event.is_error();
+                client.enqueue(token, &mut self.ready);
             }
         }
+        let now = Instant::now();
+        if now >= self.maintenance {
+            self.maintenance = now + MAINTENANCE_INTERVAL;
+            for (&token, client) in &mut self.clients {
+                client.maintenance = true;
+                client.enqueue(token, &mut self.ready);
+            }
+        }
+    }
+
+    fn run_ready(&mut self, poll: &Poll, input: &mut [u8], cancel: &LatchReader) {
+        for _ in 0..self.ready.len().min(READY_BATCH) {
+            if cancel.is_triggered() {
+                break;
+            }
+            let Some(token) = self.ready.pop_front() else {
+                break;
+            };
+            let Some(client) = self.clients.get_mut(&token) else {
+                continue;
+            };
+            client.queued = false;
+            match client.turn(poll, token, input) {
+                Ok(Turn::Again) => client.enqueue(token, &mut self.ready),
+                Ok(Turn::Wait | Turn::WaitPermit) => {}
+                Ok(Turn::Close) => {
+                    self.clients.remove(&token);
+                }
+                Err(error) => {
+                    log::debug!("SV2 connection closed for {}: {error}", client.peer);
+                    self.clients.remove(&token);
+                }
+            }
+        }
+    }
+}
+
+fn serve_shard(
+    mut poll: Poll,
+    receiver: Receiver<Incoming>,
+    endpoint: &Endpoint,
+    cancel: &LatchReader,
+) -> io::Result<()> {
+    let mut shard = Shard {
+        endpoint,
+        clients: HashMap::new(),
+        next: 1,
+        ready: VecDeque::new(),
+        maintenance: Instant::now() + MAINTENANCE_INTERVAL,
+    };
+    let mut events = Events::with_capacity(READY_BATCH);
+    let mut input = vec![0; MAX_FEED_LEN];
+    while !cancel.is_triggered() {
+        let timeout = if shard.ready.is_empty() && receiver.is_empty() {
+            shard.maintenance.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        match poll.poll(&mut events, Some(timeout)) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        }
+        for incoming in receiver.try_iter().take(ADMISSION_BATCH) {
+            if cancel.is_triggered() {
+                return Ok(());
+            }
+            let peer = incoming.peer;
+            if let Err(error) = shard.admit(&poll, incoming) {
+                log::debug!("SV2 admission failed for {peer}: {error}");
+            }
+        }
+        shard.schedule(&events);
+        shard.run_ready(&poll, &mut input, cancel);
+    }
+    Ok(())
+}
+
+enum Turn {
+    Wait,
+    WaitPermit,
+    Again,
+    Close,
+}
+
+enum Drain {
+    Quarantined(Instant),
+    Closing(Instant),
+}
+
+struct Client<'a> {
+    services: &'a Sv2Services,
+    stream: TcpStream,
+    peer: SocketAddr,
+    _permit: ConnectionPermit,
+    connection: Connection,
+    accounts: HashMap<u32, MinerId>,
+    deferred: VecDeque<DeferredBlock>,
+    transmit: PendingTransmit,
+    started: Instant,
+    last_progress: Instant,
+    drain: Option<Drain>,
+    queued: bool,
+    readable: bool,
+    interest: Option<Interest>,
+    maintenance: bool,
+}
+
+impl<'a> Client<'a> {
+    fn new(incoming: Incoming, endpoint: &'a Endpoint) -> Result<Self, RunError> {
+        incoming.stream.set_nodelay(true)?;
+        let services = &endpoint.services;
+        let connection = services
+            .core
+            .with_job_book(|book| {
+                Connection::accept(
+                    &endpoint.authority,
+                    CERTIFICATE_VALIDITY,
+                    endpoint.config.clone(),
+                    book,
+                )
+            })
+            .map_err(|source| RunError::PoolSv2ConnectionAccept { source })?;
+        let started = Instant::now();
+        Ok(Self {
+            services,
+            stream: incoming.stream,
+            peer: incoming.peer,
+            _permit: incoming.permit,
+            connection,
+            accounts: HashMap::new(),
+            deferred: VecDeque::new(),
+            transmit: PendingTransmit::default(),
+            started,
+            last_progress: started,
+            drain: None,
+            queued: false,
+            readable: false,
+            interest: Some(Interest::READABLE),
+            maintenance: false,
+        })
+    }
+
+    fn enqueue(&mut self, token: Token, ready: &mut VecDeque<Token>) {
+        if !self.queued {
+            self.queued = true;
+            ready.push_back(token);
+        }
+    }
+
+    fn maintain(&mut self) -> Result<(), RunError> {
+        self.maintenance = false;
+        if let Some(entry) = self.deferred.pop_front() {
+            match settle_one_deferred(
+                entry,
+                &self.services.ledger,
+                &*self.services.control,
+                &mut self.connection,
+                &self.services.core,
+            ) {
+                Some(waiter) => self.deferred.push_back(waiter),
+                None => self.last_progress = Instant::now(),
+            }
+        }
+        if self.connection.session().is_open() {
+            announce_current_job(&mut self.connection, &self.services.core)?;
+        }
         Ok(())
-    })();
-    let _ = transmit.drain(
-        &mut connection,
-        &mut stream,
-        Instant::now() + SOCKET_POLL_INTERVAL,
-    );
-    services.core.with_job_book(|book| connection.release(book));
-    result
+    }
+
+    fn read_one(&mut self, input: &mut [u8]) -> Result<Turn, RunError> {
+        let Some(permit) = self.services.ledger.try_reserve_block_slot() else {
+            return Ok(Turn::WaitPermit);
+        };
+        let read_len = self.connection.read_hint().clamp(1, input.len());
+        let length = match self.stream.read(&mut input[..read_len]) {
+            Ok(0) => return Ok(Turn::Close),
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.readable = false;
+                return Ok(Turn::Wait);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(Turn::Again),
+            Err(error) => return Err(error.into()),
+        };
+        self.last_progress = Instant::now();
+        let services = self.services;
+        services
+            .core
+            .with_job_book(|book| self.connection.feed(&input[..length], book))?;
+        handle_events(
+            &mut self.connection,
+            &services.core,
+            &services.ledger,
+            &*services.control,
+            &mut self.accounts,
+            BlockPipeline {
+                permit: &mut Some(permit),
+                deferred: &mut self.deferred,
+            },
+        )?;
+        if self.connection.session().pending_acks() > 0 {
+            let expired = services.core.with_job_book(|book| {
+                self.connection
+                    .session_mut()
+                    .expire_tickets(book, Instant::now())
+            });
+            if !expired.is_empty() {
+                log::debug!("SV2 pending tickets expired: {}", expired.len());
+            }
+        }
+        Ok(Turn::Again)
+    }
+
+    fn advance(&mut self, input: &mut [u8]) -> Result<Turn, RunError> {
+        if close_for_consensus_quarantine(&mut self.connection, &self.services.core) {
+            return Ok(Turn::Close);
+        }
+        if self.maintenance {
+            self.maintain()?;
+        }
+        if self.connection.is_closing() {
+            return Ok(Turn::Close);
+        }
+        if self.readable {
+            return self.read_one(input);
+        }
+        Ok(Turn::Wait)
+    }
+
+    fn check_deadlines(&self, now: Instant) -> Result<(), RunError> {
+        if let Some(Drain::Closing(deadline) | Drain::Quarantined(deadline)) = self.drain
+            && now >= deadline
+        {
+            return Err(RunError::PoolSv2DrainTimeout);
+        }
+        if !self.connection.session().is_open()
+            && now.duration_since(self.started) >= HANDSHAKE_TIMEOUT
+        {
+            return Err(RunError::PoolSv2HandshakeTimeout);
+        }
+        if now.duration_since(self.last_progress) >= IDLE_TIMEOUT {
+            return Err(RunError::PoolSv2IdleTimeout);
+        }
+        Ok(())
+    }
+
+    fn prepare_output(&mut self, input: &mut [u8]) -> Result<Turn, RunError> {
+        let result = if let Some(Drain::Quarantined(_)) = self.drain {
+            close_for_consensus_quarantine(&mut self.connection, &self.services.core);
+            Ok(Turn::Close)
+        } else {
+            self.advance(input)
+        };
+        self.transmit.bytes = self.connection.take_transmit();
+        if self.transmit.remaining() == 0 {
+            return result;
+        }
+        let turn = result.unwrap_or_else(|error| {
+            log::debug!("SV2 connection draining for {}: {error}", self.peer);
+            Turn::Close
+        });
+        if matches!(turn, Turn::Close) || self.connection.is_closing() {
+            let deadline = match self.drain {
+                Some(Drain::Quarantined(deadline)) => deadline,
+                _ => Instant::now() + MAINTENANCE_INTERVAL,
+            };
+            self.drain = Some(Drain::Closing(deadline));
+        }
+        Ok(turn)
+    }
+
+    fn drive(&mut self, input: &mut [u8]) -> Result<Turn, RunError> {
+        let now = Instant::now();
+        self.check_deadlines(now)?;
+        if self.transmit.remaining() == 0 {
+            let turn = self.prepare_output(input)?;
+            if self.transmit.remaining() == 0 {
+                return Ok(turn);
+            }
+        } else if self.drain.is_none() && self.services.core.is_quarantined() {
+            self.drain = Some(Drain::Quarantined(now + MAINTENANCE_INTERVAL));
+        }
+        let pending = self.transmit.remaining();
+        let turn = self.transmit.flush(&mut self.stream)?;
+        if self.transmit.remaining() < pending {
+            self.last_progress = Instant::now();
+        }
+        if self.transmit.remaining() == 0 && matches!(self.drain, Some(Drain::Closing(_))) {
+            return Ok(Turn::Close);
+        }
+        Ok(turn)
+    }
+
+    fn turn(&mut self, poll: &Poll, token: Token, input: &mut [u8]) -> Result<Turn, RunError> {
+        let turn = self.drive(input)?;
+        let interest = match turn {
+            Turn::Close => return Ok(Turn::Close),
+            Turn::WaitPermit => None,
+            _ if self.transmit.remaining() > 0 => Some(Interest::WRITABLE),
+            _ => Some(Interest::READABLE),
+        };
+        if self.interest == interest {
+            return Ok(turn);
+        }
+        let registry = poll.registry();
+        match (self.interest, interest) {
+            (_, None) => registry.deregister(&mut self.stream)?,
+            (None, Some(next)) => registry.register(&mut self.stream, token, next)?,
+            (Some(_), Some(next)) => registry.reregister(&mut self.stream, token, next)?,
+        }
+        self.interest = interest;
+        Ok(turn)
+    }
+}
+
+impl Drop for Client<'_> {
+    fn drop(&mut self) {
+        self.services
+            .core
+            .with_job_book(|book| self.connection.release(book));
+    }
 }
 
 fn close_for_consensus_quarantine(connection: &mut Connection, core: &PoolCore) -> bool {
@@ -573,7 +823,7 @@ fn handle_block_found(
                 let Some(charge) = charge else {
                     return Err(RunError::PoolSv2DurableReservationMissing);
                 };
-                deferred.push(DeferredBlock {
+                deferred.push_back(DeferredBlock {
                     hash,
                     pending,
                     submission: submitted,
@@ -600,7 +850,7 @@ fn handle_block_found(
                 let Some(charge) = charge else {
                     return Err(RunError::PoolSv2QueuedReservationMissing);
                 };
-                deferred.push(DeferredBlock {
+                deferred.push_back(DeferredBlock {
                     hash,
                     pending,
                     submission: submitted,
@@ -695,34 +945,16 @@ fn handle_events(
                     },
                 )?;
             }
-            Event::SetupRejected { code } => tracing::debug!(code, "SV2 setup rejected"),
+            Event::SetupRejected { code } => log::debug!("SV2 setup rejected: {code}"),
             Event::ChannelOpenRejected { code, .. } => {
-                tracing::debug!(code, "SV2 channel open rejected");
+                log::debug!("SV2 channel open rejected: {code}");
             }
-            Event::ShareRejected { code, .. } => tracing::debug!(code, "SV2 share rejected"),
+            Event::ShareRejected { code, .. } => log::debug!("SV2 share rejected: {code}"),
             Event::SetupCompleted { .. } => {}
         }
     }
     drop(block_permit.take());
     Ok(())
-}
-
-fn reap_finished(connections: &Mutex<Vec<JoinHandle<()>>>, worker_panicked: &AtomicBool) {
-    let mut connections = connections
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut index = 0;
-    while index < connections.len() {
-        if connections[index].is_finished() {
-            let handle = connections.swap_remove(index);
-            if handle.join().is_err() {
-                worker_panicked.store(true, Ordering::Release);
-                tracing::warn!("SV2 connection thread panicked");
-            }
-        } else {
-            index += 1;
-        }
-    }
 }
 
 #[derive(Default)]
@@ -733,65 +965,28 @@ struct PendingTransmit {
 
 impl PendingTransmit {
     fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.offset)
-    }
-}
-
-impl PendingTransmit {
-    fn fill(&mut self, connection: &mut Connection) {
-        if self.offset == self.bytes.len() {
-            self.bytes = connection.take_transmit();
-            self.offset = 0;
-        }
+        self.bytes.len() - self.offset
     }
 
-    fn drain(
-        &mut self,
-        connection: &mut Connection,
-        stream: &mut TcpStream,
-        deadline: Instant,
-    ) -> Result<(), RunError> {
-        loop {
-            self.fill(connection);
-            self.flush(stream)?;
-            self.fill(connection);
-            if self.bytes.is_empty() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(RunError::PoolSv2DrainTimeout);
-            }
-            thread::sleep(ACCEPT_POLL_INTERVAL);
-        }
-    }
-
-    fn flush(&mut self, stream: &mut TcpStream) -> Result<(), RunError> {
-        while self.offset < self.bytes.len() {
-            match stream.write(&self.bytes[self.offset..]) {
-                Ok(0) => {
-                    return Err(
-                        io::Error::new(io::ErrorKind::WriteZero, "SV2 socket closed").into(),
-                    );
+    fn flush(&mut self, stream: &mut impl io::Write) -> io::Result<Turn> {
+        let end = self.offset + self.remaining().min(WRITE_QUANTUM);
+        match stream.write(&self.bytes[self.offset..end]) {
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "SV2 socket closed",
+            )),
+            Ok(written) => {
+                self.offset += written;
+                if self.remaining() == 0 {
+                    self.bytes = Vec::new();
+                    self.offset = 0;
                 }
-                Ok(written) => self.offset += written,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    break;
-                }
-                Err(error) => return Err(error.into()),
+                Ok(Turn::Again)
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Turn::Wait),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Turn::Again),
+            Err(error) => Err(error),
         }
-        if self.offset == self.bytes.len() {
-            self.bytes.clear();
-            self.offset = 0;
-        }
-        Ok(())
     }
 }
 
@@ -806,19 +1001,20 @@ fn wait_until_finished(
                 name: name.to_owned(),
             });
         }
-        thread::sleep(ACCEPT_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        thread::sleep(JOIN_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use crate::pool::ledger::Ledger;
     use binary_sv2::{Encodable, GetSize, Str0255, U256};
@@ -829,6 +1025,7 @@ mod tests {
     use bitcoin_rs_storage::KvStore;
     use bitcoin_rs_wire::context::PoolOperator as _;
     use bitcoin_rs_wire::mining::pool::ledger::{MinerId, PayoutPolicy, PoolConfig};
+    use bitcoin_rs_wire::mining::pool::stratum::sv1::ConnectionLimiter;
     use bitcoin_rs_wire::mining::pool::stratum::sv2::{
         AdmitError, AuthorityKeypair, Connection, FLAG_REQUIRES_STANDARD_JOBS, Limits, ServerConfig,
     };
@@ -1120,9 +1317,8 @@ mod tests {
     }
 
     fn handshake(
-        connection: &mut Connection,
-        core: &PoolCore,
         pinned: [u8; 32],
+        exchange: impl FnOnce(&[u8]) -> Result<Vec<u8>, FixtureError>,
     ) -> Result<Miner, FixtureError> {
         let initiator =
             Handshake::initiator(Initiator::from_raw_k(pinned).map_err(sv2("authority key"))?);
@@ -1130,9 +1326,7 @@ mod tests {
         let mut encoder = NoiseEncoder::new();
         let wire = encoder.encode_handshake(act1);
         let wire: &[u8] = wire.as_ref();
-        core.with_job_book(|book| connection.feed(wire, book))
-            .map_err(sv2("server feed"))?;
-        let reply = connection.take_transmit();
+        let reply = exchange(wire)?;
         let mut decoder = NoiseDecoder::new();
         let mut offset = 0;
         let act2 = loop {
@@ -1238,7 +1432,7 @@ mod tests {
         accounts: HashMap<u32, MinerId>,
         miner: Miner,
         job: Arc<Job>,
-        deferred: Vec<DeferredBlock>,
+        deferred: VecDeque<DeferredBlock>,
         _directory: tempfile::TempDir,
     }
 
@@ -1254,7 +1448,10 @@ mod tests {
             let mut connection = core.with_job_book(|book| {
                 Connection::accept(&authority, Duration::from_secs(3_600), config, book)
             })?;
-            let miner = handshake(&mut connection, &core, *authority.public())?;
+            let miner = handshake(*authority.public(), |wire| {
+                core.with_job_book(|book| connection.feed(wire, book))?;
+                Ok(connection.take_transmit())
+            })?;
             Ok(Self {
                 core,
                 ledger,
@@ -1263,7 +1460,7 @@ mod tests {
                 accounts: HashMap::new(),
                 miner,
                 job,
-                deferred: Vec::new(),
+                deferred: VecDeque::new(),
                 _directory: directory,
             })
         }
@@ -1427,7 +1624,7 @@ mod tests {
         *host.control.submit.lock() = bitcoin_rs_wire::mining::BlockValidationResult::Accepted;
         let entry = host
             .deferred
-            .pop()
+            .pop_front()
             .ok_or(FixtureError::Missing("retained waiter"))?;
         let waiter = super::settle_one_deferred(
             entry,
@@ -1476,7 +1673,7 @@ mod tests {
         *host.control.fail.lock() = None;
         let entry = host
             .deferred
-            .pop()
+            .pop_front()
             .ok_or(FixtureError::Missing("retained waiter"))?;
         let waiter = super::settle_one_deferred(
             entry,
@@ -1499,142 +1696,316 @@ mod tests {
         Ok(())
     }
 
-    // POOL-09
-    #[test]
-    fn reaped_worker_panic_propagates_through_stop_join() {
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
-        use std::time::Instant;
-
-        let connections: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let worker_panicked = Arc::new(AtomicBool::new(false));
-        connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(std::thread::spawn(|| panic!("reaped SV2 worker boom")));
-        while !connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .all(std::thread::JoinHandle::is_finished)
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        super::reap_finished(&connections, &worker_panicked);
-        assert!(
-            worker_panicked.load(Ordering::Acquire),
-            "reap retains the worker panic"
-        );
-        assert!(
-            connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "reaped handle leaves no join for stop_join"
-        );
-        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
-        let mut service = super::Sv2Service {
-            cancel,
-            listener: None,
-            connections,
-            worker_panicked,
-        };
-        let Err(error) = service.stop_join(Instant::now() + Duration::from_secs(5)) else {
-            panic!("reaped panic must fail shutdown");
-        };
-        assert!(
-            error.to_string().contains("panicked"),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    // POOL-09
     #[test]
     fn stop_join_joins_remaining_workers_after_panic() {
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
-        use std::time::Instant;
-
-        let connections: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let worker_panicked = Arc::new(AtomicBool::new(false));
-        {
-            let mut guard = connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push(std::thread::spawn(|| panic!("stop_join SV2 worker boom")));
-            guard.push(std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
-            }));
-        }
-        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let (tx, rx) = crossbeam_channel::bounded(1);
         let mut service = super::Sv2Service {
-            cancel,
+            cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             listener: None,
-            connections: Arc::clone(&connections),
-            worker_panicked: Arc::clone(&worker_panicked),
+            workers: vec![
+                std::thread::spawn(|| panic!("SV2 worker boom")),
+                std::thread::spawn(move || {
+                    let _ = tx.send(());
+                }),
+            ],
+            worker_panicked: false,
         };
-        let Err(error) = service.stop_join(Instant::now() + Duration::from_secs(5)) else {
-            panic!("worker panic must fail shutdown");
-        };
-        assert!(
-            error.to_string().contains("panicked"),
-            "unexpected error: {error:?}"
-        );
-        assert!(
-            worker_panicked.load(Ordering::Acquire),
-            "panic flag survives shutdown"
-        );
-        assert!(
-            connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "stop_join joins every remaining worker"
-        );
+        for _ in 0..2 {
+            assert!(matches!(
+                service.stop_join(Instant::now() + Duration::from_secs(5)),
+                Err(crate::run::RunError::PoolSv2ConnectionPanicked)
+            ));
+            assert!(service.workers.is_empty());
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    fn socket_miner(stream: &mut TcpStream, pinned: [u8; 32]) -> Result<Miner, FixtureError> {
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        handshake(pinned, |wire| {
+            stream.write_all(wire)?;
+            let mut reply = vec![0; INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE];
+            stream.read_exact(&mut reply)?;
+            Ok(reply)
+        })
+    }
+
+    fn receive_until(miner: &mut Miner, stream: &mut TcpStream, msg_type: u8) -> TestResult {
+        let mut input = [0; 512];
+        loop {
+            let n = stream.read(&mut input)?;
+            if n == 0 {
+                return Err(FixtureError::NoFrame(msg_type));
+            }
+            if has(&miner.open(&input[..n])?, msg_type) {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sv2_accept_retries_exhausted_socket_and_buffer_capacity() {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+
+        for code in [WSAEMFILE, WSAENOBUFS] {
+            assert!(super::accept_needs_backoff(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!super::accept_needs_backoff(
+            &std::io::ErrorKind::InvalidInput.into()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sv2_accept_backs_off_for_pending_network_errors_not_broken_listeners() {
+        use rustix::io::Errno;
+
+        for errno in [
+            Errno::NETDOWN,
+            Errno::PROTO,
+            Errno::NOPROTOOPT,
+            Errno::HOSTDOWN,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Errno::NONET,
+            Errno::HOSTUNREACH,
+            Errno::OPNOTSUPP,
+            Errno::NETUNREACH,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+        ] {
+            let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(super::accept_needs_backoff(&error), "{errno:?}");
+        }
+        for errno in [Errno::BADF, Errno::INVAL, Errno::ACCESS] {
+            let error = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(!super::accept_needs_backoff(&error), "{errno:?}");
+        }
     }
 
     #[test]
-    fn sv2_listener_stops_promptly_on_cancellation() -> TestResult {
+    fn sv2_accept_dispatches_after_transient_errors_and_returns_listener_failure() -> TestResult {
+        use std::io::ErrorKind;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, peer) = listener.accept()?;
+        stream.set_nonblocking(true)?;
+        let mut accepts = [
+            Err(ErrorKind::Interrupted.into()),
+            Err(ErrorKind::ConnectionAborted.into()),
+            Err(ErrorKind::ConnectionReset.into()),
+            Err(ErrorKind::NetworkDown.into()),
+            Ok((mio::net::TcpStream::from_std(stream), peer)),
+            Err(ErrorKind::InvalidInput.into()),
+        ]
+        .into_iter();
+        let limiter = Arc::new(ConnectionLimiter::new(1, 1).map_err(sv2("limiter"))?);
         let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
-        let cancel_reader = cancel.reader();
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| FixtureError::Sv2 {
-                stage: "bind",
-                detail: error.to_string(),
-            })?;
-        let local_addr = listener.local_addr().map_err(|error| FixtureError::Sv2 {
-            stage: "local_addr",
-            detail: error.to_string(),
-        })?;
-        let cancel_hook = cancel_reader.on_cancel(move || {
-            let _ = std::net::TcpStream::connect(local_addr);
-        });
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let handle = std::thread::spawn(move || {
-            let _guard = cancel_hook;
-            while !cancel_reader.is_triggered() {
-                match listener.accept() {
-                    Ok((_stream, _peer)) => {
-                        if cancel_reader.is_triggered() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-            let _ = tx.send(());
-        });
-        std::thread::sleep(Duration::from_millis(5));
-        cancel.trigger();
-        let res = rx.recv_timeout(Duration::from_secs(5));
-        assert!(
-            res.is_ok(),
-            "join deadline exceeded: sv2 listener did not exit within 5 seconds"
+        let poll = mio::Poll::new()?;
+        let wake = Arc::new(mio::Waker::new(poll.registry(), super::WAKE)?);
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        wake.wake()?;
+        let start = Instant::now();
+        let result = super::accept_clients(
+            poll,
+            || {
+                accepts
+                    .next()
+                    .unwrap_or_else(|| panic!("retried an invalid listener"))
+            },
+            super::Admissions {
+                shards: VecDeque::from([super::Ingress { sender, wake }]),
+                limiter: Arc::clone(&limiter),
+            },
+            &cancel.reader(),
         );
-        assert!(handle.join().is_ok(), "thread panicked");
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidInput));
+        assert!(start.elapsed() >= super::ACCEPT_ERROR_BACKOFF);
+        let queued = receiver.try_recv().map_err(sv2("queued admission"))?;
+        assert_eq!(queued.peer, client.local_addr()?);
+        assert_eq!(limiter.active(), 1);
+        drop(queued);
+        assert_eq!(limiter.active(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_sv2_admission_sheds_the_new_socket_and_releases_its_permit() -> TestResult {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let limiter = Arc::new(ConnectionLimiter::new(2, 2).map_err(sv2("limiter"))?);
+        let poll = mio::Poll::new()?;
+        let wake = Arc::new(mio::Waker::new(poll.registry(), super::WAKE)?);
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let mut shards = VecDeque::from([super::Ingress { sender, wake }]);
+        let mut front = None;
+        for _ in 0..2 {
+            let socket = TcpStream::connect(addr)?;
+            front.get_or_insert(socket.local_addr()?);
+            let (stream, peer) = listener.accept()?;
+            stream.set_nonblocking(true)?;
+            let permit = limiter.try_admit(peer.ip()).map_err(sv2("admission"))?;
+            super::Ingress::dispatch(
+                &mut shards,
+                super::Incoming {
+                    stream: mio::net::TcpStream::from_std(stream),
+                    peer,
+                    permit,
+                },
+            );
+            assert_eq!(limiter.active(), 1);
+        }
+        let queued = receiver.try_recv().map_err(sv2("queued admission"))?;
+        assert_eq!(Some(queued.peer), front);
+        drop(queued);
+        assert_eq!(limiter.active(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sv2_multiplexes_fragmented_noise_without_starvation_and_stops_promptly() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let ledger = ledger_host(directory.path())?;
+        let control = Arc::new(FakeMiningControl::default());
+        let core = Arc::new(pool_core(&control, &ledger)?);
+        let mut config = server_config(&ledger)?;
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        let seen = Arc::clone(&threads);
+        let admit = config.admit_user;
+        config.admit_user = Arc::new(move |identity| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(std::thread::current().id());
+            admit(identity)
+        });
+        let authority = authority()?;
+        let pinned = *authority.public();
+        let listener = mio::net::TcpListener::bind(([127, 0, 0, 1], 0).into())?;
+        let addr = listener.local_addr()?;
+        let limiter = Arc::new(ConnectionLimiter::new(16, 16).map_err(sv2("limiter"))?);
+        let cancel = bitcoin_rs_consensus::latch::LatchWriter::new();
+        let mut service = super::start_listener(
+            listener,
+            super::Endpoint {
+                authority,
+                config,
+                services: super::Sv2Services {
+                    core,
+                    ledger,
+                    control,
+                },
+            },
+            cancel.reader(),
+            Arc::clone(&limiter),
+        )?;
+        let mut sockets = Vec::new();
+        for _ in 0..4 {
+            let mut stream = TcpStream::connect(addr)?;
+            stream.write_all(&[0])?;
+            sockets.push(stream);
+        }
+        let mut split = TcpStream::connect(addr)?;
+        let mut miner = socket_miner(&mut split, pinned)?;
+        let setup = miner.setup()?;
+        split.write_all(&setup[..3])?;
+        for _ in 0..4 {
+            let mut stream = TcpStream::connect(addr)?;
+            let mut active = socket_miner(&mut stream, pinned)?;
+            let mut requests = active.setup()?;
+            requests.extend_from_slice(&active.open_channel()?);
+            stream.write_all(&requests)?;
+            receive_until(
+                &mut active,
+                &mut stream,
+                MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
+            )?;
+            sockets.push(stream);
+        }
+        split.write_all(&setup[3..])?;
+        receive_until(
+            &mut miner,
+            &mut split,
+            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
+        )?;
+        let worker_count = threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert!((1..4).contains(&worker_count), "one thread per miner");
+        assert_eq!(limiter.active(), sockets.len() + 1);
+        service.stop_join(Instant::now() + Duration::from_secs(2))?;
+        assert_eq!(limiter.active(), 0, "shutdown retained admission permits");
+        Ok(())
+    }
+
+    #[test]
+    fn partial_writes_preserve_ciphertext_and_yield_after_one_quantum() -> TestResult {
+        let mut host = Host::new()?;
+        let setup = host.miner.setup()?;
+        host.core
+            .with_job_book(|book| host.connection.feed(&setup, book))?;
+        let mut transmit = super::PendingTransmit {
+            bytes: host.connection.take_transmit(),
+            offset: 0,
+        };
+        let mut first = [0; 3];
+        transmit.flush(&mut first.as_mut_slice())?;
+        assert!(host.miner.open(&first)?.is_empty());
+        let mut tail = Vec::new();
+        transmit.flush(&mut tail)?;
+        let frames = host.miner.open(&tail)?;
+        assert!(has(&frames, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS));
+        assert_eq!(transmit.remaining(), 0);
+
+        let mut large = super::PendingTransmit {
+            bytes: vec![1; super::WRITE_QUANTUM + 1],
+            offset: 0,
+        };
+        let mut sent = Vec::new();
+        large.flush(&mut sent)?;
+        assert_eq!(sent.len(), super::WRITE_QUANTUM);
+        assert_eq!(large.remaining(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_encrypted_frame_is_rejected_before_buffering_its_body() -> TestResult {
+        use bitcoin_rs_wire::mining::pool::stratum::sv2::{Error, TransportError};
+
+        let host = Host::new()?;
+        let authority = authority()?;
+        let mut config = server_config(&host.ledger)?;
+        config.limits.max_frame_payload = 64;
+        let mut connection = host.core.with_job_book(|book| {
+            Connection::accept(&authority, super::CERTIFICATE_VALIDITY, config, book)
+        })?;
+        let mut miner = handshake(*authority.public(), |wire| {
+            host.core
+                .with_job_book(|book| connection.feed(wire, book))?;
+            Ok(connection.take_transmit())
+        })?;
+        let request = OpenStandardMiningChannel {
+            request_id: 1,
+            user_identity: text("1234567890123456789012345678901234567890")?,
+            nominal_hash_rate: 1.0e12,
+            max_target: U256::from(&[0xff_u8; 32]),
+        };
+        let wire = miner.seal(MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL, false, request)?;
+        let header = &wire[..codec_sv2::ENCRYPTED_SV2_FRAME_HEADER_SIZE];
+        assert!(matches!(
+            host.core
+                .with_job_book(|book| connection.feed(header, book)),
+            Err(Error::Transport(TransportError::FrameTooLarge {
+                limit: 64
+            }))
+        ));
+        assert!(connection.is_closing());
         Ok(())
     }
 }

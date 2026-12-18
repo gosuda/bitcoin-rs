@@ -38,7 +38,7 @@ index worker (crates/index/src/runtime) and RPC/ZMQ consumers
 
 Headers arrive before bodies and are admitted separately. `BlockSync::tick` retires timed-out requests, drains inbound headers, bootstraps genesis when needed, reconciles peer sessions, advances historical work, then drains inbound blocks.
 
-`request_headers_from_eligible` picks a usable peer, and `send_getheaders_tracked` records the request as `AwaitingResponse` with a 5 second timeout. A response before the deadline moves it to `ResponseQueued` without granting height credit (`P2P-05`). A peer page that continues a live presync state passes through `HeadersSyncState::process`. `BlockSync::presync_fork` decides admission for every other nonempty peer page whose first parent is known and valid. A page whose first parent is unknown is refused. A page whose first parent is `Invalid` goes directly to `Chainstate::admit_headers`, which stores none of it. Pages admitted by either path reach `Chainstate::admit_headers`, the final admission check (`P2P-10`, `ARCH-07`).
+`request_headers_from_eligible` picks a usable peer, and `send_getheaders_tracked` records the request as `AwaitingResponse` with a five-second timeout for ordinary requests and a two-minute timeout for chain-sync probes. A response before the deadline moves it to `ResponseQueued` without granting height credit (`P2P-05`). A peer page that continues a live presync state passes through `HeadersSyncState::process`. `BlockSync::presync_fork` decides admission for every other nonempty peer page whose first parent is known and valid. A page whose first parent is unknown is refused. A page whose first parent is `Invalid` goes directly to `Chainstate::admit_headers`, which stores none of it. Pages admitted by either path reach `Chainstate::admit_headers`, the final admission check (`P2P-10`, `ARCH-07`).
 
 A body request follows the header. The header embedded in an inbound body also reaches header admission, so a body cannot arrive without its header (`P2P-06`).
 
@@ -46,7 +46,7 @@ A body request follows the header. The header embedded in an inbound body also r
 
 The peer thread never applies a block. It builds an `InboundBlock`, sends it on a bounded channel, and wakes the sync loop. If the channel is disconnected or the session was cancelled, the block is dropped rather than applied from a stale session.
 
-`BlockStager::insert` deduplicates by hash and returns `AlreadyStaged` for a repeat. It refuses new entries at the retained-byte or received-byte budget and reports `DroppedForRetry`. `drain_expected_prefix` then yields entries in expected-hash order and stops at the first missing hash, so a later block cannot jump an earlier one.
+`BlockStager::insert` in the diagram is the test entry. Production calls `insert_delivery`, which returns `AlreadyStaged` for a duplicate hash. It refuses new entries at the retained-byte or received-byte budget and reports `DroppedForRetry`. `drain_expected_prefix` then yields entries in expected-hash order and stops at the first missing hash, so a later block cannot jump an earlier one.
 
 ## Apply and durable commit
 
@@ -100,7 +100,7 @@ The trace below comes from a regtest node started with `--log-level debug`; its 
 {"timestamp":"2026-11-01T16:44:33.923453Z","level":"DEBUG","fields":{"message":"chainstate: transition held","transition_held_us":"807"},"target":"bitcoin_rs_chain"}
 ```
 
-The order is the contract: apply profile, durable commit receipt, tip publication, follower dispatch, then the transition drops. The block held only a coinbase, so no input scripts ran; `script_dispatch=coinbase_only` records that, not a disabled check.
+The order is the contract: apply profile, durable commit receipt, tip publication, follower dispatch, then the transition drops. The block held only a coinbase, so no input scripts ran. The source emits `script_dispatch = "coinbase_only"` for that case (`crates/chain/src/connect.rs`); that is a dispatch selection, not a disabled check.
 
 ## Tests that pin the flow
 

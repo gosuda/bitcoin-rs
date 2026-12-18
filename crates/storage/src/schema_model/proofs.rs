@@ -1,10 +1,3 @@
-//! Kani formal verification harnesses for the schema epoch 8 lifecycle.
-//!
-//! Models the schema epoch 8 design (`CURRENT_SCHEMA_VERSION = 8`, coins in
-//! the engine `coins` keyspace, snapshot-base checkpoint in place of the archive),
-//! matching live storage in `fs.rs`. Standalone design model proofs under
-//! Hoare/Dijkstra contracts, not an implementation-refinement claim.
-
 use super::{
     Action, HEIGHT_MAX, MarkerClassification, Mode, ModelInputs, NUM_CELLS, NUM_CELLS_U8,
     NUM_HEIGHTS, Outcome, Phase, State, safety, step,
@@ -12,7 +5,7 @@ use super::{
 
 fn any_marker() -> MarkerClassification {
     let val: u8 = kani::any();
-    kani::assume(val < 9);
+    kani::assume(val < 10);
     match val {
         0 => MarkerClassification::Absent,
         1 => MarkerClassification::Malformed,
@@ -21,7 +14,8 @@ fn any_marker() -> MarkerClassification {
         4 => MarkerClassification::RetiredEpoch5,
         5 => MarkerClassification::RetiredEpoch6,
         6 => MarkerClassification::RetiredEpoch7,
-        7 => MarkerClassification::CurrentEpoch8,
+        7 => MarkerClassification::RetiredEpoch8,
+        8 => MarkerClassification::CurrentEpoch9,
         _ => MarkerClassification::FutureEpoch,
     }
 }
@@ -176,6 +170,38 @@ fn init_satisfies_safety() {
 
 // RCV-09
 #[kani::proof]
+fn admission_distinguishes_direct_open_from_offline_conversion() {
+    let inputs = any_inputs();
+    let state = State::init(inputs);
+    match inputs.mode {
+        Mode::NodeAdmission => {
+            let next = step(&state, Action::NodeOpenDirect);
+            assert_eq!(
+                next.engine_opened(),
+                inputs.source_marker == MarkerClassification::CurrentEpoch9
+            );
+        }
+        Mode::OfflineConversion => {
+            let next = step(&state, Action::ConvertAcceptAdmission);
+            let supported = !matches!(
+                inputs.source_marker,
+                MarkerClassification::Absent
+                    | MarkerClassification::Malformed
+                    | MarkerClassification::FutureEpoch
+            );
+            assert_eq!(
+                next.phase == Phase::Copying,
+                supported
+                    && inputs.paths_disjoint
+                    && inputs.dest_initially_empty
+                    && inputs.checkpoint_complete
+            );
+        }
+    }
+}
+
+// RCV-09
+#[kani::proof]
 fn step_preserves_safety_induction() {
     let state = any_state();
     kani::assume(safety(&state));
@@ -192,6 +218,11 @@ fn source_contents_strictly_immutable() {
     let action = any_action();
     let next = step(&state, action);
     assert_eq!(next.source_contents, state.inputs.initial_source_contents);
+    if state.inputs.mode == Mode::OfflineConversion
+        || state.inputs.source_marker != MarkerClassification::Absent
+    {
+        assert_eq!(next.source_marker, state.inputs.source_marker);
+    }
 }
 
 // RCV-10
@@ -213,7 +244,7 @@ fn node_never_opens_wrong_marker() {
     let next = step(&state, action);
     if next.engine_opened() {
         assert_eq!(next.inputs.mode, Mode::NodeAdmission);
-        assert_eq!(next.source_marker, MarkerClassification::CurrentEpoch8);
+        assert_eq!(next.source_marker, MarkerClassification::CurrentEpoch9);
         if next.inputs.source_marker == MarkerClassification::Absent {
             assert!(next.observed_final_sync);
         } else {
@@ -230,7 +261,7 @@ fn output_marker_implies_verified_ingest_replay_durability_and_scratch_removed()
     let action = any_action();
     let next = step(&state, action);
     if next.dest_marker.is_some() {
-        assert_eq!(next.dest_marker, Some(MarkerClassification::CurrentEpoch8));
+        assert_eq!(next.dest_marker, Some(MarkerClassification::CurrentEpoch9));
         assert_eq!(next.dest_cells, next.inputs.initial_source_contents);
         assert_eq!(next.verify_cursor, NUM_CELLS_U8);
         assert_eq!(
@@ -256,7 +287,7 @@ fn success_implies_final_sync() {
     if matches!(next.outcome, Outcome::Success) {
         match next.inputs.mode {
             Mode::OfflineConversion => {
-                assert_eq!(next.dest_marker, Some(MarkerClassification::CurrentEpoch8));
+                assert_eq!(next.dest_marker, Some(MarkerClassification::CurrentEpoch9));
                 assert_eq!(
                     next.dest_coins,
                     next.inputs.oracle_coins(next.inputs.durable_head)
@@ -264,7 +295,7 @@ fn success_implies_final_sync() {
                 assert!(next.observed_final_sync);
             }
             Mode::NodeAdmission => {
-                assert_eq!(next.source_marker, MarkerClassification::CurrentEpoch8);
+                assert_eq!(next.source_marker, MarkerClassification::CurrentEpoch9);
                 if next.inputs.source_marker == MarkerClassification::Absent {
                     assert!(next.observed_final_sync);
                 } else {

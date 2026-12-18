@@ -63,7 +63,7 @@ pub fn write_compact_filter_artifact(
                 reason: "filter hash does not match the filter bytes",
             });
         }
-        if chain_header(&stored.hash, &previous) != stored.header {
+        if crate::segment::format::filter_header(&stored.hash, &previous) != stored.header {
             return Err(IndexBundleError::SourceRow {
                 height,
                 reason: "filter header chain is broken",
@@ -105,13 +105,6 @@ pub fn write_compact_filter_artifact(
         sha256,
         bytes,
     })
-}
-
-pub(super) fn chain_header(filter_hash: &[u8; 32], previous: &[u8; 32]) -> [u8; 32] {
-    let mut input = [0_u8; 64];
-    input[..32].copy_from_slice(filter_hash);
-    input[32..].copy_from_slice(previous);
-    double_sha256(&input).to_le_bytes()
 }
 
 pub(super) fn encode_record(out: &mut impl Write, row: &CompactFilterRow) -> io::Result<u64> {

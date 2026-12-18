@@ -68,11 +68,11 @@ The accepted list for this commit is in the option table in [`crates/node/src/op
 
 ## bitcoin.conf is a small Core subset
 
-`--bitcoin-conf` reads Core-style `key=value` lines and network sections. It understands these keys and nothing else:
+`--bitcoin-conf` reads Core-style `key=value` lines and network sections. The option table maps these keys:
 
-`dbcache`, `prune`, `dnsseed`, `proxy`, `onion`, `i2psam`, `torcontrol`, `i2pacceptincoming`, `proxyrandomize`, `onlynet`, `v2transport`, `rest`, `rpcuser`, `rpcpassword`, `rpccookiefile`, `scripthash-limit`, `txindex`, `blockfilterindex`.
+`minrelaytxfee`, `incrementalrelayfee`, `maxmempool`, `dustrelayfee`, `datacarrier`, `datacarriersize`, `permitbaremultisig`, `limitclustercount`, `limitclustersize`, `dbcache`, `prune`, `dnsseed`, `bind`, `uacomment`, `proxy`, `onion`, `i2psam`, `torcontrol`, `i2pacceptincoming`, `proxyrandomize`, `onlynet`, `v2transport`, `v2only`, `blocksonly`, `deprecatedrpc`, `rpcbind`, `rest`, `rpcuser`, `rpcpassword`, `rpccookiefile`, `scripthash-limit`, `txindex`, `blockfilterindex`.
 
-`listen=0` is the one special form: it clears the P2P listen list. Sections such as `[regtest]` apply only when the selected network matches.
+The parser also handles `listen` separately. `listen=0` clears the P2P listen list. Sections such as `[regtest]` apply only when the selected network matches.
 
 Environment variables follow the TOML key with an uppercase `BITCOIN_RS_` prefix, for example `BITCOIN_RS_DBCACHE_MB`. An unrecognized `BITCOIN_RS_*` variable is skipped. An unrecognized CLI flag is a parse error.
 

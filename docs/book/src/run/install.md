@@ -51,7 +51,7 @@ $ ./target/release/bitcoin-rs --version
 bitcoin-rs daemon version 0.15.0
 ```
 
-The flag runs before any config or data-directory work, so it is safe on a machine with no datadir. The string is this node's own name and workspace version, not Bitcoin Core's version and not Core's license paragraph.
+The flag runs before any config or data-directory work, so it is safe on a machine with no data directory. The string is this node's own name and workspace version, not Bitcoin Core's version and not Core's license paragraph.
 
 ```sh
 $ ./target/release/bitcoin-rs --help
@@ -60,7 +60,7 @@ Run a bitcoin-rs node
 
 The usage line that follows names the program as it was invoked (argv[0]). The rest of the output is the full flag list.
 
-Help output is the authoritative flag list for the binary in front of you. The [command-line reference](../reference/cli.md) mirrors it for this book's commit.
+Help output is the authoritative flag list for the binary in front of you. The [command-line reference](../reference/cli.md) explains the options and their defaults.
 
 ## Docker
 

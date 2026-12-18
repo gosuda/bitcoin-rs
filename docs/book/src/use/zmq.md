@@ -15,7 +15,7 @@ topics = ["hashblock", "hashtx", "rawblock", "rawtx", "sequence"]
 
 `hwm` is optional and defaults to 1,000. An endpoint whose topics include `rawblock` and that does not set `hwm` uses a high-water mark of 16 messages for each subscriber, because one raw block can approach 4 MB; `getzmqnotifications` reports that value for every topic on the socket. The endpoint must be nonempty, must have at least one topic, and may not repeat a topic. The high-water mark must be positive and fit a signed 32-bit send queue. A duplicate endpoint is refused at startup.
 
-The node needs the `zmq` cargo feature. The default binary features include it. A build without it ignores the configured endpoints and reports no notifications.
+The node needs the `zmq` cargo feature. The default binary features include it. A build without it ignores the configured endpoints, publishes no notifications, and does not expose `getzmqnotifications`.
 
 Check what the running node registered:
 
@@ -123,7 +123,7 @@ The block hash matches `getblockhash`; the transaction id matches the coinbase t
 
 ## Use with a block validator
 
-`getzmqnotifications` reports the configured `sequence` endpoint. An unmodified `bip300301_enforcer` can discover it at startup instead of requiring an external publisher or `--node-zmq-addr-sequence`. Bitcoin-rs does not change the `getnetworkinfo` version it reports, so pass `--bitcoin-core-skip-version-check` to an enforcer that rejects unknown versions.
+`getzmqnotifications` reports the configured `sequence` endpoint. An unmodified `bip300301_enforcer` can discover it at startup instead of requiring an external publisher or `--node-zmq-addr-sequence`. `getnetworkinfo.version` encodes the bitcoin-rs release rather than a Bitcoin Core version, so pass `--bitcoin-core-skip-version-check` to an enforcer that rejects unknown versions.
 
 The notification contract is [API-04](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-04-zmq-notification-contract). The sequence topic's role for the enforcer is described in [docs/rest-interface.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rest-interface.md).
 

@@ -12,7 +12,7 @@ $ timeout 5 ./target/release/bitcoin-rs --network regtest --data-dir $DATA \
 
 It starts and names `"backend":"rocksdb"` in the storage line.
 
-The accepted values are `rocksdb` (the default, always compiled), `surrealkv` (when compiled with cargo feature `surrealkv`), and `mdbx` (when compiled with cargo feature `mdbx`). An unknown name is rejected before startup:
+The accepted values are `rocksdb` (the default, always compiled), `surrealkv` (build with `bitcoin-rs-node/surrealkv`), and `mdbx` (build with `bitcoin-rs-node/mdbx`). An unknown name is rejected before startup:
 
 ```sh
 $ ./target/release/bitcoin-rs --storage-backend bogus --network regtest --data-dir $DATA
@@ -29,7 +29,7 @@ $ ./target/release/bitcoin-rs --storage-backend rocksdb --network regtest --data
 Error: unsupported storage backend rocksdb
 ```
 
-In the current runtime, RocksDB is always compiled in, so a separate `--features rocksdb` flag is no longer required. Historical epoch-2 datadirs wrote `chainstate/0.jnl` plus numbered `chainstate/keyspaces/` (`fjall`) or `chainstate/redb.db` (`redb`); current epoch-8 datadirs on the default `rocksdb` backend write native RocksDB files (including `chainstate/CURRENT`).
+In the current runtime, RocksDB is always compiled in, so a separate `--features rocksdb` flag is no longer required. Historical epoch-2 datadirs wrote `chainstate/0.jnl` plus numbered `chainstate/keyspaces/` (`fjall`) or `chainstate/redb.db` (`redb`); current epoch-9 datadirs on the default `rocksdb` backend write native RocksDB files (including `chainstate/CURRENT`).
 
 The backend appears in the startup line:
 
@@ -85,7 +85,7 @@ The process exits with status 1. Pruning keeps a reorg safety margin of 288 bloc
 
 ## Schema and migrations
 
-The authoritative format has one current epoch, `8`, recorded in `CURRENT_SCHEMA`. The node does not migrate, translate, or repair an incompatible directory in place. It refuses to open it and:
+The authoritative format has one current epoch, `9`, recorded in `CURRENT_SCHEMA`. The node does not migrate, translate, or repair an incompatible directory in place. It refuses to open it and:
 
 - preserves the directory untouched,
 - reports `incompatible_schema` when the marker, epoch, or referenced bytes do not match,
@@ -95,13 +95,13 @@ Owner-local state carries its own versions. Rejected mempool snapshots move inta
 
 > **Warning** An epoch change is not an in-place upgrade. Stop all node processes and prevent changes to the source and target trees throughout conversion. Keep the old directory, use a distinct empty destination for each run, and make sure the target has space for the whole converted datadir.
 
-Epochs 3 through 7 convert to epoch 8 in one run. The converter rewrites uncompressed block files from epochs 3 through 6 and copies epoch 7 block files byte-for-byte. It recodes undo records to version 3. An undo record keeps its outpoints when the block body is absent.
+Epochs 3 through 8 convert to epoch 9 in one run. Epochs 3 through 6 rewrite uncompressed block files; epoch 7 copies block files byte-for-byte, and epoch 8 copies block files and undo rows byte-for-byte. The converter recodes undo records to version 3 for epochs 3 through 7. An undo record keeps its outpoints when the block body is absent.
 
-An epoch 2 source needs two runs. Run `bitcoin-rs-storage-convert --from <epoch-2-dir> --to <epoch-3-dir> --to-engine rocksdb` and inspect its JSON verification report. Then run `bitcoin-rs-storage-convert --from <epoch-3-dir> --to <epoch-8-dir> --to-engine rocksdb` and inspect that report before switching directories. Do not start the current node on the intermediate epoch 3 directory. A datadir older than epoch 2 or without a marker needs a resync.
+An epoch 2 source needs two runs. Run `bitcoin-rs-storage-convert --from <epoch-2-dir> --to <epoch-3-dir> --to-engine rocksdb` and inspect its JSON verification report. Then run `bitcoin-rs-storage-convert --from <epoch-3-dir> --to <epoch-9-dir> --to-engine rocksdb` and inspect that report before switching directories. Do not start the current node on the intermediate epoch 3 directory. A datadir older than epoch 2 or without a marker needs a resync.
 
 The `3 -> 4` step needs a complete checkpoint and the block bodies and undo rows that replay its suffix to the durable head. It moves the coins from the checkpoint coin image into the engine `Coins` keyspace and publishes an engine-backed checkpoint. If these inputs are absent, use a separate directory and replay from scratch.
 
-The epoch 3 run carries a legacy `chainstate-journal/full-revalidation` marker to the target root. The epoch 4 and 5 runs carry an existing root marker or fall back to the journal marker. The epoch 6, 7, and 8 runs carry the root marker. These paths reject markers larger than 9 bytes. See the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md) for the conversion procedure and [`RCV-09`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md) for the fresh-replay and schema-refusal rule.
+The epoch 3 run carries a legacy `chainstate-journal/full-revalidation` marker to the target root. The epoch 4 and 5 runs carry an existing root marker or fall back to the journal marker. Conversions from epochs 6 through 9 carry the root marker if present. This includes engine changes within epoch 9. These paths reject markers larger than 9 bytes. See the [datadir format policy](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/db-migration.md) for the conversion procedure and [`RCV-09`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md) for the fresh-replay and schema-refusal rule.
 
 ## Next
 

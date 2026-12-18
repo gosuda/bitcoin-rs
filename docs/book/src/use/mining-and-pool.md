@@ -1,6 +1,6 @@
 # Mining and the native pool
 
-Generate solo blocks with `generatetoaddress` or `generateblock`. Run a Stratum V1 or V2 pool only if you built the binary with the `pool` feature and accept that the pool is opt-in and not a production deployment default.
+Use `generatetoaddress` or `generateblock` to solve blocks through RPC. To connect mining hardware, choose solo Stratum V1 for one reward address or a PPLNS pool for shared rewards.
 
 ## Solo generation
 
@@ -53,23 +53,45 @@ On mainnet, template mode requires at least one live peer and a finished initial
 
 ## Native pool prerequisites
 
-The pool combines Stratum V1 and optional Stratum V2 mining listeners with PPLNS accounting and an external payout signer. It is disabled by default and does not enable itself from the build feature. The binary needs `pool`, and an SV2 listener also needs `pool-sv2`.
+Both Stratum modes require the `pool` build feature. PPLNS also supports Stratum V2 with `pool-sv2`. Compiling in the `pool` or `pool-sv2` feature does not enable a listener. The operator must select a mode and an explicit bind.
 
-The head binary used for this book was built without the pool feature, so pool startup could not be exercised here. Its refusal is (with `$DATA` as the node data directory and `$POOL_DATA` as the pool data directory):
+This regtest example shows the refusal from a binary built without `pool`. Here `$DATA` is the node data directory and `$POOL_DATA` is the pool data directory:
 
 ```
 $ ./target/release/bitcoin-rs --network regtest --data-dir $DATA --pool --pool-datadir $POOL_DATA --pool-v1-bind 127.0.0.1:3333 --pool-share-difficulty 1 --pool-window-work 1 --pool-reward-script 76a914751e76e8199196d454941c45d1b3a323f1433bd688ac --mining-payout-address mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r
 Error: --pool requires the pool build feature
 ```
 
-To start a pool you must supply all of these:
+For both solo and pooled SV1, `--pool-share-difficulty` sets the initial difficulty and the minimum for each session. The maximum is 1,024 times the minimum, rounded down to fit 19 digits and capped at `9999999999999999999`. With a setting of `1`, a miner can suggest a difficulty from `1` through `1024` for the next job. SV1 also adjusts to the rate of accepted shares. This policy does not apply to SV2.
+
+## Solo Stratum V1
+
+Use `--pool-solo` with an address you control on the selected network. For regtest, set `SOLO_ADDRESS` to your own regtest address:
+
+```sh
+bitcoin-rs --network regtest --data-dir "$DATA" \
+  --pool-solo "$SOLO_ADDRESS" \
+  --pool-v1-bind 127.0.0.1:3333 --pool-share-difficulty 1
+```
+
+Connect an SV1 miner to `127.0.0.1:3333`. Use a name such as `miner` or `miner.rig1`. Use at most one dot. Each part must be nonempty and contain only ASCII letters, digits, underscores, or hyphens. The listener ignores the password. No account registration is necessary, so restrict access to trusted miners.
+
+The block subsidy and transaction fees go directly to the configured address, not to the worker name. Address validation does not prove ownership. A successful share earns no pool balance. Solo mode has no pool ledger, rounds, payout batches, or accounting RPCs. The usual coinbase maturity and reorg rules still apply.
+
+After a restart, reconnect the miner for fresh work. The node keeps its chain data but not solo sessions, jobs, or duplicate history.
+
+Startup rejects `--pool-solo` with `--pool`, SV2, or any PPLNS ledger or payout setting. Omit `--pool-datadir`, `--pool-window-work`, and `--pool-reward-script`. Remove even an explicit `pool = false` from the configuration file. If you also set `--mining-payout-address`, it must encode the same script as the solo address. The listener permission and connection limits apply in both modes.
+
+## PPLNS setup
+
+Set `--pool` and supply these options:
 
 - A dedicated `--pool-datadir`. The service locks it and opens the selected storage backend under `ledger/`.
 - At least one of `--pool-v1-bind` or `--pool-sv2-bind`. Ports must be nonzero, and the two addresses must differ.
 - `--pool-share-difficulty` as an exact plain-decimal string such as `1` or `0.001`. Zero, signs, and exponent notation are refused.
 - A positive `--pool-window-work` in accepted-share work units, not a share count.
 - `--pool-reward-script` as hexadecimal scriptPubKey bytes, nonempty, at most 10,000 bytes, minimally encoded, and not starting with `OP_RETURN`.
-- An SV2 authority key at `--pool-sv2-authority-key` when an SV2 bind is set. On Unix the file must be mode `0600` and contain a 64-hex BIP340 x-only public key followed by a 64-hex secret, separated by whitespace.
+- An SV2 authority key at `--pool-sv2-authority-key` when an SV2 bind is set. The file contains a 64-hex-digit BIP340 x-only public key followed by a 64-hex-digit secret, separated by whitespace. On Unix, use mode `0600`. On Windows, use the [required owner-only permissions](https://github.com/gosuda/bitcoin-rs/blob/main/docs/pool.md#protect-the-sv2-authority-key).
 
 `--mining-payout-address` is optional. When present its coinbase script MUST match `--pool-reward-script`; startup refuses a mismatch. A reward script with no address form runs without this option. The ledger only credits coinbase outputs matching its configured reward script.
 
@@ -86,7 +108,7 @@ Defaults and bounds:
 | `--pool-min-payout-sat` | 546 | 546 through 2,100,000,000,000,000. |
 | `--pool-max-payout-outputs` | 2,500 | 1 through 2,500. |
 
-Loopback binds are the default expectation. A non-loopback bind requires `--pool-allow-non-loopback`, including a wildcard address. The authority key authenticates the SV2 transport; it is not a payout key.
+A non-loopback bind requires `--pool-allow-non-loopback`, including a wildcard address. The authority key authenticates the SV2 transport; it is not a payout key.
 
 A regtest startup looks like this, with your own paths, address, script, and key file:
 
@@ -103,11 +125,11 @@ bitcoin-rs --network regtest --data-dir /var/lib/bitcoin-rs \
   --pool-reward-script <scriptPubKey-hex>
 ```
 
-Management RPC stays on the authenticated management listener. Pool methods exist only when the feature is compiled. With the runtime off they answer `-32603` (`Pool service is disabled`).
+Management RPC stays on the authenticated management listener. Pool methods exist only when the feature is compiled. In solo mode or with both modes off, the accounting methods answer `-32603` (`Pool service is disabled`).
 
 ## Pool accounting and payouts
 
-Miner logins are decimal account ids, optionally followed by one worker suffix such as `7.rig1`. An account must be registered before admission:
+PPLNS miner logins are decimal account IDs, optionally followed by one worker suffix such as `7.rig1`. An account must be registered before admission:
 
 - `registerpoolaccount [account, script_hex]` registers the payout script for future batches.
 - `getpoolinfo` returns the PPLNS configuration, share count, and the last 20 audit records.
@@ -125,8 +147,8 @@ PPLNS fixes each found block's work window at its solving share. The ledger obse
 
 Once a block is accepted, the job retires immediately. Further shares on it are stale (SV1 error 21, SV2 `stale-share`), and an identical replay is a duplicate (SV1 error 22, SV2 `duplicate-share`). Neither earns a second credit.
 
-Protocol tests do not establish interoperability with a particular miner or proxy. No external miner interoperability is claimed, and deployment or existing-data cutover needs separate approval.
+No external miner interoperability is claimed, and deployment or existing-data cutover needs separate approval.
 
-The operator guide is [docs/pool.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/pool.md). The financial and lifecycle rules are [POOL-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-01-explicit-enablement-and-operator-configuration) through [POOL-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-05-one-mining-owner-and-acknowledgement-boundaries). Solo generation is owned by [API-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-05-solo-mining-generate-path), and template extras by [API-11](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-11-bip22bip23-template-extras).
+The operator guide is [docs/pool.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/pool.md). The mode, admission, authority-key, and acknowledgement rules are [POOL-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-01-explicit-enablement-and-operator-configuration) through [POOL-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md#pool-05-one-mining-owner-and-acknowledgement-boundaries); reward fixing and account registration are `POOL-06`, reorg reconciliation is `POOL-07`, and external-signer payouts are `POOL-08` in the same contract. RPC generation is covered by [API-05](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-05-solo-mining-generate-path), and template extras by [API-11](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-11-bip22bip23-template-extras).
 
 Next: [Mempool policy](mempool-and-policy.md) decides which transactions reach these candidates.
