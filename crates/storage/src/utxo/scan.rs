@@ -252,8 +252,9 @@ impl<'a> UtxoScanPermit<'a> {
             if rows_seen.is_multiple_of(CHECK_INTERVAL) && self.cancelled(&stopping)? {
                 return Ok((false, scan));
             }
-            let (_key, value) = row.map_err(snapshot_error)?;
-            let record = UtxoRecord::from_encoded(value.into_boxed_slice())
+            let (key, value) = row.map_err(snapshot_error)?;
+            let key = crate::CoinKey::from_slice(&key).map_err(snapshot_error)?;
+            let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())
                 .map_err(|error| UtxoScanError::Corrupt(error.to_string()))?;
             for output in record.outputs() {
                 if scan.txouts.is_multiple_of(CHECK_INTERVAL) && self.cancelled(&stopping)? {
@@ -352,11 +353,9 @@ mod tests {
             };
             let index_u64 = u64::try_from(index)
                 .unwrap_or_else(|error| panic!("fixture index fits u64: {error}"));
-            let txid = Hash256::from_le_bytes(&{
-                let mut bytes = [0_u8; 32];
-                bytes[1] = index_u8;
-                bytes
-            });
+            let mut key = [0_u8; 32];
+            key[31] = index_u8;
+            let txid = Hash256::from_le_bytes(&key);
             changes.add(crate::utxo::contract::UtxoAdd::new(
                 OutPoint::new(txid.into(), 0),
                 TxOut {
@@ -381,18 +380,51 @@ mod tests {
             .unwrap_or_else(|error| panic!("snapshot scan: {error}"));
         assert!(complete);
         assert_eq!(scan.txouts, 3);
+        let mut last_key = [0_u8; 32];
+        last_key[31] = 2;
         assert_eq!(
             scan.unspents
                 .iter()
-                .map(|coin| (coin.outpoint.vout, coin.txout.value.to_sat()))
+                .map(|coin| (coin.outpoint, coin.txout.value.to_sat()))
                 .collect::<Vec<_>>(),
-            vec![(0, 10), (0, 12)]
+            vec![
+                (OutPoint::new(Hash256::default().into(), 0), 10),
+                (
+                    OutPoint::new(Hash256::from_le_bytes(&last_key).into(), 0),
+                    12
+                ),
+            ]
         );
         assert_eq!(
             crate::utxo::set::PARSED_RECORD_INSERTIONS.with(|count| count.get()),
             resident_insertions,
             "snapshot scan must not materialize the resident coin image"
         );
+    }
+
+    #[test]
+    fn snapshot_scan_rejects_malformed_keys_even_without_matches()
+    -> Result<(), crate::utxo::UtxoError> {
+        use crate::utxo::record::OwnedUtxoOut;
+
+        let record = UtxoRecord::from_owned_outputs(
+            Hash256::default(),
+            &[OwnedUtxoOut::new(0, 7, vec![0x51], false, 1)],
+        )?;
+        for key in [&[0; 31][..], &[0; 33][..]] {
+            let reader = UtxoReader::fixture_new();
+            reader
+                .fixture_coin_store()
+                .store()
+                .put(ColumnFamily::Coins, key, record.bytes())?;
+            let snapshot = reader.scan_coin_snapshot()?;
+            let permit = reader.reserve_scan()?;
+            assert!(matches!(
+                permit.scan_snapshot(&*snapshot, &BTreeSet::new(), || false),
+                Err(UtxoScanError::Corrupt(_))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

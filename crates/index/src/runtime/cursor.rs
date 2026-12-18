@@ -106,6 +106,9 @@ impl Worker {
             }
             Err(error) => return Err(DerivedIndexWorkerError::Index(error)),
         };
+        if capabilities.contains(crate::IndexCapability::CompactFilters) {
+            self.runtime.notify_filter_readers();
+        }
         Ok(Some(watermark))
     }
 

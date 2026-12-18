@@ -4,7 +4,7 @@ Ownership and proof follow the [contracts precedence rule](README.md). `crates/p
 
 ## Wire surface (checked projection of `COMMANDS`)
 
-Envelope (`wire.rs`): v1 frame is 4-byte magic, 12-byte NUL-padded command, u32 LE length, 4-byte checksum (double-SHA256 prefix), then payload. `MAX_MESSAGE_PAYLOAD` is 4,000,000 bytes on either transport. A v1 header declaring more is refused pre-body. Magic and ports come from `Network` (mainnet 8333, testnet3 18333, testnet4 48333, signet 38333, regtest 18444). Advertised protocol version is `70017` (`PROTOCOL_VERSION`; Core 31.1 uses `70016`). BIP324 v2 is on by default with v1 detection and fallback (`--v2transport=false` pins v1).
+Envelope (`wire.rs`): v1 frame is 4-byte magic, 12-byte NUL-padded command, u32 LE length, 4-byte checksum (double-SHA256 prefix), then payload. `MAX_MESSAGE_PAYLOAD` is 4,000,000 bytes on either transport. A v1 header declaring more is refused pre-body. Magic and ports come from `Network` (mainnet 8333, testnet3 18333, testnet4 48333, signet 38333, regtest 18444). Advertised protocol version is `70017` (`PROTOCOL_VERSION`; Core 31.1 uses `70016`). By default, the node enables BIP324 v2 with v1 detection and fallback (`--v2transport=false` pins v1). The library disables v2 by default for direct callers.
 
 Handshake order: outbound sends `version`, `wtxidrelay` (BIP339), `sendaddrv2` (BIP155), `sendheaders` (BIP130). Inbound answers the same four. Then `verack` completes readiness. BIP434 `feature` announcements go between `version` and `verack`. They go only to peers at 70017 or higher. The post-handshake queue refuses `feature` and `set324alias` as a local caller error (lease cancelled, credit released, never shared backpressure). Stale-tip relay is default-off (`RelayOffers::stale_tip_relay`). When on, one `BIP332` announcement carries the one-byte `prefers_blocks` value. Package relay is default-off. `sendpackages` carries one LE u64 with `PKG_RELAY_PKGTXNS | PKG_RELAY_ANC` bits.
 
@@ -13,14 +13,16 @@ Handshake order: outbound sends `version`, `wtxidrelay` (BIP339), `sendaddrv2` (
 - `services` is `NETWORK|WITNESS`, or `NETWORK_LIMITED|WITNESS` when pruned.
 - `services` includes `P2P_V2` while v2transport is on.
 - `services` includes `COMPACT_FILTERS` only when the filter index is ready.
-- `relay` is true on full-relay, false on block-relay-only.
+- `relay` is true only for a full-relay connection when local `--blocksonly` is off.
 - `user_agent` is `/bitcoin-rs:<version>/`, or `/bitcoin-rs:<version>(<c1>; <c2>)/` when `-uacomment` values are configured (Core's `FormatSubVersion` composition; comments validated against Core's BIP-0014 safe subset at startup and the composed string capped at Core's 256-byte `MAX_SUBVERSION_LENGTH`).
 - `timestamp` is 0 (deviation, unscored by Core 31).
-- `start_height` is current applied tip height.
+- `start_height` is the verified applied height, capped at `i32::MAX`. Without a verified committed tip, it is `0` (P2P-01).
+
+The transaction relay and serving rules below apply to full-relay connections with local transaction relay enabled. P2P-01 specifies the `--blocksonly` exceptions.
 
 | Command | Status | Bound and rule |
 | :--- | :--- | :--- |
-| `version`, `verack` | negotiated | Handshake order above; `verack`-before-`version` disconnects; a `version` below `MIN_PEER_PROTO_VERSION` (31800, Core's value) or above `i32::MAX` (negative in Core's signed field) disconnects the peer without discouragement; duplicate `version` is a handshake-ordering violation (no replacement, no replay; protected connections ignore it under the deadline); non-handshake message pre-readiness disconnects (Core whitelists only `sendtxrcncl`, the one practical divergence). Post-`verack` unknown commands are ignored, connection stays up. |
+| `version`, `verack` | negotiated | Handshake order above; `verack`-before-`version` disconnects; a `version` below `MIN_PEER_PROTO_VERSION` (31800, Core's value) or above `i32::MAX` (negative in Core's signed field) disconnects the peer without discouragement; duplicate `version` is a handshake-ordering violation (no replacement, no replay; protected connections ignore it under the deadline); a non-handshake message before readiness disconnects the peer. The node ignores a valid `sendtxrcncl` offer between `version` and `verack`. Post-`verack` unknown commands are ignored, connection stays up. |
 | `wtxidrelay`, `sendaddrv2`, `sendheaders` | negotiated | BIP339, BIP155, BIP130; sent in handshake, tracked inbound. |
 | `feature` | negotiated | BIP434 draft, BIP324 short ID 37, no Core equivalent. Minimal `CompactSize` framing; id 4 to 80 bytes, data at most 512 bytes, else invalid decoded payload; the first valid `BIP332` (one-byte 0/1) and, on opted-in v2 connections, `BIP333` (any valid data) are retained per peer; unknown ids and invalid data for known ids are ignored; this node advertises printable ASCII (`0x20..=0x7e`) only. |
 | `set324alias` | negotiated, opt-in | BIP333 draft. See P2P-11. Each of at most 255 entries has one ID in 1 to 255 and a 12-byte command field. The count uses minimal `CompactSize`. |
@@ -28,7 +30,7 @@ Handshake order: outbound sends `version`, `wtxidrelay` (BIP339), `sendaddrv2` (
 | `staletip` | negotiated, opt-in | BIP332 draft, no Core equivalent (`staletip.rs`); no fixed BIP324 short ID; BIP333 can assign one on v2. Over-header-limit payload ignored without punishment; other malformed payloads are invalid decoded payloads. Relayed only when the node enabled it, the peer negotiated `BIP332`, and IBD is inactive. |
 | `ping`, `pong` | originated, served, consumed | Ready peers get `pong` with the received `ping` nonce. Each message-loop connection owes its first probe on the first pass after the handshake. VERSION-only feelers exit before that loop. Each admitted probe has a nonzero nonce. Only one probe can be outstanding. A matching `pong` settles it and supplies a nonnegative elapsed time to the connection's minimum-ping eviction protection (P2P-08). An unsolicited or nonzero mismatched `pong` changes no probe. A zero mismatched nonce settles the probe without a sample. Refused probes stay owed under the queue rules below. Later probes require `PING_INTERVAL` (2 min) since the previous probe and send-or-receive silence. Core also probes busy links. Core's separate unanswered-ping timeout is not enforced here. Liveness retains `TIMEOUT_INTERVAL` (20 min) silence expiry. Receive silence starts at the last decoded inbound message. Send silence starts at the last actual socket write. A queued probe is not send activity. |
 | `inv` | consumed | Bound 50,000 vectors (`MAX_INV_PER_MSG`, Core `MAX_INV_SZ`). Missing tx vectors enter the connection-bound owner; only the selected eligible source gets `getdata`; `wtxidrelay` peers get `MSG_WTX` with actual wtxid, others `MSG_TX`; `NODE_WITNESS` sources get `MSG_WITNESS_TX` requests, others `MSG_TX`. IBD never requests tx vectors. Block vectors are never answered with body `getdata` (P2P-07). Outbound block announce falls back to single-block `inv` (`MSG_BLOCK`) past `MAX_BLOCKS_TO_ANNOUNCE` (8) behind the tip. |
-| `getdata` | served | Bound 50,000. `MSG_BLOCK` streams stripped stored blocks, `MSG_WITNESS_BLOCK` witness-preserved (BIP144); tx from the mempool within the admission-sequence cutoff of the last successfully queued transaction `inv` on that connection, then from the most recent early-announced block on a mempool miss (including no cutoff); a held orphan is no serving source; misses from both sources answer `notfound`; block-relay-only peers get tx vectors removed; `MSG_TX` stripped, `MSG_WITNESS_TX`/`MSG_WTX` witness form. `MSG_CMPCT_BLOCK` within 5 of the applied tip gets `cmpctblock`, deeper gets the full witness `block`. Misses trail as one `notfound`; items served in request order. Saturation pauses, never disconnects: no free item slot (4,096 queued) or no room for one worst-case block under the 64 MiB cap; parked `notfound` reserved at exact length; a 20-minute request or hold, or a dead writer, ends the session (aggregate-refused time excluded). |
+| `getdata` | served | Bound 50,000. `MSG_BLOCK` streams stripped stored blocks, `MSG_WITNESS_BLOCK` witness-preserved (BIP144); tx from the mempool within the admission-sequence cutoff of the last successfully queued transaction `inv` on that connection, then from the most recent early-announced block on a mempool miss (including no cutoff); a held orphan is no serving source; misses from both sources answer `notfound`; block-relay-only peers get tx vectors removed; `MSG_TX` stripped, `MSG_WITNESS_TX`/`MSG_WTX` witness form. `MSG_CMPCT_BLOCK` within 5 of the applied tip gets `cmpctblock`, deeper gets the full witness `block`. Misses trail as one `notfound`; items served in request order. Saturation pauses serving and does not disconnect for saturation alone: no free item slot (4,096 queued) or no room for one worst-case block under the 64 MiB cap; parked `notfound` reserved at exact length; a 20-minute request or hold, or a dead writer, ends the session (aggregate-refused time excluded). |
 | `notfound` | tx fallback | Matching tx request releases only its actual source and reconsiders retained alternatives; block entries ignored; same 50,000 bound. |
 | `getheaders` | served | Answered from the active chain: first on-chain locator hash anchors, total miss anchors after genesis, stop hash truncates inclusively, at most 2,000 headers (Core per-message maximum); locator at most 101 hashes (`MAX_LOCATOR_SZ`); empty locator with zero stop answers nothing. |
 | `getblocks` | ignored | Legacy locator request (deviation; Core answers `inv`); same locator bound. |
@@ -39,14 +41,14 @@ Handshake order: outbound sends `version`, `wtxidrelay` (BIP339), `sendaddrv2` (
 | `getaddr` | served | At most 32 retained IPv4/IPv6/Tor-v3/I2P addresses, once per full-relay connection; `sendaddrv2` peers get `addrv2` rows, others legacy `addr`; book-disabled connections stay silent. |
 | `addr`, `addrv2` | consumed | 1,000-entry wire bound; 32-per-connection allowance (1 per 10 s); source-group and routability checks pre-retention; Tor v3 and I2P kept as `addrv2`; Tor v2, CJDNS, unknown families ignored; anonymous Tor circuits supply no learning source. |
 | `feefilter` | applied | BIP133; valid nonnegative thresholds through `MAX_MONEY` filter queued outbound inv; invalid values ignored; never changes admission; 70013+ full-relay peers get rounded local floors on randomized refresh. |
-| `sendcmpct` | negotiated | BIP152; low-bandwidth mode post-`verack`; at most 3 high-bandwidth peers (oldest demoted at cap); Ready high-bandwidth peers get unsolicited `cmpctblock` for new tips with known parent (not in `blocksonly`); early announce allowed for a PoW-valid tip child after the shared [block admission checks](validation-default.md#block-admission-invariants), with no retraction on later connect failure. |
+| `sendcmpct` | negotiated | BIP152; low-bandwidth mode post-`verack`; at most 3 compact-v2 peers that supplied committed blocks on their current connections. Selection favors recent deliveries. An inbound peer cannot displace the last selected outbound peer; ready peers that requested high bandwidth get `cmpctblock` for new tips with known parent, including in `blocksonly` mode; early announce allowed for a PoW-valid tip child after the shared [block admission checks](validation-default.md#block-admission-invariants), with no retraction on later connect failure. |
 | `cmpctblock`, `blocktxn` | sink | Reconstruction only for valid-PoW, non-invalid, known-parent, context-passing headers that beat applied work within 2 above the applied tip or answer an owned body fetch; other announcements route header-only to admission. Bounded per-peer reconstruction over prefilled plus short-ID matches against mempool and a 100-wtxid extra pool (replaced, orphan-held, sub-100,000-byte policy rejects; never coinbase; hint-only); v1 matches txid, v2 wtxid; missing fetched via same-connection `getblocktxn`; duplicate short ID, count mismatch, or bounds failure falls back to full `getdata`; deadline expiry drops silently. Completion re-verifies the txid merkle root (CVE-2012-2459) and rejects coinbaseless 64-byte-tx bodies (CVE-2017-12842), else falls back; verified blocks enter the ordinary pipeline. |
 | `getblocktxn` | served | BIP152; stored non-invalid blocks within 10 of the applied tip answered (including newly stale); deeper uses full-block policy with stale validation and age; unknown blocks unanswered; past-end index on the `blocktxn` path disconnects; empty or non-increasing indexes rejected at the boundary; headroom gate runs pre-load and saturated leaves the request unanswered without disconnect. |
 | `merkleblock`, `filterload`, `filteradd`, `filterclear` | ignored | BIP37; `NODE_BLOOM` never advertised. |
 | `getcfilters`, `getcfheaders`, `getcfcheckpt` | served when enabled and ready | BIP157 basic type 0 only; active-chain stop; at most 1,000 filters or 2,000 hashes; checkpoints at positive 1,000 multiples; headroom-gated streaming; budget-stopped pass parks only the remainder (no replay, stop height pinned); other early stops or moved stops close the connection; unknown, unavailable, oversized unanswered. |
 | `cfilter`, `cfheaders`, `cfcheckpt` | ignored | The node serves filters, never syncs through them. |
 | `reject`, `alert` | decoded only, ignored | `reject` never sent (Core 31 emits none for tx results); `alert` decoded opaque, dead in Core. |
-| `sendtxrcncl` and any other command | unknown | Decoded as `Unknown` under the message policy below (BIP330; the one Core 31 command absent above). |
+| `sendtxrcncl` and any other command | unknown | Between `version` and `verack`, ignore only `sendtxrcncl` with a nonzero little-endian u32 version and a u64 salt (12 bytes). Reject malformed offers. Never negotiate BIP330. Ignore unknown commands after readiness. |
 
 Message policy for an ordinary automatic nonlocal peer:
 - Unknown commands post-readiness are ignored.
@@ -85,6 +87,10 @@ Queue accounting:
 
 - **Owner**: `crates/p2p/src/compat.rs`: 43-command inventory (36 Core commands plus `feature`, four BIP331 package messages, `staletip`, and `set324alias`) and `PINNED_CORE_VERSION` (Core 31.1).
 - **Scope**: `crates/p2p` wire/handshake/FSM/policy, `crates/node/src/p2p/chain_query.rs`, and node network flags.
+- `ConnectionShared::advertised_height` samples `ChainQuery::committed_tip` for each inbound and outbound handshake, including a reconnect. `ActiveChainQuery` checks the applied tip's node hash and its height on the active header chain. A header-only advance cannot raise the advertised height. An absent query or an off-chain applied tip yields zero.
+- `--blocksonly` defaults to off. When on, both handshake directions decline transaction relay and omit `sendpackages`, even if the peer offers it. The peer's `relay` bit cannot override local policy. The node does not request, admit, announce or serve loose transactions over P2P.
+- On full-relay connections in this mode, the listener ignores valid `tx`, `feefilter` and transaction `inv` entries. It removes transaction and `MSG_ANCPKGINFO` vectors from `getdata` before lookup, without `notfound` for removed entries. Mixed messages retain their block entries. Address exchange and block traffic continue. Invalid package traffic keeps its protocol checks. Dedicated block-relay-only connections keep the disconnect rule above.
+- Local checks: `chain_query.rs` covers headers ahead of the applied tip and a tip off the active branch. `listener.rs::both_ends_publish_the_negotiated_v2_session` compares the two advertised heights. The inbound and outbound handshake tests in `handshake.rs` check the relay bit and package offer together.
 - Package ingress charges the lower bound of the heap that a decoded package owns.
 - It sets no hard allocator ceiling.
 - Compact block responses draw a fresh BIP152 serving nonce for each block.
@@ -156,6 +162,9 @@ Queue accounting:
 
 - `crates/p2p` owns sessions and `PeerLease`; `crates/node/src/p2p` owns orchestration over them.
 - `PeerRemote` distinguishes a destination from an anonymous inbound Tor circuit (keeps `ConnectionId`).
+- A static `=onion` bind occupies the only P2P listener in the selected bind list. It requires a numeric loopback socket with a nonzero port. The node and service both call `P2pServiceConfig::validate_onion_listener` before binding. It rejects Tor control, an `onlynet` list that excludes onion, and a proxy or SAM endpoint with the same canonical IP and port. See [P2P compatibility policy](../policies/p2p-compatibility.md#overlay-transports).
+- Each stream on that socket gets an anonymous Tor connection identity. The loopback hop supplies neither an address-book source nor local or `noban` privileges. The tag does not enable outbound onion dialing.
+- Local checks: the `onion_listener_*` cases in `bin/bitcoin-rs/src/config.rs` and `crates/node/src/config.rs` check list precedence, tag syntax, endpoint conflicts and route restrictions.
 - Address book and dial take only `PeerEndpoint`.
 - Netgroup classification MUST NOT rewrite a dial endpoint.
 - Transaction attribution keeps the connection id without a destination.
@@ -184,13 +193,14 @@ Queue accounting:
 - A control-lane probe is the one `Local` refusal that does not cancel: lane-full or dead-writer congestion defers with the probe still owed (Keepalive below).
 - The aggregate never ends a session.
 - Shared-refusal stalls are not keepalive silence, parked-request age, or compact-filter allowance.
-- Keepalive: a message-loop connection's first pass after the handshake owes an immediate `ping` (Core 31.1 `MaybeSendPing` with epoch-initialized `m_ping_start`, both establishments); later probes follow `PING_INTERVAL` (2 min) of send-or-receive silence with a fresh nonce; probes charge the bounded control lane, never the data caps, so a saturated outbound queue neither delays the probe nor loses a data slot to it; a refused probe stays owed until sent, draining ahead of deferred replies once room returns (already-queued data keeps its FIFO order). Send silence is derived from actual writer progress, not queue admission: the writer's stream accounting stamps the lease's shared send-activity clock at the exact point the socket accepts bytes (any accepted write counts, data frames included), the message loop observes that clock each pass, and an admitted-but-unwritten probe never advances it — so with a stalled writer and live inbound traffic the connection still expires `TIMEOUT_INTERVAL` (20 min) after its last actual write, while a healthy writer's writes (probes included) keep resetting it. Refusal classification keeps the clock honest: aggregate (`Shared`) refusals are a stall, lane-full or dead-writer refusals are connection-local congestion that is not, so expiry stays the `TIMEOUT_INTERVAL` (20 min) silence rules of the ping row above and a wire-silent peer whose queue is stuck full still expires. Proof: `crates/p2p/src/listener.rs` (`first_probe_is_owed_immediately`, `probes_owe_one_ping_per_idle_interval`, `a_refused_probe_stays_owed_until_sent`, `refusal_classification_keeps_the_silence_clock_honest`, `an_admitted_probe_is_not_send_activity`), `crates/p2p/src/connection.rs` (`control_lane_charges_no_data_slot_and_keeps_data_capacity`, `a_full_control_lane_refuses_local_and_returns_with_room`, `control_lane_refusal_follows_aggregate_backpressure`), `crates/p2p/src/counters.rs` (`send_activity_advances_only_on_actual_socket_writes` for the stamp-what-the-socket-took wiring the writer-thread clone shares), `crates/p2p/src/listener.rs` (`message_loop_probes_a_fresh_peer_immediately_then_stays_quiet`), `crates/p2p/src/listener.rs` (`blocked_writer_send_silence_expires_despite_inbound_traffic` — a writer that accepts nothing, live inbound pings, an admitted probe: expiry still `TIMEOUT_INTERVAL` after the last actual write; `healthy_writer_actual_writes_reset_the_send_silence_clock`; `tiny_item_flood_pauses_at_the_item_cap_and_drains_in_order` for full data capacity and order under saturation with the probe not lost), and `crates/p2p/src/listener.rs` (`request_deferred_not_reply`) for the refused probe staying owed and draining first.
+- Keepalive: a message-loop connection's first pass after the handshake owes an immediate `ping` (Core 31.1 `MaybeSendPing` with epoch-initialized `m_ping_start`, both establishments); later probes follow `PING_INTERVAL` (2 min) of send-or-receive silence with a fresh nonce. Probes use the bounded control lane, not data slots. A full data lane cannot consume the probe slot, but the aggregate cap still applies. FIFO order can delay an admitted probe behind queued data. A refused probe stays owed until sent, draining ahead of deferred replies once room returns (already-queued data keeps its FIFO order). Send silence is derived from actual writer progress, not queue admission: the writer's stream accounting stamps the lease's shared send-activity clock at the exact point the socket accepts bytes (any accepted write counts, data frames included), the message loop observes that clock each pass, and an admitted-but-unwritten probe never advances it — so with a stalled writer and live inbound traffic the connection still expires `TIMEOUT_INTERVAL` (20 min) after its last actual write, while a healthy writer's writes (probes included) keep resetting it. Refusal classification keeps the clock honest: aggregate (`Shared`) refusals are a stall, lane-full or dead-writer refusals are connection-local congestion that is not, so expiry stays the `TIMEOUT_INTERVAL` (20 min) silence rules of the ping row above and a wire-silent peer whose queue is stuck full still expires. Proof: `crates/p2p/src/listener.rs` (`first_probe_is_owed_immediately`, `probes_owe_one_ping_per_idle_interval`, `a_refused_probe_stays_owed_until_sent`, `refusal_classification_keeps_the_silence_clock_honest`, `an_admitted_probe_is_not_send_activity`), `crates/p2p/src/connection.rs` (`control_lane_charges_no_data_slot_and_keeps_data_capacity`, `a_full_control_lane_refuses_local_and_returns_with_room`, `control_lane_refusal_follows_aggregate_backpressure`), `crates/p2p/src/counters.rs` (`send_activity_advances_only_on_actual_socket_writes` for the stamp-what-the-socket-took wiring the writer-thread clone shares), `crates/p2p/src/listener.rs` (`message_loop_probes_a_fresh_peer_immediately_then_stays_quiet`), `crates/p2p/src/listener.rs` (`blocked_writer_send_silence_expires_despite_inbound_traffic` — a writer that accepts nothing, live inbound pings, an admitted probe: expiry still `TIMEOUT_INTERVAL` after the last actual write; `healthy_writer_actual_writes_reset_the_send_silence_clock`; `tiny_item_flood_pauses_at_the_item_cap_and_drains_in_order` for full data capacity and order under saturation with the probe not lost), and `crates/p2p/src/listener.rs` (`request_deferred_not_reply`) for the refused probe staying owed and draining first.
 - Scheduler keys on connection identity.
 - Each tick runs two sweeps over the live set.
 - A live ready event runs one sweep.
 - A stale event runs none.
 - Every sweep releases window assignments, elections, probe racers, header requests, and deferred body fetches owned outside the live set.
 - A same-address replacement inherits nothing.
+- A start during shutdown or a worker join MUST return the already-started error. After shutdown, the service MUST release any remaining automatic address claims when it joins the bootstrap worker. A later session cannot inherit those claims.
 
 ### `P2P-03`: Demonstrated best-known-height credit and request eligibility
 
@@ -244,7 +254,10 @@ Queue accounting:
 - The download cursor is a scan hint.
 - An unowned frontier behind the hint becomes requestable again, including applied rollback with unchanged headers.
 - Pending and staged bodies keep ownership.
-- A pending frontier with a staged successor can start stall detection at half the staged count limit or half the retained byte limit.
+- With at least two eligible peers, the default scheduler divides the pending window into stripes. The count and byte limits still apply to the entire window.
+- Only a staged descendant of the pending frontier can start its stall timer. A block on a competing branch does not qualify.
+- Before the scheduler measures the interval between frontier deliveries, staging must also reach half the count limit or half the retained byte limit.
+- After that measurement, one staged descendant is sufficient. A busy apply path suppresses blame. The scheduler must observe a full adaptive interval of owner silence before eviction.
 - The body owner timeout scales with active downloaders up to the greater of 20 minutes and one target block interval.
 - Past handshake credit (P2P-03), only a subsequent accepted active-branch announcement grants body capability.
 - Losing the last credited peer MUST NOT require restart or an unsolicited announcement from a survivor.
@@ -312,6 +325,11 @@ Queue accounting:
 
 ### `P2P-07`: Block announcements lead with headers; ingress is bounded twice
 
+- **Outbound announcements**: `BlockAnnouncer` (`crates/node/src/p2p/block_announce.rs`) reconsiders the current committed tip when a connection becomes ready, even if the tip did not change. No proactive announcement runs during IBD.
+- For an unchanged tip, a successful enqueue suppresses repeat announcements only for that connection ID. A disconnect removes that ID. A replacement starts without the previous connection's enqueue record, anchor or high-bandwidth selection. A refused enqueue leaves the latest committed tip eligible for retry.
+- Sending a single-block `inv` does not establish a header anchor. Without a usable anchor, even a `sendheaders` peer gets `inv`. With an anchor, a header announcement must reach the tip in at most eight headers. `--blocksonly` prevents the node from requesting high bandwidth or fetching a compact block. It does not prevent a peer from requesting compact blocks from the node.
+- Local checks distinguish a replacement connection from a surviving connection. Only the replacement receives the unchanged tip again. After a failed send, the retry announces the latest committed tip.
+
 - **Owner**: block branch of `dispatch_inbound_full` (`dispatch.rs`), `BlockSync::announce_block` (`sync.rs`), and `BlockSync::drain_block_announcements` (`sync/headers.rs`).
 - `MSG_BLOCK`/`MSG_WITNESS_BLOCK` invs indicate availability, never body requests.
 - Each inv queues against the announcing connection for the header drain.
@@ -319,9 +337,11 @@ Queue accounting:
 - The header drain asks headers for unknown ones.
 - Bodies come only from header admission plus the download window (Core 31.1 `net_processing.cpp`).
 - Transaction vectors keep relay gate, have-filter, and witness upgrade.
-- The queue holds one entry per connection (first unprocessed wins).
-- While the frontier-owned `getheaders` is outstanding, further unknown announcements wait.
+- The queue holds one entry per connection. A new entry keeps the first hash for peer credit. After the drain credits a known hash, the next unprocessed hash can earn credit even if a header request is pending.
+- If no request is pending and the entry contains only copies of one known hash, the drain sends no request. A different hash before the drain sets a pending header request. Repeats cannot cancel it.
+- While another request owns the frontier, the drain still credits a known first hash. The pending request waits for the owner to release the frontier.
 - The owner never changes mid-flight.
+- Local checks cover repeated and distinct hashes from one connection and credit for a later known hash while another connection owns the request. When two peers announce unknown blocks, one receives `getheaders`. The other waits until the first request clears. These checks do not establish a bound on wait time or fairness under sustained arrivals. The [evidence index](evidence-index.md) lists the tests for `P2P-07`.
 - Near-tip direct fetch: `direct_fetch_announced_tip` asks the proving connection for the body inside the admitting drain (Core `HeadersDirectFetchBlocks` and `CanDirectFetch`).
 - The call proceeds via `send_getdata_for_pending_blocks`.
 - Window budget, per-peer inflight cap, pending ownership, and compact flavor for a single near-tip BIP152 fetch apply unchanged.
@@ -376,11 +396,12 @@ Queue accounting:
 - Unresolved-body quota: hash-unresolvable staged bodies owe admission later (`gate_pending`), capped at `MAX_UNRESOLVED_STAGED_BODIES` (`sync/receive.rs`).
 
 Proof for header ingress:
+- A peer's pong waits for the last header batch from that connection. Cancelling the lease releases the waiter without sending a pong. The listener test checks both outcomes.
 - `crates/node/src/p2p.rs` covers sustained wire and body forwarding into real sync ticks.
 - It covers bounded queue occupancy, body application, full-queue ordering, cancellation, and disconnection.
 - `crates/node/src/p2p/sync.rs` covers message and header work limits.
 - It also covers block application and request scheduling while headers remain queued.
-- `crates/node/src/p2p/sync.rs` test `sufficient_work_chain_syncs_presync_then_redownload` defers a continuation across the batch budget before completing both passes.
+- During presync, a queued continuation waits across a tick without counting as peer silence. The check then completes the redownload without a backlog.
 - These are local behavioral proofs, not a live-network throughput or multi-peer fairness campaign.
 
 ### `P2P-08`: Inbound admission and the outbound service gate
@@ -438,8 +459,8 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 ### `P2P-09`: Block-body service eligibility
 
-- **Owner**: `statically_fanout_eligible` (`download_window.rs`) is the sole block-body service predicate.
-- Request, fan-out, prefix-probe, and cold-front-hedge paths read it.
+- **Owner**: `statically_fanout_eligible` (`download_window.rs`) determines service eligibility for automatic block-body requests.
+- Automatic request, fan-out, prefix-probe, and cold-front-hedge paths read it.
 - None of these paths re-derives a witness rule.
 - It consumes a `BlockDownloadPolicy` (node IBD latch plus requested height).
 - During initial block download only `NODE_NETWORK` qualifies (`net_processing.cpp`).
@@ -450,6 +471,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - Fan-out, probe set, and counted threshold require both clauses.
 - A soft-blocked peer still serves as single-deep-peer last resort.
 - Header requests stay open to every peer above the applied height regardless of services.
+- For an operator-selected peer, `getblockfrompeer` uses the [API-02 rules](external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface). It requires a ready witness peer. It does not apply the automatic peer-selection rules.
 
 ### `P2P-10`: Header presync gates admission on committed work
 
@@ -520,15 +542,18 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - A BIP324 packet contains an encrypted three-byte length field, a sealed one-byte header, sealed payload bytes, and a sixteen-byte authentication tag.
 - Default: node `v2transport` is on (Core default), advertising `NODE_P2P_V2`.
 - `P2pServiceConfig::v2_transport` defaults off for direct library users.
-- Off means all-v1 with no `NODE_P2P_V2`.
+- With node v2 transport off, all connections use v1 and the node omits `NODE_P2P_V2`. Startup rejects `--v2only` with `--v2transport=false`.
 - A v2-key opener failing the v1 magic check disconnects without discouragement (Core wrong-start close, `PeerError::inbound`).
 - Inbound (v2 on): read the first 16 bytes.
-- v1 `version` under own magic goes to the v1 decoder.
+- A v1 `version` under local magic goes to the v1 decoder unless `--v2only` is set. In that mode, the listener closes before replying.
 - v1 `version` under foreign magic is refused.
 - Anything else is a v2 key answered with key plus garbage.
 - Nothing is sent before v1 is ruled out.
-- Outbound (v2 on): manual dials and automatic dials to `NODE_P2P_V2` addresses start v2.
-- A no-byte close retries once over v1, counted as neither failure nor misbehavior.
+- Outbound by default: with v2 enabled, manual dials and automatic dials to `NODE_P2P_V2` addresses start v2. `--v2only` forces v2 on every dial, even without a service hint.
+- `addnode` accepts an optional `v2transport` value. Omission or `null` uses node policy. `false` forces v1. `true` prefers v2, not v2-only. `P2pService::validate_dial_transport` rejects a disabled transport before queue or pin changes (RPC `-8`). `remove` validates but never dials.
+- `OutboundDial::v2_transport` applies to one request. An `add` pin retains its choice across retries until removal. If the requested transport differs from the permanent pin, `onetry` can try the requested policy. It does not change the pin or its retry schedule. It cannot start a second connection to the same destination. A queued notification for a removed pin MUST NOT initiate a connection. Neither changes the node's service flags or another dial's policy.
+- A failed v2 handshake can retry once over v1 only if the peer sent no bytes, the dial is still active and node policy permits v1. The retry counts as neither a failure nor misbehavior.
+- Local checks in `service.rs`: `queued_manual_dials_retry_an_unanswered_v2_handshake_only_when_permitted`, `add_node_transport_conflicts_never_create_a_pin_or_queue_a_dial` and `add_node_transport_is_scoped_to_each_request_and_survives_a_full_queue`.
 - The transport and version handshakes share one 60 s deadline.
 - A peer is never ready before its transport handshake completes.
 - At session start the connection thread keeps the receive half.
@@ -553,6 +578,21 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 - v2 payloads send at most 4,000,000 bytes.
 - Stalled packets retain only received bytes.
 - Proof: Known untyped commands from `CORE_UNTYPED_COMMANDS` keep distinct receive buckets, as the long form does. Truly unknown names map to generic `unknown` and do not reject the alias vector. `crates/p2p/src/transport.rs::bip333_known_untyped_and_unknown_aliases_resolve_for_accounting` sends an alias vector with `sendtxrcncl` and a truly unknown name through the encrypted reader. It checks distinct `sendtxrcncl` accounting against generic `unknown` accounting. `crates/p2p/src/transport.rs::bip333_block_overrides_resolve_before_image_lane_admission` checks that aliased commands resolve before image lane admission. The `test: bitcoin-rs-p2p` profile in `scripts/ci-pr.sh` runs both tests.
+
+### `P2P-12`: Regtest addconnection dials
+
+- **Owner**: `P2pService::add_connection` (`service.rs`, admission and queueing), `spawn_addconnection_dial` and `ConnectionOrigin::AddConnection` (`listener.rs`, dial and lease kind), `PeerLease::addconnection_kind` (`connection.rs`, session label), `addconnection` (`crates/wire/src/handlers/network.rs`, RPC validation).
+- The RPC refuses with `-1` before resolution or dialing when the chain is not regtest, as Core maps the thrown runtime error to `RPC_MISC_ERROR`.
+- `outbound-full-relay` and `addr-fetch` use the full-relay role. `block-relay-only` and `feeler` use the block-relay-only role.
+- Admission MUST count each automatic dial exactly once from dispatch, both in flight and after registration. It MUST count each explicit reservation exactly once. The peer table serializes the count and reservation. An explicit dial keeps the reservation in the queue, during TCP setup and fallback, and through the session. A failure, cancellation, or completed session releases it.
+- Manual sessions use no automatic slots. The full-relay and block-relay limits apply separately. Address fetches and feelers use only the total limit. An automatic probe counts toward the total for explicit admission, but it does not occupy a steady relay slot. A full slot or queue returns `-34`.
+- Transport validation, banned-destination refusal, and disabled-network refusal run before queueing. An inactive network answers success without queueing, as `addnode onetry` does.
+- An explicit dial MUST NOT create a manual pin or schedule a reconnect. A rejected explicit dial does not defer an address-book entry.
+- Explicit dials bypass the address-book queued check and the ordinary-services prefilter. They keep the banned destination check at queue time and at dial time.
+- `getpeerinfo` reports the requested kind for the session. `NetTrace` labels the kind.
+- A feeler uses the existing feeler session. It closes when the remote version arrives. An addr-fetch session always owes one `getaddr`. It appears in `getpeerinfo` but MUST NOT enter the sync or transaction relay candidate set. The address-fetch loop processes addresses, keepalives and transport aliases only. It closes after an `addr` or `addrv2` message with more than one entry, or when the connection is more than five minutes old.
+- An explicit `v2transport=true` dial starts v2 without an address-book service hint. The existing unanswered-v2 fallback retries once over v1. `false` forces v1 unless node policy requires v2. See `P2P-11`.
+- Proof: `addconnection_queues_an_explicit_dial_without_a_pin`, `addconnection_capacity_counts_sessions_and_pending_not_manual_peers`, `transient_dials_use_total_capacity_without_taking_a_relay_slot`, and `explicit_dial_retries_an_unanswered_v2_handshake_over_v1` in `crates/p2p/src/service.rs`; `addr_fetch_ignores_headers_and_inventory_but_answers_ping`, `addr_fetch_disconnects_after_more_than_one_address`, `addr_fetch_expires_without_waiting_for_another_message` in `crates/p2p/src/listener.rs`; `addr_fetch_is_visible_but_does_not_supply_sync_work` in `crates/p2p/src/peer_table.rs`; `missing_parent_probe_skips_address_fetch_connections` in `crates/node/src/p2p/sync/headers.rs`; the `addconnection_*` tests in `crates/wire/src/handlers/network.rs`.
 
 ## P2P synchronization and inbound eviction scope limits
 

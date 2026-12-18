@@ -3,15 +3,72 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use bitcoin::hex::DisplayHex as _;
+use bitcoin_rs_consensus::latch::LatchReader;
 use bitcoin_rs_consensus::primitives::{OutPoint, consensus_bytes};
 use bitcoin_rs_mempool::MempoolEntry;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
-use crate::context::Context;
+use crate::context::{Context, MempoolSnapshotControl};
 use crate::convert::{i64_saturated, sat_to_btc, signed_sat_to_btc, typed_to_sonic};
 use crate::error::RpcError;
 use crate::handlers::{optional_bool, parse_txid, required_str};
 use corepc_types::v31;
+
+fn snapshot_control<'a>(
+    ctx: &'a Context,
+    params: &Value,
+    cancellation: &LatchReader,
+) -> Result<&'a dyn MempoolSnapshotControl, RpcError> {
+    super::ensure_no_params(params)?;
+    if cancellation.is_triggered() {
+        return Err(snapshot_error(std::io::ErrorKind::Interrupted.into()));
+    }
+    ctx.mempool_snapshot_control
+        .as_deref()
+        .ok_or(RpcError::MethodDisabled("mempool snapshots are disabled"))
+}
+
+fn snapshot_error(error: std::io::Error) -> RpcError {
+    use std::io::ErrorKind;
+
+    let message = match error.kind() {
+        ErrorKind::WouldBlock => "mempool snapshot operation already in progress",
+        ErrorKind::Interrupted => "mempool snapshot operation interrupted",
+        ErrorKind::TimedOut => "mempool snapshot operation timed out",
+        ErrorKind::InvalidData => "invalid mempool snapshot or snapshot limit exceeded",
+        _ => "mempool snapshot operation failed",
+    };
+    RpcError::Misc(message.to_owned())
+}
+
+pub(crate) fn savemempool(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &LatchReader,
+) -> Result<Value, RpcError> {
+    snapshot_control(ctx, params, cancellation)?
+        .save(cancellation)
+        .map_err(snapshot_error)?;
+    Ok(sonic_rs::json!({"filename": bitcoin_rs_mempool::snapshot::FILE_NAME}))
+}
+
+pub(crate) fn importmempool(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &LatchReader,
+) -> Result<Value, RpcError> {
+    let report = snapshot_control(ctx, params, cancellation)?
+        .import(cancellation)
+        .map_err(snapshot_error)?
+        .ok_or(RpcError::NotFound("mempool snapshot"))?;
+    Ok(sonic_rs::json!({
+        "candidates": report.candidates,
+        "imported": report.imported,
+        "skipped": report.skipped,
+        "limited": report.limited,
+        "timed_out": report.timed_out,
+    }))
+}
 
 pub(crate) fn getmempoolinfo(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     crate::handlers::ensure_no_params(params)?;
@@ -62,6 +119,33 @@ pub(crate) fn getmempoolentry(ctx: &Arc<Context>, params: &Value) -> Result<Valu
         v31::GetMempoolEntry(mempool_entry_typed(entry, &pool))
     };
     typed_to_sonic(&response)
+}
+
+pub(crate) fn getmempoolcluster(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    if super::params_array(params)?.len() != 1 {
+        return Err(RpcError::Misc("getmempoolcluster \"txid\"".to_owned()));
+    }
+    let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
+    let pool = ctx.mempool.gateway.read();
+    let chunks = pool
+        .cluster_chunks(&txid)
+        .ok_or_else(|| RpcError::InvalidAddressOrKey("Transaction not in mempool".to_owned()))?;
+    let mut cluster = v31::GetMempoolCluster {
+        cluster_weight: 0,
+        tx_count: 0,
+        chunks: Vec::with_capacity(chunks.len()),
+    };
+    for chunk in chunks {
+        cluster.cluster_weight += chunk.charged_weight;
+        cluster.tx_count += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        cluster.chunks.push(v31::Chunk {
+            chunk_fee: signed_sat_to_btc(chunk.modified_fee),
+            chunk_weight: chunk.charged_weight,
+            txs: chunk.txids.iter().map(ToString::to_string).collect(),
+        });
+    }
+    drop(pool);
+    typed_to_sonic(&cluster)
 }
 
 struct SpendingPrevoutQuery<'a> {
@@ -451,21 +535,150 @@ mod tests {
 
     use super::*;
 
+    // API-02
     #[test]
-    fn getmempoolinfo_emits_one_sat_per_vbyte_default_for_relay_fees() {
-        let ctx = Arc::new(Context::new());
-        let handler = crate::Handler::new(Arc::clone(&ctx));
-        let result = handler
-            .dispatch("getmempoolinfo", &json!([]))
-            .unwrap_or_else(|err| panic!("getmempoolinfo failed: {err}"));
-        let Some(min_relay) = result.get("minrelaytxfee").and_then(JsonValueTrait::as_f64) else {
-            panic!("minrelaytxfee missing: {result:?}");
-        };
+    fn snapshot_rpcs_reject_paths_and_options_before_checking_availability() {
+        let handler = crate::Handler::new(Arc::new(Context::new()));
+        for method in ["savemempool", "importmempool"] {
+            for (params, code) in [
+                (json!(["../other.dat"]), -1),
+                (json!({"args": ["/other.dat"]}), -1),
+                (json!({"filename": "other.dat"}), -8),
+                (json!({"path": "other.dat"}), -8),
+                (json!({"options": {"apply_fee_delta": true}}), -8),
+            ] {
+                let error = handler
+                    .dispatch(method, &params)
+                    .expect_err("invalid arguments");
+                assert_eq!(error.code(), code, "{method} {params}");
+            }
+            for params in [json!(null), json!([]), json!({})] {
+                assert!(matches!(
+                    handler.dispatch(method, &params),
+                    Err(RpcError::MethodDisabled(_))
+                ));
+            }
+        }
+    }
 
-        assert!(
-            (min_relay - 0.00001).abs() < 1e-9,
-            "expected ~0.00001, got {min_relay}"
+    #[test]
+    fn snapshot_rpcs_guard_mutations_and_report_partial_imports() -> Result<(), RpcError> {
+        use bitcoin_rs_mempool::snapshot::ImportReport;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct Snapshots(AtomicBool);
+
+        impl MempoolSnapshotControl for Snapshots {
+            fn save(&self, _: &LatchReader) -> std::io::Result<()> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn import(&self, _: &LatchReader) -> std::io::Result<Option<ImportReport>> {
+                Ok(self.0.load(Ordering::SeqCst).then_some(ImportReport {
+                    candidates: 7,
+                    imported: 2,
+                    skipped: 5,
+                    limited: 1,
+                    timed_out: true,
+                }))
+            }
+        }
+
+        let snapshots = Arc::new(Snapshots::default());
+        let ctx = Context::new().with_mempool_snapshot_control(snapshots);
+        let handler = crate::Handler::new(Arc::new(ctx));
+        handler.configure_blocking_admission(1);
+        for method in ["savemempool", "importmempool"] {
+            assert!(matches!(
+                handler.dispatch(method, &json!([])),
+                Err(RpcError::Misc(_))
+            ));
+        }
+        handler.configure_blocking_admission(2);
+        assert!(matches!(
+            handler.dispatch("importmempool", &json!({})),
+            Err(RpcError::NotFound(_))
+        ));
+        assert_eq!(
+            handler.dispatch("savemempool", &json!(null))?,
+            json!({"filename": "mempool-snapshot.dat"})
         );
+        assert_eq!(
+            handler.dispatch("importmempool", &json!([]))?,
+            json!({
+                "candidates": 7,
+                "imported": 2,
+                "skipped": 5,
+                "limited": 1,
+                "timed_out": true,
+            })
+        );
+        handler.stop();
+        for method in ["savemempool", "importmempool"] {
+            assert!(matches!(
+                handler.dispatch(method, &json!([])),
+                Err(RpcError::Misc(_))
+            ));
+        }
+        Ok(())
+    }
+
+    // API-02
+    #[test]
+    fn stopping_the_handler_interrupts_running_snapshot_rpcs() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Waiting(mpsc::SyncSender<()>);
+
+        impl MempoolSnapshotControl for Waiting {
+            fn save(&self, cancellation: &LatchReader) -> std::io::Result<()> {
+                self.0.send(()).expect("signal entry");
+                let _ = cancellation.closed().recv_timeout(Duration::from_secs(2));
+                if cancellation.is_triggered() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }
+
+            fn import(
+                &self,
+                cancellation: &LatchReader,
+            ) -> std::io::Result<Option<bitcoin_rs_mempool::snapshot::ImportReport>> {
+                self.save(cancellation)?;
+                Ok(None)
+            }
+        }
+
+        for method in ["savemempool", "importmempool"] {
+            let (entered, started) = mpsc::sync_channel(1);
+            let ctx = Context::new().with_mempool_snapshot_control(Arc::new(Waiting(entered)));
+            let handler = crate::Handler::new(Arc::new(ctx));
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| handler.dispatch(method, &json!([])));
+                started
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("RPC started");
+                handler.stop();
+                assert!(matches!(request.join(), Ok(Err(RpcError::Misc(_)))));
+            });
+        }
+    }
+
+    #[test]
+    fn snapshot_failures_never_disclose_operator_paths() {
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            let error = snapshot_error(std::io::Error::new(kind, "/private/node/snapshot"));
+            assert_eq!(error.code(), -1);
+            assert!(!error.to_string().contains("/private/node"));
+        }
     }
 
     #[test]
@@ -569,6 +782,11 @@ mod tests {
     #[test]
     fn getmempoolinfo_policy_fields_project_the_enforced_record() {
         let ctx = Arc::new(Context::new());
+        *ctx.mempool.gateway.pool().write() =
+            bitcoin_rs_mempool::Mempool::new(bitcoin_rs_mempool::MempoolLimits {
+                incremental_relay_fee_sat_per_kvb: 237,
+                ..Default::default()
+            });
         let handler = crate::Handler::new(Arc::clone(&ctx));
         let result = handler
             .dispatch("getmempoolinfo", &json!([]))
@@ -607,7 +825,7 @@ mod tests {
         else {
             panic!("incrementalrelayfee missing: {result:?}");
         };
-        assert!((incremental - 0.00001).abs() < 1e-12);
+        assert!((incremental - 0.00000237).abs() < 1e-12);
         assert_eq!(
             result.get("fullrbf").and_then(JsonValueTrait::as_bool),
             Some(true)
@@ -723,6 +941,113 @@ mod tests {
             error,
             RpcError::InvalidParams(msg) if msg.contains("Verbose results cannot contain mempool sequence values")
         ));
+    }
+
+    // API-02
+    #[test]
+    fn getmempoolcluster_projects_the_same_mining_chunks_from_every_member()
+    -> Result<(), crate::test_error::TestError> {
+        let ctx = Arc::new(Context::new());
+        let handler = crate::Handler::new(Arc::clone(&ctx));
+        let low = tx(1, vec![OutPoint::new(Txid::default(), 0)]);
+        let high = tx(2, vec![OutPoint::new(Txid::default(), 1)]);
+        let unrelated = tx(3, vec![OutPoint::new(Txid::default(), 2)]);
+        let low_id = low.txid();
+        let high_id = high.txid();
+        let mut bridge = tx(4, vec![OutPoint::new(low_id, 0), OutPoint::new(high_id, 0)]);
+        bridge.inputs[0].witness = Witness::from_stack(vec![vec![1]]);
+        let bridge_id = bridge.txid();
+        let witness_id = bridge.wtxid();
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            for (tx, vsize, fee, sigops) in [
+                (low, 100, 1_000, 20),
+                (high, 61, 8_000, 0),
+                (unrelated, 61, 9_000, 0),
+                (bridge, 104, 5_000, 0),
+            ] {
+                pool.insert_entry(MempoolEntry::new(Arc::new(tx), vsize, fee, 1, 7, sigops))?;
+            }
+        }
+
+        let query = |params| handler.dispatch("getmempoolcluster", &params);
+        let cluster = query(json!([low_id.to_string()]))?;
+        assert_eq!(
+            cluster,
+            query(json!({"txid": high_id.to_string().to_uppercase()}))?
+        );
+        assert_eq!(cluster, query(json!({"args": [bridge_id.to_string()]}))?);
+        assert_eq!(cluster["txcount"], json!(3));
+        assert_eq!(cluster["clusterweight"], json!(400 + 244 + 414));
+        assert_eq!(
+            cluster["chunks"],
+            json!([
+                {"chunkfee": 0.00008, "chunkweight": 244, "txs": [high_id.to_string()]},
+                {"chunkfee": 0.00006, "chunkweight": 814, "txs": [low_id.to_string(), bridge_id.to_string()]}
+            ])
+        );
+        assert_eq!(
+            query(json!([witness_id.to_string()]))
+                .expect_err("not a txid")
+                .code(),
+            -5
+        );
+
+        ctx.mempool
+            .gateway
+            .pool()
+            .write()
+            .prioritise(bridge_id, -5_500)
+            .expect("negative fee delta");
+        let split = query(json!([bridge_id.to_string()]))?;
+        assert_eq!(split["chunks"][0], cluster["chunks"][0]);
+        assert_eq!(split["chunks"][1]["txs"], json!([low_id.to_string()]));
+        assert_eq!(
+            split["chunks"][2],
+            json!({"chunkfee": -0.000005, "chunkweight": 414, "txs": [bridge_id.to_string()]})
+        );
+
+        ctx.mempool
+            .gateway
+            .pool()
+            .write()
+            .remove_for_reorg(&[bridge_id]);
+        let single = query(json!([low_id.to_string()]))?;
+        assert_eq!(single["txcount"], json!(1));
+        assert_eq!(single["clusterweight"], json!(400));
+        assert_eq!(
+            single["chunks"],
+            json!([{"chunkfee": 0.00001, "chunkweight": 400, "txs": [low_id.to_string()]}])
+        );
+        assert_eq!(
+            query(json!([bridge_id.to_string()]))
+                .expect_err("removed bridge")
+                .code(),
+            -5
+        );
+        Ok(())
+    }
+
+    // API-02
+    #[test]
+    fn getmempoolcluster_checks_names_then_arity_then_txid_before_lookup() {
+        let handler = crate::Handler::new(Arc::new(Context::new()));
+        for (params, code) in [
+            (json!({"args": [false, false], "unknown": 1}), -8),
+            (json!({"args": [false], "txid": false}), -8),
+            (json!([]), -1),
+            (json!([false, false]), -1),
+            (json!([null]), -3),
+            (json!({"txid": 42}), -3),
+            (json!(["ab"]), -8),
+            (json!(["z".repeat(64)]), -8),
+            (json!(["0".repeat(64)]), -5),
+        ] {
+            let error = handler
+                .dispatch("getmempoolcluster", &params)
+                .expect_err("invalid query");
+            assert_eq!(error.code(), code, "params: {params}");
+        }
     }
 
     #[test]

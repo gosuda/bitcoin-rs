@@ -1,9 +1,10 @@
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
+use std::sync::Arc;
 
 use crate::config::{NodeConfig, RuntimeInputs};
+
+mod logging;
 
 pub(crate) fn loopback_connect_addr(local_addr: SocketAddr) -> SocketAddr {
     match local_addr {
@@ -179,9 +180,6 @@ pub enum RunError {
     #[cfg(feature = "pool")]
     #[error("SV2 connection idle timed out")]
     PoolSv2IdleTimeout,
-    #[cfg(feature = "pool")]
-    #[error("SV2 buffered input length is missing")]
-    PoolSv2BufferedInputMissing,
     #[cfg(feature = "pool-sv2")]
     #[error(transparent)]
     PoolSv2Protocol(#[from] bitcoin_rs_wire::mining::pool::stratum::sv2::Error),
@@ -259,27 +257,124 @@ impl From<bitcoin_rs_chain::CheckpointError> for RunError {
 
 const DEFAULT_FILTER: &str = "info,rocksdb=warn";
 
-fn install_tracing(level: &str) {
-    let filter_directive = build_filter_directive(level);
-    let filter =
-        EnvFilter::try_new(&filter_directive).unwrap_or_else(|_error| EnvFilter::new("info"));
+fn startup_levels(startup: &str) -> Vec<(String, log::LevelFilter)> {
+    use tracing_subscriber::filter::Targets;
 
-    let subscriber = tracing_subscriber::registry().with(filter);
-    if std::io::stderr().is_terminal() {
-        let subscriber = subscriber.with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
-                .with_target(true),
-        );
-        let _already_installed = subscriber.try_init();
-    } else {
-        let subscriber = subscriber.with(
-            tracing_subscriber::fmt::layer()
-                .json()
-                .with_writer(std::io::stderr),
-        );
-        let _already_installed = subscriber.try_init();
+    let mut levels = Targets::new();
+    for directive in startup.split(',') {
+        let Ok(parsed) = directive.parse::<Targets>() else {
+            continue;
+        };
+        if let Some(level) = parsed.default_level() {
+            levels = levels.with_default(level);
+        }
+        levels = levels.with_targets(parsed.iter());
     }
+    let convert = |level: tracing_subscriber::filter::LevelFilter| {
+        level.into_level().map_or(log::LevelFilter::Off, |level| {
+            log_level(&level).to_level_filter()
+        })
+    };
+    let mut ordered: Vec<_> = levels
+        .iter()
+        .map(|(target, level)| (target.to_owned(), convert(level)))
+        .collect();
+    ordered.sort_unstable_by_key(|(target, _)| std::cmp::Reverse(target.len()));
+    if let Some(level) = levels.default_level() {
+        ordered.push((String::new(), convert(level)));
+    }
+    ordered
+}
+
+fn log_level(level: &tracing::Level) -> log::Level {
+    match *level {
+        tracing::Level::ERROR => log::Level::Error,
+        tracing::Level::WARN => log::Level::Warn,
+        tracing::Level::INFO => log::Level::Info,
+        tracing::Level::DEBUG => log::Level::Debug,
+        tracing::Level::TRACE => log::Level::Trace,
+    }
+}
+
+fn timestamp() -> std::io::Result<String> {
+    use tracing_subscriber::fmt::{format::Writer, time::FormatTime as _};
+
+    let mut timestamp = String::with_capacity(32);
+    tracing_subscriber::fmt::time::SystemTime
+        .format_time(&mut Writer::new(&mut timestamp))
+        .map_err(std::io::Error::other)?;
+    Ok(timestamp)
+}
+
+fn write_terminal(record: &log::Record<'_>) -> std::io::Result<()> {
+    writeln!(
+        std::io::stderr(),
+        "{} {} {}: {}",
+        timestamp()?,
+        record.level(),
+        record.target(),
+        record.args()
+    )
+}
+
+fn json_line(record: &log::Record<'_>) -> std::io::Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Fields<'a> {
+        message: &'a std::fmt::Arguments<'a>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Diagnostic<'a> {
+        timestamp: String,
+        level: &'static str,
+        fields: Fields<'a>,
+        target: &'a str,
+    }
+
+    let mut bytes = sonic_rs::to_vec(&Diagnostic {
+        timestamp: timestamp()?,
+        level: record.level().as_str(),
+        fields: Fields {
+            message: record.args(),
+        },
+        target: record.target(),
+    })
+    .map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn write_json(record: &log::Record<'_>) -> std::io::Result<()> {
+    std::io::stderr().write_all(&json_line(record)?)
+}
+
+fn install_logging(startup: &str) -> Option<Arc<dyn bitcoin_rs_wire::context::LoggingControl>> {
+    use tracing_subscriber::{EnvFilter, filter::dynamic_filter_fn, layer::SubscriberExt as _};
+
+    let terminal = std::io::stderr().is_terminal();
+    let levels = startup_levels(startup);
+    let categories = logging::Categories::new(&levels);
+    let control = categories.control();
+    let logger = logging::Logger {
+        categories: Arc::clone(&categories),
+        levels,
+        emit: if terminal { write_terminal } else { write_json },
+    };
+    let filter = EnvFilter::try_new(startup).ok()?;
+    let subscriber = tracing_subscriber::registry().with(dynamic_filter_fn(move |meta, ctx| {
+        categories
+            .override_level(meta.target(), log_level(meta.level()))
+            .unwrap_or_else(|| filter.enabled(meta, ctx.clone()))
+    }));
+    let output = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    if terminal {
+        tracing::subscriber::set_global_default(subscriber.with(output.with_target(true))).ok()?;
+    } else {
+        tracing::subscriber::set_global_default(subscriber.with(output.json())).ok()?;
+    }
+    log::set_boxed_logger(Box::new(logger)).ok()?;
+    log::set_max_level(log::LevelFilter::Trace);
+    Some(control)
 }
 
 fn build_filter_directive(level: &str) -> String {
@@ -300,8 +395,8 @@ fn wait_for_shutdown(shutdown: &bitcoin_rs_consensus::latch::LatchReader) {
 
 pub fn run(config: NodeConfig, runtime: RuntimeInputs) -> Result<(), RunError> {
     crate::config::validate_log_level(&config.observability.log_level)?;
-    install_tracing(&config.observability.log_level);
-    let node = crate::lifecycle::start_node(config, runtime, true)?;
+    let logging = install_logging(&build_filter_directive(&config.observability.log_level));
+    let node = crate::lifecycle::start_node_with_logging(config, runtime, true, logging)?;
     let shutdown_reader = node.state.shutdown_reader();
     wait_for_shutdown(&shutdown_reader);
     node.shutdown_blocking().map_err(RunError::Node)
@@ -311,6 +406,23 @@ pub fn run(config: NodeConfig, runtime: RuntimeInputs) -> Result<(), RunError> {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn log_records_remain_one_json_line_with_escaped_messages() -> std::io::Result<()> {
+        let record = log::Record::builder()
+            .target("bitcoin_rs_node::pool")
+            .level(log::Level::Warn)
+            .args(format_args!("rejected \"share\"\nnext"))
+            .build();
+        let bytes = json_line(&record)?;
+        assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+        let line: sonic_rs::Value = sonic_rs::from_slice(&bytes).map_err(std::io::Error::other)?;
+        assert_eq!(line["fields"]["message"], "rejected \"share\"\nnext");
+        assert_eq!(line["target"], "bitcoin_rs_node::pool");
+        assert_eq!(line["level"], "WARN");
+        Ok(())
+    }
 
     #[test]
     fn explicit_directive_is_respected_as_is() {

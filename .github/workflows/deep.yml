@@ -1,6 +1,6 @@
 name: Deep
 
-# Merge-queue and main-only lanes (replaces the heavy lanes of ci.yml, ci-merge-gate.yml and main.yml).
+# Merge-queue and main-only lanes.
 # merge_group: tests, book and the kernel merge gate. main pushes / manual runs: everything.
 on:
   merge_group:
@@ -80,7 +80,7 @@ jobs:
           bash scripts/provision-ci-reference-fixtures.sh core
           cargo nextest run --locked --no-fail-fast -p bitcoin-rs --no-default-features --features kernel
 
-  # main-only lanes pinned to Rust 1.99.0 (the old bench-smoke, native-script and core-differential jobs).
+  # main-only lanes pinned to Rust 1.99.0.
   pinned:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: depot-ubuntu-24.04-8
@@ -126,5 +126,7 @@ jobs:
             name=${pair%%:*}; result=${pair#*:}
             [ "$result" = success ] || fail "$name" "$result"
           done
+          expected=success
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then expected=skipped; fi
           pinned=${{ needs.pinned.result }}
-          { [ "$pinned" = success ] || [ "$pinned" = skipped ]; } || fail pinned "$pinned"
+          [ "$pinned" = "$expected" ] || fail pinned "$pinned"

@@ -3,8 +3,10 @@ use std::path::Path;
 use bitcoin::consensus::encode::serialize;
 use bitcoin_rs_consensus::primitives::{Block as PrimitiveBlock, OutPoint, deserialize};
 use bitcoin_rs_storage::utxo::contract::{BlockChanges, UtxoAdd, populate_block_changes};
+use bitcoin_rs_storage::utxo::record::UtxoRecord;
 use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener, scan_coin_stats};
 use bitcoin_rs_storage::utxo::{UtxoError, UtxoSet, write_snapshot_observed};
+use bitcoin_rs_storage::{CoinKey, ColumnFamily, KvStore};
 
 use crate::chain::Chain;
 use crate::convert;
@@ -36,16 +38,13 @@ pub fn reconstruct(chain: &Chain, snapshot: Option<&Path>) -> Result<Reconstruct
     let mut set = UtxoSet::new();
     let coin_stats_listener = CoinStatsListener::new(listener);
     set.track_coin_stats(coin_stats_listener.clone());
-    use bitcoin_rs_storage::KvStore;
     for pair in store
-        .iter_prefix(bitcoin_rs_storage::ColumnFamily::Coins, &[])
-        .map_err(|e| Error::from(UtxoError::Storage(e)))?
+        .iter_prefix(ColumnFamily::Coins, &[])
+        .map_err(UtxoError::Storage)?
     {
-        let (_key, val) = pair.map_err(|e| Error::from(UtxoError::Storage(e)))?;
-        let record =
-            bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(val.into_boxed_slice())
-                .map_err(Error::from)?;
-        set.insert_parsed_record(record);
+        let (key, val) = pair.map_err(UtxoError::Storage)?;
+        let key = CoinKey::from_slice(&key).map_err(UtxoError::Storage)?;
+        set.insert_parsed_record(UtxoRecord::from_encoded(&key, val.into_boxed_slice())?);
     }
     let height = chain.height();
     let (stats, accounted_bytes) = set
@@ -168,16 +167,12 @@ fn collect_spent(
     ctx: &mut ReplayContext<'_>,
 ) -> Result<(), Error> {
     for input in &tx.inputs {
-        let key = bitcoin_rs_storage::CoinKey(input.previous_output.txid.0.to_le_bytes());
+        let key = CoinKey(input.previous_output.txid.0.to_le_bytes());
         let coin = coin_store
             .get(&key)
-            .map_err(|e| Error::from(UtxoError::Storage(e)))?
-            .and_then(|bytes| {
-                bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
-                    bytes.to_vec().into_boxed_slice(),
-                )
-                .ok()
-            })
+            .map_err(UtxoError::Storage)?
+            .map(|bytes| UtxoRecord::from_encoded(&key, Vec::from(bytes).into_boxed_slice()))
+            .transpose()?
             .and_then(|rec| {
                 rec.find_output(input.previous_output.vout).map(|out| {
                     (

@@ -10,7 +10,7 @@ use crate::{
     TxIndexScanRow, TxIndexSnapshot,
     reconcile::{ReconcileLeg, ReconcilePhase},
     types::{TxPosition, TxPositionValue},
-    writer::TxIndexWriter,
+    writer::{ReconcileWriter, TxIndexWriter},
 };
 
 use bitcoin_rs_consensus::primitives::{Block, Hash256, OutPoint, Tx, Txid};
@@ -35,9 +35,7 @@ use std::sync::atomic::AtomicU64;
 
 use crossbeam_channel::{Receiver, Sender};
 
-#[cfg(test)]
-use parking_lot::Mutex;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 #[cfg(test)]
 use startup::open_derived_index_with_timeout;
@@ -56,12 +54,15 @@ use std::{
 mod capability;
 mod catch_up;
 mod cursor;
+mod disconnected_filters;
 mod lifecycle;
 mod namespace;
 mod query;
 mod reconciliation;
 mod rollback;
 mod startup;
+#[cfg(feature = "silent-payments")]
+mod tweaks;
 pub use catch_up::REPLAY_BUILD_CAPACITY_BYTES;
 pub use startup::{open_derived_index_store_on_worker, open_derived_index_store_with_scratch};
 
@@ -180,9 +181,13 @@ pub struct DerivedIndexRuntime {
     pub(super) shutdown: AtomicBool,
     cancel: LatchWriter,
     pub(super) failed: AtomicBool,
+    #[cfg(feature = "silent-payments")]
+    tweaks_failed: AtomicBool,
     wake_tx: Sender<()>,
     failure_message: RwLock<Option<CompactString>>,
     compact_filter_failure: RwLock<Option<CompactString>>,
+    filter_publication: Mutex<Option<LatchWriter>>,
+    disconnected_filters: std::sync::OnceLock<disconnected_filters::Disconnects>,
     script_live_failure: RwLock<Option<ScriptLiveOutage>>,
     tx_lookup_failure: RwLock<Option<CompactString>>,
     undo_gaps: RwLock<[Option<UndoGap>; IndexCapability::ALL.len()]>,
@@ -200,9 +205,13 @@ impl DerivedIndexRuntime {
             shutdown: AtomicBool::new(false),
             cancel: LatchWriter::new(),
             failed: AtomicBool::new(false),
+            #[cfg(feature = "silent-payments")]
+            tweaks_failed: AtomicBool::new(false),
             wake_tx,
             failure_message: RwLock::new(None),
             compact_filter_failure: RwLock::new(None),
+            filter_publication: Mutex::new(None),
+            disconnected_filters: std::sync::OnceLock::new(),
             tx_lookup_failure: RwLock::new(None),
             script_live_failure: RwLock::new(None),
             undo_gaps: RwLock::new([None; IndexCapability::ALL.len()]),
@@ -250,9 +259,17 @@ impl DerivedIndexRuntime {
         let _receiver_gone = self.wake_tx.try_send(());
     }
 
+    fn notify_filter_readers(&self) {
+        let pending = self.filter_publication.lock().take();
+        if let Some(pending) = pending {
+            pending.trigger();
+        }
+    }
+
     pub fn publish_failed(&self, message: impl Into<CompactString>) {
         *self.failure_message.write() = Some(message.into());
         self.failed.store(true, Ordering::Release);
+        self.notify_filter_readers();
     }
 
     fn fail_capability(
@@ -291,6 +308,7 @@ impl DerivedIndexRuntime {
         }
         gaps[capability.index()] = gap;
         drop(gaps);
+        self.notify_filter_readers();
         tracing::error!(%error, message);
         self.publish_leg(
             IndexCapabilities::NONE.insert(capability),
@@ -392,6 +410,11 @@ impl DerivedIndexRuntime {
         self.shutdown.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "silent-payments")]
+    fn tweaks_failed(&self) -> bool {
+        self.tweaks_failed.load(Ordering::Acquire)
+    }
+
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel();
@@ -399,6 +422,7 @@ impl DerivedIndexRuntime {
 
     pub(crate) fn cancel(&self) {
         self.cancel.trigger();
+        self.notify_filter_readers();
         let _receiver_gone = self.wake_tx.try_send(());
     }
 
@@ -417,6 +441,17 @@ impl crate::CompactFilterQuery for DerivedIndexQueryAdapter {
     fn block_filter(&self, hash: Hash256) -> Result<Option<crate::BasicFilter>, TxQueryError> {
         crate::CompactFilterQuery::block_filter(self.load_engine()?.as_ref(), hash)
     }
+    fn block_filter_with_cancel(
+        &self,
+        hash: Hash256,
+        cancel: &LatchReader,
+    ) -> Result<Option<crate::BasicFilter>, TxQueryError> {
+        self.load_engine()?.block_filter_until(
+            hash,
+            Instant::now() + Duration::from_secs(1),
+            cancel,
+        )
+    }
     fn for_each_filter(
         &self,
         start: u32,
@@ -433,6 +468,16 @@ impl crate::CompactFilterQuery for DerivedIndexQueryAdapter {
         )
     }
     fn filter_index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
+        if matches!(**self.lifecycle.load(), DerivedIndexLifecycle::Opening) {
+            return Ok(DerivedIndexInfo {
+                synced: false,
+                best_block_height: 0,
+                applied_height: 0,
+                historical_height: 0,
+                verified_height: 0,
+                coverage_height: 0,
+            });
+        }
         crate::CompactFilterQuery::filter_index_info(self.load_engine()?.as_ref())
     }
 }
@@ -454,6 +499,22 @@ impl DerivedIndexQuery for DerivedIndexQueryAdapter {
     ) -> Result<Option<(Tx, TransactionBlock)>, TxQueryError> {
         let engine = self.load_engine()?;
         engine.transaction_block(txid)
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        expected: IndexWatermark,
+        tip: IndexWatermark,
+        taproot_active: bool,
+    ) -> Result<crate::silent_payments::BlockTweaks, crate::TweakIndexError> {
+        let engine = self
+            .load_engine()
+            .map_err(|_| crate::TweakIndexError::NotReady {
+                expected: tip,
+                actual: None,
+            })?;
+        engine.block_tweaks(expected, tip, taproot_active)
     }
 
     fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
@@ -654,6 +715,7 @@ pub struct DerivedIndexOpenSpec {
     pub storage_backend: bitcoin_rs_storage::StorageBackend,
     pub epoch: u64,
     pub enabled: IndexCapabilities,
+    pub silent_payments: Option<bitcoin_rs_consensus::primitives::Network>,
     pub rollback_rebuild_cutover: u32,
     pub canonical_data_root: PathBuf,
     #[expect(clippy::type_complexity)]
@@ -677,7 +739,7 @@ pub struct DerivedIndexWorker {
 }
 
 pub struct OpenDerivedIndex {
-    pub(crate) writer: Arc<dyn TxIndexWriter>,
+    pub(crate) writer: Arc<dyn ReconcileWriter>,
     pub(crate) reader: Arc<dyn crate::IndexReader>,
     pub(crate) batch_limits: PreparedBatchLimits,
     build_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
@@ -897,13 +959,15 @@ impl IndexAheadSink for RecordedIndexAhead {
 
 struct Worker {
     runtime: Arc<DerivedIndexRuntime>,
-    writer: Arc<dyn TxIndexWriter>,
+    writer: Arc<dyn ReconcileWriter>,
     applied_tip: TipReader,
     block_tree: BlockTreeReader,
     body_store: Option<Arc<dyn BlockBodyStore>>,
     history: HistoryAccess,
     batch_limits: PreparedBatchLimits,
     enabled: IndexCapabilities,
+    #[cfg(feature = "silent-payments")]
+    silent_payments: Option<bitcoin_rs_consensus::primitives::Network>,
     chain_events: Arc<dyn crate::reconcile::ChainCursorSource>,
     reporter: Arc<dyn crate::runtime::IndexAheadSink>,
     shutdown: LatchReader,
@@ -1002,6 +1066,9 @@ pub enum DerivedIndexWorkerError {
     OpenTimeout { secs: u64 },
     #[error("txindex index error: {0}")]
     Index(#[from] IndexError),
+    #[cfg(feature = "silent-payments")]
+    #[error(transparent)]
+    Tweaks(#[from] crate::TweakIndexError),
     #[error("txindex worker: retained history unavailable: {0}")]
     HistoryUnavailable(#[from] HistoryUnavailable),
     #[error("txindex worker: tx lookup artifact unavailable: {0}")]
@@ -6125,6 +6192,7 @@ mod supervisor_tests {
             storage_backend: bitcoin_rs_storage::StorageBackend::RocksDb,
             epoch,
             enabled: IndexCapabilities::default(),
+            silent_payments: None,
             rollback_rebuild_cutover: 0,
             canonical_data_root: dir.to_path_buf(),
             bundle: crate::portable::IndexBundleDirective::None,
@@ -6685,6 +6753,8 @@ mod supervisor_tests {
             quiet_period: Duration::from_secs(30),
             batch_delay: Duration::ZERO,
             rollback_rebuild_cutover: 0,
+            #[cfg(feature = "silent-payments")]
+            silent_payments: None,
             facts_rx: None,
             facts_charge: None,
             facts_gap: None,
@@ -6742,6 +6812,8 @@ mod supervisor_tests {
             quiet_period: Duration::from_secs(30),
             batch_delay: Duration::ZERO,
             rollback_rebuild_cutover: 0,
+            #[cfg(feature = "silent-payments")]
+            silent_payments: None,
             facts_rx: None,
             facts_charge: None,
             facts_gap: None,
@@ -7328,12 +7400,576 @@ mod recovery_tests {
     struct Harness {
         _index_dir: tempfile::TempDir,
         store: Arc<RocksDbStore>,
-        writer: Arc<dyn TxIndexWriter>,
+        writer: Arc<dyn ReconcileWriter>,
         applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
         runtime: Arc<DerivedIndexRuntime>,
         evidence: Arc<RecordedIndexAhead>,
         retention: Arc<RetentionRegistry>,
         worker: Worker,
+    }
+
+    // IDX-02, IDX-03
+    #[test]
+    fn filter_status_reports_opening_but_preserves_terminal_failures() {
+        use crate::CompactFilterQuery;
+        let lifecycle = Arc::new(ArcSwap::from_pointee(DerivedIndexLifecycle::Opening));
+        let query = DerivedIndexQueryAdapter::new(Arc::clone(&lifecycle));
+        let opening = query.filter_index_info().expect("opening status");
+        assert!(!opening.synced);
+        assert_eq!(opening.best_block_height, 0);
+        assert!(query.block_filter(Hash256::default()).is_err());
+        for state in [
+            DerivedIndexLifecycle::Failed("failed".into()),
+            DerivedIndexLifecycle::ShutdownAbandoned,
+        ] {
+            lifecycle.store(Arc::new(state));
+            assert!(matches!(
+                query.filter_index_info(),
+                Err(TxQueryError::Unavailable(_))
+            ));
+        }
+    }
+
+    fn record_losing_branch(runtime: &DerivedIndexRuntime, f: &ForkFixture) {
+        let genesis = f.tree.read().lookup(f.genesis).expect("genesis");
+        let parent = f.tip((genesis, f.genesis));
+        runtime
+            .disconnected_filters
+            .get_or_init(|| disconnected_filters::Disconnects::new(8));
+        for (index, (_, hash)) in f.a.iter().enumerate().rev() {
+            let previous = index
+                .checked_sub(1)
+                .map_or_else(|| Arc::clone(&parent), |i| f.tip(f.a[i]));
+            runtime.note_filter_disconnect(
+                &bitcoin_rs_chain::DisconnectOutcome {
+                    hash: *hash,
+                    restored_parents: Vec::new(),
+                },
+                &previous,
+            );
+        }
+    }
+
+    // IDX-03, IDX-06, IDX-10
+    #[test]
+    fn disconnect_before_publication_retains_only_committed_forks() {
+        use crate::CompactFilterQuery;
+        let f = ForkFixture::new(3);
+        f.persist_undo();
+        let caps = IndexCapabilities::TX_LOOKUP.with_compact_filters(true);
+        let reference = Harness::with_enabled(&f, u32::MAX, caps);
+        reference.set_tip(&f.tip(f.a[2]));
+        reference.settle(&mut None);
+        let ordinary = reference.query_engine(&f, caps);
+        let winner = f.tip(f.b[2]);
+        let never_connected = f.fork_from_a(1, 2)[1].1;
+        for prepared in [false, true] {
+            let h = Harness::with_enabled(&f, u32::MAX, caps);
+            let mut pending = None;
+            if prepared {
+                h.set_tip(&f.tip(f.a[2]));
+                assert!(matches!(
+                    h.worker.reconcile_once(&mut pending),
+                    Ok(ReconcileAction::Buffered)
+                ));
+            }
+            record_losing_branch(&h.runtime, &f);
+            h.set_tip(&winner);
+            h.settle(&mut pending);
+            let engine = h.query_engine(&f, caps);
+            for (_, hash) in &f.a {
+                let expected = ordinary
+                    .block_filter(*hash)
+                    .expect("published reference")
+                    .expect("active filter");
+                assert_eq!(engine.block_filter(*hash), Ok(Some(expected)));
+            }
+            assert_eq!(h.watermarks().tx_lookup, Some(at(&winner)));
+            assert_eq!(h.watermarks().compact_filters, Some(at(&winner)));
+            assert_eq!(
+                engine.for_each_filter(1, f.a[2].1, 1, &mut |_, _| panic!("stale range")),
+                Ok(None)
+            );
+            assert_eq!(engine.block_filter(never_connected), Ok(None));
+        }
+    }
+
+    // IDX-03, IDX-06
+    #[test]
+    fn new_disconnect_is_not_consumed_against_an_older_covered_tip() {
+        use crate::CompactFilterQuery;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+        let genesis_id = f.tree.read().lookup(f.genesis).expect("genesis");
+        let genesis = f.tip((genesis_id, f.genesis));
+        h.set_tip(&genesis);
+        h.settle(&mut None);
+        let (old, _) = h.writer.fenced_watermarks().expect("covered genesis");
+        let parent = f.tip(f.a[0]);
+        let child = f.tip(f.a[1]);
+        h.set_tip(&child);
+        h.set_tip(&parent);
+        h.runtime
+            .disconnected_filters
+            .get_or_init(|| disconnected_filters::Disconnects::new(8));
+        h.runtime.note_filter_disconnect(
+            &bitcoin_rs_chain::DisconnectOutcome {
+                hash: child.hash,
+                restored_parents: Vec::new(),
+            },
+            &parent,
+        );
+        h.worker
+            .retain_next_disconnect(old)
+            .expect("old pass defers");
+        h.settle(&mut None);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let retained = engine
+            .block_filter(child.hash)
+            .expect("disconnected")
+            .expect("retained");
+        h.set_tip(&child);
+        h.settle(&mut None);
+        assert_eq!(engine.block_filter(child.hash), Ok(Some(retained)));
+    }
+
+    // IDX-03, IDX-06, QRY-03
+    #[test]
+    fn disconnect_arriving_during_snapshot_capture_is_not_reported_absent() {
+        use crate::{CompactFilterQuery, RetryReason};
+        struct DisconnectAtCapture {
+            index: crate::Indexer<RocksDbStore>,
+            harness: Arc<Harness>,
+            parent: parking_lot::Mutex<Option<Arc<TipSnapshot>>>,
+            child: Hash256,
+        }
+        impl IndexReader for DisconnectAtCapture {
+            fn snapshot(&self) -> Result<Box<dyn TxIndexSnapshot + '_>, IndexError> {
+                let snapshot = self.index.snapshot()?;
+                let parent = self.parent.lock().take();
+                if let Some(parent) = parent {
+                    self.harness.runtime.note_filter_disconnect(
+                        &bitcoin_rs_chain::DisconnectOutcome {
+                            hash: self.child,
+                            restored_parents: Vec::new(),
+                        },
+                        &parent,
+                    );
+                } else {
+                    self.harness.settle(&mut None);
+                }
+                Ok(snapshot)
+            }
+        }
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Arc::new(Harness::with_enabled(
+            &f,
+            u32::MAX,
+            IndexCapabilities::COMPACT_FILTERS,
+        ));
+        let parent = f.tip(f.a[0]);
+        let child = f.a[1].1;
+        h.set_tip(&parent);
+        h.settle(&mut None);
+        h.runtime
+            .disconnected_filters
+            .get_or_init(|| disconnected_filters::Disconnects::new(8));
+        let engine = DerivedIndexQueryEngine::new(
+            Arc::clone(&h.runtime),
+            Arc::new(DisconnectAtCapture {
+                index: crate::Indexer::new(Arc::clone(&h.store)),
+                harness: Arc::clone(&h),
+                parent: parking_lot::Mutex::new(Some(parent)),
+                child,
+            }),
+            BlockTreeReader::new(Arc::clone(&f.tree)),
+            TipReader::new(Arc::clone(&h.applied_tip)),
+            None,
+            QueryEngineLive {
+                enabled: IndexCapabilities::COMPACT_FILTERS,
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        );
+        for transition in ["enqueue", "publication"] {
+            assert_eq!(
+                engine.block_filter(child),
+                Err(TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+                    IndexCapability::CompactFilters
+                ))),
+                "snapshot crossed {transition}"
+            );
+        }
+        assert!(matches!(
+            h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS)
+                .block_filter(child),
+            Ok(Some(_))
+        ));
+    }
+
+    // IDX-06, IDX-07
+    #[test]
+    fn missing_disconnected_history_never_substitutes_the_winning_branch() {
+        use crate::CompactFilterQuery;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::ALL);
+        record_losing_branch(&h.runtime, &f);
+        f.bodies.undo.lock().remove(&f.a_key(1));
+        let winner = f.tip(f.b[1]);
+        h.set_tip(&winner);
+        h.settle(&mut None);
+        let engine = h.query_engine(&f, IndexCapabilities::ALL);
+        assert_eq!(engine.block_filter(f.a[0].1), Ok(None));
+        assert_eq!(engine.block_filter(f.a[1].1), Ok(None));
+        assert!(matches!(engine.block_filter(winner.hash), Ok(Some(_))));
+        assert!(engine.index_info().expect("transaction status").synced);
+        assert!(engine.filter_index_info().expect("filter status").synced);
+    }
+
+    // IDX-03, QRY-03
+    #[test]
+    fn compact_filters_require_tip_coverage_before_serving_any_prefix() {
+        use crate::{CompactFilterQuery, RetryReason};
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let (first, second) = (f.tip(f.a[0]), f.tip(f.a[1]));
+        h.set_tip(&first);
+        h.settle(&mut None);
+        assert!(matches!(engine.block_filter(first.hash), Ok(Some(_))));
+
+        h.set_tip(&second);
+        let info = engine.filter_index_info().expect("filter progress");
+        assert!(!info.synced);
+        assert_eq!((info.coverage_height, info.applied_height), (1, 2));
+        let pending = TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+            IndexCapability::CompactFilters,
+        ));
+        assert_eq!(engine.block_filter(first.hash), Err(pending.clone()));
+        let mut emitted = Vec::new();
+        for (start, step) in [(1, 1), (1000, 1000)] {
+            let result = engine.for_each_filter(start, second.hash, step, &mut |hash, _| {
+                emitted.push(hash);
+                true
+            });
+            assert_eq!(result, Err(pending.clone()));
+            assert!(emitted.is_empty());
+        }
+
+        h.settle(&mut None);
+        let range = engine
+            .for_each_filter(1, second.hash, 1, &mut |hash, _| {
+                emitted.push(hash);
+                true
+            })
+            .expect("covered range");
+        assert!(range.is_some());
+        assert_eq!(emitted, [first.hash, second.hash]);
+
+        let first_filter = engine
+            .block_filter(first.hash)
+            .expect("applied first filter")
+            .expect("first filter present");
+        let second_filter = engine
+            .block_filter(second.hash)
+            .expect("applied second filter")
+            .expect("second filter present");
+
+        let replacement = f.tip(f.b[1]);
+        h.set_tip(&replacement);
+        for hash in [second.hash, replacement.hash] {
+            assert_eq!(engine.block_filter(hash), Err(pending.clone()));
+            assert_eq!(
+                engine.for_each_filter(1, hash, 1, &mut |_, _| panic!("unsettled fork")),
+                Err(pending.clone())
+            );
+        }
+        h.settle(&mut None);
+        assert_eq!(
+            engine.block_filter(second.hash),
+            Ok(Some(second_filter.clone())),
+            "the disconnected tip keeps its committed filter"
+        );
+        assert_eq!(
+            engine.block_filter(first.hash),
+            Ok(Some(first_filter)),
+            "the disconnected parent keeps its committed filter"
+        );
+        assert_eq!(
+            engine.for_each_filter(1, second.hash, 1, &mut |_, _| panic!("stale branch")),
+            Ok(None),
+            "ranges stay on the captured active branch"
+        );
+        assert!(matches!(engine.block_filter(replacement.hash), Ok(Some(_))));
+        emitted.clear();
+        let range = engine
+            .for_each_filter(1, replacement.hash, 1, &mut |hash, _| {
+                emitted.push(hash);
+                true
+            })
+            .expect("replacement range");
+        assert!(range.is_some());
+        assert_eq!(emitted, [f.b[0].1, replacement.hash]);
+    }
+
+    // IDX-03, IDX-06, QRY-03
+    #[test]
+    fn single_filter_waits_for_durable_publication_without_holding_the_old_view() {
+        use crate::{CompactFilterQuery, RetryReason};
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let first = f.tip(f.a[0]);
+        let second = f.tip(f.a[1]);
+        h.set_tip(&first);
+        h.settle(&mut None);
+        let original = engine
+            .block_filter(first.hash)
+            .expect("first filter")
+            .expect("present");
+        h.set_tip(&second);
+        let pending = TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+            IndexCapability::CompactFilters,
+        ));
+        assert_eq!(
+            engine.block_filter_until(first.hash, Instant::now(), &LatchReader::fixture_never()),
+            Err(pending.clone())
+        );
+        let adapter = DerivedIndexQueryAdapter::new(Arc::new(ArcSwap::from_pointee(
+            DerivedIndexLifecycle::Serving(Arc::clone(&engine)),
+        )));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                adapter.block_filter_with_cancel(first.hash, &LatchReader::fixture_never())
+            });
+            wait_until("pending single-filter request", || {
+                h.runtime.filter_publication.lock().is_some() || reader.is_finished()
+            });
+            assert_eq!(
+                engine.for_each_filter(1, second.hash, 1, &mut |_, _| panic!("incomplete range")),
+                Err(pending)
+            );
+            h.settle(&mut None);
+            assert_eq!(reader.join().expect("reader"), Ok(Some(original)));
+        });
+    }
+
+    // IDX-03, QRY-03
+    #[test]
+    fn cancelling_a_filter_read_leaves_other_readers_and_the_worker_live() {
+        use crate::CompactFilterQuery;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+        h.set_tip(&f.tip(f.a[0]));
+        h.settle(&mut None);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let cancel = LatchWriter::new();
+        let tip = f.tip(f.a[1]);
+        h.set_tip(&tip);
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                engine.block_filter_until(
+                    tip.hash,
+                    Instant::now() + Duration::from_secs(3),
+                    &cancel.reader(),
+                )
+            });
+            wait_until("reader subscribed", || {
+                h.runtime.filter_publication.lock().is_some() || pending.is_finished()
+            });
+            cancel.trigger();
+            assert_eq!(
+                pending.join().expect("cancelled read"),
+                Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped))
+            );
+        });
+        assert!(!h.runtime.should_stop());
+        h.settle(&mut None);
+        assert!(matches!(engine.block_filter(tip.hash), Ok(Some(_))));
+    }
+
+    // IDX-03, QRY-03
+    #[test]
+    fn pending_filter_wait_ends_on_shutdown_or_worker_failure() {
+        for failed in [false, true] {
+            let f = ForkFixture::new(2);
+            f.persist_undo();
+            let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+            let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+            h.set_tip(&f.tip(f.a[0]));
+            h.settle(&mut None);
+            let target = f.tip(f.a[1]);
+            h.set_tip(&target);
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    tx.send(engine.block_filter_until(
+                        target.hash,
+                        Instant::now() + Duration::from_secs(5),
+                        &LatchReader::fixture_never(),
+                    ))
+                    .expect("consumer");
+                });
+                wait_until("pending publication", || {
+                    h.runtime.filter_publication.lock().is_some() || reader.is_finished()
+                });
+                if failed {
+                    h.runtime.publish_failed("storage error");
+                } else {
+                    h.runtime.request_shutdown();
+                }
+                let error = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("notification before deadline")
+                    .expect_err("no result after shutdown or failure");
+                assert!(matches!(
+                    (failed, error),
+                    (
+                        true,
+                        TxQueryError::Unavailable(TxUnavailableCause::WorkerFailed(_))
+                    ) | (
+                        false,
+                        TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped)
+                    )
+                ));
+            });
+        }
+    }
+
+    // IDX-03, IDX-06, IDX-10
+    #[test]
+    fn disconnected_filters_survive_restart_and_reorg_back() {
+        use crate::CompactFilterQuery;
+
+        let f = ForkFixture::new(3);
+        f.persist_undo();
+        let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
+        let a_tip = f.tip(f.a[2]);
+        h.set_tip(&a_tip);
+        h.settle(&mut None);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let genesis_filter = engine
+            .block_filter(f.genesis)
+            .expect("applied genesis filter")
+            .expect("genesis filter present");
+        let a_filters: Vec<_> =
+            f.a.iter()
+                .map(|(_, hash)| {
+                    engine
+                        .block_filter(*hash)
+                        .expect("applied filter")
+                        .expect("applied filter present")
+                })
+                .collect();
+
+        let b_tip = f.tip(f.b[2]);
+        h.set_tip(&b_tip);
+        h.settle(&mut None);
+        for ((_, hash), expected) in f.a.iter().zip(&a_filters) {
+            assert_eq!(
+                engine.block_filter(*hash),
+                Ok(Some(expected.clone())),
+                "disconnected branch filters survive the reorg"
+            );
+        }
+        assert_eq!(
+            engine.for_each_filter(1, f.a[2].1, 1, &mut |_, _| true),
+            Ok(None),
+            "ranges never serve the disconnected branch"
+        );
+        let b_filters: Vec<_> =
+            f.b.iter()
+                .map(|(_, hash)| {
+                    engine
+                        .block_filter(*hash)
+                        .expect("applied filter")
+                        .expect("applied filter present")
+                })
+                .collect();
+
+        h.set_tip(&a_tip);
+        h.settle(&mut None);
+        for ((_, hash), expected) in f.b.iter().zip(&b_filters) {
+            assert_eq!(
+                engine.block_filter(*hash),
+                Ok(Some(expected.clone())),
+                "the branch disconnected by the reorg back keeps its filters"
+            );
+        }
+        for ((_, hash), expected) in f.a.iter().zip(&a_filters) {
+            assert_eq!(
+                engine.block_filter(*hash),
+                Ok(Some(expected.clone())),
+                "the reconnected branch serves its original filters"
+            );
+        }
+
+        let side = f.fork_from_a(2, 3);
+        assert_eq!(
+            engine.block_filter(side[2].1),
+            Ok(None),
+            "a known but never-applied block has no filter"
+        );
+        assert_eq!(
+            engine.block_filter(Hash256::from_le_bytes(&[9_u8; 32])),
+            Ok(None),
+            "an unknown block has no filter"
+        );
+        let disabled = h.query_engine(&f, IndexCapabilities::NONE);
+        assert!(
+            matches!(
+                disabled.block_filter(f.a[2].1),
+                Err(TxQueryError::Unavailable(
+                    TxUnavailableCause::CapabilityDisabled(_)
+                ))
+            ),
+            "a disabled filter capability refuses instead of serving stale rows"
+        );
+        drop(disabled);
+        drop(engine);
+
+        let Harness {
+            _index_dir: dir,
+            worker,
+            writer,
+            store,
+            ..
+        } = h;
+        drop(worker);
+        drop(writer);
+        drop(store);
+        let store = Arc::new(RocksDbStore::open(dir.path()).expect("reopen"));
+        let h = Harness::on_store(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS, dir, store);
+        h.set_tip(&a_tip);
+        h.settle(&mut None);
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        assert_eq!(
+            engine.block_filter(f.genesis),
+            Ok(Some(genesis_filter)),
+            "the genesis filter survives restart"
+        );
+        for ((_, hash), expected) in f.a.iter().zip(&a_filters) {
+            assert_eq!(
+                engine.block_filter(*hash),
+                Ok(Some(expected.clone())),
+                "active filters survive restart"
+            );
+        }
+        for ((_, hash), expected) in f.b.iter().zip(&b_filters) {
+            assert_eq!(
+                engine.block_filter(*hash),
+                Ok(Some(expected.clone())),
+                "disconnected filters survive restart"
+            );
+        }
     }
 
     // IDX-07
@@ -7981,7 +8617,7 @@ mod recovery_tests {
             index_dir: tempfile::TempDir,
             store: Arc<RocksDbStore>,
         ) -> Self {
-            let writer: Arc<dyn TxIndexWriter> = Arc::new(parking_lot::RwLock::new(
+            let writer: Arc<dyn ReconcileWriter> = Arc::new(parking_lot::RwLock::new(
                 crate::IndexWriter::open(Arc::clone(&store), 1)
                     .expect("index writer open")
                     .with_seal_scratch(index_dir.path().join("seal-scratch")),
@@ -8011,6 +8647,8 @@ mod recovery_tests {
                 quiet_period: Duration::ZERO,
                 batch_delay: Duration::ZERO,
                 rollback_rebuild_cutover,
+                #[cfg(feature = "silent-payments")]
+                silent_payments: None,
                 facts_rx: None,
                 facts_charge: None,
                 facts_gap: None,
@@ -9343,7 +9981,7 @@ mod recovery_tests {
     pub(super) struct LaggedIndexHarness {
         _index_dir: tempfile::TempDir,
         store: Arc<RocksDbStore>,
-        writer: Arc<dyn TxIndexWriter>,
+        writer: Arc<dyn ReconcileWriter>,
         applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
         pub(super) runtime: Arc<DerivedIndexRuntime>,
         retention: Arc<RetentionRegistry>,
@@ -9354,7 +9992,7 @@ mod recovery_tests {
         pub(super) fn new(fixture: &ForkFixture, enabled: IndexCapabilities) -> Self {
             let index_dir = tempfile::tempdir().expect("index dir");
             let store = Arc::new(RocksDbStore::open(index_dir.path()).expect("rocksdb open"));
-            let writer: Arc<dyn TxIndexWriter> = Arc::new(parking_lot::RwLock::new(
+            let writer: Arc<dyn ReconcileWriter> = Arc::new(parking_lot::RwLock::new(
                 crate::IndexWriter::open(Arc::clone(&store), 1).expect("index writer open"),
             ));
             let applied_tip = Arc::new(ArcSwapOption::empty());
@@ -9381,6 +10019,8 @@ mod recovery_tests {
                 quiet_period: Duration::ZERO,
                 batch_delay: Duration::ZERO,
                 rollback_rebuild_cutover: u32::MAX,
+                #[cfg(feature = "silent-payments")]
+                silent_payments: None,
                 facts_rx: None,
                 facts_charge: None,
                 facts_gap: None,
@@ -9528,6 +10168,228 @@ mod recovery_tests {
             "an oversized cursor is refused before any write"
         );
         Ok(())
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-04, IDX-06, IDX-07
+    #[test]
+    fn tweaks_resume_from_their_own_mark_and_rewind_replaced_hashes() {
+        use bitcoin_rs_consensus::primitives::Network;
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let tip = f.tip(f.a[1]);
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        h.set_tip(&tip);
+        h.settle(&mut None);
+        h.assert_at(&tip);
+        assert_eq!(h.writer.block_tweaks_watermark().expect("disabled"), None);
+
+        let key = f.a_key(2);
+        let undo = f.bodies.undo.lock().remove(&key).expect("tip undo");
+        h.worker.silent_payments = Some(Network::Regtest);
+        assert!(matches!(
+            h.worker.reconcile_once(&mut None).expect("missing undo"),
+            ReconcileAction::Stalled
+        ));
+        assert_eq!(
+            h.writer.block_tweaks_watermark().expect("prefix"),
+            Some(at(&f.tip(f.a[0])))
+        );
+        h.assert_at(&tip);
+
+        let Harness {
+            _index_dir: dir,
+            worker,
+            writer,
+            store,
+            ..
+        } = h;
+        drop(worker);
+        drop(writer);
+        drop(store);
+        let store = Arc::new(RocksDbStore::open(dir.path()).expect("reopen"));
+        let mut h = Harness::on_store(&f, u32::MAX, IndexCapabilities::NONE, dir, store);
+        h.worker.silent_payments = Some(Network::Regtest);
+        h.set_tip(&tip);
+        f.bodies.undo.lock().insert(key, undo);
+        let prefix = f.take_bodies(1);
+        h.settle(&mut None);
+        assert_eq!(
+            h.writer.block_tweaks_watermark().expect("resumed"),
+            Some(at(&tip))
+        );
+        f.restore_bodies(prefix);
+        assert_eq!(h.watermarks(), IndexWatermarks::default());
+        h.worker.enabled = IndexCapabilities::TX_LOOKUP;
+        h.settle(&mut None);
+        h.assert_at(&tip);
+
+        let replacement = f.tip(f.b[1]);
+        h.set_tip(&replacement);
+        h.settle(&mut None);
+        h.assert_at(&replacement);
+        assert_eq!(
+            h.writer.block_tweaks_watermark().expect("replaced"),
+            Some(at(&replacement))
+        );
+        let reader = crate::Indexer::new(Arc::clone(&h.store));
+        assert!(
+            reader
+                .block_tweaks(at(&tip), at(&replacement), true)
+                .is_err()
+        );
+        let orphan = at(&f.tip(f.a[0]));
+        let canonical = at(&f.tip(f.b[0]));
+        assert!(matches!(
+            reader.block_tweaks(orphan, at(&replacement), true),
+            Err(crate::TweakIndexError::NotReady { expected, actual })
+                if expected == orphan && actual == Some(canonical)
+        ));
+        assert_eq!(
+            reader
+                .block_tweaks(canonical, at(&replacement), true)
+                .expect("new branch row")
+                .hash
+                .0,
+            f.b[0].1
+        );
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-03, IDX-06, IDX-07, IDX-10
+    #[test]
+    fn tweak_write_faults_preserve_tx_queries_and_resume_from_visible_coverage() {
+        use bitcoin_rs_consensus::primitives::Network;
+        use bitcoin_rs_storage::PersistFault;
+
+        let f = ForkFixture::new(1);
+        f.persist_undo();
+        let target = f.tip(f.a[0]);
+        let tip = at(&target);
+        let genesis = IndexWatermark {
+            height: 0,
+            hash: f.genesis.to_le_bytes(),
+        };
+        let absent = Txid(Hash256::from_le_bytes(&[0; 32]));
+        for (fault, visible) in [
+            (PersistFault::FailApply, None),
+            (PersistFault::FailSync, Some(genesis)),
+        ] {
+            let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+            h.set_tip(&target);
+            h.settle(&mut None);
+            h.worker.silent_payments = Some(Network::Regtest);
+            let query = Arc::unwrap_or_clone(h.query_engine(&f, h.worker.enabled))
+                .with_silent_payments(h.worker.silent_payments);
+
+            h.store.arm_persist_fault(fault);
+            assert!(matches!(
+                h.worker.reconcile_once(&mut None).expect("tweak write"),
+                ReconcileAction::Stalled
+            ));
+            assert!(query.index_info().expect("tx progress").synced);
+            assert!(matches!(query.transaction(&absent), Ok(None)));
+            assert!(matches!(
+                query.block_tweaks(tip, tip, true),
+                Err(crate::TweakIndexError::NotReady { actual, .. }) if actual == visible
+            ));
+
+            h.settle(&mut None);
+            let row = query.block_tweaks(tip, tip, true).expect("recovered tip");
+            assert_eq!(row.hash.0, target.hash);
+        }
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-03, IDX-06, IDX-07
+    #[test]
+    fn corrupt_tweak_rollback_preserves_tx_queries_and_refuses_the_returning_branch() {
+        use bitcoin_rs_consensus::primitives::Network;
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::TX_LOOKUP);
+        h.worker.silent_payments = Some(Network::Regtest);
+        let query = Arc::unwrap_or_clone(h.query_engine(&f, h.worker.enabled))
+            .with_silent_payments(h.worker.silent_payments);
+        let original = f.tip(f.a[1]);
+        let first = at(&f.tip(f.a[0]));
+        h.set_tip(&original);
+        h.settle(&mut None);
+        assert_eq!(
+            query
+                .block_tweaks(first, at(&original), true)
+                .expect("indexed prefix")
+                .hash
+                .0,
+            f.a[0].1
+        );
+        h.store
+            .put(ColumnFamily::IdxMeta, b"bip352/\x00\x00\x00\x02", &[0])
+            .expect("damage the published tip row");
+        let absent = Txid(Hash256::from_le_bytes(&[0; 32]));
+        for tip in [f.tip(f.b[1]), original] {
+            h.set_tip(&tip);
+            h.settle(&mut None);
+            h.assert_at(&tip);
+            assert!(query.index_info().expect("tx progress").synced);
+            assert!(matches!(query.transaction(&absent), Ok(None)));
+            assert!(matches!(
+                query.block_tweaks(first, at(&tip), true),
+                Err(crate::TweakIndexError::NotReady { .. })
+            ));
+        }
+    }
+
+    #[cfg(feature = "silent-payments")]
+    // IDX-06, PRJ-01
+    #[test]
+    fn tweaks_use_live_prevouts_but_require_the_matching_body() {
+        use bitcoin_rs_consensus::primitives::Network;
+
+        for enabled in [IndexCapabilities::NONE, IndexCapabilities::TX_LOOKUP] {
+            let f = ForkFixture::new(2);
+            let mut h = Harness::with_enabled(&f, u32::MAX, enabled);
+            h.worker.silent_payments = Some(Network::Regtest);
+            let (send, receive) = crossbeam_channel::bounded(1);
+            h.worker.facts_rx = Some(receive);
+            let tip = f.tip(f.a[1]);
+            h.set_tip(&tip);
+            send.send(Arc::new(bitcoin_rs_storage::CommittedFacts {
+                commit_id: 1,
+                blocks: committed_chain(&f, &f.a, 0, 2),
+            }))
+            .expect("live facts");
+            let key = f.a_key(1);
+            let body = f.bodies.bodies.lock().remove(&key).expect("first body");
+            let mut pending = None;
+            let stalled = (0..4).any(|_| {
+                matches!(
+                    h.worker.reconcile_once(&mut pending).expect("absent body"),
+                    ReconcileAction::Stalled
+                )
+            });
+            assert!(stalled);
+            assert_eq!(
+                h.writer.block_tweaks_watermark().expect("genesis only"),
+                Some(IndexWatermark {
+                    height: 0,
+                    hash: f.genesis.to_le_bytes(),
+                })
+            );
+            f.bodies.bodies.lock().insert(key, body);
+            h.settle(&mut pending);
+            assert_eq!(
+                h.writer.block_tweaks_watermark().expect("live tip"),
+                Some(at(&tip))
+            );
+            assert_eq!(
+                h.watermarks().tx_lookup,
+                enabled
+                    .contains(IndexCapability::TxLookup)
+                    .then(|| at(&tip))
+            );
+        }
     }
 
     // IDX-06, PRJ-01, PRJ-02
@@ -10110,6 +10972,79 @@ mod recovery_tests {
         fn available_bytes(&self, _: BudgetOwner) -> u64 {
             self.capacity - *self.outstanding.lock().expect("ledger lock")
         }
+    }
+
+    #[cfg(feature = "silent-payments")]
+    #[test]
+    fn tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs() {
+        use bitcoin_rs_consensus::primitives::Network;
+
+        let f = ForkFixture::new(2);
+        f.persist_undo();
+        let mut h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::NONE);
+        let first = at(&f.tip(f.a[0]));
+        let target = f.tip(f.a[1]);
+        let tip = at(&target);
+        h.set_tip(&target);
+        let engine = Arc::unwrap_or_clone(h.query_engine(&f, IndexCapabilities::NONE));
+        h.worker.silent_payments = Some(Network::Regtest);
+        h.settle(&mut None);
+        f.bodies.bodies.lock().clear();
+        f.bodies.undo.lock().clear();
+
+        let active = Network::Regtest.is_taproot_active(first.height);
+        assert!(matches!(
+            engine.block_tweaks(first, tip, active),
+            Err(crate::TweakIndexError::NotReady { .. })
+        ));
+        let capacity = u64::try_from(crate::types::TWEAK_DECODE_BYTES).expect("decode bound");
+        let charge = ChargeHandle::new(
+            Arc::new(Ledger {
+                outstanding: StdMutex::new(0),
+                capacity,
+            }),
+            BudgetOwner::QueryViews,
+        );
+        let engine = engine
+            .with_silent_payments(h.worker.silent_payments)
+            .with_query_charge(Some(charge.clone()));
+        let lifecycle = Arc::new(ArcSwap::from_pointee(DerivedIndexLifecycle::Serving(
+            Arc::new(engine),
+        )));
+        let query = DerivedIndexQueryAdapter::new(lifecycle);
+        charge.charge(capacity).expect("occupy query budget");
+        assert!(matches!(
+            query.block_tweaks(first, tip, active),
+            Err(crate::TweakIndexError::NotReady { .. })
+        ));
+        charge.release(capacity);
+        let row = query.block_tweaks(first, tip, active).expect("indexed row");
+        assert_eq!(row.hash.0, f.a[0].1);
+        assert!(row.transactions.is_empty());
+        assert_eq!(charge.available(), capacity);
+        assert!(matches!(
+            query.block_tweaks(first, tip, !active),
+            Err(crate::TweakIndexError::NotReady { .. })
+        ));
+        let txid = Txid(Hash256::from_le_bytes(
+            &coinbase_tx(1, 0).compute_txid().to_byte_array(),
+        ));
+        assert!(matches!(
+            query.transaction(&txid),
+            Err(TxQueryError::Unavailable(
+                TxUnavailableCause::CapabilityDisabled(IndexCapability::TxLookup)
+            ))
+        ));
+
+        let rival = f.tip(f.b[1]);
+        h.set_tip(&rival);
+        for requested_tip in [tip, at(&rival)] {
+            assert!(matches!(
+                query.block_tweaks(first, requested_tip, active),
+                Err(crate::TweakIndexError::NotReady { .. })
+            ));
+        }
+        assert_eq!(charge.available(), capacity);
     }
 
     #[test]
@@ -10712,7 +11647,11 @@ mod recovery_tests {
         Ok(())
     }
 
-    type TxAnswer = (Vec<(u32, TxPosition)>, Vec<Vec<(Vec<u8>, Vec<u8>)>>);
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct WinnerAnswers {
+        positions: Vec<Vec<(u32, TxPosition)>>,
+        histories: HashMap<ScriptHash, Vec<bitcoin_rs_storage::KvPair>>,
+    }
 
     struct BulkOracle {
         _dirs: (tempfile::TempDir, tempfile::TempDir),
@@ -10749,27 +11688,20 @@ mod recovery_tests {
     fn winner_answers(
         view: &crate::segment::SegmentSnapshot<'_>,
         blocks: &[bitcoin_rs_storage::CommittedBlock],
-    ) -> Vec<TxAnswer> {
-        let mut answers = Vec::new();
-        let mut histories = std::collections::HashMap::new();
+    ) -> WinnerAnswers {
+        let mut answers = WinnerAnswers::default();
         for block in blocks {
             for tx in &block.txs {
                 let txid = bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&tx.txid));
-                let positions = view.tx_answer_for_test(&txid).expect("tx answer");
-                let outputs = tx
-                    .outputs
-                    .iter()
-                    .map(|output| {
-                        let hash = ScriptHash::from_script_bytes(&output.script);
-                        histories
-                            .entry(hash.to_byte_array())
-                            .or_insert_with(|| {
-                                view.history_answer_for_test(hash).expect("history answer")
-                            })
-                            .clone()
-                    })
-                    .collect();
-                answers.push((positions, outputs));
+                answers
+                    .positions
+                    .push(view.tx_answer_for_test(&txid).expect("tx answer"));
+                for output in &tx.outputs {
+                    let hash = ScriptHash::from_script_bytes(&output.script);
+                    answers.histories.entry(hash).or_insert_with(|| {
+                        view.history_answer_for_test(hash).expect("history answer")
+                    });
+                }
             }
         }
         answers
@@ -10816,9 +11748,7 @@ mod recovery_tests {
             "rewound blocks answer as the bulk build does"
         );
         assert!(
-            rewound_live
-                .iter()
-                .all(|(positions, _)| positions.is_empty()),
+            rewound_live.positions.iter().all(Vec::is_empty),
             "rewound transactions leave no tx lookup answer"
         );
     }

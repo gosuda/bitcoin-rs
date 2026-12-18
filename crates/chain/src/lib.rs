@@ -700,6 +700,21 @@ pub struct ConnectOutcome {
     pub committed_facts: Option<std::sync::Arc<bitcoin_rs_storage::CommittedFacts>>,
 }
 
+impl ConnectOutcome {
+    fn capture_payload(&mut self, chain: &Chainstate, image: &BlockImage) {
+        if chain.block_body_store.is_some() || chain.capture_block_bytes {
+            self.block_bytes = image.bytes().clone();
+        }
+        if chain.capture_rawtx {
+            self.raw_txs = Some(
+                (0..image.tx_count())
+                    .map(|index| image.tx(index).span_bytes().to_vec())
+                    .collect(),
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DisconnectOutcome {
     pub hash: Hash256,
@@ -865,19 +880,21 @@ impl<'a> ChainTransition<'a> {
             chainstate: self.chainstate,
             state: window::EpochState::new(self.chainstate),
         };
-        let mut committed = epoch.connect_window(payloads)?;
-        match epoch.close() {
-            Ok(tail) => {
-                committed.extend(tail);
-                Ok(committed)
-            }
-            Err(mut error) => {
-                error.applied += committed.len();
-                committed.append(&mut error.committed);
-                error.committed = committed;
-                Err(error)
-            }
-        }
+        let result = epoch
+            .connect_window(payloads)
+            .and_then(|mut committed| match epoch.close() {
+                Ok(tail) => {
+                    committed.extend(tail);
+                    Ok(committed)
+                }
+                Err(mut error) => {
+                    error.applied += committed.len();
+                    committed.append(&mut error.committed);
+                    error.committed = committed;
+                    Err(error)
+                }
+            });
+        self.chainstate.capture_window(payloads, result)
     }
 
     #[cfg(test)]
@@ -926,6 +943,21 @@ impl Drop for Epoch<'_> {
 }
 
 impl Chainstate {
+    fn capture_window(
+        &self,
+        payloads: &[&BlockImage],
+        mut result: Result<Vec<ConnectOutcome>, WindowApplyError>,
+    ) -> Result<Vec<ConnectOutcome>, WindowApplyError> {
+        let committed = match &mut result {
+            Ok(outcomes) => outcomes,
+            Err(error) => &mut error.committed,
+        };
+        for (outcome, image) in committed.iter_mut().zip(payloads) {
+            outcome.capture_payload(self, image);
+        }
+        result
+    }
+
     fn publish_applied(&self, tip: &TipSnapshot, kind: crate::events::HintKind) {
         {
             let _gate = self.tip_notification.gate.lock();
@@ -2353,6 +2385,28 @@ mod test_fixtures {
         ) -> metrics::Histogram {
             metrics::Histogram::noop()
         }
+    }
+
+    pub(crate) fn witness_child(
+        parent: bitcoin_rs_consensus::primitives::BlockHash,
+        height: u32,
+    ) -> Result<Block, crate::chain::regtest_fixture::RegtestFixtureError> {
+        use crate::chain::regtest_fixture;
+        use bitcoin_rs_consensus::primitives::encode::double_sha256;
+
+        let mut coinbase = regtest_fixture::coinbase(height);
+        coinbase.inputs[0].witness = Witness::from_stack(vec![vec![0; 32]]);
+        let commitment = double_sha256(&[0; 64]);
+        coinbase.outputs.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: [
+                vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed],
+                commitment.as_byte_array().to_vec(),
+            ]
+            .concat()
+            .into(),
+        });
+        regtest_fixture::mined_block_with_prev_hash(parent, height, vec![coinbase])
     }
 
     pub(crate) fn handles(network: Network, utxo: Arc<UtxoSet>) -> Chainstate {
@@ -5074,6 +5128,9 @@ mod tests {
             assert!(ensure_current_schema(&dir).is_err());
 
             std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"8\n")?;
+            assert!(ensure_current_schema(&dir).is_err());
+
+            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"9\n")?;
             assert!(ensure_current_schema(&dir).is_ok());
             Ok(())
         }
@@ -6545,9 +6602,19 @@ mod tests {
                 .get(&key)?
                 .ok_or(TestError::Missing("coin must reload from engine"))?;
             let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
+                &key,
                 reloaded.to_vec().into_boxed_slice(),
             )?;
             assert_eq!(record.txid(), cb_txid.0);
+
+            let output = record
+                .outputs()
+                .next()
+                .ok_or(TestError::Missing("coinbase output"))?;
+            let expected = &b1.txs[0].outputs[0];
+            assert_eq!((output.vout, output.height, output.coinbase), (0, 1, true));
+            assert_eq!(output.value, expected.value.to_sat());
+            assert_eq!(output.script_pubkey, expected.script_pubkey.as_bytes());
 
             Ok(())
         }
@@ -8666,7 +8733,8 @@ mod tests {
         fn a_failing_window_stages_only_its_last_successful_block() -> TestResult {
             let genesis = Network::Regtest.genesis_block();
             let genesis_hash = Hash256::from(genesis.block_hash());
-            let chainstate: Chainstate = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            let mut chainstate: Chainstate = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+            chainstate.set_capture_flags(false, true);
             seed_genesis(&chainstate)?;
             seed_durable_head(
                 &chainstate,
@@ -8725,6 +8793,8 @@ mod tests {
             assert_eq!(error.disposition, WindowApplyDisposition::Permanent);
             assert_eq!(error.applied, 2, "two blocks committed before the failure");
             assert_eq!(error.committed.len(), 2);
+            assert_eq!(&error.committed[0].block_bytes, first_payload.bytes());
+            assert_eq!(&error.committed[1].block_bytes, second_payload.bytes());
             assert_eq!(
                 error.committed[1].hash, second_hash,
                 "the committed prefix ends at the last successful block"

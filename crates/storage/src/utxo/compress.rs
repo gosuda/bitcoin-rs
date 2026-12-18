@@ -211,7 +211,6 @@ pub(crate) fn compress_script(script: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 pub(crate) const SCRIPT_SPECIAL_SCRIPTS_COUNT: u64 = 6;
-#[cfg(test)]
 pub(crate) fn decompressed_script_len(code: u64, data_len: usize) -> Result<usize, UtxoError> {
     match code {
         0 => {
@@ -250,6 +249,25 @@ pub(crate) fn decompressed_script_len(code: u64, data_len: usize) -> Result<usiz
             Ok(raw_len)
         }
     }
+}
+
+fn uncompressed_script_key(code: u64, data: &[u8]) -> Result<secp256k1::PublicKey, UtxoError> {
+    if data.len() != 32 {
+        return Err(UtxoError::CorruptRecord);
+    }
+    let mut comp = [0_u8; 33];
+    comp[0] = if code == 4 { 0x02 } else { 0x03 };
+    comp[1..].copy_from_slice(data);
+    secp256k1::PublicKey::from_slice(&comp).map_err(|_| UtxoError::CorruptRecord)
+}
+
+pub(super) fn validate_script(code: u64, data: &[u8]) -> Result<(), UtxoError> {
+    if matches!(code, 4 | 5) {
+        uncompressed_script_key(code, data)?;
+    } else {
+        decompressed_script_len(code, data.len())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn decompress_script_into(
@@ -291,15 +309,7 @@ pub(crate) fn decompress_script_into(
             Ok(())
         }
         4 | 5 => {
-            if data.len() != 32 {
-                return Err(UtxoError::CorruptRecord);
-            }
-            let mut comp = [0_u8; 33];
-            comp[0] = if code == 4 { 0x02 } else { 0x03 };
-            comp[1..33].copy_from_slice(data);
-            let pubkey =
-                secp256k1::PublicKey::from_slice(&comp).map_err(|_| UtxoError::CorruptRecord)?;
-            let uncompressed = pubkey.serialize_uncompressed();
+            let uncompressed = uncompressed_script_key(code, data)?.serialize_uncompressed();
             out.reserve(67);
             out.push(0x41);
             out.extend_from_slice(&uncompressed);

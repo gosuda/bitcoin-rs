@@ -1966,16 +1966,48 @@ mod core_interop_live {
             );
         }
 
-        for key in ["parent_tip", "first_tip", "reorg_tip"] {
-            let hash = evidence_str(announcements, key)?;
-            assert_eq!(hash.len(), 64, "{key} must be a display-form block hash");
-        }
+        let parent = announcement_hash(announcements, "parent_tip")?;
+        let first = announcement_hash(announcements, "first_tip")?;
+        let replacement = announcement_hash(announcements, "reorg_tip")?;
+        assert_eq!(
+            parent,
+            evidence_str(evidence, "bestblockhash")?,
+            "announcements must start at the synchronized tip"
+        );
+        assert_ne!(first, parent, "the first block must extend the parent");
+        assert_ne!(replacement, first, "the reorg must replace the first tip");
         assert_ne!(
-            evidence_str(announcements, "first_tip")?,
-            evidence_str(announcements, "reorg_tip")?,
-            "the reorg must replace the first announced tip"
+            replacement, parent,
+            "the replacement must extend the parent"
+        );
+
+        let transports = evidence
+            .get("transports")
+            .ok_or_else(|| main_error("evidence missing `transports`"))?;
+        assert_eq!(
+            replacement,
+            evidence_str(transports, "core_tip")?,
+            "transport peers must sync the announced replacement"
+        );
+        assert_eq!(
+            evidence_u64(transports, "core_height")?
+                .checked_sub(evidence_u64(evidence, "core_blocks")?),
+            Some(2),
+            "the replacement branch must extend the parent by two blocks"
         );
         Ok(())
+    }
+
+    fn announcement_hash<'a>(announcements: &'a Value, key: &str) -> Result<&'a str, LiveError> {
+        let hash = evidence_str(announcements, key)?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(main_error(format!("invalid block hash in `{key}`")));
+        }
+        Ok(hash)
     }
 
     fn assert_transports(evidence: &Value) -> Result<(), LiveError> {

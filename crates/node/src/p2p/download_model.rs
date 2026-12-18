@@ -1232,7 +1232,7 @@ impl Download {
                 return Err(Violation::HandedTwice(height));
             }
             let below = height < self.front;
-            if below != (state.handed == 1) || below != (state.slot == Slot::HandedOff) {
+            if below != (state.handed == 1) || below != matches!(state.slot, Slot::HandedOff) {
                 return Err(Violation::HandoffGap(height));
             }
         }

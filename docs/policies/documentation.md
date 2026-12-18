@@ -10,7 +10,7 @@ owner instead of maintaining a second description.
 | Cross-module behavioral guarantee | The owning clause in `docs/contracts/`. |
 | Operator configuration and commands | The relevant operator guide under `docs/`. |
 | Public API usage | Rustdoc at the API; a crate README introduces the crate and links to detailed owners. |
-| Dependency version | `Cargo.toml` and `Cargo.lock`; external reference releases use the reference-set owner. |
+| Dependency version | `Cargo.toml` and `Cargo.lock`; the `[reference]` record in `crates/wire/core-compat.toml` owns external reference versions. `docs/contracts/reference-set.md` explains the record. |
 | Executed verification and measurements | CI artifacts or the PR discussion, with limitations stated. |
 
 Comments explain why a non-obvious rule holds or what a caller must guarantee.

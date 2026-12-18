@@ -1,6 +1,6 @@
 # The pool ledger
 
-The ledger is the pool's only financial memory. A share earns credit once, a round pays exactly the coinbase value the chain shows, and a payout batch holds a reservation until the chain confirms it or the operator cancels it with a stated basis. Every one of those facts is written by one `Ledger` method as one store transaction.
+The `Ledger` records each change in one store transaction. Each share earns credit once. A round pays out the pool's own coinbase outputs minus its fee, after checking the observed total against the claim. A payout reservation lasts until confirmation or operator cancellation with a stated reason.
 
 The runtime that drives the ledger, including the Stratum listeners and the external signer, is described in [mining and the native pool](../use/mining-and-pool.md). Financial rules are owned by [docs/contracts/pool.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/pool.md) (`POOL-01` to `POOL-09`).
 
@@ -8,7 +8,7 @@ The HEAD build used for this book was compiled without the `pool` feature, so no
 
 ## What the ledger stores
 
-`crates/node/src/pool/ledger` keeps 17 data tables plus two metadata tables under a schema version of 1 (`crates/node/src/pool/ledger/store.rs:42`):
+`crates/node/src/pool/ledger` keeps 17 data tables plus two metadata tables under a schema version of 1 (`crates/node/src/pool/ledger/store.rs`):
 
 | Purpose | Tables |
 | :--- | :--- |
@@ -18,15 +18,15 @@ The HEAD build used for this book was compiled without the `pool` feature, so no
 | Payouts | `pplns_batches_v1`, `pplns_active_batches_v1`, `pplns_batch_idem_v1`, `pplns_batch_txids_v1` |
 | Audit | `pplns_audit_v1` |
 
-The pool config is immutable. `Ledger::create` refuses a non-empty namespace with `PathExists`; `Ledger::open` refuses a stored config that differs from the running one with `ConfigMismatch` and a missing schema with `NotALedger` (`store.rs:192`, `:214`). A policy change cannot reinterpret history; the operator must start a new ledger directory.
+The pool config is immutable. `Ledger::create` refuses a non-empty namespace with `PathExists`; `Ledger::open` refuses a stored config that differs from the running one with `ConfigMismatch` and a missing schema with `NotALedger` (`store.rs`). A policy change cannot reinterpret history; the operator must start a new ledger directory.
 
-Startup allocates a run epoch the first time a ledger handle opens (`allocate_run_epoch`, `store.rs`). The node adapter combines it with the protocol job id:
+The node adapter allocates a run epoch each time it composes a ledger handle (`LedgerComposer::consume` in `crates/node/src/pool.rs` calls `allocate_run_epoch` in `store.rs` after `Ledger::create` or `Ledger::open`; `Ledger::open` itself allocates none). The node adapter combines it with the protocol job id:
 
 ```rust
 job: (u64::from(run_epoch) << 32) | u64::from(share.job.get()),
 ```
 
-(`crates/node/src/pool/ledger.rs:790`). A restarted pool reuses protocol job numbering, so the epoch is what keeps the ledger's job identity unique across restarts (`POOL-02`).
+(`crates/node/src/pool/ledger.rs`). A restarted pool reuses protocol job numbering, so the epoch is what keeps the ledger's job identity unique across restarts (`POOL-02`).
 
 ## Share identity and idempotency
 
@@ -47,11 +47,11 @@ A `ShareCredit` carries the header hash, the job, the account, the extranonce, t
 
 `ShareConflict` and `JobRetired` are permanent: the node adapter maps them to `RecordOutcome::Rejected`, not a retry (`crates/node/src/pool/ledger.rs`). A version roll and an ntime roll produce different hashes and are credited separately; `version_and_ntime_rolls_are_distinct_shares_not_conflicts` pins that.
 
-`retire_job` removes the job's tuples from the live index and moves its hashes into `pplns_retired_hashes_v1` as tombstones (`store.rs:331`). The work already credited stays in the PPLNS window. Only new records for that job are refused.
+`retire_job` removes the job's tuples from the live index and moves its hashes into `pplns_retired_hashes_v1` as tombstones (`store.rs`). The work already credited stays in the PPLNS window. Only new records for that job are refused.
 
 ## Rounds and observations
 
-A found block creates a `Round` in state `Pending` with the solving share sequence and a frozen PPLNS window (`record_found_block`, `store.rs:497`). The window is work-weighted: `collect_window` walks shares backward from the solving sequence until the accumulated work reaches `window_work` (`store.rs`). A solving share older than the pruned boundary returns `WindowPruned`; the ledger refuses rather than paying from a truncated window.
+A found block creates a `Round` in state `Pending` with the solving share sequence and a frozen PPLNS window (`record_found_block`, `store.rs`). The window is work-weighted: `collect_window` walks shares backward from the solving sequence until the accumulated work reaches `window_work` (`store.rs`). A solving share older than the pruned boundary returns `WindowPruned`; the ledger refuses rather than paying from a truncated window.
 
 Round state has four values (`ledger.rs`):
 
@@ -61,7 +61,7 @@ Pending --canonical coinbase observed--> Immature --maturity--> Matured
    +--------------- displaced ---------------+--> Orphaned --revived--> Immature
 ```
 
-`reconcile_rounds_checked` observes every open round by exact block hash, not by height (`store.rs:650`). The chain view answers `Canonical { height }`, `Side`, or `Unknown`, and a height match is required for `Canonical`. A displaced matured round is orphaned and its allocations reversed; a round that returns is revived. `a_claim_the_chain_contradicts_is_surfaced_and_never_applied` covers a contradiction between the recorded coinbase and the chain.
+`reconcile_rounds_checked` observes every open round by exact block hash, not by height (`store.rs`). The chain view answers `Canonical { height }`, `Side`, or `Unknown`, and a height match is required for `Canonical`. A displaced matured round is orphaned and its allocations reversed; a round that returns is revived. `a_claim_the_chain_contradicts_is_surfaced_and_never_applied` covers a contradiction between the recorded coinbase and the chain.
 
 Reward fixing happens on the first canonical observation with a coinbase (`fix_reward`, `store.rs`):
 
@@ -77,7 +77,7 @@ Maturity uses `tip_height - block_height + 1` confirmations. Crediting happens o
 available + reserved + paid - deficit = credited matured allocations
 ```
 
-per account. `check_invariants` recomputes it from tables (`store.rs:1343`). The node does not call it at startup; it is a test and operator verification path, so a corrupt ledger is found by the audit chain or by tests, not by a boot check.
+per account. `check_invariants` recomputes it from tables (`store.rs`). The node does not call it at startup; it is a test and operator verification path, so a corrupt ledger is found by the audit chain or by tests, not by a boot check.
 
 After the configured `reorg_watch_depth` without a canonical observation, an open round is marked `Orphaned` and removed from the open set (`apply_round_observation`, `store.rs`). `unseen_rounds_stop_being_monitored_after_the_watch_depth` pins that boundary.
 
@@ -95,13 +95,13 @@ Prepared -> ExternallySigned -> Broadcast -> Confirmed
 
 ### Prepare
 
-`prepare_payout_batch(idempotency_key, policy)` returns the existing batch when the key is known, otherwise selects balances at or above `min_payout_sat`, reserves them, and creates a batch whose id `compute_batch_id` derives from the domain string `btcrs.pool.payout-batch.v1`, the key, and the selected outputs (`store.rs:869`, `ledger.rs`). Selection stops at `MAX_PAYOUT_OUTPUT_WEIGHT_WU` (390,000 WU) and at `max_outputs`, so the resulting transaction stays under the 400,000 WU standard limit. The policy floor is at least the configured dust limit, and `max_outputs` is 1 through 2,500.
+`prepare_payout_batch(idempotency_key, policy)` returns the existing batch when the key is known, otherwise selects balances at or above `min_payout_sat`, reserves them, and creates a batch whose id `compute_batch_id` derives from the domain string `btcrs.pool.payout-batch.v1`, the key, and the selected outputs (`store.rs`, `ledger.rs`). Selection stops at `MAX_PAYOUT_OUTPUT_WEIGHT_WU` (390,000 WU) and at `max_outputs`, so the resulting transaction stays under the 400,000 WU standard limit. The policy floor is at least the configured dust limit, and `max_outputs` is 1 through 2,500.
 
 `preparing_a_batch_reserves_balances_atomically_and_never_double_allocates` pins that the same key returns the same batch and that balances cannot be reserved twice.
 
 ### Sign
 
-`request_for` exports the exact outputs plus the authorized change scripts as a `BRPR` v1 request. `record_signed` accepts a `BRPT` v1 receipt and checks, in order (`store.rs:973`):
+`request_for` exports the exact outputs plus the authorized change scripts as a `BRPR` v1 request. `record_signed` accepts a `BRPT` v1 receipt and checks, in order (`store.rs`):
 
 - the raw transaction parses and its recomputed txid equals the receipt txid;
 - the batch exists and still holds its reservation;
@@ -110,11 +110,11 @@ Prepared -> ExternallySigned -> Broadcast -> Confirmed
 - the payout output multiset matches exactly, with at most one extra change output paying an authorized script;
 - the new inputs conflict with every earlier signed transaction of the same batch, which prevents a double spend inside the batch.
 
-A receipt never broadcasts. `record_broadcast` requires that the chain already observes the txid; an unknown txid returns `NotObserved` (`store.rs:1043`).
+A receipt never broadcasts. `record_broadcast` requires that the chain already observes the txid; an unknown txid returns `NotObserved` (`store.rs`).
 
 ### Observe
 
-`reconcile_payouts_checked` reads active batches in pages of 16 (`RECONCILE_PAYOUT_BATCH_LIMIT`), observes each signed txid through the chain view, and decides (`store.rs:1165`):
+`reconcile_payouts_checked` reads active batches in pages of 16 (`RECONCILE_PAYOUT_BATCH_LIMIT`), observes each signed txid through the chain view, and decides (`store.rs`):
 
 - confirmed on the canonical chain at the payout depth: `Confirmed`, reservation settles to paid;
 - confirmed then orphaned: revert to `ExternallySigned`, restore the reservation;
@@ -123,13 +123,13 @@ A receipt never broadcasts. `record_broadcast` requires that the chain already o
 
 `a_batch_fails_only_when_every_signed_transaction_is_conclusively_double_spent` and `an_aborted_reconcile_defers_a_permanent_fail` pin the asymmetry: a missing or inconclusive observation is never treated as nonpayment.
 
-`cancel_prepared` accepts only `Prepared` and only with an explicit `NeverHandedToSigner` or `SignerRevoked` basis; it releases the reservation and removes the batch from the active set (`store.rs:1113`). A failure, timeout, or rejection by the signer does not release anything by itself.
+`cancel_prepared` accepts only `Prepared` and only with an explicit `NeverHandedToSigner` or `SignerRevoked` basis; it releases the reservation and removes the batch from the active set (`store.rs`). A failure, timeout, or rejection by the signer does not release anything by itself.
 
 ## Durability
 
-Each public mutation runs `begin_write`, mutates one or more tables, calls `append_audit`, and commits once through `Ledger::commit` (`store.rs:309`). A commit either applies the whole operation or none of it. Idempotent replays are handled before the write transaction opens, so a retried `record_share` or `prepare_payout_batch` returns the first result without a second transaction.
+Each public mutation runs `begin_write`, mutates one or more tables, calls `append_audit`, and commits once through `Ledger::commit` (`store.rs`). A commit either applies the whole operation or none of it. Idempotent replays are handled before the write transaction opens, so a retried `record_share` or `prepare_payout_batch` returns the first result without a second transaction.
 
-The audit table is a hash chain. `append_audit` hashes `"btcrs.pool.audit.v1" || previous || seq BE || body` and stores the chain value in `audit_head` in the same transaction (`store.rs`). `verify_audit_chain` walks the table and returns the record count (`store.rs:1334`). Tests cover interrupted commits and lost replies with the `test-seam` fail plan:
+The audit table is a hash chain. `append_audit` hashes `"btcrs.pool.audit.v1" || previous || seq BE || body` and stores the chain value in `audit_head` in the same transaction (`store.rs`). `verify_audit_chain` walks the table and returns the record count (`store.rs`). Tests cover interrupted commits and lost replies with the `test-seam` fail plan:
 
 | Fault | Expected result | Test |
 | :--- | :--- | :--- |
@@ -144,7 +144,7 @@ All four live in `crates/node/pool_ledger_tests.rs`, compiled behind a single `m
 
 `POOL-05` makes job retirement synchronous with block acceptance, not with the pending-share count.
 
-`PoolCore::submit_block_to_node` calls the node mining control. On `BlockStatus::Applied` it immediately calls `self.invalidate_active()` before returning the receipt (`crates/wire/src/mining/pool/core.rs:454`). `invalidate_active` marks every active job `Stale(Invalidated)`, clears the published job, and returns the invalidated ids (`core.rs:383`, `crates/wire/src/mining/pool/job.rs`).
+`PoolCore::submit_block_to_node` calls the node mining control. On `BlockStatus::Applied` it immediately calls `self.invalidate_active()` before returning the receipt (`crates/wire/src/mining/pool/core.rs`). `invalidate_active` marks every active job `Stale(Invalidated)`, clears the published job, and returns the invalidated ids (`core.rs`, `crates/wire/src/mining/pool/job.rs`).
 
 Two consequences follow:
 

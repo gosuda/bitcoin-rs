@@ -173,6 +173,14 @@ pub mod test_support {
         (sender, MessageReceiver(receiver))
     }
 
+    pub fn address_fetch_channel() -> (PeerLease, MessageReceiver) {
+        let (tx, rx) = message_channel();
+        (
+            PeerLease::new_addconnection(tx, crate::AddConnectionKind::AddrFetch),
+            rx,
+        )
+    }
+
     pub fn hog(
         aggregate: &std::sync::Arc<crate::connection::SharedOutboundBudget>,
         bytes: usize,
@@ -346,7 +354,7 @@ pub use listener::{ListenerExtras, RelayOffers};
 pub use peer::{
     CompactBlockNegotiation, NetworkActivity, Peer, PeerCapabilities, PeerState, WtxidRelayState,
 };
-pub use peer_info::{PeerInfo, PeerRole, service_flag_names};
+pub use peer_info::{AddConnectionKind, PeerInfo, PeerRole, service_flag_names};
 pub use peer_table::{PeerSession, PeerTable};
 pub use service::{
     AddedNodeRecord, BannedReader, JoinOutcome, OutboundDial, P2pControlError, P2pJoinError,

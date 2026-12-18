@@ -12,12 +12,27 @@ pub struct CacheBudgetShare {
 /// Allocation of the chainstate cache allowance between the backend engine
 /// and the coin cache.
 ///
-/// The shares sum to `chainstate_bytes` exactly: the engine share floors and
-/// the coin share takes the remainder.
+/// The shares sum to the chainstate allowance. MDBX uses the operating system
+/// page cache and receives no engine allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChainstateCacheBudget {
     pub engine_bytes: u64,
     pub coin_bytes: u64,
+}
+
+impl ChainstateCacheBudget {
+    #[must_use]
+    pub fn for_backend(backend: crate::StorageBackend, chainstate_bytes: u64) -> Self {
+        match backend {
+            crate::StorageBackend::Mdbx => Self {
+                engine_bytes: 0,
+                coin_bytes: chainstate_bytes,
+            },
+            crate::StorageBackend::RocksDb | crate::StorageBackend::SurrealKv => {
+                split_chainstate_cache_budget(chainstate_bytes)
+            }
+        }
+    }
 }
 
 /// Splits a chainstate cache allowance in half between engine and coins.
@@ -94,6 +109,23 @@ mod tests {
         assert_eq!(shares[0].namespace, "chainstate");
         assert_eq!(shares[0].bytes, 7_654_321);
         assert_eq!(shares[1].bytes, 0);
+    }
+
+    // BUD-06
+    #[test]
+    fn only_mdbx_returns_the_engine_share_to_coins() {
+        use crate::StorageBackend::{Mdbx, RocksDb, SurrealKv};
+
+        for bytes in [0, 1, 2, 7_654_321, u64::MAX] {
+            let mdbx = super::ChainstateCacheBudget::for_backend(Mdbx, bytes);
+            assert_eq!(mdbx.engine_bytes, 0);
+            assert_eq!(mdbx.coin_bytes, bytes);
+            for backend in [RocksDb, SurrealKv] {
+                let budget = super::ChainstateCacheBudget::for_backend(backend, bytes);
+                assert_eq!(budget.engine_bytes, bytes / 2);
+                assert_eq!(budget.coin_bytes, bytes.div_ceil(2));
+            }
+        }
     }
 
     #[test]

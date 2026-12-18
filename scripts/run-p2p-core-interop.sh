@@ -71,7 +71,12 @@ while (($# > 0)); do
       ;;
     --timeout-seconds)
       [[ $# -ge 2 ]] || { usage >&2; exit 2; }
-      TIMEOUT_SECONDS=$2
+      if [[ ! $2 =~ ^0*([1-9][0-9]{0,17})$ ]]; then
+        echo "error: --timeout-seconds must be a positive decimal integer of at most 18 digits" >&2
+        exit 2
+      fi
+      TIMEOUT_SECONDS=${BASH_REMATCH[1]}
+      curl -q --max-time "${TIMEOUT_SECONDS}" --version >/dev/null || exit 2
       shift 2
       ;;
     --skip-verifier)
@@ -140,12 +145,8 @@ RS_RPC_PASSWORD="interop"
 # in the evidence. Do not add a second definition in this script.
 EVIDENCE_SCHEMA="bitcoin-rs-core-differential-v4"
 
-BITCOIN_RS_PID=""
-RS_V2_PID=""
-RS_INBOUND_PID=""
-RS_V1_PID=""
+NODE_PIDS=()
 CORE_COOKIE_FILE="${CORE_DATADIR}/regtest/.cookie"
-CORE_STOPPED=0
 
 core_rpc() {
   local method=$1
@@ -242,13 +243,32 @@ poll_until() {
   poll_until_at "${RS_RPC_PORT}" "$@"
 }
 
-# start_rs <datadir> <rpc port> <p2p port> <log> [extra args...] — starts a
-# bitcoin-rs regtest node in the background; the caller reads its PID from $!.
+interrupt() {
+  if [[ ${launching:-0} == 1 ]]; then
+    pending_signal=$1
+  else
+    exit "$1"
+  fi
+}
+
+start_node() {
+  local log=$1 launching=1 pending_signal=0
+  shift
+  set -m
+  "$@" </dev/null >"${log}" 2>&1 &
+  NODE_PIDS+=("$!")
+  set +m
+  launching=0
+  if ((pending_signal)); then
+    exit "${pending_signal}"
+  fi
+}
+
 start_rs() {
   local datadir=$1 rpc_port=$2 p2p_port=$3 log=$4
   shift 4
   # shellcheck disable=SC2086 # the command may carry its own arguments
-  ${BITCOIN_RS_COMMAND} \
+  start_node "${log}" ${BITCOIN_RS_COMMAND} \
     --network regtest \
     --data-dir "${datadir}" \
     --rpc-bind "127.0.0.1:${rpc_port}" \
@@ -256,8 +276,7 @@ start_rs() {
     --rpc-password "${RS_RPC_PASSWORD}" \
     --p2p-listen "127.0.0.1:${p2p_port}" \
     --log-level info \
-    "$@" \
-    >"${log}" 2>&1 &
+    "$@"
 }
 
 # Prints {transport_protocol_type, session_id, inbound, addr, addrbind,
@@ -346,26 +365,73 @@ print(utxo["txid"], utxo["vout"], utxo["amount"])
   done
 }
 
-cleanup() {
-  local status=$?
-  local pid
-  for pid in "${BITCOIN_RS_PID}" "${RS_V2_PID}" "${RS_INBOUND_PID}" "${RS_V1_PID}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill "${pid}" 2>/dev/null || true
+nodes_running() {
+  local pid states
+  for pid in "${NODE_PIDS[@]}"; do
+    kill -0 -- "-${pid}" 2>/dev/null || continue
+    if kill -0 "${pid}" 2>/dev/null; then
+      return 0
+    fi
+    states=$(ps -A -o pgid= -o stat=) || return 0
+    if awk -v group="${pid}" '$1 == group && $2 !~ /^[ZX]/ { live = 1 } END { exit !live }' <<<"${states}"; then
+      return 0
     fi
   done
-  if [[ "${CORE_STOPPED}" -ne 1 ]]; then
-    core_rpc stop >/dev/null 2>&1 || true
-    sleep 1
+  return 1
+}
+
+signal_nodes() {
+  local pid
+  for pid in "${NODE_PIDS[@]}"; do
+    kill "-$1" -- "-${pid}" 2>/dev/null || :
+  done
+}
+
+join_nodes() {
+  local pid deadline status=0
+  deadline=$((SECONDS + TIMEOUT_SECONDS))
+  while nodes_running; do
+    if ((SECONDS >= deadline)); then
+      echo "error: timed out waiting for the regtest nodes to stop" >&2
+      signal_nodes KILL
+      status=1
+      break
+    fi
+    sleep 0.1
+  done
+  for pid in "${NODE_PIDS[@]}"; do
+    wait "${pid}" || status=$?
+  done
+  if nodes_running; then
+    echo "error: preserving ${WORKDIR}: node shutdown incomplete" >&2
+    KEEP=1
+    status=1
+  fi
+  NODE_PIDS=()
+  return "${status}"
+}
+
+cleanup() {
+  local status=$?
+  trap '' HUP INT TERM
+  if ((${#NODE_PIDS[@]})); then
+    signal_nodes TERM
+    join_nodes || { ((status != 0)) || status=1; }
   fi
   if [[ "${KEEP}" -ne 1 ]]; then
-    rm -rf -- "${WORKDIR:?workdir must not be empty}"
+    rm -rf -- "${WORKDIR:?workdir must not be empty}" || status=1
   else
     printf 'workdir kept: %s\n' "${WORKDIR}"
   fi
-  return "${status}"
+  if ((status == 0)); then
+    echo "==> Core differential: PASS"
+  fi
+  exit "${status}"
 }
 trap cleanup EXIT
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
 
 echo "==> workdir: ${WORKDIR}"
 echo "==> core p2p: ${CORE_P2P_PORT} rpc: ${CORE_RPC_PORT}; bitcoin-rs p2p: ${RS_P2P_PORT} rpc: ${RS_RPC_PORT}"
@@ -382,7 +448,7 @@ mkdir -p "${CORE_DATADIR}" "${RS_DATADIR}" "${RS_V2_DATADIR}" "${RS_INBOUND_DATA
 
 echo "==> starting bitcoind"
 # shellcheck disable=SC2086 # the command may carry its own arguments
-${BITCOIND_COMMAND} \
+start_node "${CORE_LOG}" ${BITCOIND_COMMAND} \
   -regtest \
   -datadir="${CORE_DATADIR}" \
   -port="${CORE_P2P_PORT}" \
@@ -395,14 +461,17 @@ ${BITCOIND_COMMAND} \
   -fallbackfee=0.0002 \
   -debug=cmpctblock \
   -v2transport=1 \
-  -daemonwait \
-  -pid="${WORKDIR}/bitcoind.pid" \
-  >"${CORE_LOG}" 2>&1
-
-if [[ ! -f "${CORE_COOKIE_FILE}" ]]; then
-  echo "error: bitcoind cookie file never appeared at ${CORE_COOKIE_FILE}" >&2
-  exit 1
-fi
+  -daemon=0 \
+  -pid="${WORKDIR}/bitcoind.pid"
+CORE_PID=$!
+deadline=$((SECONDS + TIMEOUT_SECONDS))
+until [[ -s "${CORE_COOKIE_FILE}" && "$(core_result getblockcount 2>/dev/null)" =~ ^[0-9]+$ ]]; do
+  if ! kill -0 "${CORE_PID}" 2>/dev/null || ((SECONDS >= deadline)); then
+    echo "error: bitcoind did not become ready; see ${CORE_LOG}" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
 
 echo "==> creating wallet and mining ${BLOCKS} initial blocks"
 core_rpc createwallet '"interop"' >/dev/null
@@ -425,7 +494,6 @@ echo "==> starting bitcoin-rs (v1, connect 127.0.0.1:${CORE_P2P_PORT})"
 start_rs "${RS_DATADIR}" "${RS_RPC_PORT}" "${RS_P2P_PORT}" "${RS_LOG}" \
   --connect "127.0.0.1:${CORE_P2P_PORT}" \
   --v2transport=false
-BITCOIN_RS_PID=$!
 
 SECONDS=0
 echo "==> waiting for initial sync to height ${CORE_HEIGHT}"
@@ -689,7 +757,6 @@ echo "==> transport leg rs->core (v2): a fresh bitcoin-rs node dials Core"
 start_rs "${RS_V2_DATADIR}" "${RS_V2_RPC_PORT}" "${RS_V2_P2P_PORT}" "${RS_V2_LOG}" \
   --connect "127.0.0.1:${CORE_P2P_PORT}" \
   --v2transport=true
-RS_V2_PID=$!
 poll_until_at "${RS_V2_RPC_PORT}" "sync over the v2 connection it dialed" "${FINAL_CORE_HEIGHT}"
 RS_TO_CORE_TIP=$(rs_result_at "${RS_V2_RPC_PORT}" getbestblockhash | json_string)
 RS_TO_CORE_RS_VIEW=$(rs_result_at "${RS_V2_RPC_PORT}" getpeerinfo | peer_transport addr "127.0.0.1:${CORE_P2P_PORT}")
@@ -701,7 +768,6 @@ echo "==> resource cost: a fresh bitcoin-rs node with v2 off syncs the same chai
 start_rs "${RS_V1_DATADIR}" "${RS_V1_RPC_PORT}" "${RS_V1_P2P_PORT}" "${RS_V1_LOG}" \
   --connect "127.0.0.1:${CORE_P2P_PORT}" \
   --v2transport=false
-RS_V1_PID=$!
 poll_until_at "${RS_V1_RPC_PORT}" "sync of the same chain over v1" "${FINAL_CORE_HEIGHT}"
 V1_IBD_TIP=$(rs_result_at "${RS_V1_RPC_PORT}" getbestblockhash | json_string)
 V1_IBD_RS_VIEW=$(rs_result_at "${RS_V1_RPC_PORT}" getpeerinfo | peer_transport addr "127.0.0.1:${CORE_P2P_PORT}")
@@ -710,7 +776,6 @@ V1_IBD_CORE_VIEW=$(core_result getpeerinfo | peer_transport addr "$(printf '%s' 
 echo "==> transport leg core->rs (v2): Core dials a fresh bitcoin-rs node"
 start_rs "${RS_INBOUND_DATADIR}" "${RS_INBOUND_RPC_PORT}" "${RS_INBOUND_P2P_PORT}" "${RS_INBOUND_LOG}" \
   --v2transport=true
-RS_INBOUND_PID=$!
 # `onetry` gives up on a closed port, so retry until Core holds the connection.
 RS_INBOUND_ADDR="127.0.0.1:${RS_INBOUND_P2P_PORT}"
 deadline=$((SECONDS + TIMEOUT_SECONDS))
@@ -799,8 +864,11 @@ PY
 echo "==> transports: ${TRANSPORT_JSON}"
 
 CORE_SUBVERSION=$(core_result getnetworkinfo | python3 -c 'import json, sys; print(json.load(sys.stdin)["subversion"])')
-CORE_STOPPED=1
-core_rpc stop >/dev/null || true
+for port in "${RS_RPC_PORT}" "${RS_V2_RPC_PORT}" "${RS_V1_RPC_PORT}" "${RS_INBOUND_RPC_PORT}"; do
+  rs_rpc_at "${port}" stop >/dev/null || :
+done
+core_rpc stop >/dev/null || :
+join_nodes
 
 echo "==> counting BIP152 outcomes in the bitcoin-rs log"
 count_marker() {
@@ -880,5 +948,3 @@ if [[ "${SKIP_VERIFIER}" -ne 1 ]]; then
     cargo test --locked --profile quickstart -p bitcoin-rs-p2p \
       --test suite core_interop_live:: -- --ignored --nocapture
 fi
-
-echo "==> Core differential: PASS"

@@ -3,12 +3,13 @@ use std::borrow::Borrow;
 use std::io;
 use std::sync::Arc;
 
-use bitcoin_rs_consensus::primitives::{Amount, Hash256, OutPoint, Script, TxOut, Txid};
+use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, TxOut, Txid};
 use parking_lot::{RwLock, RwLockReadGuard};
 use thiserror::Error;
 
 #[cfg(any(test, feature = "test-seam"))]
 use crate::utxo::contract::BlockChanges;
+use crate::utxo::record::CoinRow;
 use crate::utxo::stats::CoinStatsListener;
 use crate::utxo::{UtxoKey, record::UtxoRecord, shard::Shard};
 #[derive(Debug, Error)]
@@ -389,30 +390,25 @@ impl UtxoReader {
         &self.coin_store
     }
 
+    fn committed_row(&self, txid: &Hash256) -> Result<Option<CoinRow<crate::Bytes>>, UtxoError> {
+        let key = crate::CoinKey(txid.to_le_bytes());
+        self.coin_store
+            .get_committed(&key)?
+            .map(CoinRow::decode)
+            .transpose()
+    }
+
     pub fn get_entry(&self, op: &OutPoint) -> Result<Option<UtxoCoin>, UtxoError> {
-        let key = crate::CoinKey(op.txid.0.to_le_bytes());
-        let Some(bytes) = self.coin_store.get_committed(&key)? else {
+        let Some(row) = self.committed_row(&op.txid.0)? else {
             return Ok(None);
         };
-        let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
-        Ok(record.find_output(op.vout).map(|out| UtxoCoin {
-            outpoint: *op,
-            txout: TxOut {
-                value: Amount::from_sat(out.value),
-                script_pubkey: Script::from_bytes(out.script_pubkey.to_vec()),
-            },
-            coinbase: out.coinbase,
-            height: out.height,
-        }))
+        row.coin(*op)
     }
 
     pub fn has_live_outputs_for_txid(&self, txid: &Hash256) -> Result<bool, UtxoError> {
-        let key = crate::CoinKey(txid.to_le_bytes());
-        let Some(bytes) = self.coin_store.get_committed(&key)? else {
-            return Ok(false);
-        };
-        let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
-        Ok(!record.is_empty())
+        Ok(self
+            .committed_row(txid)?
+            .is_some_and(|row| row.first_output().is_some()))
     }
 
     pub fn confirmation_height(
@@ -420,16 +416,11 @@ impl UtxoReader {
         txid: &Hash256,
         output_limit: u32,
     ) -> Result<Option<u32>, UtxoError> {
-        let key = crate::CoinKey(txid.to_le_bytes());
-        let Some(bytes) = self.coin_store.get_committed(&key)? else {
-            return Ok(None);
-        };
-        let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
-        Ok(record
-            .outputs()
-            .filter(|output| output.vout < output_limit)
-            .min_by_key(|output| output.vout)
-            .map(|output| output.height))
+        Ok(self
+            .committed_row(txid)?
+            .and_then(|row| row.first_output())
+            .filter(|(vout, _)| *vout < output_limit)
+            .map(|(_, height)| height))
     }
 
     pub fn with_stable_view<R>(
@@ -447,10 +438,7 @@ impl UtxoReader {
         for row in rows {
             let (key, value) = row?;
             let key = crate::CoinKey::from_slice(&key)?;
-            let record = UtxoRecord::from_encoded(value.to_vec().into_boxed_slice())?;
-            if key.0 != record.txid().to_le_bytes() {
-                return Err(UtxoError::CorruptRecord);
-            }
+            let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
             set.insert_parsed_record(record);
         }
         Ok(UtxoSetView {
@@ -463,6 +451,49 @@ impl UtxoReader {
 mod tests {
     use super::*;
     use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+    use bitcoin_rs_consensus::primitives::{Amount, Script};
+
+    // ARCH-07a
+    #[test]
+    fn point_queries_reject_legacy_rows_and_unselected_corrupt_outputs() -> Result<(), UtxoError> {
+        use crate::{CoinStore, ColumnFamily, KvStore, MemoryKvStore};
+
+        let txid = Hash256::from_le_bytes(&[0xb1; 32]);
+        let outpoint = OutPoint::new(txid.into(), 1);
+        let mut p2sh = vec![0xa9, 0x14];
+        p2sh.extend_from_slice(&[0x24; 20]);
+        p2sh.push(0x87);
+        let record = UtxoRecord::from_owned_outputs(
+            txid,
+            &[
+                OwnedUtxoOut::new(1, 30, vec![0x51], false, 7),
+                OwnedUtxoOut::new(3, 70, p2sh, true, 91),
+            ],
+        )?;
+        let legacy = [txid.to_le_bytes().as_slice(), record.bytes()].concat();
+        let mut corrupt = record.bytes().to_vec();
+        let tag = corrupt.len() - 21;
+        corrupt[tag] = 4;
+        for row in [legacy, corrupt] {
+            let store = Arc::new(MemoryKvStore::new());
+            store.put(ColumnFamily::Coins, &txid.to_le_bytes(), &row)?;
+            let reader = UtxoReader::from_coin_store(Arc::new(CoinStore::open(store, 0)));
+            assert!(matches!(
+                reader.get_entry(&outpoint),
+                Err(UtxoError::CorruptRecord)
+            ));
+            assert!(matches!(
+                reader.has_live_outputs_for_txid(&txid),
+                Err(UtxoError::CorruptRecord)
+            ));
+            assert!(matches!(
+                reader.confirmation_height(&txid, 2),
+                Err(UtxoError::CorruptRecord)
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn confirmation_height_uses_lowest_eligible_live_vout() -> Result<(), UtxoError> {
         let set = Arc::new(UtxoSet::new());

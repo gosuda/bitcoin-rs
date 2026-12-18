@@ -177,6 +177,35 @@ enum PendingClaim {
     AnchorQueued(Anchor),
 }
 
+#[derive(Clone, Default)]
+struct SharedRecords(Arc<Vec<Candidate>>);
+
+impl SharedRecords {
+    fn push(&mut self, entry: Candidate) {
+        Arc::make_mut(&mut self.0).push(entry);
+    }
+}
+
+impl std::ops::Deref for SharedRecords {
+    type Target = Vec<Candidate>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedRecords {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Serialize for SharedRecords {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
@@ -185,10 +214,16 @@ struct Stored {
     magic: [u8; 4],
     secret: [u8; 32],
     #[serde(deserialize_with = "read_records")]
-    records: Vec<Candidate>,
+    records: SharedRecords,
     asmap_id: Option<[u8; 32]>,
     #[serde(deserialize_with = "read_anchors")]
     anchors: Vec<Anchor>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Publication {
+    installed: bool,
+    checksum: Option<[u8; 32]>,
 }
 
 struct Manager {
@@ -209,7 +244,7 @@ struct Manager {
     writable: bool,
     revision: u64,
     saved_revision: u64,
-    published: bool,
+    publication: Publication,
     gossip_cursor: usize,
     gossip_cache: Option<(Instant, Vec<GossipRow>)>,
     addrv2_cursor: usize,
@@ -319,7 +354,7 @@ impl Manager {
                 version: SCHEMA_VERSION,
                 magic,
                 secret,
-                records: Vec::new(),
+                records: SharedRecords::default(),
                 asmap_id: groups.identity(),
                 anchors: Vec::new(),
             },
@@ -339,7 +374,7 @@ impl Manager {
             writable: true,
             revision: 0,
             saved_revision: 0,
-            published: false,
+            publication: Publication::default(),
             gossip_cursor: 0,
             gossip_cache: None,
             addrv2_cursor: 0,
@@ -606,26 +641,33 @@ impl Manager {
         now: u64,
         time_penalty: u64,
     ) -> Option<usize> {
-        let entry = &mut self.stored.records[index];
-        let before = (entry.last_seen, entry.services);
+        let entry = &self.stored.records[index];
         let interval = if now.saturating_sub(seen) < 24 * 60 * 60 {
             60 * 60
         } else {
             24 * 60 * 60
         };
-        if entry.last_seen < seen.saturating_sub(interval).saturating_sub(time_penalty) {
-            entry.last_seen = seen.saturating_sub(time_penalty);
-        }
-        if let Some(services) = services.filter(|bits| *bits != 0 || entry.services.is_some()) {
-            entry.services = Some(entry.services.unwrap_or(0) | services);
-        }
-        if before != (entry.last_seen, entry.services) {
+        let last_seen =
+            if entry.last_seen < seen.saturating_sub(interval).saturating_sub(time_penalty) {
+                seen.saturating_sub(time_penalty)
+            } else {
+                entry.last_seen
+            };
+        let services = services
+            .filter(|bits| *bits != 0 || entry.services.is_some())
+            .map(|bits| entry.services.unwrap_or(0) | bits)
+            .or(entry.services);
+        let refs = entry.new_buckets.len();
+        let tried = entry.tried;
+        if (entry.last_seen, entry.services) != (last_seen, services) {
+            let entry = &mut self.stored.records[index];
+            entry.last_seen = last_seen;
+            entry.services = services;
             self.revision = self.revision.wrapping_add(1);
         }
-        if seen <= entry.last_seen || entry.tried || entry.new_buckets.len() >= MAX_NEW_REFS {
+        if seen <= last_seen || tried || refs >= MAX_NEW_REFS {
             return None;
         }
-        let refs = entry.new_buckets.len();
         if refs != 0 && self.rng.gen_range(0..(1_usize << refs)) != 0 {
             return None;
         }
@@ -890,7 +932,10 @@ impl AddressBook {
                         .all(|entry| routable(entry.endpoint, allow_local))
                     {
                         manager.stored = stored;
-                        manager.published = scoped_source;
+                        manager.publication.installed = scoped_source;
+                        if scoped_source {
+                            manager.publication.checksum = loaded.bytes.last_chunk().copied();
+                        }
                         let rebucket = manager.stored.asmap_id != manager.groups.identity();
                         if rebucket {
                             manager.rebucket();
@@ -915,7 +960,7 @@ impl AddressBook {
                     match preserve_incompatible(&source_path, &loaded.bytes) {
                         Ok(backup) => {
                             tracing::warn!(path=%source_path.display(), backup=%backup.display(), "pre-release address book preserved; starting fresh discovery without migration");
-                            manager.published = scoped_source;
+                            manager.publication.installed = scoped_source;
                             manager.revision = 1;
                         }
                         Err(error) => {
@@ -986,12 +1031,11 @@ impl AddressBook {
     pub(crate) fn connected(&self, addr: PeerEndpoint, now: u64) {
         let addr = canonical(addr);
         let mut manager = self.state.lock();
-        if let Some(index) = manager.by_addr.get(&addr).copied() {
-            let entry = &mut manager.stored.records[index];
-            if now.saturating_sub(entry.last_seen) > 20 * 60 {
-                entry.last_seen = now;
-                manager.revision = manager.revision.wrapping_add(1);
-            }
+        if let Some(&index) = manager.by_addr.get(&addr)
+            && now.saturating_sub(manager.stored.records[index].last_seen) > 20 * 60
+        {
+            manager.stored.records[index].last_seen = now;
+            manager.revision = manager.revision.wrapping_add(1);
         }
     }
     #[must_use]
@@ -1040,29 +1084,38 @@ impl AddressBook {
             );
         }
     }
+    fn policy_mask(
+        &self,
+        mut allowed: impl FnMut(PeerEndpoint) -> bool,
+    ) -> (parking_lot::MutexGuard<'_, Manager>, Vec<bool>) {
+        let records = Arc::clone(&self.state.lock().stored.records.0);
+        let mask: Vec<_> = records
+            .iter()
+            .map(|entry| allowed(entry.endpoint))
+            .collect();
+        let manager = self.state.lock();
+        if Arc::ptr_eq(&records, &manager.stored.records.0) {
+            return (manager, mask);
+        }
+        let mut current = vec![false; manager.stored.records.len()];
+        for (entry, approved) in records.iter().zip(mask) {
+            if approved && let Some(&index) = manager.by_addr.get(&entry.endpoint) {
+                current[index] = true;
+            }
+        }
+        (manager, current)
+    }
+
     pub(crate) fn select(
         &self,
         connected: &[PeerEndpoint],
         grouped: &[PeerEndpoint],
         now: u64,
         best_block_depth: u64,
-        mut allowed: impl FnMut(PeerEndpoint) -> bool,
+        allowed: impl FnMut(PeerEndpoint) -> bool,
     ) -> Option<PeerEndpoint> {
         let connected: HashSet<_> = connected.iter().copied().map(canonical).collect();
-        let addresses: Vec<_> = {
-            let manager = self.state.lock();
-            manager
-                .stored
-                .records
-                .iter()
-                .map(|entry| entry.endpoint)
-                .collect()
-        };
-        let allowed: HashSet<_> = addresses
-            .into_iter()
-            .filter(|addr| allowed(*addr))
-            .collect();
-        let mut manager = self.state.lock();
+        let (mut manager, mut eligible) = self.policy_mask(allowed);
         let groups: HashSet<_> = grouped
             .iter()
             .chain(
@@ -1073,18 +1126,14 @@ impl AddressBook {
             )
             .map(|addr| manager.groups.group(addr.address()))
             .collect();
-        let eligible: Vec<_> = manager
-            .stored
-            .records
-            .iter()
-            .map(|entry| {
-                entry.ordinary_services_eligible(best_block_depth)
-                    && allowed.contains(&entry.endpoint)
-                    && !connected.contains(&entry.endpoint)
-                    && !manager.pending.contains_key(&entry.endpoint)
-                    && !groups.contains(&manager.groups.group(entry.endpoint.address()))
-            })
-            .collect();
+        for (approved, entry) in eligible.iter_mut().zip(manager.stored.records.iter()) {
+            *approved = *approved
+                && entry.ordinary_services_eligible(best_block_depth)
+                && !connected.contains(&entry.endpoint)
+                && !manager.pending.contains_key(&entry.endpoint)
+                && (groups.is_empty()
+                    || !groups.contains(&manager.groups.group(entry.endpoint.address())));
+        }
         manager.select(&eligible, now)
     }
     pub(crate) fn ordinary_services_eligible(
@@ -1305,30 +1354,17 @@ impl AddressBook {
         active: &[PeerEndpoint],
         connected: &[PeerEndpoint],
         now: u64,
-        mut allowed: impl FnMut(PeerEndpoint) -> bool,
+        allowed: impl FnMut(PeerEndpoint) -> bool,
     ) -> Option<PeerEndpoint> {
         let connected: HashSet<_> = connected
             .iter()
             .map(|addr| canonical(*addr).address())
             .collect();
         let active: HashSet<_> = active.iter().copied().map(canonical).collect();
-        let addresses: Vec<_> = {
-            let manager = self.state.lock();
-            manager
-                .stored
-                .records
-                .iter()
-                .map(|entry| entry.endpoint)
-                .collect()
-        };
-        let allowed: HashSet<_> = addresses
-            .into_iter()
-            .filter(|addr| allowed(*addr))
-            .collect();
         let useful_services = (bitcoin::p2p::ServiceFlags::NETWORK
             | bitcoin::p2p::ServiceFlags::NETWORK_LIMITED)
             .to_u64();
-        let mut manager = self.state.lock();
+        let (mut manager, mut eligible) = self.policy_mask(allowed);
         if manager
             .pending
             .values()
@@ -1343,16 +1379,12 @@ impl AddressBook {
             let slot = manager.tried_slot(challenger);
             let incumbent = manager.tried[slot];
             if incumbent != EMPTY_SLOT {
-                let addr =
-                    manager.stored.records[usize::try_from(incumbent).unwrap_or_default()].endpoint;
+                let index = usize::try_from(incumbent).unwrap_or_default();
+                let addr = manager.stored.records[index].endpoint;
                 if connected.contains(&addr.address()) {
                     manager.good(addr, now);
-                } else if manager.stored.records[usize::try_from(incumbent).unwrap_or_default()]
-                    .services
-                    .unwrap_or(0)
-                    & useful_services
-                    != 0
-                    && allowed.contains(&addr)
+                } else if manager.stored.records[index].services.unwrap_or(0) & useful_services != 0
+                    && eligible[index]
                     && !active.contains(&addr)
                     && !manager.pending.contains_key(&addr)
                 {
@@ -1360,18 +1392,13 @@ impl AddressBook {
                 }
             }
         }
-        let eligible: Vec<_> = manager
-            .stored
-            .records
-            .iter()
-            .map(|entry| {
-                !entry.tried
-                    && entry.services.unwrap_or(0) & useful_services != 0
-                    && allowed.contains(&entry.endpoint)
-                    && !active.contains(&entry.endpoint)
-                    && !manager.pending.contains_key(&entry.endpoint)
-            })
-            .collect();
+        for (approved, entry) in eligible.iter_mut().zip(manager.stored.records.iter()) {
+            *approved = *approved
+                && !entry.tried
+                && entry.services.unwrap_or(0) & useful_services != 0
+                && !active.contains(&entry.endpoint)
+                && !manager.pending.contains_key(&entry.endpoint);
+        }
         manager.select(&eligible, now)
     }
     pub(crate) fn remember_anchors(&self, demonstrated: &[PeerEndpoint], now: u64) {
@@ -1382,10 +1409,9 @@ impl AddressBook {
             .map(canonical)
             .filter(|addr| {
                 manager
-                    .stored
-                    .records
-                    .iter()
-                    .any(|entry| entry.endpoint == *addr && entry.last_success != 0)
+                    .by_addr
+                    .get(addr)
+                    .is_some_and(|index| manager.stored.records[*index].last_success != 0)
             })
             .collect();
         addresses.sort_unstable();
@@ -1555,8 +1581,12 @@ impl AddressBook {
         rows
     }
     pub(crate) fn save(&self) {
+        self.save_with_nonce(|| bitcoin::secp256k1::rand::thread_rng().next_u64());
+    }
+
+    fn save_with_nonce(&self, nonce: impl FnMut() -> u64) {
         let _publication = self.publication.lock();
-        let (path, stored, revision, mut published) = {
+        let (path, stored, revision, mut publication) = {
             let manager = self.state.lock();
             if !manager.writable || manager.revision == manager.saved_revision {
                 return;
@@ -1568,20 +1598,19 @@ impl AddressBook {
                 path,
                 manager.stored.clone(),
                 manager.revision,
-                manager.published,
+                manager.publication,
             )
         };
-        let result = publish_book(&path, &stored, &mut published);
-        self.state.lock().published = published;
-        match result {
-            Ok(()) => {
-                let mut manager = self.state.lock();
+        let result = publish_book_with_nonce(&path, stored, &mut publication, nonce);
+        {
+            let mut manager = self.state.lock();
+            manager.publication = publication;
+            if result.is_ok() {
                 manager.saved_revision = revision;
-                manager.published = true;
             }
-            Err(error) => {
-                tracing::warn!(path=%path.display(), %error, "address book publication not confirmed durable; retaining dirty state for retry");
-            }
+        }
+        if let Err(error) = result {
+            tracing::warn!(path=%path.display(), %error, "address book publication not confirmed durable; retaining dirty state for retry");
         }
     }
 }
@@ -1640,11 +1669,9 @@ fn read_new_buckets<'de, D: serde::Deserializer<'de>>(
     }
     deserializer.deserialize_seq(Buckets)
 }
-fn read_records<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
+fn read_records<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SharedRecords, D::Error> {
     struct Records<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Records<T> {
         type Value = Vec<T>;
@@ -1665,7 +1692,9 @@ where
             Ok(result)
         }
     }
-    deserializer.deserialize_seq(Records(std::marker::PhantomData))
+    deserializer
+        .deserialize_seq(Records(std::marker::PhantomData))
+        .map(|records| SharedRecords(Arc::new(records)))
 }
 
 fn read_anchors<'de, D: serde::Deserializer<'de>>(
@@ -1727,7 +1756,7 @@ fn validate_current(
     let mut endpoints = HashSet::new();
     let mut slots = HashSet::new();
     let mut tried_count = 0;
-    for entry in &stored.records {
+    for entry in stored.records.iter() {
         if !routable(entry.endpoint, allow_local)
             || canonical(entry.endpoint) != entry.endpoint
             || matches!(&entry.source, Source::Overlay(address)
@@ -1865,6 +1894,17 @@ fn read_book(
     }))
 }
 
+fn file_matches(file: &mut File, expected: &[u8]) -> io::Result<bool> {
+    let mut buffer = [0; 8 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 fn preserve_incompatible(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     use bitcoin::hex::DisplayHex as _;
     let digest = Sha256::digest(bytes);
@@ -1880,11 +1920,7 @@ fn preserve_incompatible(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
                 return Err(invalid("address book backup size/type"));
             }
             let mut file = OpenOptions::new().read(true).write(true).open(&backup)?;
-            let mut existing = Vec::new();
-            (&mut file)
-                .take(MAX_FILE_BYTES + 1)
-                .read_to_end(&mut existing)?;
-            if existing != bytes {
+            if !file_matches(&mut file, bytes)? {
                 return Err(invalid("address book backup differs"));
             }
             file.sync_all()?;
@@ -1905,7 +1941,7 @@ fn preserve_incompatible(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 }
 impl Manager {
     fn rebucket(&mut self) {
-        let mut records = std::mem::take(&mut self.stored.records);
+        let mut records = Arc::unwrap_or_clone(std::mem::take(&mut self.stored.records.0));
         let before = records.len();
         records.sort_by_key(|entry| {
             (
@@ -1961,25 +1997,51 @@ impl Manager {
     }
 }
 
+#[cfg(test)]
 fn publish_book(path: &Path, stored: &Stored, replace: &mut bool) -> io::Result<()> {
-    publish_book_with_nonce(path, stored, replace, || {
+    let mut publication = Publication {
+        installed: *replace,
+        checksum: None,
+    };
+    let result = publish_book_with_nonce(path, stored.clone(), &mut publication, || {
         bitcoin::secp256k1::rand::thread_rng().next_u64()
-    })
+    });
+    *replace = publication.installed;
+    result
 }
 
 fn publish_book_with_nonce(
     path: &Path,
-    stored: &Stored,
-    replace: &mut bool,
+    stored: Stored,
+    publication: &mut Publication,
     nonce: impl FnMut() -> u64,
 ) -> io::Result<()> {
-    let mut bytes = sonic_rs::to_vec(stored).map_err(io::Error::other)?;
-    let checksum = Sha256::digest(&bytes);
+    let mut bytes = sonic_rs::to_vec(&stored).map_err(io::Error::other)?;
+    drop(stored);
+    let checksum: [u8; 32] = Sha256::digest(&bytes).into();
     bytes.extend_from_slice(&checksum);
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if len > MAX_FILE_BYTES {
         return Err(invalid("address book too large"));
     }
-    publish_bytes_with_nonce(path, &bytes, replace, nonce)
+    if publication.installed && publication.checksum == Some(checksum) {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                if metadata.len() == len && file_matches(&mut File::open(path)?, &bytes)? {
+                    return Ok(());
+                }
+            }
+            Ok(_) => return Err(invalid("address book destination is not a file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                publication.installed = false;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    publication.checksum = None;
+    publish_bytes_with_nonce(path, &bytes, &mut publication.installed, nonce)?;
+    publication.checksum = Some(checksum);
+    Ok(())
 }
 
 fn publish_bytes_with_nonce(
@@ -2132,6 +2194,111 @@ mod tests {
             10_000,
         );
         assert_eq!(book.len(), 1);
+    }
+
+    #[test]
+    fn save_acknowledges_only_the_snapshot_published_before_a_concurrent_update() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = dir.path().join("peers.dat");
+        let reopen = || AddressBook::open(Some(base.clone()), [1; 4], false, None);
+        let book = reopen();
+        book.learn_dns("seed", &[addr(1)], 10_000);
+        book.set_services(addr(1), 9);
+        book.save_with_nonce(|| {
+            assert!(book.state.try_lock().is_some());
+            book.set_services(addr(1), 73);
+            11
+        });
+        assert_eq!(reopen().state.lock().stored.records[0].services, Some(9));
+        book.save();
+        assert_eq!(reopen().state.lock().stored.records[0].services, Some(73));
+    }
+
+    #[test]
+    fn save_reinstalls_a_missing_destination_even_when_the_checksum_matches() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = dir.path().join("peers.dat");
+        let path = network_path(&base, [1; 4]);
+        let book = AddressBook::open(Some(base.clone()), [1; 4], false, None);
+        book.learn_dns("seed", &[addr(1)], 10_000);
+        book.set_services(addr(1), 9);
+        book.save();
+        fs::remove_file(path).expect("remove published book");
+        book.set_services(addr(1), 73);
+        book.set_services(addr(1), 9);
+        book.save();
+        let restored = AddressBook::open(Some(base), [1; 4], false, None);
+        assert_eq!(restored.state.lock().stored.records[0].services, Some(9));
+    }
+
+    #[test]
+    fn save_repairs_a_changed_destination_after_reverting_to_the_published_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = dir.path().join("peers.dat");
+        let path = network_path(&base, [1; 4]);
+        let reopen = || AddressBook::open(Some(base.clone()), [1; 4], false, None);
+        let book = reopen();
+        book.learn_dns("seed", &[addr(1)], 10_000);
+        book.set_services(addr(1), 9);
+        book.save();
+        let repair = || {
+            book.set_services(addr(1), 73);
+            book.set_services(addr(1), 9);
+            book.save();
+            let restored = reopen();
+            assert!(restored.is_writable());
+            assert_eq!(restored.state.lock().stored.records[0].services, Some(9));
+        };
+
+        let mut bytes = fs::read(&path).expect("published book");
+        for offset in [0, bytes.len() - 1] {
+            bytes[offset] ^= 1;
+            fs::write(&path, &bytes).expect("corrupt payload or checksum");
+            bytes[offset] ^= 1;
+            repair();
+        }
+        fs::write(&path, &bytes[..bytes.len() - 1]).expect("truncate book");
+        repair();
+        bytes.push(0);
+        fs::write(&path, &bytes).expect("append trailing byte");
+        repair();
+
+        let replacement = reopen();
+        replacement.set_services(addr(1), 8);
+        replacement.save();
+        assert_eq!(reopen().state.lock().stored.records[0].services, Some(8));
+        repair();
+    }
+
+    #[test]
+    fn save_skips_replacement_after_reverting_to_the_loaded_bytes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = dir.path().join("peers.dat");
+        let path = network_path(&base, [1; 4]);
+        let book = AddressBook::open(Some(base.clone()), [1; 4], false, None);
+        book.learn_dns("seed", &[addr(1)], 10_000);
+        book.set_services(addr(1), 9);
+        book.save();
+        let restored = AddressBook::open(Some(base), [1; 4], false, None);
+        File::options()
+            .write(true)
+            .open(&path)
+            .expect("published file")
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .expect("set modification time");
+        let modified = || {
+            fs::metadata(&path)
+                .expect("metadata")
+                .modified()
+                .expect("mtime")
+        };
+        let before = modified();
+        restored.set_services(addr(1), 73);
+        restored.set_services(addr(1), 9);
+        restored.save();
+        assert_eq!(modified(), before);
+        let state = restored.state.lock();
+        assert_eq!(state.saved_revision, state.revision);
     }
 
     #[test]
@@ -2293,10 +2460,13 @@ mod tests {
         fs::write(&path, b"operator created this after open").expect("raced destination");
         raced.save();
         assert_eq!(
-            fs::read(path).expect("preserved"),
+            fs::read(&path).expect("preserved"),
             b"operator created this after open"
         );
-        assert!(!raced.state.lock().published);
+        assert!(!raced.state.lock().publication.installed);
+        fs::remove_file(path).expect("remove operator file");
+        raced.save();
+        assert_eq!(AddressBook::open(Some(base), [3; 4], false, None).len(), 1);
     }
 
     #[test]
@@ -2309,22 +2479,22 @@ mod tests {
         source.learn_dns("seed", &[addr(1)], 10_000);
         let stored = source.state.lock().stored.clone();
         let mut calls = 0;
-        let mut installed = false;
-        let error = publish_book_with_nonce(&path, &stored, &mut installed, || {
+        let mut publication = Publication::default();
+        let error = publish_book_with_nonce(&path, stored.clone(), &mut publication, || {
             calls += 1;
             7
         })
         .expect_err("collision bound");
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(calls, MAX_TEMP_ATTEMPTS);
-        assert!(!installed);
+        assert!(!publication.installed);
         calls = 0;
-        publish_book_with_nonce(&path, &stored, &mut installed, || {
+        publish_book_with_nonce(&path, stored, &mut publication, || {
             calls += 1;
             if calls == 1 { 7 } else { 8 }
         })
         .expect("retry with unique name");
-        assert!(installed);
+        assert!(publication.installed);
         assert_eq!(calls, 2);
         assert_eq!(fs::read(&stale).expect("stale retained"), b"stale");
         assert_eq!(
@@ -2927,6 +3097,30 @@ mod tests {
             manager.stored.records[*manager.by_addr.get(&floor).expect("floor")].last_seen,
             0
         );
+    }
+
+    #[test]
+    fn selection_keeps_approval_with_the_endpoint_after_swap_removal() {
+        let book = book();
+        book.learn_dns("seed", &[addr(1), addr(2), addr(3)], 10_000);
+        let snapshot = book.state.lock().stored.clone();
+        let first = snapshot.records[0].endpoint;
+        let last = snapshot.records.last().expect("last").endpoint;
+        assert_ne!(first, last);
+        let selected = book.select(&[], &[], 10_000, u64::MAX, |endpoint| {
+            if endpoint == first {
+                let mut manager = book.state.try_lock().expect("unlocked policy");
+                assert!(Arc::ptr_eq(&snapshot.records.0, &manager.stored.records.0));
+                let bucket = usize::from(manager.stored.records[0].new_buckets[0]);
+                let slot = manager.new_slot(first, bucket);
+                manager.clear_new(slot);
+                assert_indexes(&manager);
+            }
+            endpoint == last
+        });
+        assert_eq!(selected, Some(last));
+        assert_eq!(snapshot.records[0].endpoint, first);
+        assert_eq!(book.state.lock().stored.records[0].endpoint, last);
     }
 
     #[test]
@@ -5312,8 +5506,6 @@ mod tests {
             );
         }
 
-        /// Reads an endpoint's advertised time, naming every stored record when the
-        /// endpoint is absent.
         fn last_seen(book: &AddressBook, endpoint: PeerEndpoint) -> u64 {
             let state = book.state.lock();
             state

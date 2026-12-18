@@ -41,6 +41,8 @@ pub enum RpcError {
     #[error("{0}")]
     ClientNodeAlreadyAdded(&'static str),
     #[error("{0}")]
+    ClientNodeCapacityReached(&'static str),
+    #[error("{0}")]
     Misc(String),
     #[error("{0}")]
     CoreInternal(String),
@@ -64,6 +66,7 @@ impl RpcError {
     pub(crate) const CORE_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
     pub(crate) const CORE_CLIENT_NODE_NOT_ADDED: i64 = -24;
     pub const CORE_CLIENT_NODE_ALREADY_ADDED: i64 = -23;
+    pub const CORE_CLIENT_NODE_CAPACITY_REACHED: i64 = -34;
 
     #[must_use]
     pub const fn code(&self) -> i64 {
@@ -83,6 +86,7 @@ impl RpcError {
             Self::ClientNotConnected(_) => Self::CORE_CLIENT_NOT_CONNECTED,
             Self::ClientInInitialDownload(_) => Self::CORE_CLIENT_IN_INITIAL_DOWNLOAD,
             Self::ClientNodeAlreadyAdded(_) => Self::CORE_CLIENT_NODE_ALREADY_ADDED,
+            Self::ClientNodeCapacityReached(_) => Self::CORE_CLIENT_NODE_CAPACITY_REACHED,
             Self::ClientNodeNotAdded(_) => Self::CORE_CLIENT_NODE_NOT_ADDED,
             Self::MethodDisabled(_) | Self::Internal(_) | Self::CoreInternal(_) => {
                 Self::INTERNAL_ERROR

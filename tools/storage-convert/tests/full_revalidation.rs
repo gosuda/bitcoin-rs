@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use bitcoin_rs_chain::recovery::{ResumeSource, requires_full_revalidation};
+use bitcoin_rs_storage::checkpoint::current_schema_bytes;
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
 use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead as DurableHead;
 use bitcoin_rs_storage::recovery_evidence::FULL_REVALIDATION_MARKER;
@@ -185,8 +186,7 @@ fn epoch4_backend_copy_preserves_root_marker() -> TestResult {
     );
     drop(store);
 
-    let schema = fs::read_to_string(to.join("CURRENT_SCHEMA"))?;
-    assert_eq!(schema, "8\n");
+    assert_eq!(fs::read(to.join("CURRENT_SCHEMA"))?, current_schema_bytes());
     Ok(())
 }
 

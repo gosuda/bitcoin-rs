@@ -69,12 +69,99 @@ pub struct IndexWriteFence {
     state: IndexWriteFenceState,
     revision: Option<u64>,
     pub(super) watermarks: IndexWatermarks,
+    pub(super) first_disconnected: u32,
+}
+
+impl IndexWriteFence {
+    pub(crate) fn for_rollback(self, first_disconnected: u32) -> Self {
+        Self {
+            first_disconnected,
+            ..self
+        }
+    }
+    pub(crate) fn covers_filter_tip(&self, tip: &bitcoin_rs_chain::chain::TipSnapshot) -> bool {
+        self.watermarks
+            .compact_filters
+            .is_some_and(|mark| mark.height == tip.height && mark.hash == tip.hash.to_le_bytes())
+    }
+    pub(super) fn committed(mut self) -> Self {
+        self.revision = Some(self.revision.unwrap_or(0).saturating_add(1));
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexWriteFenceState {
     Absent,
     Idle([u8; RESET_IDLE_LEN]),
+}
+
+#[cfg(feature = "silent-payments")]
+pub(super) struct TweakFence {
+    state: IndexWriteFenceState,
+    pub(super) publication: super::capability::TweakPublication,
+}
+
+#[cfg(feature = "silent-payments")]
+impl TweakFence {
+    pub(super) fn capture(
+        snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+    ) -> Result<Self, crate::types::TweakIndexError> {
+        let state = match snapshot.get_bounded(
+            ColumnFamily::UtxoMeta,
+            RESET_CAPABILITIES_KEY,
+            RESET_CLAIM_LEN,
+        )? {
+            None => IndexWriteFenceState::Absent,
+            Some(bytes) => match parse_reset_state(&bytes)? {
+                ResetState::Idle { version } => IndexWriteFenceState::Idle(encode_idle(version)),
+                ResetState::Claim { .. } => return Err(IndexError::ResetInProgress.into()),
+            },
+        };
+        Ok(Self {
+            state,
+            publication: super::capability::TweakPublication::read(snapshot)?,
+        })
+    }
+
+    pub(super) fn commit(
+        self,
+        store: &dyn KvStore,
+        watermark: Option<IndexWatermark>,
+        mut batch: BufferedWriteBatch,
+    ) -> Result<(), IndexError> {
+        use super::capability::{TWEAK_PUBLICATION_KEY, TweakPublication};
+
+        let revision = self.publication.revision;
+        let expected = self.publication.to_bytes();
+        let publication = if revision == 0 {
+            WriteCondition::Absent {
+                cf: ColumnFamily::UtxoMeta,
+                key: TWEAK_PUBLICATION_KEY,
+            }
+        } else {
+            WriteCondition::Equals {
+                cf: ColumnFamily::UtxoMeta,
+                key: TWEAK_PUBLICATION_KEY,
+                expected: &expected,
+            }
+        };
+        let next = TweakPublication {
+            revision: revision
+                .checked_add(1)
+                .ok_or(IndexError::StateRevisionOverflow)?,
+            watermark,
+        };
+        batch.put(
+            ColumnFamily::UtxoMeta,
+            TWEAK_PUBLICATION_KEY,
+            &next.to_bytes(),
+        );
+        if !store.write_durable_if(&[reset_condition(&self.state), publication], batch)? {
+            return Err(IndexError::StaleIndexState);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,7 +230,15 @@ impl<S: KvStore> super::IndexWriter<S> {
             && let ResetState::Claim { mask, .. } = parse_reset_state(&bytes)?
             && mask == IndexCapabilities::ALL.to_mask()
         {
-            return Err(IndexError::FullResetRequired);
+            match store.get_bounded(
+                ColumnFamily::UtxoMeta,
+                super::capability::TWEAK_PUBLICATION_KEY,
+                0,
+            ) {
+                Ok(None) => return Err(IndexError::FullResetRequired),
+                Ok(Some(_)) | Err(bitcoin_rs_storage::BoundedReadError::Limit { .. }) => {}
+                Err(error) => return Err(bitcoin_rs_storage::StorageError::backend(error).into()),
+            }
         }
         Ok(())
     }
@@ -176,7 +271,7 @@ pub(super) fn capture_write_fence<S: KvStore>(
                     process_epoch,
                     generation, "cooperatively completing pending capability reset claim"
                 );
-                resume_capability_reset(store, generation, 0)?;
+                resume_capability_reset(store, generation, ResetRequest::Resume)?;
                 return Err(IndexError::ResetInProgress);
             }
             Err(error) => {
@@ -218,6 +313,7 @@ pub(super) fn capture_write_fence<S: KvStore>(
         state,
         revision,
         watermarks,
+        first_disconnected: 0,
     })
 }
 
@@ -249,7 +345,7 @@ fn ensure_reset_live<S: KvStore>(
     if live {
         return Ok(());
     }
-    resume_capability_reset(store, generation, 0)?;
+    resume_capability_reset(store, generation, ResetRequest::Resume)?;
     Err(IndexError::ResetInProgress)
 }
 
@@ -265,7 +361,7 @@ fn ensure_raw_reset_live<S: KvStore>(
     {
         return Ok(());
     }
-    resume_capability_reset(store, generation, 0)?;
+    resume_capability_reset(store, generation, ResetRequest::Resume)?;
     Err(IndexError::ResetInProgress)
 }
 
@@ -428,7 +524,7 @@ pub(super) fn ensure_fence_live<S: KvStore>(
         _ => false,
     };
     if !reset_live {
-        resume_capability_reset(store, generation, 0)?;
+        resume_capability_reset(store, generation, ResetRequest::Resume)?;
         return Err(IndexError::ResetInProgress);
     }
     let revision_bytes = fence.revision.unwrap_or(0).to_le_bytes();
@@ -439,11 +535,23 @@ pub(super) fn ensure_fence_live<S: KvStore>(
     Err(IndexError::StaleIndexState)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ResetRequest {
+    Resume,
+    Capabilities(IndexCapabilities),
+    Full,
+}
+
 fn acquire_capability_reset<S: KvStore>(
     store: &S,
-    requested_mask: u8,
+    request: ResetRequest,
     generation: u64,
 ) -> Result<Option<ResetWork>, IndexError> {
+    let requested_mask = match request {
+        ResetRequest::Resume => 0,
+        ResetRequest::Capabilities(selected) => selected.to_mask(),
+        ResetRequest::Full => IndexCapabilities::ALL.to_mask(),
+    };
     loop {
         let snapshot = store.snapshot()?;
         let observed = snapshot.get(ColumnFamily::UtxoMeta, RESET_CAPABILITIES_KEY)?;
@@ -474,10 +582,11 @@ fn acquire_capability_reset<S: KvStore>(
             return Err(IndexError::InvalidResetMarker);
         }
 
-        if let Some(claim) = observed_claim {
-            if mask == current_mask {
-                return prepare_reset_work(mask, claim, base_version, revision).map(Some);
-            }
+        if let Some(claim) = observed_claim
+            && mask == current_mask
+            && request != ResetRequest::Full
+        {
+            return prepare_reset_work(mask, claim, base_version, revision).map(Some);
         }
 
         let claim = match observed_claim {
@@ -500,7 +609,14 @@ fn acquire_capability_reset<S: KvStore>(
             observed_reset_condition,
             revision_condition(revision, &revision_bytes),
         ];
-        let batch = build_reset_batch(store, &work, mask)?;
+        let mut batch = build_reset_batch(store, &work, mask)?;
+        if request == ResetRequest::Full {
+            super::rows::delete_all_tweak_rows(&mut batch);
+            batch.delete(
+                ColumnFamily::UtxoMeta,
+                super::capability::TWEAK_PUBLICATION_KEY,
+            );
+        }
         if store.write_durable_if(&conditions, batch)? {
             return Ok(Some(work));
         }
@@ -510,14 +626,13 @@ fn acquire_capability_reset<S: KvStore>(
 pub(super) fn resume_capability_reset<S: KvStore>(
     store: &S,
     generation: u64,
-    requested_mask: u8,
+    mut request: ResetRequest,
 ) -> Result<(), IndexError> {
-    let mut requested_mask = requested_mask;
     loop {
-        let Some(work) = acquire_capability_reset(store, requested_mask, generation)? else {
+        let Some(work) = acquire_capability_reset(store, request, generation)? else {
             return Ok(());
         };
-        requested_mask = 0;
+        request = ResetRequest::Resume;
         let capabilities = IndexCapabilities::from_mask(work.mask)?;
         let scans = reset_scan_families(store, capabilities)?;
         let revision_bytes = work.revision.unwrap_or(0).to_le_bytes();
@@ -603,6 +718,13 @@ fn build_reset_batch<S: KvStore>(
         );
         let (sealed_start, sealed_end) = crate::segment::sealed_gen_range(capability);
         batch.delete_range(ColumnFamily::IdxMeta, &sealed_start, &sealed_end);
+    }
+    if capabilities.contains(IndexCapability::CompactFilters) {
+        batch.delete_range(
+            ColumnFamily::IdxMeta,
+            crate::segment::format::STALE_FILTER_PREFIX,
+            b"filter/stale0",
+        );
     }
     if clears_shared_tail_logs(store, capabilities)? {
         batch.delete_range(
@@ -715,5 +837,62 @@ fn parse_observed_reset_state<S: KvStore>(
         },
         None if requested_mask == 0 => Ok(None),
         None => Ok(Some((0, 0, None))),
+    }
+}
+
+#[cfg(all(test, feature = "silent-payments"))]
+mod tweak_fence_tests {
+    use super::*;
+    use crate::types::TweakIndexError;
+    use bitcoin_rs_storage::MemoryKvStore;
+    use std::sync::Arc;
+
+    // IDX-04, IDX-05
+    #[test]
+    fn interrupted_ordinary_reset_cannot_authorize_tweak_namespace_removal()
+    -> Result<(), TweakIndexError> {
+        let store = Arc::new(MemoryKvStore::new());
+        let writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+        writer.reset_block_tweaks()?;
+        store
+            .put(
+                ColumnFamily::UtxoMeta,
+                RESET_CAPABILITIES_KEY,
+                &encode_claim(IndexCapabilities::ALL.to_mask(), 1, 0),
+            )
+            .map_err(IndexError::from)?;
+        crate::IndexWriter::check_startup_reset(store.as_ref())?;
+        let reopened = crate::IndexWriter::open(Arc::clone(&store), 2)?;
+        let before = TweakFence::capture(store.snapshot().map_err(IndexError::from)?.as_ref())?;
+        assert_ne!(before.publication.revision, 0);
+        assert_eq!(reopened.block_tweaks_watermark()?, None);
+        Ok(())
+    }
+
+    // IDX-04, IDX-10
+    #[test]
+    fn stale_tweak_publication_cannot_cross_empty_reset_or_namespace_reset()
+    -> Result<(), TweakIndexError> {
+        let store = Arc::new(MemoryKvStore::new());
+        let writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+        let before = TweakFence::capture(store.snapshot().map_err(IndexError::from)?.as_ref())?;
+        writer.reset_block_tweaks()?;
+        let stale = Some(IndexWatermark {
+            height: 0,
+            hash: [7; 32],
+        });
+        assert!(matches!(
+            before.commit(store.as_ref(), stale, store.new_batch()),
+            Err(IndexError::StaleIndexState)
+        ));
+        let fenced = TweakFence::capture(store.snapshot().map_err(IndexError::from)?.as_ref())?;
+        crate::IndexWriter::reset_index(store.as_ref(), 2)?;
+        writer.reset_block_tweaks()?;
+        assert!(matches!(
+            fenced.commit(store.as_ref(), stale, store.new_batch()),
+            Err(IndexError::StaleIndexState)
+        ));
+        assert_eq!(writer.block_tweaks_watermark()?, None);
+        Ok(())
     }
 }

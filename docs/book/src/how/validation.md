@@ -33,9 +33,9 @@ The five layers map to crate directories:
 
 `Interpreter::execute_with_prevouts` verifies one input under a `VerifyFlags` set, taking one spent output per input in transaction order. It covers legacy and P2SH through the opcode evaluator, SegWit v0 through BIP143 sighashes, and Taproot key-path and script-path through local BIP341 and BIP342 code. `PreparedTransaction` holds the resolved prevouts and sighash cache for one transaction, so block verification can check that transaction's inputs in parallel.
 
-Every build compiles this function, including `kernel` builds where `validation.engine = "native"` still reaches it (`VAL-02`). The native engine is the portable one: it needs no C++ toolchain and no extra feature.
+Every build compiles this function, including `kernel` builds where `validation.engine = "native"` still reaches it (`VAL-02`). The native interpreter needs no C++ toolchain or extra feature.
 
-`crates/consensus/src/verify_tx.rs` routes verification through `verify_input_script_native(prepared, input_index, flags, signature_cache)`. A signature cache is optional at the call site; the block path keeps one cache per prepared transaction.
+`crates/consensus/src/verify_tx.rs` routes verification through `verify_input_script_native(prepared, input_index, flags, signature_cache)`. The caller can omit the signature cache. Native block verification passes `SignatureCache::shared()`. The sighash cache belongs to the prepared transaction.
 
 ## Native versus kernel
 
@@ -44,7 +44,7 @@ Every build compiles this function, including `kernel` builds where `validation.
 - `Native` is the default and is supported in every build.
 - `Kernel` is supported only when the `kernel` feature compiled bitcoinkernel in.
 
-Selection is a runtime setting, spelled identically at each layer:
+Selection is a runtime setting, spelled as follows at each layer:
 
 | Layer | Engine | Mode |
 | --- | --- | --- |
@@ -63,14 +63,14 @@ Error: validation engine `kernel` is not supported by this build: bitcoinkernel 
 
 The process exits with status 1. The default `bitcoin-rs` binary is kernel-free (`VAL-03`). The shipped Docker image builds `kernel` and selects kernel in its config file, so a bare container runs kernel while a bare binary runs native.
 
-With `Kernel` selected, block parsing uses `bitcoinkernel::Block::new` and script verification calls the kernel engine after native prevout validation. The kernel path ignores the signature cache; the cache is a native optimization, and the kernel engine does not use it.
+With `Kernel` selected, block parsing uses `bitcoinkernel::Block::new` and script verification calls the kernel engine after native prevout validation. The kernel path ignores the signature cache.
 
 ## Assume-valid
 
 `ValidationMode` controls which historical scripts the apply path may skip:
 
-- `AssumeValid` is the default. Scripts are skipped only while all of these hold: an anchor is configured, the assume-valid height is nonzero, the block height is at or below that setting, the block is at or below the pinned height, the gate is trusted, and the pinned hash is on the best header chain.
-- `Full` executes every script and ignores `--assume-valid-height`.
+- `AssumeValid` is the default. Scripts are skipped only while all of these hold: an anchor is configured, the assume-valid height is nonzero, the block height is at or below that setting, the block is at or below the pinned height, the gate is trusted, and both the pinned hash and the block being checked are on the best header chain.
+- `Full` checks every incoming block's scripts. Configuration rejects an explicit `--assume-valid-height` in this mode, even zero.
 
 Skipping scripts never skips structure. Block admission still runs proof-of-work checks, merkle binding, BIP30 and BIP34 checks, finality, and sigop limits. The apply profile records the split: `block_rules_us` and `bip30_bip34_us` measure structure, and `script_verify_us` measures input scripts. A coinbase-only block shows zero input-script time because it has no input scripts to run.
 

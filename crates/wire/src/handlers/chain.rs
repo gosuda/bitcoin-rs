@@ -1243,7 +1243,11 @@ fn block_filter_index_message(error: TxQueryError) -> String {
     }
 }
 
-pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+pub(crate) fn getblockfilter(
+    ctx: &Arc<Context>,
+    params: &Value,
+    cancellation: &bitcoin_rs_consensus::latch::LatchReader,
+) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, 2)?;
     let hash =
         parse_hash(required_str(params, 0, "block hash is required")?).map_err(
@@ -1269,7 +1273,14 @@ pub(crate) fn getblockfilter(ctx: &Arc<Context>, params: &Value) -> Result<Value
         .compact_filters
         .as_ref()
         .ok_or_else(|| RpcError::Misc("Index is not enabled for filtertype basic".into()))?;
-    let filter = index.block_filter(hash).map_err(|error| RpcError::Misc(block_filter_index_message(error)))?.ok_or_else(|| RpcError::Misc("Filter not found. This could be because the block was not connected to the active chain.".into()))?;
+    let filter = index
+        .block_filter_with_cancel(hash, cancellation)
+        .map_err(|error| RpcError::Misc(block_filter_index_message(error)))?
+        .ok_or_else(|| {
+            RpcError::InvalidAddressOrKey(
+                "Filter not found. Block was not connected to active chain.".into(),
+            )
+        })?;
     Ok(json!({
         "filter": filter.filter.to_lower_hex_string(),
         "header": Hash256::from_le_bytes(&filter.header).to_string_be(),
@@ -2750,6 +2761,11 @@ mod tests {
             matches!(&refused, Err(RpcError::Misc(message)) if message == "RPC blocking request limit reached"),
             "an exhausted blocking quota must refuse before the UTXO walk: {refused:?}"
         );
+        assert!(matches!(
+            handler.dispatch("getblockfilter", &json!(["00".repeat(32)])),
+            Err(RpcError::Misc(message)) if message == "RPC blocking request limit reached"
+        ));
+        assert!(handler.dispatch("getindexinfo", &json!([])).is_ok());
         drop(slot);
 
         let running = ctx
@@ -3915,12 +3931,6 @@ mod tests {
         );
     }
 
-    /// Core's syncwithvalidationinterfacequeue waits for its asynchronous
-    /// validation-interface queue; this node answers after taking the
-    /// chain-transition barrier, so an in-flight transition's synchronous
-    /// followers have finished when the reply is written and the answer is
-    /// Core's null (ZMQ delivery and the derived-index reconcile stay queued —
-    /// see the handler's declared deviations).
     #[test]
     fn sync_with_validation_interface_queue_answers_null() {
         let ctx = Arc::new(Context::new());
@@ -3937,15 +3947,12 @@ mod tests {
         assert_eq!(error.to_string(), "method does not accept parameters");
     }
 
-    /// The call is a real barrier: while the chain-transition mutex is held (an
-    /// in-flight commit and its synchronous followers), the reply cannot be
-    /// written; once it is free the answer is Core's null. The wait honors the
-    /// cancellation latch: a triggered latch answers -1 while the transition is
-    /// still held, so a stopping node never parks the connection on the barrier.
     #[test]
     fn sync_with_validation_interface_queue_waits_out_a_held_transition() {
-        let ctx = Arc::new(Context::new());
-        let held = ctx.chain.chain_transition.lock();
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let ctx = Arc::new(Context::new().with_chain_transition(domain.stable_read()));
+        let held = authority.lock();
         let worker_ctx = Arc::clone(&ctx);
         let worker = std::thread::spawn(move || {
             syncwithvalidationinterfacequeue(
@@ -3967,12 +3974,11 @@ mod tests {
             matches!(&reply, Ok(reply) if reply.is_null()),
             "the call answers Core's null once the transition settles: {reply:?}"
         );
-        let interrupted_ctx = Arc::new(Context::new());
-        let _still_held = interrupted_ctx.chain.chain_transition.lock();
+        let _still_held = authority.lock();
         let stopped_latch = bitcoin_rs_consensus::latch::LatchWriter::new();
         stopped_latch.trigger();
         let stopped = stopped_latch.reader();
-        let error = syncwithvalidationinterfacequeue(&interrupted_ctx, &json!([]), &stopped)
+        let error = syncwithvalidationinterfacequeue(&ctx, &json!([]), &stopped)
             .err()
             .unwrap_or_else(|| panic!("a triggered latch must interrupt the barrier wait"));
         assert_eq!(error.code(), -1, "{error}");
@@ -6093,8 +6099,9 @@ mod scantxoutset_tests {
 
     #[test]
     fn scantxoutset_waits_for_one_consistent_utxo_and_tip_transition() {
-        let transition = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
-        let context = Context::new().with_chain_transition(transition.clone());
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let context = Context::new().with_chain_transition(domain.stable_read());
         let old_tip = TipSnapshot {
             tip_id: NodeId::new(0),
             height: 0,
@@ -6117,7 +6124,7 @@ mod scantxoutset_tests {
             1,
         );
 
-        let transition_guard = transition.lock();
+        let transition_guard = authority.lock();
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
         let scan_ctx = Arc::clone(&ctx);
         let scanner = std::thread::spawn(move || {
@@ -6357,9 +6364,10 @@ mod scantxoutset_tests {
 
     #[test]
     fn scan_can_abort_while_waiting_for_chain_transition() {
-        let transition = bitcoin_rs_chain::chain::TransitionDomain::new().stable_read();
-        let ctx = Arc::new(Context::new().with_chain_transition(transition.clone()));
-        let held = transition.lock();
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let ctx = Arc::new(Context::new().with_chain_transition(domain.stable_read()));
+        let held = authority.lock();
         let worker_ctx = Arc::clone(&ctx);
         let (sent, received) = crossbeam_channel::bounded(1);
         let worker = std::thread::spawn(move || {

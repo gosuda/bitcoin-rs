@@ -4,10 +4,8 @@
 [contracts precedence rule](README.md). The clauses below own each behavior.
 [Verification boundaries](#verification-boundaries) distinguish current coverage from unverified comparisons.
 
-The opt-in BIP352 `getblocktweaks` extension uses the retained-input owner below.
-Its [service documentation](../silent-payments.md) owns the experimental RPC shape,
-admission/publication checks, coverage limits and evidence. Complete scanning and
-wallet interoperability remain unverified.
+The opt-in BIP352 `getblocktweaks` extension reads an index row for one applied block. The index worker uses retained inputs for historical backfill. The RPC does not read block bodies or undo records on demand.
+The [service documentation](../silent-payments.md) specifies the index, RPC results, coverage limits, and evidence. Complete scanning and wallet interoperability remain unverified.
 
 ## Clauses
 
@@ -18,21 +16,23 @@ wallet interoperability remain unverified.
 - A JSON-RPC method answers only when a non-`Unimplemented` row carries its name.
 - No second route inventory exists.
 - Each `Entry` carries `name`, `kind` (`Rpc`, `Rest`, `Zmq`), `status`, `feature`, `core_version`, `notes`, and `since`.
-- Each `Entry` also carries required capabilities, error behavior, consistency class, resource budget, and evidence scenario.
+- The contract also requires each `Entry` to carry required capabilities, error behavior, consistency class, resource budget, and evidence scenario. The current `Entry` lacks these five fields. Its `Row` in `crates/wire/src/registry.rs` adds only an optional dispatch handler, execution class, and optional argument names.
 - `Status` is `Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, or `Unimplemented`.
 - `[reference].differential_harness` in `crates/wire/core-compat.toml` gates `Supported`.
 - Compatibility class, runtime readiness, and observed proof stay separate facts.
 - Unsupported Core surfaces stay `Unimplemented` and answer `RpcError::MethodNotFound` (`-32601`).
 - No wallet-only RPC is a disguised successful no-op.
-- The build generates `docs/rpc-reference.md` from the registry. Maintainers MUST NOT edit that file by hand.
+- The ignored `manifest_coverage::regenerate_reference` test generates `docs/rpc-reference.md` from the registry. Maintainers MUST NOT edit that file by hand.
 - `crates/wire/tests.rs` enforces set equality between registry and live dispatch in both directions.
 - The test regenerates the reference (`REGEN_RPC_REFERENCE=1 cargo test -p bitcoin-rs-wire --test suite manifest_coverage::regenerate_reference -- --ignored`).
 
 ### `API-02`: JSON-RPC mechanics and the wallet-free surface
 
-- Parameter type and coercion rules follow the pinned Core 31.1 contract.
-- Named and positional forms, declared JSON-RPC 1 and 2 envelopes, notifications, authentication, and error ordering also follow that contract.
-- Object `params` bind per method: `bind_named_params` (`crates/wire/src/handlers.rs`) is the counterpart of Core's `transformNamedArguments` with its per-command arg names (`src/rpc/server.cpp`), reordering a named object into the positional array the handler already parses (null-filled holes, the `args` positional prefix, Core's `-8` for duplicate/unknown names). An *empty* params object is accepted for every method exactly like `[]`/absent, unconditionally in the envelope (`server.rs::handle_single_json`, where Core likewise resolves `{}` to no arguments). Coverage of *non-empty* named objects is per-method and incremental: it exists only where parameter names are declared to the binder — every registry row that carries a parameter list (`getblocktweaks`, `getblockhash`, `getblockheader`, `getblock`, `gettxoutsetinfo`, `scantxoutset`, `gettxout`, `sendrawtransaction`, `testmempoolaccept`, `decoderawtransaction`, `compressrawtransaction`, `decompressrawtransaction`, `createrawtransaction`, `finalizepsbt`, `getrawmempool`, `getmempoolancestors`, `getmempooldescendants`, `estimatesmartfee`, `getdescriptorinfo`, `deriveaddresses`, `disconnectnode`, `setban`, `getnodeaddresses`, `generatetoaddress`, `generateblock`, `dumptxoutset`, `getblockfilter`, `getdeploymentinfo`, the `waitfor*` waits, `decodescript`, and `submitpackage`) plus handler-level declarations (`setnetworkactive`, `addnode`, `submitheader`, `prioritisetransaction`, and the silent-payments extension). A method without a name map keeps rejecting named objects with its local `-32602` shape error — an honest partial deviation, not a silent reordering; callers use positional or named forms as Core documents.
+- Core 31.1 is the reference for parameter types, coercion, named and positional forms, envelopes, notifications, authentication, and error ordering. The registry records deviations and extensions.
+- `handle_single_json` treats omitted `params`, `null`, `{}`, and `[]` as no arguments for every method.
+- `bind_named_params` in `crates/wire/src/handlers.rs` uses names from the registry or the handler. It fills positional gaps with `null` and accepts an `args` array as a positional prefix. Duplicate names, unknown names, and collisions with the prefix return `-8`.
+- For nonempty name lists, the binder ignores a non-array `args` value, as Core does. Methods without a name map can reject nonempty objects with `-32602`.
+- `savemempool` and `importmempool` declare an empty name list (`[]`). They accept `{"args":[]}` as no arguments. A non-array `args` value, including `{"args":null}`, returns `-3` before either operation runs. A nonempty positional array or `args` array returns `-1`. Named paths, filenames, and options return `-8`.
 - The server validates the envelope before dispatch (`crates/wire/src/server.rs::handle_single_json`, mirroring `src/rpc/request.cpp`).
 - A non-null `jsonrpc` field MUST be a string `"1.0"` (accepted legacy) or `"2.0"`.
 - `params` MUST be an array, object, or `null`.
@@ -52,7 +52,7 @@ wallet interoperability remain unverified.
 - An all-notification batch answers 204 with no body.
 - A batch drops a v2 notification member with a refused envelope, matching Core's `IsNotification` gate.
 - The same object sent alone reports its refusal.
-- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-25`, `-26`, and `-32`.
+- Failures map through `RpcError` (`crates/wire/src/error.rs`): `-32700`, `-32600`..=`-32603`, plus Core `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-23`, `-24`, `-25`, `-26`, `-32`, and `-34`.
 - Excess positional or `args`-prefix arguments return Core `-1` (`RpcError::Misc`), matching Core `RPCHelpMan::IsValidNumArgs` -> `HelpResult` -> `RPC_MISC_ERROR`.
 - `createrawtransaction` consumes only `inputs`, `outputs`, `locktime`, and `replaceable`.
 - The version stays 2.
@@ -77,7 +77,7 @@ wallet interoperability remain unverified.
 - Key reveal, import, create, and use methods return `MethodNotFound`.
 - Key-free `getdescriptorinfo`, `deriveaddresses`, `decodescript`, `scantxoutset`, `combinepsbt`, and `finalizepsbt` remain supported.
 - `scantxoutset` is a bounded cancellable domain query, not wallet access.
-- The getnodeaddresses call combines live peer registry entries and persisted addnode entries deduplicated by socket address. The call returns Core-format address objects.
+- `getnodeaddresses` combines live peers and added nodes. It removes duplicate socket addresses and returns Core-format address objects.
 - Verbose `getrawtransaction` uses the shared `tx_render::transaction_json` projection.
 - Unsigned versions remain preserved across mempool, explicit-block, and txindex lookups.
 - Inactive explicit blocks report zero confirmations and omit times.
@@ -109,6 +109,21 @@ wallet interoperability remain unverified.
 - Both forms take the request latch and poll it. Neither holds a blocking-quota slot (`API-34`).
 - The registry declares `Interruptible`.
 - `gettxout` and `gettxoutproof` answer Core `-32603` when the coin store cannot read or decode a coin row. They never answer `null` for that coin and never fall back to the txindex.
+
+#### Authenticated management methods
+
+These methods use the RPC credentials in `API-08`. The registry marks `getblocktweaks` as an `Extension` and the other methods below as `Deviation`.
+
+- `logging` returns this process's category flags. Optional `include` and `exclude` arrays contain category names. The node validates both lists before changing any flags. An unknown category returns `-8`. Exclusions take precedence. The categories are a subset of Core's, and changes do not survive a restart.
+- `addnode` accepts `node`, `command`, and optional `v2transport`. For `add` and `onetry`, omission or `null` uses node policy. `false` selects v1. `true` tries v2 with v1 fallback unless policy requires v2. A request for disabled v2 or for v1 under a v2-only policy returns `-8`. `remove` checks the same policy but does not dial.
+- `addconnection` accepts `address`, `connection_type`, and required `v2transport`, in positional or named form. It refuses with `-1` on a non-regtest chain before resolution or dialing. The node trims `connection_type`. Valid values are `outbound-full-relay`, `block-relay-only`, `addr-fetch`, and `feeler`. A request for disabled v2 transport returns `-8`. A full per-type slot, a full total outbound limit, or a full outbound queue returns `-34`. Success returns `{address, connection_type}` with the trimmed type. If the network is inactive, a successful call queues no dial. If the network is active, the node checks the limits before it queues a dial. It counts each automatic outbound dial, including probes, once from dispatch through the session. It counts each explicit reservation once and excludes manual sessions. Probes and address fetches count only toward the total outbound limit, not the full-relay or block-relay limit. On success with the network active, the node queues one dial. It creates no pin. It uses the production network, ban, and queue admission of `addnode onetry`. See `P2P-12` in [p2p-wire.md](p2p-wire.md).
+- `getblockfrompeer` takes `blockhash` and `peer_id`. It requests a missing body on the current header chain ahead of the connected tip from the specified, fully connected witness peer. It cannot fetch side branches or recover pruned blocks. In prune mode it refuses requests above the applied tip. The result `{}` means the peer's outbound queue accepted the request. It does not confirm receipt or validation.
+- `getblocktweaks` takes one `block` height or hash. It requires the `silent-payments` build feature and `--silent-payments`. It refuses requests during initial download or if the index tip differs from the applied tip in height or hash. Before returning the row, it checks the applied tip and recovery state again.
+- `savemempool` and `importmempool` take no arguments. Both use only `<data-dir>/mempool-snapshot.dat`. The caller cannot select a server path. This is a [native snapshot](mempool-policy.md#restart-snapshots), not Core's `mempool.dat`.
+- Each call uses one blocking slot (`API-34`). `MempoolSnapshots` in `crates/node/src/lifecycle/snapshots.rs` permits only one save or import at a time. A concurrent operation returns `-1`. With persistence disabled, both methods return `-32603`.
+- `savemempool` returns only `{"filename":"mempool-snapshot.dat"}`. `importmempool` returns `candidates`, `imported`, `skipped`, `limited`, and `timed_out`. A missing import file returns `-5`. Snapshot I/O errors return `-1` without the server path.
+
+The handlers in `crates/wire/src/handlers/` parse the parameters and format the replies. `logging_rejects_malformed_lists_without_applying_a_valid_prefix`, `addnode_rejects_disallowed_transports_before_mutation`, and `schedules_only_the_named_peer_and_reports_a_failed_send` cover the control requests. `moved_tip_and_recovery_after_index_read_refuse_publication` covers the index read. `snapshot_rpcs_reject_paths_and_options_before_checking_availability` and `snapshot_failures_never_disclose_operator_paths` cover the file boundary.
 
 #### Retained block inputs
 
@@ -398,8 +413,11 @@ wallet interoperability remain unverified.
 
 - `sendrawtransaction`, `submitpackage`, `testmempoolaccept`, Esplora `POST /tx`, and P2P ingress reach the single `MempoolGateway` (`POL-02`).
 - Each committing producer carries an explicit `AdmissionOrigin` and its own request fee limits.
-- Scoped `submitpackage` admits singletons and 1p1c through the atomic package owner with Core individual-first partial results (`POL-05`).
-- Wider shapes and replacement are refused.
+- `submitpackage` accepts one transaction or one child after up to 24 independent parents (`POL-05`).
+- The child must spend at least one output from each parent. The parents must not spend one another's outputs.
+- An empty array or more than 25 transactions returns `-8`. Invalid topology returns `-25` before admission.
+- The gateway first admits individually eligible transactions. If the child fails, the gateway keeps the parents it admitted individually. It retries fee-dependent members as one atomic package.
+- `replaced-transactions` lists the transaction IDs that the gateway replaced, including an eligible TRUC sibling. If no replacement occurred, the array is empty.
 - Named and positional `package`, `maxfeerate`, and `maxburnamount` feed the same owner; burn guards run before mutation.
 - Esplora `POST /tx` exists on both `/api` and `/esplora` with `AdmissionOrigin::Esplora` and a fixed 10,000,000 sat/kvB request ceiling.
 - Its hex body provides no fee override.
@@ -452,7 +470,6 @@ wallet interoperability remain unverified.
 Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_weight` and `ordinary_templates_reserve_external_coinbase_sigops` in `crates/wire/src/mining/template.rs` check both sides of the exact reserve limits.
 `mining::tests::templates_reject_missing_inputs_without_mutating_chainstate` in `crates/node/src/mining.rs` checks ordinary and budgeted refusal against full coin rows, CoinStats, pool entries, priorities, and revisions.
 `validation_generation_change_retries_before_propagating_rejection` in `crates/node/src/mining/coordinator.rs` checks that obsolete validation cannot publish a candidate.
-`snapshot::tests::mining_resumes_after_snapshot_replaces_a_settled_tip` in `crates/node/src/snapshot.rs` checks template availability after snapshot activation.
 
 ### `API-12`: Mainnet template operational gates
 
@@ -501,7 +518,7 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 - It retains only the consumed prefix and discards the remainder.
 - Invalid hex or an incomplete block returns Core `-22` (`Block decode failed`, Core `DecodeHexBlk`).
 - Extra bytes after a complete block are ignored.
-- This decoder is the cooked external boundary, and its bytes are not the exact request payload.
+- This decoder is the external decoding boundary, and its bytes are not the exact request payload.
 - A second dummy argument is accepted and ignored (BIP22).
 - A third argument returns Core `-1`.
 
@@ -614,21 +631,24 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 
 ### `API-26`: `estimatesmartfee` parameters and Esplora fee estimates
 
-- Owners: `estimatesmartfee` in `crates/wire/src/handlers/util.rs`.
-- Esplora owner: `/fee-estimates` in `crates/wire/src/esplora/public.rs`.
-- `conf_target` MUST be in `1..=1008` (Core `MAX_CONFIRM_TARGET`), else `-8` (`Invalid conf_target, must be between 1 and 1008`).
-- `estimate_mode` is optional case-insensitive `UNSET`/`ECONOMICAL`/`CONSERVATIVE` (Core `FeeModeFromString`).
-- Unknown strings return `-8` (`Invalid estimate_mode parameter, ...`).
-- Non-strings return `-3`.
-- Accepted modes are parsed only; the estimator does not split ECONOMICAL/CONSERVATIVE.
-- The estimator horizon is 25 blocks (`MAX_CONF_TARGET = 25`).
-- Larger `conf_target` values are answered with the 25-block rate.
-- Insufficient data omits `fee_rate` and returns `errors: ["Insufficient data or no feerate found"]`.
-- Trailing parameters are refused.
-- Esplora `/fee-estimates` captures targets `1..=25`, `144`, `504`, `1008` from one mempool read view.
-- This capture avoids mixed estimator states; the guard is released before formatting.
-- It uses the same estimator and `sat_to_btc` projection multiplied by `100_000` to sat/vB.
-- Targets without history are omitted.
+`estimatesmartfee` and `estimaterawfee` in `crates/wire/src/handlers/util.rs` read the pool's [fee estimator](mempool-policy.md#fee-estimation-and-history).
+Both RPCs require an integer `conf_target` from 1 through 1008 blocks.
+An out-of-range target returns `-8` (`Invalid conf_target, must be between 1 and 1008`).
+Both RPCs reject more than two arguments.
+
+- `estimatesmartfee` uses the exact target in the shortest horizon that covers it. It returns that target in `blocks`, even without an estimate.
+- `estimate_mode` is case-insensitive. `ECONOMICAL`, `UNSET`, `null`, and an omitted mode require at least 85% success. `CONSERVATIVE` requires at least 95%.
+- An unknown mode returns `-8`. A non-string mode other than `null` returns `-3`.
+- On success, the result includes `feerate` in BTC/kvB and omits `errors`. Otherwise, it omits `feerate` and includes `errors: ["Insufficient data or no feerate found"]`.
+- `estimaterawfee` accepts a numeric `threshold` from 0 through 1 inclusive. An omitted or `null` threshold means 0.95. An out-of-range value returns `-8`. A nonnumeric value other than `null` returns `-3`.
+- Each raw horizon rounds the target up to a multiple of its own `scale`. For example, at target 13, `short` is out of range, `medium` evaluates 14 blocks, and `long` evaluates 24.
+- Each qualifying horizon returns `feerate` in BTC/kvB, `decay`, and `scale`. The RPC omits unsupported horizons and those without a qualifying rate. If none qualify, it returns `{}`.
+- The raw result does not include Core's `pass` and `fail` bucket statistics. Neither RPC promises the same rates as Core.
+
+Esplora `/fee-estimates` in `crates/wire/src/esplora/public.rs` uses the economical estimate for targets `1..=25`, `144`, `504`, and `1008`.
+It reads all targets under one mempool read guard and releases the guard before formatting.
+It multiplies the RPC rate in BTC/kvB by 100,000 to report sat/vB.
+It omits targets without an estimate.
 
 ### `API-27`: `generateblock` txid and raw-tx parse errors
 
@@ -665,18 +685,18 @@ Proof: `mining::template::tests::ordinary_templates_reserve_external_coinbase_we
 - This pre-check applies only to `Ordered` selection (`generateblock`).
 - An ordered candidate refused by the mining sigop preflight also returns this `-25` (`bad-blk-sigops`), not an operational `Failed`.
 - `generatetoaddress` (`Mempool`) skips the ordered pre-check. Its fresh candidate passes the same assembly validation as a served template before solve.
-- Mempool assembly retains the applied tip and commit, membership sequence, and fee-priority revision captured before selection.
-- A revision change during assembly or solve discards that result. Submission checks the same generation under the chain transition lock and after closing mempool admission. That comparison is the submission generation boundary. Later fee-priority edits do not cancel the commit. A stale generation retries without committing. A committed block is never retried. Proof: `mining::tests::fresh_submission_rechecks_generation_under_transition_and_reopens_admission` in `crates/node/src/mining.rs` checks refusal after a competing commit, unchanged applied state, and exact acquisition and settlement of the admission gate. `fresh_submission_observes_fee_changes_while_waiting_for_admission` holds the pool write lock, changes fee priority after submission enters the gate-acquisition method, then checks refusal without changing the applied tip and with admission reopened. `fresh_submission_commits_after_fee_changes_past_generation_check` edits fee priority through the existing commit-only proof-of-work callback after the comparison and before durable commit. It checks the accepted block, exactly one durable commit, matching settlement, retained priority and reopened admission.
-- Read-only generation checks the same generation again after proposal validation and before returning a block.
-- A requested block has at most eight assembly attempts. Retries share its remaining nonce budget, including successful hashes discarded after a revision change.
+- Both generate paths retain the applied tip hash and commit for each attempt. Mempool selection reads membership and fee priority together. Later admissions and fee edits do not cancel that candidate. A solved block can omit a later fee adjustment. Template and pool job freshness still use both revisions (`API-11`).
+- If the tip or commit changes, or validation reports a stale parent, generation retries. Submission checks the tip and commit under the chain transition lock after it closes mempool admission. A committed block is never retried. Proof: `mining::tests::fresh_submission_rechecks_generation_under_transition_and_reopens_admission` checks refusal after a competing commit. `fresh_submission_commits_across_fee_changes_while_waiting_for_admission` and `fresh_submission_commits_after_fee_changes_past_generation_check` check that fee edits before and after the comparison do not prevent a commit.
+- If submission finds a duplicate after the final generation check, generation returns the solved hash only if the block is on the applied chain. It does not apply the block again. If the block is disconnected and the tip or commit changed, generation retries. `submitblock` still returns `duplicate` (`API-18`). Proof: `mining::tests::generated_duplicate_succeeds_only_on_the_applied_chain` checks the tip, an active ancestor, and a disconnected block.
+- Read-only generation checks the tip and commit again after proposal validation and before returning a block.
+- A requested block has at most eight assembly attempts. Retries share its remaining nonce budget, including successful hashes discarded after a chain change.
 - The check calls `apply::validate_block` directly (`ApplyIntent::Propose` already skips hash-meets-target), not GBT `propose` (`API-18` vocabulary).
 - Shutdown and a closed-for-recovery chainstate stay `Unavailable`, not `TestBlockValidity`.
 - Local serialization reserves the conservative raw-plus-layout bound on the existing node ledger before allocation. The raw receipt follows any early-relay byte clone; local metadata releases with its image owner. A memory refusal stays operational `Unavailable`. Proof: `mining::tests::local_generated_backing_stays_charged_until_last_reader` in `crates/node/src/mining.rs` checks the actual generation path through commit and the final raw slice.
 
 Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainstate` in `crates/node/src/mining.rs` checks fresh generation refusal without chain or pool changes.
-`fresh_mempool_validation_refuses_changed_membership_or_fee_revision` in `crates/node/src/mining/coordinator.rs` checks both revision changes after successful and failed validation.
-`generate_retries_changed_revisions_and_bounds_persistent_churn` checks fresh retry and the eight-attempt bound through `MiningCoordinator::generate`.
-`snapshot::tests::mining_resumes_after_snapshot_replaces_a_settled_tip` in `crates/node/src/snapshot.rs` checks generation and submission after snapshot activation.
+`fresh_mempool_validation_preserves_verdict_across_pool_revisions` in `crates/node/src/mining/coordinator.rs` checks that both revision changes preserve validation successes and failures.
+`generate_accepts_pool_churn_but_retries_commit_changes` and `ordered_generation_bounds_stale_parent_retries_before_solving` check the retry conditions and the eight-attempt bound.
 `mining::template::tests::solving_consumes_one_attempt_per_hash_and_preserves_exhaustion` in `crates/wire/src/mining/template.rs` checks first-attempt success, zero budget, exhaustion, and nonce wrap.
 `generateblock_validity_wraps_bip22_reason` and `generateblock_validity_keeps_shutdown_operational` in `crates/node/src/mining.rs` retain the ordered error distinction.
 
@@ -725,23 +745,23 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Positional `[path, type]` and named `{ "path": path, "type": "latest" }` are accepted.
 - The registry marks it `Deviation`: only `"latest"` is served.
 - Rollback snapshots and `options` with `rollback` or `in_memory` are refused.
-- The encode holds chain-transition plus stable-view exclusion for its whole duration so block commits wait.
+- Block commits wait only for snapshot capture. They can proceed during encoding.
 - Cancellation and output rules below apply.
 - `type` is required and MUST be `"latest"` (Core 31.1).
 - Missing, null, empty, or any other string returns `-8`.
 - An unknown named parameter (e.g. `rollback`) also returns `-8`.
 - Relative `path` resolves below the datadir and its final component MUST be UTF-8.
 - Nothing is ever replaced: any existing destination (including named pipes) is refused with `-8`.
-- The export is one coherent view.
-- It takes chain-transition exclusion then the stable UTXO view.
-- It reads tip plus chain transaction count holding both, and holds both until the last coin is encoded.
-- On acquiring exclusion, it logs the hold (measured to release of both guards) for every outcome.
+- Under chain-transition exclusion, the export pins one committed coin snapshot. It captures the applied tip, chain transaction count, and unspent output count under the same exclusion.
+- It releases exclusion and logs the hold time before the first encoder write. The encoder streams rows in Core order from that snapshot only.
+- A later commit does not change the exported bytes or metadata. If the encoded coin count differs from the captured count, the export fails.
+- The encoder releases the snapshot on success, cancellation, or failure. The export does not retain it during the final buffer flush, file sync, or publication.
 - The writer accumulates `txoutset_hash` in the same pass (no second hashing or read-back).
 - At most one export runs at a time; a second is refused with `-32603`.
 - No producer-side base-vs-anchor check exists; the importing node supplies trust.
 - The request latch or node shutdown stops the export.
 - The latch is polled before temp-file creation, before first encoder write and every 5,000 coins, and before publication.
-- Exclusion-wait and single-shard sort are unpolled.
+- Expiry of the RPC connection triggers the request latch. Cancellation is cooperative. It cannot interrupt a wait for exclusion or a blocked file write.
 - An interrupted export answers `-1` and publishes nothing.
 - The call takes one bounded blocking-quota slot (`API-34`), and a full quota answers `-1`.
 - Output is a sibling temporary file (`<name>.<pid>.incomplete`) created with `create_new`.
@@ -756,6 +776,7 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Error codes: `-8` for refused destination (including races between check and rename), unusable output dir, uncreatable temp file, `type`, and named-parameter refusals.
 - Interrupted export or full blocking quota returns `-1`.
 - Error `-32603` covers no-rename platform, closed admission, missing applied tip, unestablished chain tx count, concurrent export, and encode/write/length/sync failure.
+- Proof: `snapshot::tests::export_keeps_the_captured_coins_and_tip_during_a_commit` checks the Core bytes and metadata after a concurrent block commit.
 - Export evidence needs the pinned Core 31.1 `bitcoind`.
 - Test `e2e/tests/snapshot_export.rs::bitcoin_rs_export_is_accepted_by_a_fresh_core_node` submits the 200 fixture blocks and compares against `testdata/storage/fixtures/core-v2/core200.dat`.
 - The test loads the export into a fresh Core node.
@@ -787,7 +808,8 @@ Proof: `mining::tests::templates_reject_missing_inputs_without_mutating_chainsta
 - Each binding owns its dispatcher latch and quota.
 - Rebinding the same `Context` creates a fresh dispatcher while old requests keep the old latch.
 - Registry execution metadata classifies the three waits, `scantxoutset` `start`, and template `getblocktemplate` with a string `longpollid` as `Blocking`.
-- The rows for `verifychain`, `dumptxoutset`, `gettxoutsetinfo`, `compressrawtransaction`, and `decompressrawtransaction` carry the same class.
+- The rows for `verifychain`, `dumptxoutset`, `gettxoutsetinfo`, `getblockfilter`, `savemempool`, `importmempool`, `compressrawtransaction`, and `decompressrawtransaction` carry the same class.
+- `getblockfilter` waits only for pending filter publication. A dispatcher stop or a one-second deadline ends the wait. Status and peer range requests do not wait.
 - `gettxoutproof` and `decoderawtransaction` take the request latch but stay ordinary: one block body or one body-bounded decode takes no blocking slot and closes no keep-alive.
 - Every `Handler::dispatch` of a classified call (direct, batch, notification) acquires its dispatcher bounded blocking quota.
 - A bound listener permits one fewer classified call than one source may hold.

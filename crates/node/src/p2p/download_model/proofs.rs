@@ -72,11 +72,11 @@ fn any_download(requested: u32) -> Download {
         }
     }
     let live = matches!(dl.slot_of(requested), Slot::InFlight { .. });
-    dl.peers[PEER.0].queue.push(Entry {
+    dl.peers[PEER.0].queue = vec![Entry {
         height: requested,
         sent_ms: 0,
         live,
-    });
+    }];
     dl
 }
 
@@ -91,7 +91,7 @@ fn check_admission(rule: fn(u64, u64, u64) -> bool) {
     let len: u64 = kani::any();
     kani::assume(used <= limit && reserved <= used);
     if rule(len, reserved, limit - used) {
-        assert!(used - reserved + len <= limit);
+        assert!(u128::from(used - reserved) + u128::from(len) <= u128::from(limit));
     }
 }
 
@@ -110,14 +110,22 @@ fn take_then_check(skip_front: bool) {
     let mut dl = any_download(any_height());
     let count: u32 = kani::any();
     kani::assume(count <= TIP);
-    let offered = dl.offer().end - dl.offer().start;
+    let front = dl.front;
+    let offer = dl.offer();
+    assert_eq!(offer.start, front);
+    let offered = offer.end - offer.start;
     let taken = dl.take(count).is_ok();
-    kani::cover!(taken && count >= 1);
+    assert_eq!(taken, count <= offered);
+    let advanced = if taken { count } else { 0 };
+    assert_eq!(dl.front, front + advanced);
+    kani::cover!(taken && count == 0);
+    kani::cover!(taken && count == 1);
+    kani::cover!(taken && count == TIP);
+    kani::cover!(!taken);
     if skip_front && taken && count >= 1 {
         dl.front -= 1;
     }
-    assert!(dl.check_handoff().is_ok());
-    assert_eq!(taken, count <= offered);
+    assert!(dl.check_handoff().is_ok(), "handoff must track the front");
 }
 
 #[kani::proof]

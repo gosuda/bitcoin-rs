@@ -158,19 +158,30 @@ struct ReplayBody {
     undo_bounds: UndoBounds,
 }
 
-struct ReplayWork {
+pub(super) struct ReplayWork {
     identity: BlockIdentity,
-    body: Result<BlockImage, IndexError>,
-    undo: Result<Option<Vec<u8>>, DerivedIndexWorkerError>,
-    credit: BuildCredit,
+    pub(super) body: Result<BlockImage, IndexError>,
+    pub(super) undo: Result<Option<Vec<u8>>, DerivedIndexWorkerError>,
+    pub(super) credit: BuildCredit,
     prepared_bytes: u64,
-    undo_bounds: UndoBounds,
+    pub(super) undo_bounds: UndoBounds,
 }
 
 enum ReplaySlot {
     Work(ReplayWork),
     Outcome(AnchoredPreparation, UndoBounds),
     Empty,
+}
+
+pub(super) fn prefetch_replay(
+    reader: &mut dyn BlockBodyReader,
+    identities: &[BlockIdentity],
+) -> Result<(), StorageError> {
+    let requests: Vec<_> = identities
+        .iter()
+        .map(|identity| (identity.height, Hash256::from_le_bytes(&identity.hash)))
+        .collect();
+    reader.prefetch_positions_bounded(&requests)
 }
 
 fn replay_shape(
@@ -225,7 +236,10 @@ fn replay_shape(
     Ok((layout, elements, undo_bytes, max_restores))
 }
 
-fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> AnchoredPreparation {
+pub(super) fn prepare_replay(
+    mut work: ReplayWork,
+    capabilities: IndexCapabilities,
+) -> AnchoredPreparation {
     let identity = work.identity;
     let image = match work.body {
         Ok(image) => image,
@@ -265,24 +279,47 @@ fn prepare_replay(mut work: ReplayWork, capabilities: IndexCapabilities) -> Anch
 
 #[derive(Default)]
 pub(super) struct FactsBuffer {
+    ordinary: FactsQueue,
+    #[cfg(feature = "silent-payments")]
+    pub(super) tweaks: FactsQueue,
+}
+
+#[cfg(feature = "silent-payments")]
+impl FactsBuffer {
+    fn push_with_tweaks(&mut self, group: QueuedFacts, enabled: IndexCapabilities) {
+        let ordinary = !enabled.is_empty() && self.ordinary.accepts(&group);
+        if self.tweaks.accepts(&group) {
+            let group = Arc::new(group);
+            if ordinary {
+                self.ordinary.push(Arc::clone(&group));
+            }
+            self.tweaks.push(group);
+        } else if ordinary {
+            self.ordinary.push(Arc::new(group));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FactsQueue {
     groups: VecDeque<Arc<QueuedFacts>>,
     next: usize,
     bytes: u64,
 }
 
-impl FactsBuffer {
-    fn push(&mut self, group: QueuedFacts) {
-        let bytes = self.bytes.saturating_add(group.bytes());
-        if bytes <= FACTS_BUFFER_BYTES
+impl FactsQueue {
+    fn accepts(&self, group: &QueuedFacts) -> bool {
+        self.bytes.saturating_add(group.bytes()) <= FACTS_BUFFER_BYTES
             && self.groups.len() < PREPARE_CHUNK_BLOCKS
             && !group.facts.blocks.is_empty()
-        {
-            self.bytes = bytes;
-            self.groups.push_back(Arc::new(group));
-        }
     }
 
-    fn advance(&mut self) {
+    fn push(&mut self, group: Arc<QueuedFacts>) {
+        self.bytes += group.bytes();
+        self.groups.push_back(group);
+    }
+
+    pub(super) fn advance(&mut self) {
         if let Some(group) = self.groups.front() {
             self.next += 1;
             if self.next == group.facts.blocks.len() {
@@ -293,7 +330,7 @@ impl FactsBuffer {
         }
     }
 
-    fn matching(&mut self, identities: &[BlockIdentity]) -> Option<PreparedFacts> {
+    pub(super) fn matching(&mut self, identities: &[BlockIdentity]) -> Option<PreparedFacts> {
         let identity = identities.first()?;
         while let Some(group) = self.groups.front() {
             let block = &group.facts.blocks[self.next];
@@ -332,7 +369,7 @@ impl FactsBuffer {
 type AnchoredPreparation = Result<Result<PreparedBlock, IndexError>, DerivedIndexWorkerError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PrefixStop {
+pub(super) enum PrefixStop {
     Complete,
     Resource,
     MissingBody,
@@ -520,7 +557,11 @@ impl Worker {
         let mut request_count = PREPARE_CHUNK_BLOCKS.min(identities.len());
         if !self.has_facts_gap()
             && let Some(first) = identities.first()
-            && let Some(offset) = self.buffered_facts.lock().next_offset(first.height)
+            && let Some(offset) = self
+                .buffered_facts
+                .lock()
+                .ordinary
+                .next_offset(first.height)
         {
             request_count = request_count.min(offset.max(1));
         }
@@ -536,13 +577,7 @@ impl Worker {
             return Err(DerivedIndexWorkerError::NoBodyStore);
         };
         let replay = &identities[..request_count];
-        let requests: Vec<_> = replay
-            .iter()
-            .map(|identity| (identity.height, Hash256::from_le_bytes(&identity.hash)))
-            .collect();
-        reader
-            .prefetch_positions_bounded(&requests)
-            .map_err(DerivedIndexWorkerError::Storage)?;
+        prefetch_replay(reader.as_mut(), replay)?;
         let (bodies, stop) = self.load_body_prefix(reader.as_mut(), replay, state)?;
         if self.runtime.should_stop() || self.shutdown.is_triggered() {
             return Ok(ChunkAction::Stalled);
@@ -689,8 +724,18 @@ impl Worker {
     pub(super) fn drain_facts_into_buffer(&self) {
         if let Some(rx) = &self.facts_rx {
             let mut buffer = self.buffered_facts.lock();
+            #[cfg(feature = "silent-payments")]
+            let queue_tweaks = self.silent_payments.is_some() && !self.runtime.tweaks_failed();
             for facts in rx.try_iter().take(rx.len()) {
-                buffer.push(QueuedFacts::new(facts, self.facts_charge.clone()));
+                let group = QueuedFacts::new(facts, self.facts_charge.clone());
+                #[cfg(feature = "silent-payments")]
+                if queue_tweaks {
+                    buffer.push_with_tweaks(group, self.enabled);
+                    continue;
+                }
+                if buffer.ordinary.accepts(&group) {
+                    buffer.ordinary.push(Arc::new(group));
+                }
             }
         }
     }
@@ -712,7 +757,7 @@ impl Worker {
                 break;
             }
             let mut buffer = self.buffered_facts.lock();
-            let Some(facts) = buffer.matching(identities) else {
+            let Some(facts) = buffer.ordinary.matching(identities) else {
                 break;
             };
             let Some(permit) = self.cpu_slot() else {
@@ -737,7 +782,7 @@ impl Worker {
                 drop(buffer);
                 return self.admit_filled_batch(state, history).map(Some);
             }
-            buffer.advance();
+            buffer.ordinary.advance();
             drop(buffer);
             *identities = &identities[1..];
             if state.batch.is_full() {
@@ -747,7 +792,7 @@ impl Worker {
         Ok(None)
     }
 
-    fn cpu_slot(&self) -> Option<Option<BackgroundCpuPermit>> {
+    pub(super) fn cpu_slot(&self) -> Option<Option<BackgroundCpuPermit>> {
         match &self.cpu {
             Some(cpu) => cpu.try_acquire_background().map(Some),
             None => Some(None),
@@ -857,7 +902,7 @@ impl Worker {
         }))
     }
 
-    fn load_replay_work(
+    pub(super) fn load_replay_work(
         &self,
         reader: &mut dyn BlockBodyReader,
         identity: BlockIdentity,

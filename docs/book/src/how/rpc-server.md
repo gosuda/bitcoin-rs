@@ -1,54 +1,67 @@
 # RPC server internals
 
-One hand-written HTTP/1.1 listener serves JSON-RPC, REST, and Esplora on the same socket. There is no HTTP framework: `crates/wire/src/server.rs` parses the request line and headers byte by byte, applies Core-shaped authentication and framing rules, and hands the body to a single dispatcher. The registry in `crates/wire/src/registry.rs` is the only table that decides whether a method exists, how it executes, and what it claims about Core compatibility. This chapter follows one request from the accept loop to the handler, then the shutdown drain, then the boundaries to REST, Esplora, and ZMQ.
+By default, one loopback HTTP/1.1 listener serves JSON-RPC, readiness probes, and enabled REST and Esplora routes. `crates/wire/src/server.rs` parses request lines and headers, applies authentication and framing rules, and dispatches the body. `crates/wire/src/registry.rs` defines the methods, execution classes, and Core compatibility claims.
 
-The user-facing behavior of these surfaces is documented in [RPC](../use/rpc.md), [REST and Esplora](../use/rest-esplora.md), and [ZeroMQ notifications](../use/zmq.md). This chapter is about the machinery behind them.
+For client behavior, see [RPC](../use/rpc.md), [REST and Esplora](../use/rest-esplora.md), and [ZeroMQ notifications](../use/zmq.md).
 
 ## From socket to handler
 
-A connection thread runs `serve_connection` (`crates/wire/src/server.rs`), which loops over requests on one socket:
+A connection thread runs `serve_connection_with_policy` (`crates/wire/src/server.rs`), which loops over requests on one socket:
 
 ```text
 accept (mio poll, nonblocking listener)
   -> prepare_http_socket (TCP_NODELAY)          server.rs
   -> ActiveConnections::admit (budget, per IP)  server.rs
   -> spawn "rpc-connection" thread, 2 MiB stack server.rs
-  -> serve_connection loop                      server.rs
+  -> serve_connection_with_policy               server.rs
        read_request_head    (10 s budget)       server.rs
        classify             (route + surface)   server.rs
        surface.allows       (listener split)    server.rs
-       authenticate_json_rpc_head (JSON-RPC)    server.rs
+       reject_unauthenticated (RPC and probes)  server.rs
        read_request_body    (60 s budget)       server.rs
        dispatch_http_request                    server.rs
 ```
 
-Framing limits are constants at the top of `server.rs`: a 16 KiB head budget with at most 100 headers, a 16 MiB body cap, a 10 second head timeout, and a 60 second body timeout. The deadlines ride on `RequestDeadlineStream`, a wrapper that adjusts the socket read timeout between the head and body phases, so an idle keep-alive gap never consumes the next request's budget. `POST` without `Content-Length` is a framing error, `Transfer-Encoding` is refused outright, and two conflicting `Content-Length` values abort the request. A partial request line is answered with `400 invalid request: malformed http request` when the 10 second budget expires; the trace below shows the measured 10.1 seconds.
+Framing limits are constants at the top of `server.rs`: a 16 KiB head budget with at most 100 headers, a 16 MiB body cap, a 10 second head timeout, and a 60 second body timeout. The deadlines ride on `RequestDeadlineStream`, a wrapper that adjusts the socket read timeout between the head and body phases, so an idle keep-alive gap never consumes the next request's budget. `POST` without `Content-Length` is a framing error, `Transfer-Encoding` is refused outright, and two conflicting `Content-Length` values abort the request. A partial request line is answered with `400 invalid request: malformed http request` when the 10 second budget expires.
 
-Route classification is exact string matching (`classify`, `server.rs`): `/rest/` prefixes route to REST, `/api` and `/esplora` prefixes route to the two Esplora surfaces (`crates/wire/src/esplora.rs:87`), and a bare `POST /` is JSON-RPC. Everything else, including every non-POST method on `/`, is 404.
+`classify` in `server.rs` recognizes `GET /healthz` and `GET /readyz` as readiness probes. Other methods on those paths return 404. The `/rest/` prefix routes to REST, and `/api` and `/esplora` select the two Esplora APIs. Other POST requests, including `POST /`, route to JSON-RPC.
 
 ## Listener surfaces and the connection budget
 
-`RpcSurface` splits one binary into up to two listeners (`server.rs`). `Shared`, the default, serves everything. With `--public-bind`, the main `--rpc-bind` listener becomes `Management` and answers JSON-RPC only; the public listener becomes `Public`, serves REST and Esplora, and answers any JSON-RPC POST with 404. The split is decided in `bind_rpc_with_pool` (`crates/node/src/lifecycle.rs`) and each listener thread names its surface in the startup log (`rpc listener bound addr ... surface Shared`, verified in the trace below).
+`bind_rpc` (`crates/node/src/lifecycle.rs`) binds every `--rpc-bind` address in order, then the optional `--public-bind` address. If any bind fails, startup releases the earlier sockets. Each `rpc listener bound` log entry gives the actual address and `RpcSurface`, including the port the OS chose for `:0`.
 
-The accept loop keeps a connection budget in `ActiveConnections` (`server.rs`). A new connection is refused with `503 busy` when the total reaches `rpc_max_connections` (default 128, `crates/node/src/config.rs`), and one quarter of the budget is reserved for sources other than the busiest IP (`RESERVED_POOL_DIVISOR = 4`; `per_source_limit`). Refusals increment the `rpc.connections.rejected_total` gauge labeled by surface, and admitted connections raise `rpc.connections.active`, both visible on the metrics endpoint.
+- Without `--public-bind`, every RPC listener is `Shared`. It serves authenticated JSON-RPC and readiness probes alongside enabled, unauthenticated REST and Esplora routes.
+- With `--public-bind`, every RPC listener is `Management` and serves only JSON-RPC and the probes. The single `Public` listener serves enabled REST and Esplora routes. It returns 404 for JSON-RPC and both probes before checking credentials.
+
+Each listener has its own `ActiveConnections` budget (`server.rs`). The limit is `rpc_max_connections` per RPC socket and `public_max_connections` on the public socket (both default to 128). The accept loop returns `503 busy` at the limit and reserves one quarter of the budget for sources other than the busiest IP (`RESERVED_POOL_DIVISOR = 4`; `per_source_limit`). Refusals increment the `rpc.connections.rejected_total` gauge labeled by surface, and admitted connections raise `rpc.connections.active`, both visible on the metrics endpoint.
 
 ## Authentication
 
-JSON-RPC requires HTTP Basic credentials. The cookie file written in the node data directory as `.cookie` (or `--rpc-cookie`) holds one line `__cookie__:<64 hex chars>` generated from `OsRng` with mode 0600 (`crates/node/src/config.rs`); explicit `--rpc-user`/`--rpc-password` replaces it. A non-loopback bind without explicit credentials is refused at startup (`RpcNonLoopbackNeedsAuth`, `crates/node/src/config.rs`).
+All RPC listeners use the same HTTP Basic credentials for JSON-RPC and both readiness probes. If every RPC address is loopback, the node can generate `.cookie` in the data directory (`__cookie__:<64 hex chars>`, mode 0600 on Unix). If any RPC address is not loopback, startup requires `--rpc-password` with an optional `--rpc-user`, or `--rpc-cookie` pointing to an existing `user:password` file (`RpcNonLoopbackNeedsAuth`, `crates/node/src/config.rs`).
 
-Validation compares both the username and a SHA-256 digest of the password with a branchless `constant_time_eq` (`crates/wire/src/auth.rs:45-79`), so neither half leaks through timing. Three specifics an operator must know:
+Validation compares the username and a SHA-256 digest of the password with `constant_time_eq` (`crates/wire/src/auth.rs`). Three specifics an operator must know:
 
-- Only the JSON-RPC route checks the authorization header (`authenticate_json_rpc_head`, `server.rs`). The public listener also checks `Host` against `--public-allowed-hosts` with 403. REST, Esplora GET and POST, and CORS preflight are unauthenticated on every listener, as in Core; clause [API-08](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-08-bounded-public-exposure) owns that exposure rule. `--esplora-enabled=false` answers Esplora routes with 404, `--esplora-broadcast-enabled=false` answers broadcast posts (`POST /api/tx` and backend `POST /esplora/tx`) with 404, and `--public-allowed-origins` selects the echoed CORS origin.
-- A request with credentials that fail pays a 250 ms delay before the 401 (`WRONG_CREDENTIALS_DELAY`); a request with no header fails immediately. The 401 carries `WWW-Authenticate: Basic realm="jsonrpc"` and `Connection: close` (`write_unauthorized`), and the server then drains the declared body up to 64 KiB within a 1 second budget before closing, so a pipelined request behind a refused one is never interpreted (`reject_unauthenticated_json_rpc`, `drain_request`).
+- `reject_unauthenticated` (`server.rs`) checks the `Authorization` header on every JSON-RPC request and probe, including on reused connections. For routes they serve, shared and public listeners first check `Host` against `--public-allowed-hosts` and return 403 for a mismatch. REST, Esplora, and CORS preflight do not require credentials; clause [API-08](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-08-bounded-public-exposure) owns that exposure rule. `--esplora-enabled=false` answers Esplora routes with 404, `--esplora-broadcast-enabled=false` answers broadcast posts (`POST /api/tx` and backend `POST /esplora/tx`) with 404, and `--public-allowed-origins` selects the echoed CORS origin.
+- A request with credentials that fail pays a 250 ms delay before the 401 (`WRONG_CREDENTIALS_DELAY`); a request with no header fails immediately. The 401 carries `WWW-Authenticate: Basic realm="jsonrpc"` and `Connection: close` (`write_unauthorized`), and the server then drains the declared body up to 64 KiB within a 1 second budget before closing, so a pipelined request behind a refused one is never interpreted (`reject_unauthenticated`, `drain_request`).
 - Bitcoin Core's salted `rpcauth=` line is not implemented; the compatibility surface is `rpcuser`, `rpcpassword`, and `rpccookiefile` in `bitcoin.conf` format ([RPC chapter, Authenticate](../use/rpc.md)).
 
-Authenticated HTTP/1.1 JSON-RPC requests keep the connection open by default. Blocking calls such as `gettxoutsetinfo` close the connection. Treat HTTP 204 notification responses as bodyless. Read each response body by its `Content-Length`, or send `Connection: close` if the client reads until EOF. HTTP/1.0 and non-RPC routes still require explicit `Connection: keep-alive` for reuse. A close request takes precedence over a repeated keep-alive field. The request cap and deadlines still apply.
+Authenticated HTTP/1.1 JSON-RPC requests and readiness probes keep the connection open by default. Blocking calls such as `gettxoutsetinfo` close the connection. Treat HTTP 204 notification responses as bodyless. Read each response body by its `Content-Length`, or send `Connection: close` if the client reads until EOF. HTTP/1.0 requests and REST and Esplora routes require explicit `Connection: keep-alive` for reuse. A close request takes precedence over a repeated keep-alive field. The request cap and deadlines still apply.
+
+## Authenticated readiness
+
+`GET /healthz` and `GET /readyz` run the same readiness check on each request. Neither is a process-only liveness check. With valid RPC credentials, both return `200 OK` when ready or `503 Service Unavailable` otherwise, with an empty body and `Cache-Control: no-store`. Missing or invalid credentials return 401.
+
+`Readiness::is_ready` (`crates/node/src/state.rs`) requires the node to be out of initial block download and not shutting down. The applied tip, target tip, and durable head must agree on height and hash. The stored script checks must meet the configured validation mode. Any enabled transaction lookup and script indexes must be ready at that same tip, and the head must still match after the index check.
 
 ## Envelope validation, batches, and the 16 MiB body
 
 `handle_json` (`server.rs`) checks UTF-8, rejects JSON nesting deeper than 512 by a byte scan before parsing (`check_json_depth`), and parses with `sonic-rs`. `sonic-rs` also refuses nesting deeper than 254 levels, so a request nested deeper than 254 levels answers `-32700` before dispatch. Envelope rules live in `handle_single_json`: `method` must be a present string, `params` must be array, object, or null, and a non-null `jsonrpc` field must be `"1.0"` or `"2.0"`; the absent or null field selects the legacy dialect. A refused envelope answers `-32600` and never dispatches; clause [API-02](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface) owns the rule set and Core's exact messages.
 
-Batches are arrays processed in order (`handle_decoded_json`, `server.rs`). The limit is 1,000 members; larger batches are refused before any member runs. An empty batch answers `200 []`, a batch of only JSON-RPC 2.0 notifications answers `204` with no body, and a v2 notification member whose envelope is refused is dropped from the response, both matching Core's `IsNotification` gate. Parameter binding for named params is declared per method in the registry (`arg_names`, `registry.rs`) and resolved by `bind_named_params` (`crates/wire/src/handlers.rs:161`).
+Batches are arrays processed in order (`handle_decoded_json`, `server.rs`). The limit is 1,000 members; larger batches are refused before any member runs. An empty batch answers `200 []`, a batch of only JSON-RPC 2.0 notifications answers `204` with no body, and a v2 notification member whose envelope is refused is dropped from the response, both matching Core's `IsNotification` gate.
+
+`handle_single_json` normalizes missing `params`, `null`, and `{}` to `[]`. For named calls, `bind_named_params` (`crates/wire/src/handlers.rs`) uses the method's argument names to put values in positional order. An `args` array supplies the first positions. For a nonempty name list the binder ignores non-array `args` values, as Core does.
+
+An explicit empty name list is different from no name map. Both `savemempool` and `importmempool` declare `[]`, so `{"args":[]}` means no arguments but `{"args":null}` and other non-array prefixes return `-3`. A nonempty array supplies excess arguments (`-1`). A named `filename`, `path`, or `options` returns `-8`. Neither snapshot handler accepts a caller-selected path.
 
 ## Execution classes
 
@@ -57,33 +70,45 @@ The registry tags each dispatchable row with an `Execution` class (`crates/wire/
 | Class | Dispatch | Guarantees |
 |---|---|---|
 | `Immediate` | plain function | no quota, no latch; `getblockcount`, `sendrawtransaction` |
-| `Blocking` | cancellable + one blocking slot | `verifychain`, `gettxoutsetinfo`, `dumptxoutset`, `compressrawtransaction`, the three `waitfor*` calls |
+| `Blocking` | cancellable + one blocking slot | `verifychain`, `gettxoutsetinfo`, `dumptxoutset`, `compressrawtransaction`, `decompressrawtransaction`, `savemempool`, `importmempool`, the three `waitfor*` calls |
 | `Interruptible` | cancellable, no slot | `gettxoutproof`, `decoderawtransaction` keep the request latch without a blocking slot |
 | `Scan` | cancellable, slot only for `action=start` | `scantxoutset`; `status` and `abort` never hold a slot |
 | `LongPoll` | slot only for template+`longpollid` | `getblocktemplate` proposals and plain templates stay immediate |
 
-The blocking budget is a counter, not a queue: `configure_blocking_admission` sets it to the per-source connection limit minus one (`crates/wire/src/handlers.rs:50-52`), which is 95 slots at the default 128 connections. `reserve_blocking_request` (`handlers.rs:54`) refuses with `RPC blocking request limit reached` when the counter is exhausted, and the guard releases the slot on drop. Tests pin the two boundary behaviors: an exhausted budget still serves an `Interruptible` decode, and the refusal of a `scantxoutset` start keeps the connection alive because the connection carries no slot (`crates/wire/src/server.rs`).
+`configure_blocking_admission` sets the blocking limit to one less than the per-source connection limit: 95 slots at the default of 128 connections. `reserve_blocking_request` returns `RPC blocking request limit reached` rather than queuing (`crates/wire/src/handlers.rs`). Dropping the guard frees the slot. Tests in `crates/wire/src/server.rs` show that an `Interruptible` decode still runs at capacity and that a refused `scantxoutset` start leaves the connection open.
 
-Every cancellable dispatch receives `stop.reader()` from `Handler::dispatch` (`handlers.rs:107`), so `Handler::stop` (`handlers.rs:69`) unlatches parked `waitfor*` calls through `ActiveTipWait::wake_waiters`. The keep-alive consequences are visible on the wire: a classified blocking request sets `close` on the response (`registry::blocking_request`, `registry.rs`), so `gettxoutsetinfo` closes the connection after answering, while `decoderawtransaction` leaves it open. Wait-for-tip specifics, including the bounded-wait refusal, are owned by [API-34](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-34-active-tip-waits).
+`Handler::dispatch` passes `stop.reader()` to cancellable requests. `Handler::stop` wakes parked `waitfor*` calls via `ActiveTipWait::wake_waiters`. `registry::blocking_request` determines when to send `close`: `gettxoutsetinfo` closes the connection after replying, while `decoderawtransaction` leaves it open. See [API-34](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-34-active-tip-waits) for wait limits.
+
+## Management handlers
+
+The `Immediate` class means the handler uses no blocking slot. It does not guarantee that an external operation has finished.
+
+- `logging` reads or changes the running node's log categories. The `http` category controls connection diagnostics. The node checks both category lists before applying `include` and then `exclude`. A restart discards the changes.
+- `addnode` passes the optional `v2transport` choice to the P2P service for `add` and `onetry`. An omitted or null value uses node policy. `false` selects v1. `true` tries v2 and permits v1 fallback unless policy requires v2. The service rejects conflicting choices with `-8`, even for `remove`, which never dials.
+- `getblockfrompeer` names a missing block on the pending header chain and a specific peer. The reply `{}` confirms queue admission, not delivery. This method cannot restore pruned history.
+- With the `silent-payments` feature and option enabled, `getblocktweaks` reads one indexed row. The index must match the applied tip, even for an older block. The handler checks the tip again before replying. It needs no full-block render permit and has no fallback to undo data.
+
+The two [mempool snapshot RPCs](../use/mempool-and-policy.md#persistence) use the `Blocking` class instead. Each call must also acquire the node's single snapshot permit. If another save or import holds the permit, the call returns `-1` without waiting.
+
 ## The registry owns method status
 
-`REGISTRY` (`crates/wire/src/registry.rs`) is the single inventory for JSON-RPC, REST, and ZMQ rows; clause [API-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-01-single-manifest-owner) states the ownership rules. Each row binds a name, a feature gate, a status (`Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, `Unimplemented`), a `since` version, and per-method notes that carry the owning source path. Dispatch is the same table: `Handler::dispatch` finds the row, and a `None` handler answers `-32601 method not found` (`handlers.rs:82-89`). The manifest and the generated reference are projections of the same rows, and `crates/wire/tests.rs` enforces set equality with live dispatch in both directions.
+`REGISTRY` (`crates/wire/src/registry.rs`) lists JSON-RPC, REST, and ZMQ entries. [API-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-01-single-manifest-owner) states the ownership rules. Each row binds a name, a feature gate, a status (`Supported`, `Deviation`, `Implemented (unverified)`, `Extension`, `Disabled`, `Unimplemented`), a `since` version, and per-method notes that carry the owning source path. `Handler::dispatch` returns `-32601 method not found` for a `None` handler (`handlers.rs`). `crates/wire/tests.rs` compares RPC rows with live dispatch in both directions and checks the generated reference against the manifest.
 
-The `Supported` status is gated by `reference.differential_harness` in `crates/wire/core-compat.toml`, which pins the released Core 31.1 artifacts the differential lane runs against. With the flag off, no row may claim `Supported`; the generated reference currently carries 0 `Supported`, 37 `Deviation`, 55 `Implemented (unverified)`, 14 `Extension`, and 82 `Unimplemented` rows. `Implemented (unverified)` means the method ships and nothing more. The reference file is [docs/rpc-reference.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rpc-reference.md); do not edit it by hand.
+The `Supported` status is gated by `reference.differential_harness` in `crates/wire/core-compat.toml`, which pins the released Core 31.1 artifacts the differential lane runs against. With the flag off, no row may claim `Supported`. `Implemented (unverified)` means the method ships and nothing more. The reference file is [docs/rpc-reference.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rpc-reference.md); do not edit it by hand.
 
 ## Error codes and HTTP status
 
-`RpcError` (`crates/wire/src/error.rs:4`) maps to JSON-RPC codes in `code()` (`error.rs:61-91`): parse `-32700`, invalid request `-32600`, method not found `-32601`, invalid params `-32602`, internal `-32603`, then Core's application codes `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-25`, `-26`. HTTP status depends on the dialect (`error_status_for_code`, `server.rs`): the legacy dialect answers `-32600` with 400, `-32601` with 404, and everything else with 500; the v2 dialect answers dispatch errors with 200 and reserves 400 for envelope refusals. Tests pin each row of that table (`crates/wire/src/server.rs`).
+`RpcError::code()` (`crates/wire/src/error.rs`) maps errors to JSON-RPC codes: parse `-32700`, invalid request `-32600`, method not found `-32601`, invalid params `-32602`, internal `-32603`, then Core's application codes `-1`, `-3`, `-5`, `-8`, `-9`, `-10`, `-22`, `-23`, `-24`, `-25`, `-26`, `-32`. HTTP status depends on the dialect (`error_status_for_code`, `server.rs`): the legacy dialect answers `-32600` with 400, `-32601` with 404, and everything else with 500; the v2 dialect answers dispatch errors with 200 and reserves 400 for envelope refusals. Tests pin each row of that table (`crates/wire/src/server.rs`).
 
 ## Connection tracking and the shutdown drain
 
-The accept loop tracks every live connection in `ConnectionTracker` (`server.rs`): a map from connection id to a cloned socket plus the connection thread handles. Shutdown is a latch, and three cancel hooks fire off it (`serve_accept_loop`): the handler stops (`Handler::stop`), the mio waker wakes the accept loop, and the tracker calls `shutdown(Read)` on every tracked socket (`wake_readers`). A reader parked on an idle keep-alive socket gets EOF and exits; a reader parked inside a cancellable handler gets the request latch. The loop then joins with a bounded drain: `drain_connections` waits at most `CONNECTION_DRAIN_DEADLINE` (5 seconds) for the exit counter, warns with exact counts if it is not satisfied,
+The accept loop tracks every live connection in `ConnectionTracker` (`server.rs`): a map from connection id to a cloned socket plus the connection thread handles. Shutdown is a latch, and three cancel hooks fire off it (`serve_accept_loop`): the handler stops (`Handler::stop`), the mio waker wakes the accept loop, and the tracker calls `shutdown(Read)` on every tracked socket (`wake_readers`). A reader parked on an idle keep-alive socket gets EOF and exits; a reader parked inside a cancellable handler gets the request latch. The loop waits up to 5 seconds for active connections to close. If the deadline expires, the warning shows how many connections are still open:
 
 ```text
-rpc connections exceeded the drain deadline drained=N pending=M
+rpc connections exceeded the drain deadline pending=M
 ```
 
-and joins whatever finished. The warning exists for handler threads that ignore both wakes; in the trace below an idle keep-alive connection drained immediately and the deadline was never reached. Idle-accept behavior, including prompt cancellation with a connected idle socket, is pinned by `serve_accept_loop_cancels_promptly_on_idle_socket` (`crates/wire/src/server.rs`).
+After a timeout the listener joins only workers that have finished. Idle-accept behavior, including prompt cancellation with a connected idle socket, is pinned by `serve_accept_loop_cancels_promptly_on_idle_socket` (`crates/wire/src/server.rs`).
 
 ## Worked trace
 
@@ -145,27 +170,27 @@ The client's socket returned EOF at 20:22:48. No `rpc connections exceeded the d
 
 REST and Esplora run in the same connection thread after classification; they share the handler's `Context`, the block-render permits, and the connection budget, but each has its own admission rule.
 
-REST (`crates/wire/src/rest.rs`) is Core's read surface: 12 routes in `REGISTRATIONS` (`rest.rs:30`), `--rest` gates them (`route`, `rest.rs:48`), and the only POST is `/rest/getutxos.{bin,hex}` with a 2,048 byte body and 15 outpoints (`rest.rs:24-25`). An oversized POST body is refused at head-read time by the server (`RequestReadError::RestBodyTooLarge`, `server.rs`) with `getutxos request body exceeds 2048 bytes`. Full-block routes hold one of the two global block-render permits (`MAX_CONCURRENT_BLOCK_RENDERS`, `crates/wire/src/context.rs`) and answer `503 too many concurrent full-block REST requests` when both are out; block bodies above the 4,000,000 byte response cap answer 500 (`rest.rs:28`, `bounded_block_body`, `rest.rs:224`). Status-code rules and the coherent-view rule are owned by [API-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-03-rest-dialect) and [docs/rest-interface.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rest-interface.md).
+When `--rest` is enabled, `route` in `crates/wire/src/rest.rs` serves the 12 routes in `REGISTRATIONS`. Only `/rest/getutxos.{bin,hex}` accepts POST, with at most 2,048 bytes and 15 outpoints. `server.rs` rejects larger bodies while reading the head (`RequestReadError::RestBodyTooLarge`, `getutxos request body exceeds 2048 bytes`). Full-block requests share two render permits (`MAX_CONCURRENT_BLOCK_RENDERS`, `crates/wire/src/context.rs`). When both are in use the server returns `503 too many concurrent full-block REST requests`. `bounded_block_body` returns 500 above 4,000,000 bytes. Status-code rules and the coherent-view rule are owned by [API-03](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-03-rest-dialect) and [docs/rest-interface.md](https://github.com/gosuda/bitcoin-rs/blob/main/docs/rest-interface.md).
 
-Esplora has two surfaces behind one router (`crates/wire/src/esplora.rs`): `/api` is the public dialect, `/esplora` the backend superset. Address and scripthash reads are the expensive class (`is_expensive`, `crates/wire/src/esplora/admission.rs:54`); they take a node-wide permit before any chain-view capture (`route`, `esplora.rs:32-43`), with `--esplora-max-queries` as the cap and a default of 2 (`DEFAULT_MAX_QUERIES`, `esplora.rs:22`; observed as `esplora_max_queries: 2` in the trace node's boot config). An exhausted quota answers `503 expensive Esplora query limit reached` and increments `rpc.esplora.expensive.rejected_total`; the permit's lifetime is the `rpc.esplora.expensive.active` gauge and `rpc.esplora.expensive.execution_seconds` histogram (`admission.rs:22-51`). Only the public surface sends CORS headers, restricted to `GET, POST, OPTIONS` and `Content-Type` (`render_response_head` in `server.rs`); clause [API-09](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-09-esplora-dialects) owns the dialect split.
+Esplora has two surfaces behind one router (`crates/wire/src/esplora.rs`): `/api` is the public dialect, `/esplora` the backend superset. Address and scripthash reads are the expensive class (`is_expensive`, `crates/wire/src/esplora/admission.rs`); they take a node-wide permit before any chain-view capture (`respond` in `esplora.rs`), with `--esplora-max-queries` as the cap and a default of 2 (`DEFAULT_MAX_QUERIES`, `esplora.rs`; observed as `esplora_max_queries: 2` in the trace node's boot config). An exhausted quota answers `503 expensive Esplora query limit reached` and increments `rpc.esplora.expensive.rejected_total`; the permit's lifetime is the `rpc.esplora.expensive.active` gauge and `rpc.esplora.expensive.execution_seconds` histogram (`admission.rs`). Only the public surface sends CORS headers, restricted to `GET, POST, OPTIONS` and `Content-Type` (`render_response_head` in `server.rs`); clause [API-09](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-09-esplora-dialects) owns the dialect split.
 
-ZMQ is a publisher attached to mempool and chain events, not a request route. Endpoints are TOML-only; each PUB socket gets `SNDHWM` (default 1,000, `crates/wire/src/zmq.rs:26`; a socket carrying `rawblock` without an explicit `hwm` gets 16, and `getzmqnotifications` reports the socket value) and `LINGER 0` (`zmq.rs:319-330`). Every publish is `send_multipart(..., DONTWAIT)` (`zmq.rs:386`): a full endpoint queue drops that notification and logs it at debug,
+ZMQ is a publisher attached to mempool and chain events, not a request route. Endpoints are TOML-only; each PUB socket gets `SNDHWM` (default 1,000, `crates/wire/src/zmq.rs`; a socket carrying `rawblock` without an explicit `hwm` gets 16, and `getzmqnotifications` reports the socket value) and `LINGER 0` (`zmq.rs`). Every publish is `send_multipart(..., DONTWAIT)` (`zmq.rs`): a full endpoint queue drops that notification and logs it at debug,
 
 ```text
 dropping ZMQ notification endpoint=... topic=rawtx error=...
 ```
 
-and nothing upstream waits or retries; clause [API-04](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-04-zmq-notification-contract) owns the frame format. The mempool side of publication is the `MempoolSequenceObserver` gateway leg (`zmq.rs:493-540`), so a committed admission is also one `hashtx`, one `rawtx`, and one `sequence` event when those topics are configured. `getzmqnotifications` answers `[]` on a node with no endpoints (verified in the trace run).
+and nothing upstream waits or retries; clause [API-04](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-04-zmq-notification-contract) owns the frame format. The mempool side of publication is the `MempoolSequenceObserver` gateway leg (`zmq.rs`), so a committed admission is also one `hashtx`, one `rawtx`, and one `sequence` event when those topics are configured. `getzmqnotifications` answers `[]` on a node with no endpoints (verified in the trace run).
 
 ## Failure modes
 
 Exact refusal text, all from the read path or verified in the trace:
 
 - `400 invalid request: malformed http request` for a head-phase i/o error such as the 10 second budget; `400 malformed http request` for body-phase framing errors (`handle_read_error`, `server.rs`).
-- `401 Unauthorized` with `WWW-Authenticate: Basic realm="jsonrpc"` for JSON-RPC without valid credentials; REST and Esplora on the same socket are never 401.
-- `404 not found` for any non-POST to `/`, unknown REST path, disabled REST, or a JSON-RPC POST on a `Public` listener; JSON-RPC POST on a `Management` listener is also 404 (`server.rs`).
+- `401 Unauthorized` with `WWW-Authenticate: Basic realm="jsonrpc"` for JSON-RPC or a readiness probe without valid credentials on a shared or management listener.
+- `404 not found` for any non-POST to `/`, an unknown REST path, disabled REST, a JSON-RPC request or probe on `Public`, or a REST or Esplora request on `Management` (`server.rs`).
 - `503 busy` body on a refused connection from the accept loop (`server.rs`); `503 too many concurrent full-block REST requests` and `503 expensive Esplora query limit reached` from the render and Esplora permits.
-- `-1 RPC blocking request limit reached` when the blocking budget is exhausted, with legacy HTTP 500 (`handlers.rs:54-60`, `server.rs`).
+- `-1 RPC blocking request limit reached` when the blocking budget is exhausted, with legacy HTTP 500 (`handlers.rs`, `server.rs`).
 - Head framing refusals carry their own messages: `too many headers`, `unsupported transfer-encoding`, `conflicting content-length`, `missing content-length` for POST, `invalid content-length`, and `body too large` above 16 MiB (`server.rs`).
 
 ## Where it is proven

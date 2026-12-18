@@ -133,6 +133,21 @@ macro_rules! emit_cli {
 
 bitcoin_rs_node::option_rows!(emit_cli);
 
+pub(crate) fn parse_cli(
+    args: impl IntoIterator<Item = impl Into<OsString>>,
+) -> Result<CliArgs, clap::Error> {
+    CliArgs::try_parse_from(args.into_iter().map(|arg| {
+        let arg: OsString = arg.into();
+        if arg == "-deprecatedrpc=bip125" {
+            "--deprecatedrpc=bip125".into()
+        } else if let Some(bind) = arg.to_str().and_then(|s| s.strip_prefix("-bind=")) {
+            format!("--p2p-listen={bind}").into()
+        } else {
+            arg
+        }
+    }))
+}
+
 pub(crate) fn resolve(
     mut cli: CliArgs,
     vars: impl Iterator<Item = (OsString, OsString)>,
@@ -240,8 +255,8 @@ fn parse_for_network(text: &str, network: Network) -> Result<[UserConfig; 2], Bi
         }
         let value = trim_conf_space(raw_value);
         let outcome = match current_section_selected {
-            None => apply_core_key(&mut global, key, value),
-            Some(true) => apply_core_key(&mut selected, key, value),
+            None => apply_core_key(&mut global, key, value, network),
+            Some(true) => apply_core_key(&mut selected, key, value, network),
             Some(false) => Ok(()),
         };
         if let Err(error) = outcome {
@@ -255,6 +270,56 @@ fn parse_for_network(text: &str, network: Network) -> Result<[UserConfig; 2], Bi
             details: errors.join("; "),
         })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CoreConfError {
+    #[error("{key}={value:?} is not a valid fee in BTC/kvB")]
+    InvalidFee {
+        key: String,
+        value: String,
+        #[source]
+        source: bitcoin_rs_node::options::OptionParseError,
+    },
+    #[error("{key} cannot negate a fee in BTC/kvB")]
+    NegateFee { key: String },
+    #[error("{key}={value:?} is not a valid nonnegative integer")]
+    InvalidNonnegativeInteger {
+        key: String,
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("{key}={value:?} is not a valid nonnegative entry limit")]
+    InvalidEntryLimit {
+        key: String,
+        value: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("{key}={value:?} is not a valid socket address")]
+    InvalidSocketAddress {
+        key: String,
+        value: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    #[error("bind conflicts with listen=0")]
+    BindConflictsWithListenZero,
+    #[error("{key}={value:?} must be IP:PORT or IP:PORT=onion")]
+    InvalidBind {
+        key: String,
+        value: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    #[error("{key}={value:?} names an unknown network")]
+    UnknownNetwork {
+        key: String,
+        value: String,
+        #[source]
+        source: bitcoin_rs_node::options::OptionParseError,
+    },
 }
 
 macro_rules! emit_core_conf {
@@ -288,8 +353,8 @@ macro_rules! emit_core_conf {
             )*
         }
     ) => {
-        fn apply_core_key(layer: &mut UserConfig, key: &str, value: &str) -> Result<(), String> {
-            if apply_core_exception(layer, key, value) {
+        fn apply_core_key(layer: &mut UserConfig, key: &str, value: &str, network: Network) -> Result<(), CoreConfError> {
+            if apply_core_exception(layer, key, value, network)? {
                 return Ok(());
             }
             if let Some(stripped) = key.strip_prefix("no") {
@@ -315,7 +380,7 @@ macro_rules! emit_core_conf {
             key: &str,
             stripped: &str,
             value: &str,
-        ) -> Result<bool, String> {
+        ) -> Result<bool, CoreConfError> {
             let stored = !parse_core_bool(value);
             match stripped {
                 $(
@@ -341,103 +406,131 @@ macro_rules! emit_core_conf {
 bitcoin_rs_node::option_rows!(emit_core_conf);
 
 trait CoreValue {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String>;
-    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), String>;
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError>;
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError>;
 }
 
 impl CoreValue for Option<bool> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(parse_core_bool(value));
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(stored);
         Ok(())
     }
 }
 
+impl CoreValue for Option<bitcoin_rs_node::options::RelayFee> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
+        *slot = Some(value.parse().map_err(|source| CoreConfError::InvalidFee {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            source,
+        })?);
+        Ok(())
+    }
+
+    fn negate(key: &str, _stored: bool, _slot: &mut Self) -> Result<(), CoreConfError> {
+        Err(CoreConfError::NegateFee {
+            key: key.to_owned(),
+        })
+    }
+}
+
 impl CoreValue for Option<u64> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(
             value
                 .parse()
-                .map_err(|_| format!("{key}={value:?} is not a valid nonnegative integer"))?,
+                .map_err(|source| CoreConfError::InvalidNonnegativeInteger {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })?,
         );
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(u64::from(stored));
         Ok(())
     }
 }
 
 impl CoreValue for Option<usize> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(
             value
                 .parse()
-                .map_err(|_| format!("{key}={value:?} is not a valid nonnegative entry limit"))?,
+                .map_err(|source| CoreConfError::InvalidEntryLimit {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })?,
         );
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(usize::from(stored));
         Ok(())
     }
 }
 
 impl CoreValue for Option<String> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(value.to_owned());
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(if stored { "1" } else { "0" }.to_owned());
         Ok(())
     }
 }
 
 impl CoreValue for Option<Vec<String>> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let entries = slot.get_or_insert_with(Vec::new);
         entries.push(value.to_owned());
         Ok(())
     }
 
-    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(Vec::new());
         Ok(())
     }
 }
 
 impl CoreValue for Option<PathBuf> {
-    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(_key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(PathBuf::from(value));
         Ok(())
     }
 
-    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = stored.then(|| PathBuf::from("1"));
         Ok(())
     }
 }
 
 impl CoreValue for Option<SocketAddr> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
-        match value.parse() {
-            Ok(addr) => {
-                *slot = Some(addr);
-                Ok(())
-            }
-            Err(_) => Err(format!("{key}={value:?} is not a valid socket address")),
-        }
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
+        *slot = Some(
+            value
+                .parse()
+                .map_err(|source| CoreConfError::InvalidSocketAddress {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                })?,
+        );
+        Ok(())
     }
 
-    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         if stored {
             return Self::apply(key, "1", slot);
         }
@@ -446,8 +539,55 @@ impl CoreValue for Option<SocketAddr> {
     }
 }
 
+impl CoreValue for Option<Vec<bitcoin_rs_node::options::P2pBind>> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
+        if matches!(slot.as_deref(), Some([])) {
+            return Err(CoreConfError::BindConflictsWithListenZero);
+        }
+        let bind = value.parse().map_err(|source| CoreConfError::InvalidBind {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            source,
+        })?;
+        slot.get_or_insert_default().push(bind);
+        Ok(())
+    }
+
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
+        if stored {
+            return Self::apply(key, "1", slot);
+        }
+        if !matches!(slot.as_deref(), Some([])) {
+            *slot = None;
+        }
+        Ok(())
+    }
+}
+
+impl CoreValue for Option<Vec<SocketAddr>> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
+        let address = value
+            .parse()
+            .map_err(|source| CoreConfError::InvalidSocketAddress {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                source,
+            })?;
+        slot.get_or_insert_default().push(address);
+        Ok(())
+    }
+
+    fn negate(key: &str, stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
+        if stored {
+            return Self::apply(key, "1", slot);
+        }
+        *slot = Some(Vec::new());
+        Ok(())
+    }
+}
+
 impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let mut parsed = Vec::new();
         for item in value.split(',') {
             match bitcoin_rs_node::options::parse_network_label(item.trim()) {
@@ -456,8 +596,12 @@ impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
                         parsed.push(label);
                     }
                 }
-                Err(_) => {
-                    return Err(format!("{key}={value:?} names an unknown network"));
+                Err(source) => {
+                    return Err(CoreConfError::UnknownNetwork {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        source,
+                    });
                 }
             }
         }
@@ -470,14 +614,14 @@ impl CoreValue for Option<Vec<bitcoin_rs_node::options::NetworkLabel>> {
         Ok(())
     }
 
-    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(Vec::new());
         Ok(())
     }
 }
 
 impl CoreValue for Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
-    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), String> {
+    fn apply(key: &str, value: &str, slot: &mut Self) -> Result<(), CoreConfError> {
         let mut parsed = Vec::new();
         for item in value.split(',') {
             match bitcoin_rs_node::options::parse_peer_network(item.trim()) {
@@ -486,8 +630,12 @@ impl CoreValue for Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
                         parsed.push(label);
                     }
                 }
-                Err(_) => {
-                    return Err(format!("{key}={value:?} names an unknown network"));
+                Err(source) => {
+                    return Err(CoreConfError::UnknownNetwork {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                        source,
+                    });
                 }
             }
         }
@@ -500,19 +648,38 @@ impl CoreValue for Option<Vec<bitcoin_rs_p2p::PeerNetwork>> {
         Ok(())
     }
 
-    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), String> {
+    fn negate(_key: &str, _stored: bool, slot: &mut Self) -> Result<(), CoreConfError> {
         *slot = Some(Vec::new());
         Ok(())
     }
 }
 
-fn apply_core_exception(layer: &mut UserConfig, key: &str, value: &str) -> bool {
+fn apply_core_exception(
+    layer: &mut UserConfig,
+    key: &str,
+    value: &str,
+    network: Network,
+) -> Result<bool, CoreConfError> {
+    if key == "rpcbind" {
+        let ip = value
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(value);
+        if let Ok(ip) = ip.parse() {
+            layer
+                .rpc
+                .bind
+                .get_or_insert_default()
+                .push(SocketAddr::new(ip, network.default_rpc_port()));
+            return Ok(true);
+        }
+    }
     let (name, negated) = match key.strip_prefix("no") {
         Some(rest) => (rest, true),
         None => (key, false),
     };
     if name != "listen" {
-        return false;
+        return Ok(false);
     }
     let clears = if negated {
         parse_core_bool(value)
@@ -520,9 +687,17 @@ fn apply_core_exception(layer: &mut UserConfig, key: &str, value: &str) -> bool 
         !parse_core_bool(value)
     };
     if clears {
+        if layer
+            .p2p
+            .listen
+            .as_ref()
+            .is_some_and(|binds| !binds.is_empty())
+        {
+            return Err(CoreConfError::BindConflictsWithListenZero);
+        }
         layer.p2p.listen = Some(Vec::new());
     }
-    true
+    Ok(true)
 }
 
 fn parse_core_bool(value: &str) -> bool {
@@ -638,6 +813,16 @@ uacomment=foo
             ("dbcache=-450\n", "dbcache"),
             ("dbcache=450MiB\n", "dbcache"),
             ("prune=-1\n", "prune"),
+            ("minrelaytxfee=0.000000001\n", "minrelaytxfee"),
+            ("incrementalrelayfee=-0.00000001\n", "incrementalrelayfee"),
+            ("dustrelayfee=1sat\n", "dustrelayfee"),
+            ("nominrelaytxfee=1\n", "nominrelaytxfee"),
+            ("noincrementalrelayfee=0\n", "noincrementalrelayfee"),
+            ("nodustrelayfee=1\n", "nodustrelayfee"),
+            ("maxmempool=300MB\n", "maxmempool"),
+            ("datacarriersize=-1\n", "datacarriersize"),
+            ("limitclustercount=1.5\n", "limitclustercount"),
+            ("limitclustersize=101k\n", "limitclustersize"),
         ] {
             match parse_for_network(conf, Network::Regtest) {
                 Err(super::BinError::InvalidBitcoinConf { details }) => assert!(
@@ -685,6 +870,8 @@ noscripthash-limit=1
 notxindex=1
 noblockfilterindex=1
 nomaxmempool=1
+nodatacarrier=1
+nopermitbaremultisig=1
 ",
             Network::Regtest,
         )
@@ -710,6 +897,9 @@ nomaxmempool=1
         assert_eq!(layer.indexes.scripthash_limit, Some(0));
         assert_eq!(layer.indexes.txindex, Some(false));
         assert_eq!(layer.indexes.blockfilterindex, Some(false));
+        assert_eq!(layer.maxmempool, Some(0));
+        assert_eq!(layer.datacarrier, Some(false));
+        assert_eq!(layer.permitbaremultisig, Some(false));
     }
 
     #[test]
@@ -1088,7 +1278,7 @@ mod feature_option_tests {
 
     fn load(args: &[&str], vars: &[(&str, &str)]) -> Result<NodeConfig, TestError> {
         let argv = std::iter::once("bitcoin-rs").chain(args.iter().copied());
-        let cli = CliArgs::try_parse_from(argv)?;
+        let cli = super::parse_cli(argv)?;
         Ok(resolve(
             cli,
             vars.iter()
@@ -1100,6 +1290,336 @@ mod feature_option_tests {
         match load(args, vars) {
             Ok(_) => panic!("configuration must be refused"),
             Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn onion_listener_uses_the_explicit_socket_without_configuring_a_proxy() -> Result<(), TestError>
+    {
+        for flag in [
+            "-bind=127.0.0.1:18448=onion",
+            "--p2p-listen=127.0.0.1:18448=onion",
+        ] {
+            let p2p = load(&[flag], &[])?.p2p;
+            assert_eq!(
+                p2p.listen,
+                [std::net::SocketAddr::from(([127, 0, 0, 1], 18448))]
+            );
+            assert!(p2p.onion_listener);
+            assert!(p2p.overlay.proxy.is_none() && p2p.overlay.onion_proxy.is_none());
+            assert!(p2p.overlay.tor_control.is_none());
+            assert!(p2p.dns_seeds_enabled);
+        }
+        let plain = load(&["-bind=127.0.0.1:18448", "--p2p-listen=[::1]:18449"], &[])?.p2p;
+        assert!(!plain.onion_listener);
+        assert_eq!(plain.listen[0].port(), 18448);
+        assert_eq!(plain.listen[1].port(), 18449);
+        Ok(())
+    }
+
+    #[test]
+    fn onion_listener_tag_follows_the_winning_list_across_layers() -> Result<(), TestError> {
+        let dir = tempfile::tempdir().expect("temporary config directory");
+        let core = dir.path().join("bitcoin.conf");
+        std::fs::write(
+            &core,
+            "bind=127.0.0.1:18445\n[regtest]\nbind=[::1]:18446=onion\n[main]\nbind=invalid\n",
+        )
+        .expect("write bitcoin.conf");
+        let args = [
+            "--network=regtest",
+            "--bitcoin-conf",
+            core.to_str().expect("UTF-8 path"),
+        ];
+        let selected = load(&args, &[])?.p2p;
+        assert!(selected.onion_listener);
+        assert_eq!(
+            selected.listen,
+            ["[::1]:18446".parse::<std::net::SocketAddr>().expect("IPv6")]
+        );
+
+        let plain = [("BITCOIN_RS_P2P_LISTEN", "127.0.0.1:18447")];
+        let replaced = load(&args, &plain)?.p2p;
+        assert!(!replaced.onion_listener);
+        assert_eq!(replaced.listen[0].port(), 18447);
+        let tagged = [("BITCOIN_RS_P2P_LISTEN", "127.0.0.1:18448=onion")];
+        assert!(load(&[], &tagged)?.p2p.onion_listener);
+        assert!(
+            !load(&["--p2p-listen=127.0.0.1:18448"], &tagged)?
+                .p2p
+                .onion_listener
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn onion_listener_rejects_malformed_tags_and_conflicting_core_binds() {
+        for value in [
+            "127.0.0.1:18448=",
+            "127.0.0.1:18448=tor",
+            "127.0.0.1:18448=ONION",
+            "127.0.0.1:18448=onion=onion",
+            "127.0.0.1=onion",
+            "localhost:18448=onion",
+            "example.onion:18448=onion",
+        ] {
+            assert!(load(&[&format!("-bind={value}")], &[]).is_err(), "{value}");
+            assert!(load(&["--p2p-listen", value], &[]).is_err(), "{value}");
+            assert!(parse_for_network(&format!("bind={value}"), Network::Regtest).is_err());
+        }
+        for text in [
+            "listen=0\nbind=127.0.0.1:18448=onion",
+            "bind=127.0.0.1:18448=onion\nnolisten=1",
+        ] {
+            assert!(parse_for_network(text, Network::Regtest).is_err(), "{text}");
+        }
+        for args in [
+            &[
+                "-bind=127.0.0.1:18448=onion",
+                "--p2p-listen=127.0.0.1:18449",
+            ][..],
+            &["--p2p-listen=127.0.0.1:18449,127.0.0.1:18448=onion"],
+            &["-bind=127.0.0.1:18448=onion", "-bind=127.0.0.1:18449=onion"],
+        ] {
+            assert!(load(args, &[]).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn rpc_bind_layers_replace_the_whole_list_in_order() -> Result<(), TestError> {
+        let dir = tempfile::tempdir().expect("temporary config directory");
+        let file = dir.path().join("node.toml");
+        let file = file.to_str().expect("UTF-8 config path");
+        let core = dir.path().join("bitcoin.conf");
+        let core = core.to_str().expect("UTF-8 config path");
+        let addresses = |config: NodeConfig| {
+            config
+                .rpc
+                .binds()
+                .map(|address| address.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            addresses(load(&["--network=regtest"], &[])?),
+            ["127.0.0.1:18443"]
+        );
+        std::fs::write(file, "rpc_bind = '127.0.0.1:8001'").expect("write scalar TOML");
+        assert_eq!(
+            addresses(load(&["--config", file], &[])?),
+            ["127.0.0.1:8001"]
+        );
+        std::fs::write(file, "rpc_bind = ['[::1]:8002', '127.0.0.1:8003']").expect("write TOML");
+        assert_eq!(
+            addresses(load(&["--config", file], &[])?),
+            ["[::1]:8002", "127.0.0.1:8003"]
+        );
+        std::fs::write(
+            core,
+            "rpcbind=127.0.0.1:8004\n[regtest]\nrpcbind=127.0.0.1\nrpcbind=[::1]\nrpcbind=[::1]:8005\n[main]\nrpcbind=bad\n",
+        )
+        .expect("write bitcoin.conf");
+        let args = [
+            "--network=regtest",
+            "--config",
+            file,
+            "--bitcoin-conf",
+            core,
+        ];
+        assert_eq!(
+            addresses(load(&args, &[])?),
+            ["127.0.0.1:18443", "[::1]:18443", "[::1]:8005"]
+        );
+        let env = [("BITCOIN_RS_RPC_BIND", "[::1]:8006, 127.0.0.1:8007")];
+        assert_eq!(
+            addresses(load(&args, &env)?),
+            ["[::1]:8006", "127.0.0.1:8007"]
+        );
+        assert_eq!(
+            addresses(load(
+                &["--rpc-bind", "127.0.0.1:8008", "--rpc-bind=[::1]:8009"],
+                &env
+            )?),
+            ["127.0.0.1:8008", "[::1]:8009"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_bind_rejects_malformed_entries_instead_of_serving_a_partial_list() {
+        assert!(load(&["--rpc-bind=127.0.0.1:8001", "--rpc-bind=bad"], &[]).is_err());
+        for value in ["", "127.0.0.1:8001,invalid", "127.0.0.1:8001,"] {
+            assert!(load(&[], &[("BITCOIN_RS_RPC_BIND", value)]).is_err());
+        }
+        for value in ["[]", "['127.0.0.1:8001', 'bad']"] {
+            assert!(toml::from_str::<super::UserConfig>(&format!("rpc_bind = {value}")).is_err());
+        }
+        assert!(matches!(
+            parse_for_network("rpcbind=127.0.0.1:8001\nrpcbind=bad", Network::Mainnet),
+            Err(super::BinError::InvalidBitcoinConf { .. })
+        ));
+    }
+
+    #[test]
+    fn policy_units_and_layer_precedence_are_exact() -> Result<(), TestError> {
+        let dir = tempfile::tempdir().expect("temporary config directory");
+        let toml = dir.path().join("node.toml");
+        std::fs::write(&toml, "minrelaytxfee = \"0.00000199\"\n").expect("write node.toml");
+        let toml = toml.to_str().expect("UTF-8 config path");
+        let base = load(&["--config", toml], &[])?.mempool_limits;
+        assert_eq!(base.min_relay_fee_sat_per_kvb, 199);
+
+        let path = dir.path().join("bitcoin.conf");
+        std::fs::write(
+            &path,
+            "\
+minrelaytxfee=0.00000200
+incrementalrelayfee=0.00000001
+dustrelayfee=0.00003007
+maxmempool=123
+datacarrier=1
+datacarriersize=147
+permitbaremultisig=0
+limitclustercount=17
+limitclustersize=75
+[regtest]
+minrelaytxfee=0.00000201
+[main]
+minrelaytxfee=0.00000202
+",
+        )
+        .expect("write bitcoin.conf");
+        let path = path.to_str().expect("UTF-8 config path");
+        let global = load(
+            &["--config", toml, "--bitcoin-conf", path, "--network=signet"],
+            &[],
+        )?;
+        assert_eq!(global.mempool_limits.min_relay_fee_sat_per_kvb, 200);
+        let args = ["--bitcoin-conf", path, "--network=regtest"];
+        let conf = load(&args, &[])?.mempool_limits;
+        assert_eq!(conf.min_relay_fee_sat_per_kvb, 201);
+        assert_eq!(conf.incremental_relay_fee_sat_per_kvb, 1);
+        assert_eq!(conf.standardness.dust_relay_fee, 3_007);
+        assert_eq!(conf.max_total_bytes, 123_000_000);
+        assert_eq!(conf.standardness.max_datacarrier_bytes, Some(147));
+        assert!(!conf.standardness.permit_bare_multisig);
+        assert_eq!(conf.cluster_count, 17);
+        assert_eq!(conf.cluster_size_vbytes, 75_000);
+
+        let vars = [("BITCOIN_RS_MINRELAYTXFEE", "0.00000301")];
+        let env = load(&args, &vars)?.mempool_limits;
+        assert_eq!(env.min_relay_fee_sat_per_kvb, 301);
+        assert_eq!(env.incremental_relay_fee_sat_per_kvb, 1);
+
+        let cli = load(
+            &[
+                "--bitcoin-conf",
+                path,
+                "--network=regtest",
+                "--minrelaytxfee=0.00000401",
+                "--incrementalrelayfee=0.00000103",
+                "--dustrelayfee=0.00005007",
+                "--maxmempool=234",
+                "--datacarrier=true",
+                "--datacarriersize=199",
+                "--permitbaremultisig=true",
+                "--limitclustercount=25",
+                "--limitclustersize=95",
+            ],
+            &vars,
+        )?
+        .mempool_limits;
+        assert_eq!(cli.min_relay_fee_sat_per_kvb, 401);
+        assert_eq!(cli.incremental_relay_fee_sat_per_kvb, 103);
+        assert_eq!(cli.standardness.dust_relay_fee, 5_007);
+        assert_eq!(cli.max_total_bytes, 234_000_000);
+        assert_eq!(cli.standardness.max_datacarrier_bytes, Some(199));
+        assert!(cli.standardness.permit_bare_multisig);
+        assert_eq!(cli.cluster_count, 25);
+        assert_eq!(cli.cluster_size_vbytes, 95_000);
+
+        let disabled = load(&["--bitcoin-conf", path, "--datacarrier=false"], &[])?;
+        assert!(
+            disabled
+                .mempool_limits
+                .standardness
+                .max_datacarrier_bytes
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relay_fee_flags_refuse_fractional_satoshis_per_kvb() {
+        for flag in ["--minrelaytxfee", "--incrementalrelayfee", "--dustrelayfee"] {
+            assert!(refusal(&[flag, "0.000000001"], &[]).contains(flag));
+        }
+    }
+
+    #[test]
+    fn peer_restrictions_only_require_v2_for_strict_transport() -> Result<(), TestError> {
+        let defaults = load(&[], &[])?.p2p;
+        assert!(!defaults.blocksonly && !defaults.v2_only && defaults.v2_transport);
+        let blocks = load(&["--blocksonly", "--v2-transport=false"], &[])?.p2p;
+        assert!(blocks.blocksonly && !blocks.v2_only && !blocks.v2_transport);
+        let strict = load(&["--v2only"], &[])?.p2p;
+        assert!(!strict.blocksonly && strict.v2_only && strict.v2_transport);
+        let layers = parse_for_network(
+            "blocksonly=1\nv2only=1\n[regtest]\nnov2only=1",
+            Network::Regtest,
+        )?;
+        let selected = bitcoin_rs_node::resolve(&[&layers[0], &layers[1]])
+            .map_err(super::BinError::from)?
+            .p2p;
+        assert!(selected.blocksonly && !selected.v2_only);
+
+        let env = [("BITCOIN_RS_BLOCKSONLY", "1"), ("BITCOIN_RS_V2_ONLY", "1")];
+        let both = load(&[], &env)?.p2p;
+        assert!(both.blocksonly && both.v2_only);
+        let off = load(&["--blocksonly=false", "--v2only=false"], &env)?.p2p;
+        assert!(!off.blocksonly && !off.v2_only);
+        for disabled in ["--v2transport=false", "--v2-transport=false"] {
+            assert!(matches!(
+                load(&[disabled], &env),
+                Err(TestError::Bin(super::BinError::Config(
+                    bitcoin_rs_node::ConfigError::V2OnlyRequiresTransport
+                )))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn solo_refuses_pooled_settings_even_in_a_different_layer() {
+        let args = [
+            "--pool-solo",
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+            "--pool-v1-bind=127.0.0.1:3333",
+            "--pool-share-difficulty=1",
+        ];
+        for (key, value) in [
+            ("BITCOIN_RS_POOL", "true"),
+            ("BITCOIN_RS_POOL", "false"),
+            ("BITCOIN_RS_POOL_DATADIR", "pool"),
+            ("BITCOIN_RS_POOL_WINDOW_WORK", "1000"),
+            ("BITCOIN_RS_POOL_FEE_BPS", "0"),
+            ("BITCOIN_RS_POOL_REWARD_SCRIPT", "51"),
+            ("BITCOIN_RS_POOL_MATURITY", "100"),
+            ("BITCOIN_RS_POOL_PAYOUT_CONFIRMATIONS", "6"),
+            ("BITCOIN_RS_POOL_REORG_WATCH_DEPTH", "1000"),
+            ("BITCOIN_RS_POOL_MIN_PAYOUT_SAT", "546"),
+            ("BITCOIN_RS_POOL_MAX_PAYOUT_OUTPUTS", "2500"),
+            ("BITCOIN_RS_POOL_SV2_BIND", "127.0.0.1:3334"),
+            ("BITCOIN_RS_POOL_SV2_AUTHORITY_KEY", "key"),
+        ] {
+            assert!(
+                matches!(
+                    load(&args, &[(key, value)]),
+                    Err(TestError::Bin(super::BinError::Config(
+                        bitcoin_rs_node::ConfigError::PoolSoloConflict
+                    )))
+                ),
+                "{key}"
+            );
         }
     }
 
