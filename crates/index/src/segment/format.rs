@@ -332,8 +332,8 @@ pub fn decode_chunk_postings(base_ordinal: u32, bytes: &[u8]) -> Option<Vec<(u32
 pub struct PostingChunker {
     gen_id: u64,
     script_id: u32,
-    chunk: Vec<PostingItem>,
-    chunk_bytes: usize,
+    chunk: Vec<u8>,
+    last_delta: std::ops::Range<usize>,
     base: u32,
     ordinal: u32,
 }
@@ -344,55 +344,54 @@ impl PostingChunker {
             gen_id,
             script_id,
             chunk: Vec::new(),
-            chunk_bytes: 0,
+            last_delta: 0..0,
             base: 0,
             ordinal: 0,
         }
     }
 
+    fn take_chunk(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let key = encode_script_post_chunk_key(self.gen_id, self.script_id, self.base);
+        self.last_delta = 0..0;
+        (key.to_vec(), std::mem::take(&mut self.chunk))
+    }
+
     pub fn push(&mut self, delta_ordinal: u32, flags: u8) -> Option<(Vec<u8>, Vec<u8>)> {
-        let next = self.ordinal.saturating_add(delta_ordinal);
-        let item_bytes = uvarint_len(delta_ordinal).saturating_add(1);
-        let full = delta_ordinal != 0
-            && self.chunk_bytes.saturating_add(item_bytes) > SCRIPT_POST_CHUNK_MAX_BYTES;
-        let emitted = if self.chunk.is_empty() || full {
-            let flushed = if self.chunk.is_empty() {
-                None
-            } else {
-                let rows = chunk_row(self.gen_id, self.script_id, self.base, &self.chunk);
-                self.chunk.clear();
-                Some(rows)
-            };
-            self.base = next;
-            self.chunk.push(PostingItem {
-                delta_ordinal: 0,
-                flags,
-            });
-            self.chunk_bytes = uvarint_len(0).saturating_add(1);
-            flushed
+        self.ordinal = self.ordinal.saturating_add(delta_ordinal);
+        let item_bytes = uvarint_len(delta_ordinal) + 1;
+        let full = self.chunk.len().saturating_add(item_bytes) > SCRIPT_POST_CHUNK_MAX_BYTES;
+        let emitted = if full && delta_ordinal != 0 {
+            Some(self.take_chunk())
+        } else if full && self.last_delta.start != 0 {
+            let events = &self.chunk[self.last_delta.end..];
+            let mut run = Vec::with_capacity(1 + events.len() + item_bytes);
+            run.push(0);
+            run.extend_from_slice(events);
+            self.chunk.truncate(self.last_delta.start);
+            let row = self.take_chunk();
+            self.base = self.ordinal;
+            self.chunk = run;
+            Some(row)
         } else {
-            self.chunk.push(PostingItem {
-                delta_ordinal,
-                flags,
-            });
-            self.chunk_bytes = self.chunk_bytes.saturating_add(item_bytes);
             None
         };
-        self.ordinal = next;
+
+        if self.chunk.is_empty() {
+            self.base = self.ordinal;
+            self.chunk.push(0);
+        } else if delta_ordinal == 0 {
+            self.chunk.push(0);
+        } else {
+            let start = self.chunk.len();
+            encode_uvarint(delta_ordinal, &mut self.chunk);
+            self.last_delta = start..self.chunk.len();
+        }
+        self.chunk.push(flags);
         emitted
     }
 
-    pub fn finish(self) -> Option<(Vec<u8>, Vec<u8>)> {
-        if self.chunk.is_empty() {
-            None
-        } else {
-            Some(chunk_row(
-                self.gen_id,
-                self.script_id,
-                self.base,
-                &self.chunk,
-            ))
-        }
+    pub fn finish(mut self) -> Option<(Vec<u8>, Vec<u8>)> {
+        (!self.chunk.is_empty()).then(|| self.take_chunk())
     }
 }
 
@@ -412,13 +411,6 @@ pub fn chunk_postings(
         rows.push(row);
     }
     rows
-}
-
-fn chunk_row(gen_id: u64, script_id: u32, base: u32, chunk: &[PostingItem]) -> (Vec<u8>, Vec<u8>) {
-    (
-        encode_script_post_chunk_key(gen_id, script_id, base).to_vec(),
-        encode_posting_items(chunk),
-    )
 }
 
 // PRJ-08
@@ -683,4 +675,57 @@ pub fn decode_filter_value(val: &[u8]) -> Option<DecodedFilter<'_>> {
     header.copy_from_slice(&val[64..96]);
     let gcs = &val[96..];
     Some((block_hash, filter_hash, header, gcs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // PRJ-08
+    #[test]
+    fn posting_chunk_keeps_the_last_ordinal_together_when_it_outgrows_the_chunk() {
+        let funding = POSTING_FLAG_FUNDING;
+        let spending = POSTING_FLAG_SPENDING;
+        let mut items = vec![
+            PostingItem {
+                delta_ordinal: 1,
+                flags: funding
+            };
+            2046
+        ];
+        items.push(PostingItem {
+            delta_ordinal: 128,
+            flags: spending,
+        });
+        items.push(PostingItem {
+            delta_ordinal: 0,
+            flags: funding,
+        });
+
+        let rows = chunk_postings(7, 9, items);
+        assert_eq!(rows[0].1.len(), 4092);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(decode_script_post_chunk_key(&rows[0].0), Some((7, 9, 1)));
+        assert_eq!(decode_script_post_chunk_key(&rows[1].0), Some((7, 9, 2174)));
+        assert_eq!(rows[1].1, [0, spending, 0, funding]);
+    }
+
+    // PRJ-08
+    #[test]
+    fn an_oversized_ordinal_occupies_its_own_posting_chunk() {
+        let item = PostingItem {
+            delta_ordinal: 0,
+            flags: POSTING_FLAG_FUNDING,
+        };
+        let mut items = vec![item; 2051];
+        items[1].delta_ordinal = 1;
+        items[2050].delta_ordinal = 1;
+
+        let rows = chunk_postings(7, 9, items);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1, [0, item.flags]);
+        assert_eq!(rows[1].1, [0, item.flags].repeat(2049));
+        assert_eq!(rows[2].1, [0, item.flags]);
+        assert_eq!(decode_script_post_chunk_key(&rows[2].0), Some((7, 9, 2)));
+    }
 }
