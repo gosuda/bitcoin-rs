@@ -31,7 +31,8 @@ const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
 const fn point_read(cf: ColumnFamily) -> bool {
     matches!(
         cf,
-        ColumnFamily::Coins
+        ColumnFamily::BlockBodies
+            | ColumnFamily::Coins
             | ColumnFamily::ScriptLive
             | ColumnFamily::IdxMeta
             | ColumnFamily::TxDir
