@@ -17,7 +17,7 @@ This file owns the formal toolchain pins, the run rules, and the per-module chec
 | Kani | [0.68.0](https://github.com/model-checking/kani/releases/tag/kani-0.68.0), stable, released 2026-09-16. Checked 2026-12-14. No previous pin or floor. Use the latest stable release because no LTS track was identified. [Support end](https://endoflife.date/api/v1/products/kani/) unconfirmed (404). The [repository](https://github.com/model-checking/kani) is active and distributes Linux binaries. [Published advisories](https://github.com/model-checking/kani/security/advisories) listed none for 0.68.0. Follow the [release instructions](https://github.com/model-checking/kani/blob/kani-0.68.0/README.md) with `cargo install --locked kani-verifier --version '=0.68.0'`, then `cargo kani setup`. |
 | Aeneas | nightly `2026.10.30-de16f3c`, asset `aeneas-linux-x86_64.tar.gz`, SHA256 `0963dc77cab890de16b213b903091721961afca6303b9b0ea05ff8d76013f624` |
 | Charon | 0.1.301 at commit `373d84044d80f6eb44285c2c349bae1453f5b6ca` (the Aeneas revision's `charon-pin`) |
-| Aeneas Lean library | `backends/lean/lean-toolchain` of the Aeneas revision: `leanprover/lean4:v4.35.0` |
+| Aeneas Lean library | `backends/lean` at `de16f3cf877976e966906dc890f63dcb418884fa` for `leanprover/lean4:v4.35.0` |
 
 The Java row owns the runtime release and build number. The manual workflow reads this row through `scripts/resolve_reference_identity.py java .`. Formal provisioning reads the selected runtime's `java.runtime.version` property and removes only an exact trailing `-LTS` label. The remaining value MUST match the Java row exactly. Other suffixes and different build numbers fail validation.
 
@@ -87,8 +87,16 @@ General rules:
 - The solver run belongs to the operator-invoked `model-check-manual` workflow and to the `proofs` stage.
 - Normal Cargo suites do not run the external checker.
 
-`env -C docs/lean lake build` builds every Lean module except `docs/lean/Extracted/`.
-Compiling the extracted tree needs the Aeneas Lean library as a lake dependency, and the contract pins only the Aeneas tool asset, so that wiring remains a recorded gap.
+The default target for `env -C docs/lean lake build` includes `Extracted/` and `Bridges/`.
+Lake pins the Aeneas library to the revision of the extraction tool in the table above.
+The first build needs access to the pinned dependencies unless they are already available locally.
+
+- `Bridges/Varint.lean` proves that `encode_into` writes the canonical bytes, returns the correct length and preserves the rest of the buffer. The domain decoder recovers the input from the written prefix.
+- `Bridges/CompressAmount.lean` assumes that the external money limit converts to `maxMoney` satoshis. It proves rejection above that limit and a canonical code that decodes to the input for every amount within the limit.
+- `Bridges/FeeDiagram.lean` assumes that the external conversion from `u32` to `i128` preserves the value. For positive weights and the bounds in `FeeWeight::checked_add`, it proves agreement with `rateCmp` and transitivity.
+
+The proofs cover the extracted definitions. They assume that Charon and Aeneas preserve Rust semantics.
+
 `scripts/extract_lean.sh` runs Charon and Aeneas for the listed functions and writes `docs/lean/Extracted/`.
 With `--check` it writes to a temporary directory and fails when the output differs from `docs/lean/Extracted/`.
 It also fails with exit 67 on any crate whose status is not `extracted`, except the crates named in `EXTRACT_UNEXTRACTED_ALLOW` (unset by default), and it prints each allowed failure.
@@ -134,8 +142,8 @@ This table shows the status of each Kani harness and each property that moved to
 | primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani covers script lengths 0 through 253. It compares the length and an arbitrary byte of each input stream with the BIP341 format. It checks the tag and substitutes a fixed digest for SHA-256. The wallet vectors in `tapleaf_hash_matches_bip341_wallet_vectors` check actual digests. | None |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |
 | mempool chunk_index | `chunk_key_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/ChunkIndex.lean::chunkKey_strict_total_order` |
-| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder` |
-| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s) | `docs/lean/Utxo/Compress.lean::dec_enc` |
+| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`<br>`docs/lean/Bridges/FeeDiagram.lean::extracted_rate_cmp`<br>`docs/lean/Bridges/FeeDiagram.lean::extracted_rate_cmp_trans` |
+| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s) | `docs/lean/Utxo/Compress.lean::dec_enc`<br>`docs/lean/Bridges/CompressAmount.lean::extracted_compress_amount` |
 | storage lease | `refusal_line_never_passes_a_mandatory_floor` | Moved to Lean (>1800 s) | `docs/lean/Storage/Lease.lean::refusal_line_never_passes_floor` |
 | storage schema epoch 3 | retired lifecycle (`RCV-09`) | Independent Lean model compiled | `docs/lean/Storage/Schema.lean::invariant_step` |
 | storage schema epoch 4 | retired lifecycle (`RCV-09`, `RCV-10`) | Independent Lean model compiled | `docs/lean/Storage/SchemaEpoch4.lean::invariant_step` |
