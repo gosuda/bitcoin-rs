@@ -184,6 +184,199 @@ pub const INDEX_FORMAT_VERSION_KEY: &[u8] = &[0x00, b'V'];
 
 pub const INDEX_FORMAT_VERSION_VALUE: [u8; 4] = [0x0b, 0x00, 0x00, 0x00];
 
+#[cfg(feature = "silent-payments")]
+#[derive(Debug, thiserror::Error)]
+pub enum TweakIndexError {
+    #[error(transparent)]
+    Index(#[from] crate::IndexError),
+    #[error(transparent)]
+    Read(#[from] bitcoin_rs_storage::BoundedReadError),
+    #[error(transparent)]
+    Projection(#[from] bitcoin_rs_storage::utxo::contract::BlockSpendsError),
+    #[error("silent payment index is not at {expected:?}, found {actual:?}")]
+    NotReady {
+        expected: crate::IndexWatermark,
+        actual: Option<crate::IndexWatermark>,
+    },
+    #[error("missing or invalid silent payment row at height {height}")]
+    Corrupt { height: u32 },
+}
+
+#[cfg(feature = "silent-payments")]
+pub const TWEAK_ROW_BYTES: usize = tweak_row::FIXED_BYTES
+    + tweak_row::MAX_TRANSACTIONS * tweak_row::TRANSACTION_BYTES
+    + tweak_row::MAX_OUTPUTS * tweak_row::OUTPUT_BYTES;
+
+#[cfg(feature = "silent-payments")]
+pub const TWEAK_DECODE_BYTES: usize = TWEAK_ROW_BYTES
+    + tweak_row::MAX_TRANSACTIONS * size_of::<crate::silent_payments::TransactionTweak>()
+    + tweak_row::MAX_OUTPUTS * size_of::<crate::silent_payments::TaprootCandidate>()
+    + tweak_row::PUBLICATION_BYTES;
+
+#[cfg(feature = "silent-payments")]
+pub(crate) mod tweak_row {
+    use super::{TWEAK_ROW_BYTES, TweakIndexError};
+    use crate::silent_payments::{BlockTweaks, MAX_BODY_BYTES, TaprootCandidate, TransactionTweak};
+    use bitcoin_rs_consensus::primitives::{BlockHash, Hash256, Txid};
+    use sha2::{Digest as _, Sha256};
+
+    pub(crate) const VERSION: u8 = 1;
+    pub(crate) const PUBLICATION_BYTES: usize = 1 + 8 + 1 + 4 + 32;
+    const MIN_TRANSACTION_BASE_BYTES: usize = 4 + 1 + 41 + 1 + 43 + 4;
+    const TAPROOT_OUTPUT_BASE_BYTES: usize = 8 + 1 + 34;
+    const MAX_BASE_BYTES: usize = MAX_BODY_BYTES / 4;
+    pub(super) const MAX_TRANSACTIONS: usize = MAX_BASE_BYTES / MIN_TRANSACTION_BASE_BYTES;
+    pub(super) const MAX_OUTPUTS: usize = MAX_BASE_BYTES / TAPROOT_OUTPUT_BASE_BYTES;
+    pub(super) const FIXED_BYTES: usize = 1 + 1 + 4 + 32 + 32 + 4 + 32;
+    pub(super) const TRANSACTION_BYTES: usize = 32 + 33 + 32 + 33 + 4;
+    pub(super) const OUTPUT_BYTES: usize = 4 + 32;
+
+    pub(crate) fn encode(
+        height: u32,
+        parent: [u8; 32],
+        active: bool,
+        block: &BlockTweaks,
+    ) -> Result<Vec<u8>, TweakIndexError> {
+        let count = block.transactions.len();
+        if count > MAX_TRANSACTIONS || (!active && count != 0) {
+            return Err(TweakIndexError::Corrupt { height });
+        }
+        let mut outputs = 0;
+        for tx in &block.transactions {
+            if tx.outputs.is_empty() || tx.outputs.len() > MAX_OUTPUTS - outputs {
+                return Err(TweakIndexError::Corrupt { height });
+            }
+            outputs += tx.outputs.len();
+        }
+        let mut bytes =
+            Vec::with_capacity(FIXED_BYTES + count * TRANSACTION_BYTES + outputs * OUTPUT_BYTES);
+        let count_bytes = |n| {
+            u32::try_from(n)
+                .map(u32::to_le_bytes)
+                .map_err(|_| TweakIndexError::Corrupt { height })
+        };
+        bytes.push(VERSION);
+        bytes.push(u8::from(active));
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(block.hash.as_bytes());
+        bytes.extend_from_slice(&parent);
+        bytes.extend_from_slice(&count_bytes(count)?);
+        for tx in &block.transactions {
+            bytes.extend_from_slice(tx.txid.as_bytes());
+            bytes.extend_from_slice(&tx.input_public_key_sum);
+            bytes.extend_from_slice(&tx.input_hash);
+            bytes.extend_from_slice(&tx.tweak);
+            bytes.extend_from_slice(&count_bytes(tx.outputs.len())?);
+            for output in &tx.outputs {
+                bytes.extend_from_slice(&output.vout.to_le_bytes());
+                bytes.extend_from_slice(&output.output_key);
+            }
+        }
+        bytes.extend_from_slice(&Sha256::digest(&bytes));
+        Ok(bytes)
+    }
+
+    fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+        let (field, rest) = input.split_first_chunk::<N>()?;
+        *input = rest;
+        Some(*field)
+    }
+
+    fn count(input: &mut &[u8]) -> Option<usize> {
+        usize::try_from(u32::from_le_bytes(take(input)?)).ok()
+    }
+
+    pub(crate) struct Row<'a> {
+        pub(crate) hash: [u8; 32],
+        pub(crate) parent: [u8; 32],
+        pub(crate) active: bool,
+        transactions: usize,
+        payload: &'a [u8],
+    }
+
+    pub(crate) fn parse(height: u32, bytes: &[u8]) -> Option<Row<'_>> {
+        if !(FIXED_BYTES..=TWEAK_ROW_BYTES).contains(&bytes.len()) {
+            return None;
+        }
+        let (mut input, checksum) = bytes.split_last_chunk::<32>()?;
+        if Sha256::digest(input).as_slice() != checksum {
+            return None;
+        }
+        let [version, active] = take(&mut input)?;
+        if version != VERSION || active > 1 || u32::from_be_bytes(take(&mut input)?) != height {
+            return None;
+        }
+        let hash = take(&mut input)?;
+        let parent = take(&mut input)?;
+        let transactions = count(&mut input)?;
+        if transactions > MAX_TRANSACTIONS
+            || transactions > input.len() / (TRANSACTION_BYTES + OUTPUT_BYTES)
+            || (transactions == 0) != input.is_empty()
+            || (active == 0 && transactions != 0)
+        {
+            return None;
+        }
+        Some(Row {
+            hash,
+            parent,
+            active: active != 0,
+            transactions,
+            payload: input,
+        })
+    }
+
+    impl Row<'_> {
+        pub(crate) fn decode(self) -> Option<BlockTweaks> {
+            let mut input = self.payload;
+            let mut transactions = Vec::with_capacity(self.transactions);
+            let mut remaining = MAX_OUTPUTS;
+            for _ in 0..self.transactions {
+                let txid = Txid(Hash256::from_le_bytes(&take(&mut input)?));
+                let input_public_key_sum = take(&mut input)?;
+                let input_hash = take(&mut input)?;
+                let tweak = take(&mut input)?;
+                if !matches!(input_public_key_sum[0], 2 | 3)
+                    || !matches!(tweak[0], 2 | 3)
+                    || input_hash == [0; 32]
+                {
+                    return None;
+                }
+                let n = count(&mut input)?;
+                if n == 0 || n > remaining || n > input.len() / OUTPUT_BYTES {
+                    return None;
+                }
+                remaining -= n;
+                let mut outputs = Vec::with_capacity(n);
+                let mut previous = None;
+                for _ in 0..n {
+                    let vout = u32::from_le_bytes(take(&mut input)?);
+                    if previous.is_some_and(|prev| prev >= vout)
+                        || usize::try_from(vout).ok()? >= MAX_BASE_BYTES / 9
+                    {
+                        return None;
+                    }
+                    previous = Some(vout);
+                    outputs.push(TaprootCandidate {
+                        vout,
+                        output_key: take(&mut input)?,
+                    });
+                }
+                transactions.push(TransactionTweak {
+                    txid,
+                    input_public_key_sum,
+                    input_hash,
+                    tweak,
+                    outputs,
+                });
+            }
+            input.is_empty().then_some(BlockTweaks {
+                hash: BlockHash(Hash256::from_le_bytes(&self.hash)),
+                transactions,
+            })
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(C)]
 pub struct ScriptLiveRow {
@@ -523,6 +716,38 @@ mod tests {
     use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 
     use super::{HASH_PREFIX_LEN, HashPrefixRow, ScriptHash, ScriptLiveRow, SpendingPrefixRow};
+
+    #[cfg(feature = "silent-payments")]
+    #[test]
+    fn bounded_tweak_decoder_refuses_count_bombs_and_noncanonical_rows()
+    -> Result<(), super::TweakIndexError> {
+        use crate::silent_payments::BlockTweaks;
+        use bitcoin_rs_consensus::primitives::BlockHash;
+        use sha2::{Digest as _, Sha256};
+
+        let empty = BlockTweaks {
+            hash: BlockHash::from(Hash256::from_le_bytes(&[9; 32])),
+            transactions: Vec::new(),
+        };
+        let bytes = super::tweak_row::encode(0, [0; 32], true, &empty)?;
+        for (len, _) in bytes.iter().enumerate() {
+            assert!(super::tweak_row::parse(0, &bytes[..len]).is_none());
+        }
+        let mut corrupted = bytes.clone();
+        corrupted[6] ^= 1;
+        assert!(super::tweak_row::parse(0, &corrupted).is_none());
+        assert!(super::tweak_row::parse(1, &bytes).is_none());
+        let payload = &bytes[..bytes.len() - 32];
+        for (active, count, extra) in [(1, u32::MAX, 0), (1, 0, 1), (2, 0, 0), (0, 1, 170)] {
+            let mut damaged = payload.to_vec();
+            damaged[1] = active;
+            damaged[payload.len() - 4..].copy_from_slice(&count.to_le_bytes());
+            damaged.resize(payload.len() + extra, 0);
+            damaged.extend_from_slice(&Sha256::digest(&damaged));
+            assert!(super::tweak_row::parse(0, &damaged).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn hash_prefix_row_uses_big_endian_height() {

@@ -18,7 +18,7 @@ data-dir/
   mempool-snapshot.dat      optional clean-shutdown pool snapshot
 ```
 
-`.lock` holds a POSIX record lock (`F_SETLK`), which does not conflict with the `flock` that binaries from before this change take. Stop the old process before starting the new one during an upgrade or downgrade; overlapping binaries can otherwise open the same data directory.
+Older binaries lock `.lock` with `flock`. That lock does not block this version's POSIX record lock (`F_SETLK`), so both versions can open the same data directory at once. When you upgrade or downgrade, stop the running process before you start the other version.
 
 The key-value layer is one trait, `KvStore`, with `get`, ordered `iter_prefix`, bounded prefix scans, point-in-time `snapshot`, and one buffered write batch applied by `write`, `write_deferred`, or `write_durable`. `bitcoin-rs-storage` is the only crate allowed to depend on an engine crate (`ARCH-02`). The engine is selected at runtime by `storage.backend`: `rocksdb` (the default, always compiled), `surrealkv` (when compiled with cargo feature `surrealkv`), and `mdbx` (when compiled with cargo feature `mdbx`); `fjall` or `redb` fail at startup with `unsupported storage backend <value>`. If a datadir was created by a different engine, the node refuses startup with `<namespace> was created by <found>; start with --storage-backend <found> or convert with bitcoin-rs-storage-convert`. Datadirs from retired engines convert offline with `bitcoin-rs-storage-convert --from <old> --to <new>`.
 
@@ -36,8 +36,6 @@ A connect stages blocks in an epoch first and commits the epoch only at close, i
 4. At epoch close, block files are synced first, so every body extent the batch is about to certify is durable.
 5. `CommitAuthority::commit_prefix` applies one atomic batch: undo rows, body locator rows, the script attestation, the coin replacements in `ColumnFamily::Coins`, the coin statistics row when the store tracks coin statistics and the batch writes a new head, and the new head. The head write is a compare-and-set on the previous head, so two writers cannot both advance the tip.
 6. After the durable batch succeeds, `CoinStore::install_committed` updates the byte-bounded `CoinCache` and, when the batch wrote a coin statistics row, the coin statistics listener. The receipt returns after installation. Chainstate then publishes each committed tip in order.
-
-Coin replacements are carried inside the head batch. The compare-and-set makes exactly one head advance win, and cache installation runs strictly after durable success.
 
 Body and undo records are retained under the head's certified extents. The epoch counts retained body, undo, and dirty coin bytes toward `EPOCH_MAX_BYTES`. It charges only undo and dirty coin bytes to `StagedImages`. It commits at the end of a window if it reaches the byte limit or if the budget refuses that charge. It also commits when it reaches `EPOCH_MAX_AGE` (600 seconds), a non-fatal block failure leaves a valid prefix, or the owner closes it. Both limits are in `crates/chain/src/window_limits.rs`. A fatal storage or state failure abandons the epoch and its dirty records and closes admission until recovery.
 

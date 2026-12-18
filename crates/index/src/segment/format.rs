@@ -43,6 +43,9 @@ pub const SCRIPT_STATS_VALUE_LEN: usize = 32;
 
 pub const FILTER_KEY_LEN: usize = 12;
 pub const FILTER_HEADER_PREFIX_LEN: usize = 96;
+pub(crate) const STALE_FILTER_PREFIX: &[u8] = b"filter/stale/";
+pub(crate) const MAX_COMPACT_FILTER_BYTES: usize = 1_200_000;
+pub(crate) const FILTER_ROW_LIMIT: usize = FILTER_HEADER_PREFIX_LEN + MAX_COMPACT_FILTER_BYTES;
 
 pub const POSTING_FLAG_FUNDING: u8 = 0b01;
 pub const POSTING_FLAG_SPENDING: u8 = 0b10;
@@ -617,12 +620,29 @@ pub fn encode_filter_key(gen_id: u64, height: u32) -> [u8; FILTER_KEY_LEN] {
 
 #[must_use]
 pub fn decode_filter_key(key: &[u8]) -> Option<(u64, u32)> {
-    if key.len() < FILTER_KEY_LEN {
+    if key.len() != FILTER_KEY_LEN {
         return None;
     }
     let gen_id = u64::from_be_bytes(key[0..8].try_into().ok()?);
     let height = u32::from_be_bytes(key[8..12].try_into().ok()?);
     Some((gen_id, height))
+}
+
+#[must_use]
+pub(crate) fn encode_stale_filter_key(
+    block_hash: &[u8; 32],
+) -> [u8; STALE_FILTER_PREFIX.len() + 32] {
+    let mut key = [0; STALE_FILTER_PREFIX.len() + 32];
+    key[..STALE_FILTER_PREFIX.len()].copy_from_slice(STALE_FILTER_PREFIX);
+    key[STALE_FILTER_PREFIX.len()..].copy_from_slice(block_hash);
+    key
+}
+
+pub(crate) fn filter_header(filter_hash: &[u8; 32], previous: &[u8; 32]) -> [u8; 32] {
+    let mut input = [0_u8; 64];
+    input[..32].copy_from_slice(filter_hash);
+    input[32..].copy_from_slice(previous);
+    bitcoin_rs_consensus::primitives::encode::double_sha256(&input).to_le_bytes()
 }
 
 #[must_use]

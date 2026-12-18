@@ -917,7 +917,7 @@ mod tests {
         )
     }
 
-    // RCV-19
+    // RCV-22
     #[test]
     fn coin_stats_row_is_accepted_only_for_its_own_head() {
         let mut stats = CoinStats::new();
@@ -1002,7 +1002,7 @@ mod tests {
             prop_assert_eq!(forward_stats.utxo_count, reversed_stats.utxo_count);
         }
 
-        // RCV-19
+        // RCV-22
         #[test]
         fn partial_stats_changes_combine_in_any_order(
             (lives, order) in proptest::collection::vec((0_usize..6, 1_usize..6), 0..=48)

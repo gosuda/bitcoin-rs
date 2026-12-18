@@ -58,7 +58,7 @@ With `--set-quarantine`, a `confirmed` poll in which your node is clear or holds
 | `suspected` | Something looks wrong but the evidence is not strong enough to call it a split. | 4 |
 | `confirmed` | Both sides gave conflicting verdicts on the same block, and the accepting side has buried it. | 5 |
 
-Exit code 1 means the monitor could not start, for example because an auth file is unreadable. Exit code 2 means a bad command line. When the monitor completes `--polls`, it exits with the worst status it saw. If it cannot write a status line, it stops and logs the error, even without `--polls`. It exits with the worst non-clear status it saw (3 to 5), including the poll it could not write. If all polls were clear, it exits with code 6.
+Exit code 1 means the monitor could not start, for example because an auth file is unreadable. Exit code 2 means a bad command line. When the monitor completes `--polls`, it exits with the worst status it saw. If it cannot write a status line, it stops and logs the error, even without `--polls`. It exits with the worst non-clear status it saw (3 to 5), including the poll it could not write. If it cannot write a status line and every poll so far was clear, it exits with code 6.
 
 ### What does not raise an alarm
 

@@ -258,7 +258,7 @@ impl WindowWorkspace {
                 .map(|txid| CoinKey(txid.0.to_le_bytes()))
                 .collect();
             let records = coin_store.multi_get(&coin_keys)?;
-            install_resolved_records(self, txids, records)?;
+            install_resolved_records(self, &coin_keys, records)?;
         }
         Ok(())
     }
@@ -562,15 +562,17 @@ fn unresolved_txids(workspace: &WindowWorkspace, outpoints: &[OutPoint]) -> Vec<
 
 fn install_resolved_records(
     workspace: &mut WindowWorkspace,
-    txids: &[Txid],
+    keys: &[CoinKey],
     records: Vec<Option<Bytes>>,
 ) -> Result<(), UtxoError> {
-    for (txid, record_opt) in txids.iter().zip(records) {
+    for (key, record_opt) in keys.iter().zip(records) {
         match record_opt {
             Some(record_bytes) => {
-                let record = UtxoRecord::from_encoded(record_bytes.to_vec().into_boxed_slice())?;
+                let record =
+                    UtxoRecord::from_encoded(key, record_bytes.to_vec().into_boxed_slice())?;
+                let txid = Txid(record.txid());
                 for out in record.outputs() {
-                    let outpoint = OutPoint::new(*txid, out.vout);
+                    let outpoint = OutPoint::new(txid, out.vout);
                     workspace.resolved_external.insert(
                         outpoint,
                         UtxoCoin {
@@ -586,11 +588,12 @@ fn install_resolved_records(
                 }
                 workspace
                     .initial_records
-                    .entry(*txid)
+                    .entry(txid)
                     .or_insert(Some(record));
             }
             None => {
-                workspace.initial_records.entry(*txid).or_insert(None);
+                let txid = Txid(Hash256::from_le_bytes(key.as_bytes()));
+                workspace.initial_records.entry(txid).or_insert(None);
             }
         }
     }
@@ -965,7 +968,7 @@ mod tests {
                 .map(|(key, bytes)| {
                     let outputs = bytes.as_ref().map(|bytes| {
                         outputs_of(
-                            &UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+                            &UtxoRecord::from_encoded(key, bytes.to_vec().into_boxed_slice())
                                 .expect("record"),
                         )
                     });
@@ -1120,7 +1123,7 @@ mod tests {
             .map(|(key, bytes)| {
                 let outputs = bytes.as_ref().map(|bytes| {
                     outputs_of(
-                        &UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+                        &UtxoRecord::from_encoded(key, bytes.to_vec().into_boxed_slice())
                             .expect("record"),
                     )
                 });
@@ -1228,13 +1231,15 @@ mod tests {
         assert!(replacement.coinbase);
         assert_eq!(replacement.txout, coinbase(1).outputs[0]);
         let delta = workspace.build_flush_delta(3).expect("flush recreation");
+        let replacement_key = CoinKey(txid.0.to_le_bytes());
         let bytes = delta
             .records
             .iter()
-            .find(|(key, _)| *key == CoinKey(txid.0.to_le_bytes()))
+            .find(|(key, _)| *key == replacement_key)
             .and_then(|(_, bytes)| bytes.as_ref())
             .expect("replacement record");
-        let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).expect("record");
+        let record = UtxoRecord::from_encoded(&replacement_key, bytes.to_vec().into_boxed_slice())
+            .expect("record");
         let outputs: Vec<_> = record.outputs().collect();
         assert_eq!(outputs.len(), 1);
         assert_eq!((outputs[0].vout, outputs[0].height), (0, 102));
@@ -1296,7 +1301,7 @@ mod tests {
             spent_delta
                 .records
                 .iter()
-                .any(|(key, value)| { *key == CoinKey(txid.0.to_le_bytes()) && value.is_none() }),
+                .any(|(key, value)| *key == replacement_key && value.is_none()),
             "spending the replacement removes its published record"
         );
 
@@ -1304,7 +1309,7 @@ mod tests {
         store
             .put(
                 bitcoin_rs_storage::ColumnFamily::Coins,
-                CoinKey(txid.0.to_le_bytes()).as_bytes(),
+                replacement_key.as_bytes(),
                 bytes.as_ref(),
             )
             .expect("publish replacement record");
@@ -1373,6 +1378,7 @@ mod tests {
         assert_eq!(delta.records.len(), 2);
         for (key, bytes) in &delta.records {
             let record = UtxoRecord::from_encoded(
+                key,
                 bytes
                     .as_ref()
                     .expect("live record")
@@ -1644,7 +1650,7 @@ mod tests {
         );
 
         let delta = workspace.build_flush_delta(1)?;
-        let (_, row) = delta
+        let (key, row) = delta
             .records
             .iter()
             .find(|(key, _)| *key == CoinKey(duplicated.0.to_le_bytes()))
@@ -1652,7 +1658,7 @@ mod tests {
         let row = row
             .as_ref()
             .ok_or("the exception block must leave its own coin")?;
-        let record = UtxoRecord::from_encoded(row.to_vec().into_boxed_slice())?;
+        let record = UtxoRecord::from_encoded(key, row.to_vec().into_boxed_slice())?;
         let outputs: Vec<_> = record.outputs().collect();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].height, exception_height);
@@ -2013,7 +2019,7 @@ mod tests {
         );
     }
 
-    // WIN-07, RCV-19
+    // WIN-07, RCV-22
     #[test]
     fn exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set()
     -> Result<(), Bip30OverwriteError> {

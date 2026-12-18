@@ -11,6 +11,9 @@ concurrency:
   group: model-check-manual
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   model-check:
     runs-on: depot-ubuntu-24.04
@@ -19,22 +22,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The formal lane runs the pinned solver identity, not whatever
-      # python3 a hosted runner happened to ship; typing.TypeIs parity with
-      # the comparator lane is not needed here, so 3.11 is the documented
-      # floor.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15.3"
       - name: Read formal Java runtime
         id: formal-java
         run: |
           version="$(python3 scripts/resolve_reference_identity.py java .)"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: ${{ steps.formal-java.outputs.version }}
+          problem-matcher: true
       - name: Export JDK for formal validation
         run: printf 'JAVA_HOME_25_X64=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
       - name: Provision pinned Apalache

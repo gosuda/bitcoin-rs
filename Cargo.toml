@@ -104,7 +104,7 @@ chacha20poly1305 = { version = ">=0.11, <0.12", default-features = false }
 hkdf = { version = ">=0.13, <0.14", default-features = false }
 ml-dsa = { version = "=0.1.2", default-features = false }
 slh-dsa = { version = "=0.2.0", default-features = false }
-fn-dsa-vrfy = { version = "=0.3.0", default-features = false, features = ["no_avx2"] }
+fn-dsa-vrfy = { version = "=0.3.0", default-features = false }
 fn-dsa-kgen = { version = "=0.3.0", default-features = false }
 fn-dsa-sign = { version = "=0.3.0", default-features = false }
 cap-std = "=4.0.3"
@@ -245,6 +245,7 @@ thiserror = { version = ">=2.0.18, <3",       default-features = false, features
 zmq       = { version = ">=0.10, <0.11", default-features = false }
 
 # --- Test / bench -------------------------------------------------------------
+libc            = { version = ">=0.2.172, <0.3", default-features = false }
 proptest        = { version = ">=1.12, <1.13", default-features = false, features = ["std"] }
 proptest-state-machine = "=0.9.0"
 tempfile        = { version = ">=3.20.0, <4" }

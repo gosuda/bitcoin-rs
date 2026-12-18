@@ -11,13 +11,19 @@ const CONFIGURED_WORKERS: usize = 9;
 const OBSERVED_WORKERS: &str = "rayon-workers";
 
 fn run<F: Future>(future: F) -> F::Output {
+    struct Caller(std::thread::Thread);
+    impl std::task::Wake for Caller {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(std::sync::Arc::new(Caller(std::thread::current())));
     let mut future = std::pin::pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("node lifecycle future unexpectedly parked"),
+    loop {
+        match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::park(),
+        }
     }
 }
 

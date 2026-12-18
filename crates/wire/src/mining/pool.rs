@@ -14,5 +14,5 @@ pub use job::{
     FoundBlock, Installed, Job, JobBook, JobBookConfig, JobError, JobId,
     MAX_COINBASE_SCRIPT_SIG_LEN, MAX_NTIME_FORWARD_SECS, Session, SessionId, SessionOpenError,
     ShareClass, ShareError, ShareOutcome, ShareSubmission, ShareTarget, ShareWork, StaleReason,
-    fetch_template,
+    fetch_template, is_solo_destination,
 };

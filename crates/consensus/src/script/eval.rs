@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::primitives::{CODESEPARATOR_POSITION, Hash256};
+use rayon::prelude::*;
 use sha2::Digest as _;
 use smallvec::SmallVec;
 
@@ -168,7 +169,7 @@ pub(crate) fn scan_tapscript(
     flags: VerifyFlags,
     pq_opcodes: bool,
 ) -> Result<TapscriptLeaf, ScriptError> {
-    let mut pq_leaf = false;
+    let mut pq_checks = 0;
     for parsed in instructions(script) {
         let op = match parsed {
             Ok(Instruction::Op(op)) => op,
@@ -180,7 +181,7 @@ pub(crate) fn scan_tapscript(
             }
         };
         if pq_opcodes && PqScheme::decode(op).is_some() {
-            pq_leaf = true;
+            pq_checks += 1;
             continue;
         }
         if is_op_success(op) {
@@ -192,8 +193,8 @@ pub(crate) fn scan_tapscript(
             return Ok(TapscriptLeaf::OpSuccess);
         }
     }
-    if pq_leaf {
-        PqLeaf::enabled().map(TapscriptLeaf::Execute)
+    if pq_checks != 0 {
+        PqLeaf::enabled(pq_checks).map(TapscriptLeaf::Execute)
     } else {
         Ok(TapscriptLeaf::Execute(PqLeaf::Disabled))
     }
@@ -201,17 +202,10 @@ pub(crate) fn scan_tapscript(
 
 #[must_use]
 pub fn p2mr_pq_signature_opcodes(script: &[u8], flags: VerifyFlags) -> usize {
-    if !matches!(
-        scan_tapscript(script, flags, flags.contains(VerifyFlags::P2MR_PQSIG)),
-        Ok(TapscriptLeaf::Execute(PqLeaf::Enabled(_)))
-    ) {
-        return 0;
+    match scan_tapscript(script, flags, flags.contains(VerifyFlags::P2MR_PQSIG)) {
+        Ok(TapscriptLeaf::Execute(PqLeaf::Enabled(_, checks))) => checks,
+        _ => 0,
     }
-    instructions(script)
-        .filter(
-            |parsed| matches!(parsed, Ok(Instruction::Op(op)) if PqScheme::decode(*op).is_some()),
-        )
-        .count()
 }
 
 pub(crate) fn eval_script<'a>(
@@ -224,6 +218,14 @@ pub(crate) fn eval_script<'a>(
     tapleaf_hash: Option<&Hash256>,
     pq_leaf: PqLeaf,
 ) -> Result<(), ScriptError> {
+    #[cfg(feature = "p2mr-pqsig")]
+    let mut pq = match pq_leaf {
+        PqLeaf::Disabled => None,
+        PqLeaf::Enabled(verifiers, checks) => Some(PqBatch::new(verifiers, checks)),
+    };
+    #[cfg(not(feature = "p2mr-pqsig"))]
+    let mut pq: Option<PqBatch<'a>> = None;
+    let max_element_size = pq_leaf.max_element_size();
     if (sigversion == SigVersion::Base || sigversion == SigVersion::WitnessV0)
         && script.len() > MAX_SCRIPT_SIZE
     {
@@ -244,7 +246,11 @@ pub(crate) fn eval_script<'a>(
     let mut instruction_start: usize = 0;
     let mut iter = instructions(script);
 
-    while let Some(parsed) = iter.next() {
+    let result = std::iter::from_fn(|| {
+        let parsed = iter.next()?;
+        Some((parsed, script.len() - iter.remaining.len()))
+    })
+    .try_for_each(|(parsed, next_start)| {
         let instruction = match parsed {
             Ok(instruction) => instruction,
             Err(_) => {
@@ -264,7 +270,7 @@ pub(crate) fn eval_script<'a>(
                     conditions.all_true(),
                     flags,
                     stack,
-                    pq_leaf.max_element_size(),
+                    max_element_size,
                 )?;
             }
             Instruction::Op(opcode_byte) => {
@@ -272,7 +278,7 @@ pub(crate) fn eval_script<'a>(
 
                 let f_exec = conditions.all_true();
                 if f_exec
-                    && matches!(pq_leaf, PqLeaf::Enabled(_))
+                    && pq.is_some()
                     && copies_or_hashes_large_element(opcode_byte, stack, require_minimal)
                 {
                     return Err(ScriptError::Invalid {
@@ -297,16 +303,21 @@ pub(crate) fn eval_script<'a>(
                         instruction_start,
                         tapleaf_hash,
                         script,
-                        pq_leaf,
+                        pq.as_mut(),
                     )?;
                 }
             }
         }
 
         check_stack_depth(stack, &altstack)?;
-        instruction_start = script.len() - iter.remaining.len();
+        instruction_start = next_start;
         opcode_pos = opcode_pos.saturating_add(1);
+        Ok(())
+    });
+    if let Some(mut batch) = pq {
+        batch.verify_pending()?;
     }
+    result?;
 
     if !conditions.is_empty() {
         return Err(ScriptError::Invalid {
@@ -434,26 +445,27 @@ fn dispatch<'a>(
     instruction_start: usize,
     tapleaf_hash: Option<&Hash256>,
     script: &[u8],
-    pq_leaf: PqLeaf,
+    pq: Option<&mut PqBatch<'a>>,
 ) -> Result<(), ScriptError> {
     if op == OP_1NEGATE {
         push_bytes(stack, &script_num_serialize(-1));
         return Ok(());
     }
-    if let PqLeaf::Enabled(verifiers) = pq_leaf
-        && let Some((scheme, check)) = PqScheme::decode(op)
-    {
-        return eval_pq_check(
-            verifiers,
-            scheme,
-            check,
-            stack,
-            require_minimal,
-            checker,
-            validation_weight_left,
-            code_separator.opcode_pos,
-            tapleaf_hash,
-        );
+    if let Some(batch) = pq {
+        if let Some((scheme, check)) = PqScheme::decode(op) {
+            return eval_pq_check(
+                batch,
+                scheme,
+                check,
+                stack,
+                require_minimal,
+                checker,
+                validation_weight_left,
+                code_separator.opcode_pos,
+                tapleaf_hash,
+            );
+        }
+        batch.verify_pending()?;
     }
     if let Some(value) = crate::script::opcode::decode_pushnum(op) {
         push_bytes(stack, &script_num_serialize(i64::from(value)));
@@ -565,7 +577,7 @@ fn dispatch<'a>(
             let top = altstack.pop().map_err(|_| ScriptError::Invalid {
                 code: ScriptErrCode::InvalidAltstackOperation,
             })?;
-            push_bytes(stack, &item_bytes(&top));
+            stack.push(top);
         }
         OP_2DROP => {
             stack.pop().map_err(|_| invalid_stack())?;
@@ -881,12 +893,85 @@ fn copies_or_hashes_large_element(op: u8, stack: &Stack<'_>, require_minimal: bo
     }
 }
 
-// SCR-07
-fn eval_pq_check(
+struct PqJob<'a> {
+    scheme: PqScheme,
+    pubkey: ScriptItem<'a>,
+    sig: ScriptItem<'a>,
+    sighash: Hash256,
+}
+
+impl PqJob<'_> {
+    fn verify(&self, verifiers: Verifiers) -> Result<(), ScriptError> {
+        if verifiers.verify(
+            self.scheme,
+            &item_bytes(&self.pubkey),
+            self.sighash.as_byte_array(),
+            &item_bytes(&self.sig)[..self.scheme.signature_len()],
+        ) {
+            Ok(())
+        } else {
+            Err(ScriptError::Invalid {
+                code: ScriptErrCode::PqSig,
+            })
+        }
+    }
+}
+
+struct PqBatch<'a> {
     verifiers: Verifiers,
+    limit: usize,
+    pending: Vec<PqJob<'a>>,
+}
+
+impl<'a> PqBatch<'a> {
+    #[cfg(feature = "p2mr-pqsig")]
+    fn new(verifiers: Verifiers, checks: usize) -> Self {
+        let limit = if checks >= crate::script::MIN_PARALLEL_PQ_CHECKS
+            && rayon::current_num_threads() > 1
+        {
+            checks.min(16)
+        } else {
+            1
+        };
+        Self {
+            verifiers,
+            limit,
+            pending: Vec::new(),
+        }
+    }
+
+    fn check(&mut self, job: PqJob<'a>) -> Result<(), ScriptError> {
+        if self.limit == 1 {
+            return job.verify(self.verifiers);
+        }
+        if self.pending.capacity() == 0 {
+            self.pending.reserve_exact(self.limit);
+        }
+        self.pending.push(job);
+        if self.pending.len() == self.limit {
+            self.verify_pending()?;
+        }
+        Ok(())
+    }
+
+    fn verify_pending(&mut self) -> Result<(), ScriptError> {
+        let verify = |job: &PqJob<'_>| job.verify(self.verifiers);
+        let result = if self.pending.len() >= crate::script::MIN_PARALLEL_PQ_CHECKS {
+            self.pending.par_iter().try_for_each(verify)
+        } else {
+            self.pending.iter().try_for_each(verify)
+        };
+        self.pending.clear();
+        result
+    }
+}
+
+// SCR-07
+fn eval_pq_check<'a>(
+    batch: &mut PqBatch<'a>,
     scheme: PqScheme,
     check: PqCheck,
-    stack: &mut Stack<'_>,
+    stack: &mut Stack<'a>,
     require_minimal: bool,
     checker: &TxSignatureChecker<'_>,
     validation_weight_left: &mut Option<i64>,
@@ -903,9 +988,7 @@ fn eval_pq_check(
     let value = num
         .map(|num| script_num(&item_bytes(&num), require_minimal, 4))
         .transpose()?;
-    let sig = item_bytes(&sig);
-    let pubkey = item_bytes(&pubkey);
-    let success = !sig.is_empty();
+    let success = !item_bytes(&sig).is_empty();
     if success && let Some(left) = validation_weight_left.as_mut() {
         *left -= scheme.validation_weight();
         if *left < 0 {
@@ -914,13 +997,20 @@ fn eval_pq_check(
             });
         }
     }
-    if pubkey.len() != scheme.pubkey_len() {
+    if item_bytes(&pubkey).len() != scheme.pubkey_len() {
         return Err(ScriptError::Invalid {
             code: ScriptErrCode::PqPubkeySize,
         });
     }
     if success {
-        checker.check_pq_signature(verifiers, scheme, &sig, &pubkey, tapleaf_hash, codesep_pos)?;
+        let sighash =
+            checker.pq_signature_hash(scheme, &item_bytes(&sig), tapleaf_hash, codesep_pos)?;
+        batch.check(PqJob {
+            scheme,
+            pubkey,
+            sig,
+            sighash,
+        })?;
     }
     match (check, value) {
         (PqCheck::Verify, _) if !success => Err(ScriptError::Invalid {
@@ -1268,6 +1358,76 @@ mod consensus_tests {
         (native, native_prevout)
     }
 
+    // SCR-02
+    #[test]
+    fn push_and_dup_borrow_the_script_payload_across_altstack_moves() {
+        use crate::script::opcode::{OP_DUP, OP_FROMALTSTACK, OP_TOALTSTACK};
+
+        let tx = Tx::default();
+        let cache = crate::primitives::SighashCache::new(&tx);
+        let checker = TxSignatureChecker::new(&tx, 0, Amount::ZERO, &[], &cache, None);
+        for size in [32, 33, 73, 76, 520] {
+            let mut script = super::push_data(&vec![0x42; size]);
+            let payload = (script.len() - size)..script.len();
+            script.extend_from_slice(&[OP_DUP, OP_TOALTSTACK, OP_FROMALTSTACK]);
+            let mut stack = Stack::new();
+            super::eval_script(
+                &mut stack,
+                &script,
+                VerifyFlags::STANDARD,
+                &checker,
+                SigVersion::Base,
+                &mut None,
+                None,
+                super::PqLeaf::Disabled,
+            )
+            .expect("valid minimal push and stack operations");
+
+            assert_eq!(stack.len(), 2);
+            for depth in 0..2 {
+                let item = stack.peek_at(depth).expect("original and duplicate");
+                let bytes = super::item_bytes(item);
+                assert!(std::ptr::eq(bytes.as_ref(), &script[payload.clone()]));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_witness_checks_stack_size_before_truth() {
+        for (script, expected) in [
+            (vec![0x01, 0x11], Ok(true)),
+            (
+                vec![0x01, 0x80],
+                Err(ScriptError::Invalid {
+                    code: ScriptErrCode::EvalFalse,
+                }),
+            ),
+            (
+                vec![0x51, 0x01, 0x80],
+                Err(ScriptError::Invalid {
+                    code: ScriptErrCode::CleanStack,
+                }),
+            ),
+        ] {
+            let leaf = ScriptBuf::from_bytes(script);
+            let redeem = leaf.to_p2wsh();
+            let prevout = BitcoinTxOut {
+                value: BitcoinAmount::from_sat(100_000),
+                script_pubkey: redeem.to_p2sh(),
+            };
+            let mut tx = template();
+            tx.input[0].script_sig = ScriptBuf::from_bytes(super::push_data(redeem.as_bytes()));
+            tx.input[0].witness.push(leaf.as_bytes());
+            let (native, native_prevout) = native_spend(&tx, &prevout);
+            let rows = [(native.inputs[0].previous_output, native_prevout)];
+            let prepared = PreparedTransaction::new(&native, &rows).expect("ordered prevout");
+            assert_eq!(
+                prepared.verify_input(0, VerifyFlags::STANDARD, None),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn witness_script_push_past_combined_stack_limit_is_rejected() {
         let mut leaf_bytes = Vec::with_capacity(2_001);
@@ -1402,6 +1562,43 @@ mod consensus_tests {
                 result.is_err(),
                 "malformed script must fail with typed error, not panic"
             );
+        }
+    }
+
+    // BUD-04, SCR-07
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn pq_batches_queue_the_first_check_and_flush_at_the_bound() {
+        use super::{PqBatch, PqJob, PqScheme, ScriptItem, Verifiers};
+
+        let forged = || PqJob {
+            scheme: PqScheme::Falcon512,
+            pubkey: ScriptItem::Borrowed(&[0; 897]),
+            sig: ScriptItem::Borrowed(&[0; 666]),
+            sighash: crate::primitives::Hash256::default(),
+        };
+        let verifiers = Verifiers::built().expect("PQ verifiers enabled");
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .expect("bounded test pool");
+            pool.install(|| {
+                for (checks, bound) in [(3, 1), (4, 4), (5, 5), (16, 16), (17, 16)] {
+                    let mut batch = PqBatch::new(verifiers, checks);
+                    let flush_at = if workers == 1 { 1 } else { bound };
+                    for _ in 1..flush_at {
+                        assert_eq!(batch.check(forged()), Ok(()));
+                    }
+                    assert_eq!(
+                        batch.check(forged()),
+                        Err(ScriptError::Invalid {
+                            code: ScriptErrCode::PqSig,
+                        })
+                    );
+                    assert_eq!(batch.verify_pending(), Ok(()));
+                }
+            });
         }
     }
 

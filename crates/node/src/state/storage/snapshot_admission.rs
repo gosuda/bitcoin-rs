@@ -370,7 +370,7 @@ mod tests {
         drop(store);
         assert_eq!(
             std::fs::read(config.data_dir.join("CURRENT_SCHEMA"))?,
-            b"8\n"
+            bitcoin_rs_storage::checkpoint::current_schema_bytes()
         );
         drop(NodeState::open(config, None)?);
         Ok(())

@@ -40,7 +40,7 @@ Existing authoritative owners remain unchanged:
   5. Toolchain and build profile (`debug` vs `release`).
   6. Hardware, OS, and mount identity.
 - Samples missing a corpus or required identity field MUST be refused. The Rust ledger requires the fields declared by `crates/node/benches/evidence.rs::Sample`. `Sample::check` rejects a missing corpus, blank identity strings, and the `unknown` identity value. It also rejects stop hashes that are not 64 lowercase hexadecimal characters.
-- The in-process harness obtains its compiler version from `rustc --version` at run time. This value does not prove the compiler used to build the executable. The binary campaign uses a separate build-identity probe.
+- The in-process harness MUST identify the source commit, tracked changes, compiler, Cargo profile family, and optimization level at build time. The launch directory and the compiler available at run time MUST NOT supply this identity. Each workload MUST identify the same executable as its campaign. The binary campaign uses a separate build-identity probe.
 - Revision-to-revision comparisons MUST refuse duplicate workload modes. They MUST refuse missing or different hardware, OS, mount, resolved configuration, feature set, allocator, storage durability, toolchain, or build profile identities. They MUST refuse different mode sets, backend, cache budget, index configuration, validation mode or engine, and corpus or starting-state identities. For each workload, both reports MUST identify the corpus ID, manifest digest, start and stop heights, and stop hash. An explicit diagnostic-unmatched comparison MAY report identity differences (`tools/benchmark-campaign/ibd_bench.py::compare_reports`).
 - Durable commit benchmarks MUST refuse volatile `tmpfs` and `ramfs` temporary mounts by default (`tools/benchmark-support/disk_backed_tmpdir.rs`).
 - Proof: `crates/node/benches/evidence.rs::evidence_without_an_identity_is_refused` and `tools/benchmark-campaign/test_ibd_bench.py` (`scripts/ci-ibd.sh check`).
@@ -77,7 +77,7 @@ Existing authoritative owners remain unchanged:
 
 ## Evidence and checks
 
-- `scripts/ci-ibd.sh check` runs the evidence tests, the campaign tests, and Clippy for the opt-in benchmark targets. The IBD performance workflow runs this stage on changes to benchmark files, crate and binary sources, workspace manifests, the lockfile, the Rust toolchain pin, and the setup script. It also supports manual dispatch.
+- `scripts/ci-ibd.sh check` runs the evidence tests, the campaign tests, and Clippy for the opt-in benchmark targets. The pull-request filters in `.github/workflows/ibd-performance.yml` cover the workflow itself, benchmark code, documentation and scripts, crate and node binary sources, workspace manifest, lockfile, Rust toolchain pin, and setup script. It also supports manual dispatch.
 - `scripts/ci-ibd.sh smoke` runs deterministic local, scheduler, and window attribution workloads. This stage is available on manual dispatch.
 - `scripts/ci-ibd.sh measure` records release-profile evidence on disk-backed storage. This stage is available on manual dispatch. Review of a material IBD performance claim MUST use matched evidence.
 - The product CI gate runs the contract index check. The IBD performance workflow owns benchmark execution and evidence artifacts independently of that gate.

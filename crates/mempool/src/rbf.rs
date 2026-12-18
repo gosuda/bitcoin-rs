@@ -1,14 +1,17 @@
+use alloc::boxed::Box;
 #[cfg(any(test, feature = "test-seam"))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 #[cfg(any(test, feature = "test-seam"))]
 use bitcoin_rs_consensus::primitives::Tx;
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use thiserror::Error;
 
+use crate::chunk_index::ChunkKey;
 use crate::mutation::{AdmissionOrigin, RemovalReason};
-use crate::pool::{ProjectionScope, link_memory_usage};
+use crate::pool::fee_policy::PolicyGraph;
+use crate::pool::link_memory_usage;
 #[cfg(any(test, feature = "test-seam"))]
 use crate::truc::SiblingEviction;
 use crate::{EntryId, Mempool, MempoolEntry, MempoolError};
@@ -154,12 +157,12 @@ pub(crate) struct TrimBump {
     rate: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub(crate) enum Refusal {
     #[error(transparent)]
     Reject(RbfError),
     #[error("mempool full")]
-    Full(Option<TrimBump>),
+    Full(Option<Box<TrimBump>>),
 }
 
 impl From<RbfError> for Refusal {
@@ -172,7 +175,7 @@ impl Refusal {
     pub(crate) fn into_parts(self) -> (RbfError, Option<TrimBump>) {
         match self {
             Self::Reject(error) => (error, None),
-            Self::Full(bump) => (MempoolError::Full.into(), bump),
+            Self::Full(bump) => (MempoolError::Full.into(), bump.map(|bump| *bump)),
         }
     }
 }
@@ -190,22 +193,42 @@ pub fn required_fee(rate: u64, vsize: u32) -> Result<i128, RbfError> {
     i128::try_from(fee).map_err(|_| RbfError::ArithmeticOverflow)
 }
 
+struct IndexedVictim {
+    key: ChunkKey,
+    members: Vec<EntryId>,
+    release: u64,
+}
+
+struct CapacityTrim {
+    after_expiry: Option<PolicyGraph>,
+    indexed: Vec<IndexedVictim>,
+    excess: u64,
+}
+
 pub(crate) struct ReplacementInputs {
+    entry: crate::pool::PreparedInsert,
+    removals: RemovalInputs,
+}
+
+pub(crate) struct ReplacementFees {
+    pub(crate) conflicts: Vec<EntryId>,
+    pub(crate) sibling_eviction: bool,
+    pub(crate) modified_fee: i128,
+    pub(crate) vsize: u32,
+    pub(crate) incremental_fee_rate: u64,
+}
+
+pub(crate) struct RemovalInputs {
     stamp: crate::pool::fee_policy::PolicyStamp,
     direct: HashSet<EntryId>,
-    evicted: HashSet<EntryId>,
-    graphs: Option<(
-        crate::pool::fee_policy::PolicyGraph,
-        crate::pool::fee_policy::PolicyGraph,
-    )>,
-    entry: crate::pool::PreparedInsert,
-    projected_memory: u64,
-    max_memory: u64,
+    pub(crate) evicted: HashSet<EntryId>,
+    graphs: Option<(PolicyGraph, PolicyGraph)>,
     limits: crate::MempoolLimits,
     incremental_relay_fee: u64,
     fee_estimation: FeeEstimation,
     enforcement: LimitEnforcement,
-    trim_graph: Option<crate::pool::fee_policy::PolicyGraph>,
+    trim: Option<CapacityTrim>,
+    removal_parents: HashMap<EntryId, Vec<EntryId>>,
 }
 
 pub(crate) struct PreparedPoolChange {
@@ -233,7 +256,107 @@ impl PreparedPoolChange {
     }
 }
 
+impl Mempool {
+    fn capture_indexed_victims(
+        &self,
+        before: &PolicyGraph,
+        mut excess: u64,
+        parents: &mut HashMap<EntryId, Vec<EntryId>>,
+    ) -> Result<Vec<IndexedVictim>, RbfError> {
+        for node in &before.nodes {
+            let id = node.id.ok_or(RbfError::InconsistentGraph)?;
+            parents
+                .entry(id)
+                .or_insert_with(|| self.parents_of(id).to_vec());
+        }
+        let mut indexed = Vec::new();
+        for (key, members) in self.chunk_index().eviction_order(self) {
+            if members.first().is_some_and(|id| parents.contains_key(id)) {
+                continue;
+            }
+            let mut release = 0_u64;
+            for &id in members {
+                parents.insert(id, self.parents_of(id).to_vec());
+                release = release
+                    .checked_add(self.eviction_release(id)?)
+                    .ok_or(RbfError::ArithmeticOverflow)?;
+            }
+            indexed.push(IndexedVictim {
+                key,
+                members: members.to_vec(),
+                release,
+            });
+            if release >= excess {
+                break;
+            }
+            excess -= release;
+        }
+        Ok(indexed)
+    }
+}
+
+impl CapacityTrim {
+    fn select(
+        self,
+        after: &PolicyGraph,
+        chunks: Vec<(ChunkKey, crate::fee_diagram::Chunk)>,
+        stamp: &crate::pool::fee_policy::PolicyStamp,
+        incremental: u64,
+        priority: &mut Vec<EntryId>,
+    ) -> Result<Option<u64>, Refusal> {
+        let (graph, mut projected) = match self.after_expiry.as_ref() {
+            Some(graph) => (graph, graph.chunks()?),
+            None => (after, chunks),
+        };
+        let mut releases: Vec<_> = graph.nodes.iter().map(|node| node.memory).collect();
+        for (child, parents) in graph.parents.iter().enumerate() {
+            releases[child] = releases[child]
+                .checked_add(link_memory_usage(parents.len(), 1))
+                .ok_or(RbfError::ArithmeticOverflow)?;
+            for &parent in parents {
+                releases[parent] = releases[parent]
+                    .checked_sub(link_memory_usage(1, 1))
+                    .ok_or(RbfError::ArithmeticOverflow)?;
+            }
+        }
+        let mut indexed = self.indexed.into_iter().peekable();
+        let mut excess = self.excess;
+        let mut bump = None;
+        while excess > 0 {
+            let live = indexed.peek().map(|chunk| chunk.key);
+            let next = projected.last().map(|(key, _)| *key);
+            let Some(key) = live.max(next) else {
+                return Err(refuse_full(*stamp, bump));
+            };
+            bump = bump.max(trim_bump(key.modified_fee, key.charged_weight, incremental));
+            if live == Some(key) {
+                let victim = indexed.next().ok_or(RbfError::InconsistentGraph)?;
+                priority.extend(victim.members);
+                excess = excess.saturating_sub(victim.release);
+            } else {
+                let (_, chunk) = projected.pop().ok_or(RbfError::InconsistentGraph)?;
+                for member in chunk.members {
+                    let Some(id) = graph.nodes[member].id else {
+                        return Err(refuse_full(*stamp, bump));
+                    };
+                    priority.push(id);
+                    excess = excess.saturating_sub(releases[member]);
+                }
+            }
+        }
+        Ok(bump)
+    }
+}
+
 impl ReplacementInputs {
+    pub(crate) fn verify(self) -> Result<PreparedPoolChange, Refusal> {
+        let mut plan = self.removals.verify()?;
+        plan.entry = Some(self.entry);
+        Ok(plan)
+    }
+}
+
+impl RemovalInputs {
     pub(crate) fn verify(self) -> Result<PreparedPoolChange, Refusal> {
         let expiry_time = match self.enforcement {
             LimitEnforcement::ExpireBeforeTrim(now) => Some(now),
@@ -246,95 +369,51 @@ impl ReplacementInputs {
                 #[cfg(any(test, feature = "test-seam"))]
                 evicted: Vec::new(),
                 removals: Vec::new(),
-                entry: Some(self.entry),
+                entry: None,
                 fee_estimation: self.fee_estimation,
                 rolling_fee_bump: None,
             });
         };
         after_graph.check_limits(self.limits)?;
-        let needs_trim = self.enforcement != LimitEnforcement::Deferred
-            && self.max_memory > 0
-            && self.projected_memory > self.max_memory;
-        let after_chunks = if self.direct.is_empty() && (!needs_trim || self.trim_graph.is_some()) {
-            Vec::new()
-        } else {
+        let after_chunks = if !self.direct.is_empty()
+            || self
+                .trim
+                .as_ref()
+                .is_some_and(|trim| trim.after_expiry.is_none())
+        {
             after_graph.chunks()?
+        } else {
+            Vec::new()
         };
         if !self.direct.is_empty() {
-            let before_chunks = before_graph.chunks()?;
-            let before = before_graph.affected_diagram(&before_chunks);
-            let after = after_graph.affected_diagram(&after_chunks);
+            let before: Vec<_> = before_graph
+                .chunks()?
+                .into_iter()
+                .map(|(_, chunk)| chunk.total)
+                .collect();
+            let after: Vec<_> = after_chunks.iter().map(|(_, chunk)| chunk.total).collect();
             if crate::fee_diagram::compare(&after, &before).map_err(RbfError::from)?
                 != Some(core::cmp::Ordering::Greater)
             {
                 return Err(RbfError::InsufficientFeerateDiagram.into());
             }
         }
-        let mut removed = self.evicted.clone();
         let mut removal_priority: Vec<_> = self.evicted.iter().copied().collect();
         removal_priority.sort_unstable();
-        let mut size = self.projected_memory;
-        let mut bump = None;
-        if needs_trim {
-            let trim_graph = self.trim_graph.as_ref().unwrap_or(&after_graph);
-            let trim_chunks = if self.trim_graph.is_some() {
-                trim_graph.chunks()?
-            } else {
-                after_chunks
-            };
-            let mut static_degree: Vec<usize> = trim_graph.parents.iter().map(Vec::len).collect();
-            let mut children: Vec<Vec<usize>> = vec![Vec::new(); trim_graph.nodes.len()];
-            for (index, parents) in trim_graph.parents.iter().enumerate() {
-                for &parent in parents {
-                    static_degree[parent] += 1;
-                    children[parent].push(index);
-                }
-            }
-            let mut alive_neighbors = static_degree.clone();
-            for chunk in trim_chunks.iter().rev() {
-                if size <= self.max_memory {
-                    break;
-                }
-                bump = bump.max(trim_bump(
-                    chunk.total.fee,
-                    u64::from(chunk.total.weight),
-                    self.incremental_relay_fee,
-                ));
-                if chunk
-                    .members
-                    .iter()
-                    .any(|&member| trim_graph.nodes[member].id.is_none())
-                {
-                    return Err(refuse_full(self.stamp, bump));
-                }
-                for &member in &chunk.members {
-                    let node = &trim_graph.nodes[member];
-                    let id = node.id.ok_or(RbfError::InconsistentGraph)?;
-                    if removed.insert(id) {
-                        removal_priority.push(id);
-                        let alive = alive_neighbors[member];
-                        let dead = static_degree[member] - alive;
-                        size = size
-                            .checked_sub(node.memory)
-                            .and_then(|size| {
-                                size.checked_sub(link_memory_usage(alive, 1))
-                                    .and_then(|size| size.checked_add(link_memory_usage(dead, 1)))
-                            })
-                            .ok_or(RbfError::ArithmeticOverflow)?;
-                        for &neighbor in trim_graph.parents[member]
-                            .iter()
-                            .chain(children[member].iter())
-                        {
-                            alive_neighbors[neighbor] = alive_neighbors[neighbor].saturating_sub(1);
-                        }
-                    }
-                }
-            }
-            if size > self.max_memory {
-                return Err(refuse_full(self.stamp, bump));
-            }
-        }
-        let order = before_graph.removal_order(&removal_priority)?;
+        let bump = match self.trim {
+            Some(trim) => trim.select(
+                &after_graph,
+                after_chunks,
+                &self.stamp,
+                self.incremental_relay_fee,
+                &mut removal_priority,
+            )?,
+            None => None,
+        };
+        let order = crate::eviction::order_removals(&removal_priority, &|id| {
+            self.removal_parents[&id].as_slice()
+        })
+        .map_err(RbfError::from)?;
         let removals = order
             .into_iter()
             .map(|id| {
@@ -360,7 +439,7 @@ impl ReplacementInputs {
             #[cfg(any(test, feature = "test-seam"))]
             evicted,
             removals,
-            entry: Some(self.entry),
+            entry: None,
             fee_estimation: self.fee_estimation,
             rolling_fee_bump: bump,
         })
@@ -368,7 +447,7 @@ impl ReplacementInputs {
 }
 
 fn refuse_full(stamp: crate::pool::fee_policy::PolicyStamp, bump: Option<u64>) -> Refusal {
-    Refusal::Full(bump.map(|rate| TrimBump { stamp, rate }))
+    Refusal::Full(bump.map(|rate| Box::new(TrimBump { stamp, rate })))
 }
 
 impl Mempool {
@@ -418,6 +497,37 @@ impl Mempool {
         fee_estimation: FeeEstimation,
         enforcement: LimitEnforcement,
     ) -> Result<ReplacementInputs, RbfError> {
+        let fees = ReplacementFees {
+            conflicts,
+            sibling_eviction,
+            modified_fee: self.modified_fee_for(entry.txid, entry.fee)?,
+            vsize: entry.vsize,
+            incremental_fee_rate,
+        };
+        let removals = self.capture_removals(
+            core::slice::from_ref(&entry),
+            fees,
+            fee_estimation,
+            enforcement,
+        )?;
+        let entry = self.validate_insert(entry, &removals.evicted, enforcement)?;
+        Ok(ReplacementInputs { entry, removals })
+    }
+
+    pub(crate) fn capture_removals(
+        &self,
+        entries: &[MempoolEntry],
+        fees: ReplacementFees,
+        fee_estimation: FeeEstimation,
+        enforcement: LimitEnforcement,
+    ) -> Result<RemovalInputs, RbfError> {
+        let ReplacementFees {
+            conflicts,
+            sibling_eviction,
+            modified_fee,
+            vsize,
+            incremental_fee_rate,
+        } = fees;
         if !u32::try_from(self.conflicting_cluster_count(&conflicts)?)
             .is_ok_and(|count| count <= self.limits.max_replacement_clusters)
         {
@@ -433,7 +543,6 @@ impl Mempool {
             self.descendants_of_conflicts(&conflicts)
         };
         if !conflicts.is_empty() {
-            let modified_fee = self.modified_fee_for(entry.txid, entry.fee)?;
             let fees = evicted.iter().try_fold(0_i128, |total, &id| {
                 let fee = self
                     .entry(id)
@@ -451,7 +560,7 @@ impl Mempool {
             let additional = modified_fee
                 .checked_sub(fees)
                 .ok_or(RbfError::ArithmeticOverflow)?;
-            if additional < required_fee(incremental_fee_rate, entry.vsize)? {
+            if additional < required_fee(incremental_fee_rate, vsize)? {
                 return Err(if sibling_eviction {
                     RbfError::SiblingIncrementalFee
                 } else {
@@ -478,70 +587,64 @@ impl Mempool {
         let removed_memory = self
             .removal_memory_release(&removed_ids, &removed_set)
             .ok_or(RbfError::InconsistentGraph)?;
-        let mut projected_memory = self
+        let (added_memory, expired_pending) =
+            self.admission_projection(entries, enforcement, &expired, &removed_set)?;
+        let projected_memory = self
             .dynamic_memory_usage()
             .checked_sub(removed_memory)
-            .and_then(|size| size.checked_add(self.admission_memory(&entry)))
+            .and_then(|size| size.checked_add(added_memory))
             .ok_or(RbfError::ArithmeticOverflow)?;
-        let expires = matches!(enforcement, LimitEnforcement::ExpireBeforeTrim(_))
-            && entry
-                .tx
-                .inputs
-                .iter()
-                .filter_map(|input| self.entry_id_by_txid(&input.previous_output.txid))
-                .any(|id| expired.contains(&id));
-        if expires {
-            projected_memory = projected_memory
-                .checked_sub(self.admission_memory(&entry))
-                .ok_or(RbfError::ArithmeticOverflow)?;
-        }
-        let scope = if enforcement != LimitEnforcement::Deferred
+        let needs_trim = enforcement != LimitEnforcement::Deferred
             && self.limits.max_total_bytes > 0
-            && projected_memory > self.limits.max_total_bytes
-        {
-            ProjectionScope::AllEntries
-        } else {
-            ProjectionScope::ComponentOnly
-        };
-        let graphs = if conflicts.is_empty() && scope == ProjectionScope::ComponentOnly {
+            && projected_memory > self.limits.max_total_bytes;
+        let graphs = if entries.len() == 1 && conflicts.is_empty() && !needs_trim {
             None
         } else {
-            Some(self.projected_graphs(core::slice::from_ref(&entry), &evicted, scope)?)
+            Some(self.projected_graphs(entries, &evicted)?)
         };
         let excluded: HashSet<_> = evicted.iter().copied().collect();
-        let trim_graph = if let LimitEnforcement::ExpireBeforeTrim(_) = enforcement {
-            if scope == ProjectionScope::AllEntries && !expired.is_empty() {
-                let candidates = if expires {
-                    &[][..]
-                } else {
-                    core::slice::from_ref(&entry)
-                };
-                let mut excluded_trim: Vec<_> = removed_set.iter().copied().collect();
-                excluded_trim.sort_unstable();
-                Some(
-                    self.projected_graphs(candidates, &excluded_trim, ProjectionScope::AllEntries)?
-                        .1,
-                )
-            } else {
+        let mut removal_parents = HashMap::new();
+        for &id in &evicted {
+            removal_parents.insert(id, self.parents_of(id).to_vec());
+        }
+        let trim = if needs_trim {
+            let expiry = if expired.is_empty() && expired_pending.is_empty() {
                 None
-            }
+            } else if expired_pending.is_empty() {
+                Some(self.projected_graphs(entries, &removed_ids)?)
+            } else {
+                let candidates: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| !expired_pending.contains(&entry.txid))
+                    .cloned()
+                    .collect();
+                Some(self.projected_graphs(&candidates, &removed_ids)?)
+            };
+            let (before, _) = expiry
+                .as_ref()
+                .or(graphs.as_ref())
+                .ok_or(RbfError::InconsistentGraph)?;
+            let excess = projected_memory - self.limits.max_total_bytes;
+            let indexed = self.capture_indexed_victims(before, excess, &mut removal_parents)?;
+            Some(CapacityTrim {
+                after_expiry: expiry.map(|(_, after)| after),
+                indexed,
+                excess,
+            })
         } else {
             None
         };
-        let entry = self.validate_insert(entry, &excluded, enforcement)?;
-        Ok(ReplacementInputs {
+        Ok(RemovalInputs {
             stamp: self.policy_stamp(),
             direct: conflicts.into_iter().collect(),
             evicted: excluded,
             graphs,
-            entry,
-            projected_memory,
-            max_memory: self.limits.max_total_bytes,
             limits: self.limits,
             incremental_relay_fee: self.policy_snapshot().incremental_relay_fee_sat_per_kvb,
             fee_estimation,
             enforcement,
-            trim_graph,
+            trim,
+            removal_parents,
         })
     }
 
@@ -571,9 +674,19 @@ impl Mempool {
         &mut self,
         prepared: PreparedPoolChange,
     ) -> Result<crate::mutation::MutationResult, RbfError> {
+        self.commit_with_inserts(prepared, Vec::new())
+    }
+
+    pub(crate) fn commit_with_inserts(
+        &mut self,
+        prepared: PreparedPoolChange,
+        inserts: Vec<crate::pool::PreparedInsert>,
+    ) -> Result<crate::mutation::MutationResult, RbfError> {
         if !prepared.stamp.matches(self) {
             return Err(RbfError::StalePlan);
         }
+        #[cfg(any(test, feature = "test-seam"))]
+        bitcoin_rs_consensus::test_gate::point("mempool::before_install");
         let mut changes = Vec::new();
         let (replacements, remaining): (Vec<_>, Vec<_>) =
             prepared.removals.into_iter().partition(|(_, reason)| {
@@ -590,6 +703,13 @@ impl Mempool {
         }
         if let Some(txid) = arrival {
             self.record_entry_arrival(txid);
+        }
+        if !inserts.is_empty() {
+            let mut dirty = Vec::with_capacity(inserts.len());
+            for entry in inserts {
+                changes.extend(self.commit_insert(entry, Some(&mut dirty)).changes);
+            }
+            self.flush_relinearize(&dirty);
         }
         if let Some(now) = prepared.expiry_time {
             changes.extend(self.expire(now).changes);
@@ -699,6 +819,48 @@ mod tests {
         (txid, id)
     }
 
+    // POL-03, POL-05
+    #[test]
+    fn capacity_ties_evict_the_greatest_txid_not_the_last_arrival() -> Result<(), TestError> {
+        let mut txs: Vec<_> = (0..32)
+            .map(|tag| trim_tx(&[trim_coin(tag)], &[100_000], true))
+            .collect();
+        txs.sort_unstable_by_key(Tx::txid);
+        let candidate = txs.remove(0);
+        let highest = txs.last().expect("nonempty fixtures").txid();
+        for replace in [false, true] {
+            let mut pool = Mempool::new(crate::MempoolLimits::default());
+            for tx in &txs {
+                insert_relay_tx(&mut pool, tx.clone(), 2_000, 10);
+            }
+            pool.limits.max_total_bytes = pool.dynamic_memory_usage();
+            let mut conflicts = Vec::new();
+            if replace {
+                let previous = trim_tx(&[candidate.inputs[0].previous_output], &[101_000], true);
+                let limit = pool.limits.max_total_bytes;
+                pool.limits.max_total_bytes = 0;
+                conflicts.push(insert_relay_tx(&mut pool, previous, 1_000, 10).1);
+                pool.limits.max_total_bytes = limit;
+            }
+            let entry = MempoolEntry::new(Arc::new(candidate.clone()), 100, 2_000, 10, 7, 0);
+            let inputs = pool.capture_admission(
+                entry,
+                conflicts,
+                1_000,
+                false,
+                FeeEstimation::Estimate,
+                LimitEnforcement::ExpireBeforeTrim(10),
+            )?;
+            let prepared = inputs.verify()?;
+            pool.commit_pool_change(prepared)?;
+            assert!(pool.contains_txid(&candidate.txid()));
+            assert!(!pool.contains_txid(&highest));
+            assert_eq!(pool.len(), txs.len());
+            assert_eq!(pool.dynamic_memory_usage(), pool.limits.max_total_bytes);
+        }
+        Ok(())
+    }
+
     // POL-03
     #[test]
     fn expire_projection_releases_evicted_and_expired_links_once() -> Result<(), TestError> {
@@ -720,6 +882,12 @@ mod tests {
 
         let r_tx = trim_tx(&[OutPoint::new(x_tx.txid(), 0)], &[70_000, 70_000], false);
         let candidate = MempoolEntry::new(Arc::new(r_tx), 100, 10_000, young, 7, 0);
+        let expected = pool
+            .dynamic_memory_usage()
+            .saturating_sub(entry_memory_usage(&c_tx))
+            .saturating_sub(entry_memory_usage(&x_tx))
+            .saturating_sub(link_memory_usage(3, 2));
+        pool.limits.max_total_bytes = expected - 1;
         let inputs = pool.capture_admission(
             candidate,
             alloc::vec![c],
@@ -729,13 +897,9 @@ mod tests {
             LimitEnforcement::ExpireBeforeTrim(now),
         )?;
 
-        let expected = pool
-            .dynamic_memory_usage()
-            .saturating_sub(entry_memory_usage(&c_tx))
-            .saturating_sub(entry_memory_usage(&x_tx))
-            .saturating_sub(link_memory_usage(3, 2));
         assert_eq!(
-            inputs.projected_memory, expected,
+            inputs.removals.trim.map(|trim| trim.excess),
+            Some(1),
             "the removal union releases each incident edge exactly once"
         );
         Ok(())

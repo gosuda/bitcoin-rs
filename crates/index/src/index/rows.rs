@@ -1,6 +1,45 @@
 use super::error::IndexError;
 use bitcoin_rs_storage::{BufferedWriteBatch, ColumnFamily};
 
+const TWEAK_PREFIX: &[u8; 7] = b"bip352/";
+
+pub(super) fn delete_all_tweak_rows(batch: &mut BufferedWriteBatch) {
+    batch.delete_range(ColumnFamily::IdxMeta, TWEAK_PREFIX, b"bip3520");
+}
+
+#[cfg(feature = "silent-payments")]
+pub(super) fn tweak_key(height: u32) -> [u8; TWEAK_PREFIX.len() + crate::types::HEIGHT_SIZE] {
+    let mut key = [0; TWEAK_PREFIX.len() + crate::types::HEIGHT_SIZE];
+    key[..TWEAK_PREFIX.len()].copy_from_slice(TWEAK_PREFIX);
+    key[TWEAK_PREFIX.len()..].copy_from_slice(&crate::types::encode_height(height));
+    key
+}
+
+#[cfg(feature = "silent-payments")]
+pub(super) fn read_tweak_row<T>(
+    snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+    expected: super::capability::IndexWatermark,
+    project: impl FnOnce(crate::types::tweak_row::Row<'_>) -> Option<T>,
+) -> Result<T, crate::types::TweakIndexError> {
+    use crate::types::{TWEAK_ROW_BYTES, TweakIndexError, tweak_row};
+
+    let height = expected.height;
+    let bytes = snapshot
+        .get_bounded(ColumnFamily::IdxMeta, &tweak_key(height), TWEAK_ROW_BYTES)?
+        .ok_or(TweakIndexError::Corrupt { height })?;
+    let row = tweak_row::parse(height, &bytes).ok_or(TweakIndexError::Corrupt { height })?;
+    if row.hash != expected.hash {
+        return Err(TweakIndexError::NotReady {
+            expected,
+            actual: Some(super::capability::IndexWatermark {
+                height,
+                hash: row.hash,
+            }),
+        });
+    }
+    project(row).ok_or(TweakIndexError::Corrupt { height })
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) enum LiveOp {
     Insert {

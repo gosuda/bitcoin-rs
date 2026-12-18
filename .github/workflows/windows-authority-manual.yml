@@ -1,0 +1,36 @@
+name: Windows pool authority
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-authority-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  authority:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check file permissions and refuse symlinks
+        shell: cmd
+        run: |
+          rustup toolchain install %RUSTUP_TOOLCHAIN% --profile minimal --no-self-update || exit /b 1
+          set "RESULTS=%RUNNER_TEMP%\windows-authority.txt"
+          cargo test --locked --manifest-path tools/windows-authority/Cargo.toml --test authority -- --exact authority::tests::load_requires_a_private_read_write_dacl_before_parsing authority::tests::load_refuses_a_windows_symlink_even_if_the_target_is_private --test-threads=1 > "%RESULTS%"
+          if errorlevel 1 (
+            type "%RESULTS%"
+            exit /b 1
+          )
+          type "%RESULTS%" || exit /b 1
+          findstr /b /l /c:"test result: ok. 2 passed; 0 failed; 0 ignored;" "%RESULTS%" >nul || exit /b 1

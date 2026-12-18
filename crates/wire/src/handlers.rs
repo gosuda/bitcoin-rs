@@ -10,6 +10,7 @@ use crate::error::RpcError;
 
 pub(crate) mod chain;
 pub(crate) mod deployment;
+pub(crate) mod logging;
 pub(crate) mod mempool;
 pub(crate) mod mining;
 pub(crate) mod network;
@@ -89,18 +90,16 @@ impl Handler {
     }
 
     pub fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        self.dispatch_with_cancel(
-            method,
-            params,
-            &bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
-        )
+        self.dispatch_with_cancel(method, params, || {
+            Ok(bitcoin_rs_consensus::latch::LatchReader::fixture_never())
+        })
     }
 
     pub(crate) fn dispatch_with_cancel(
         &self,
         method: &str,
         params: &Value,
-        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+        cancel: impl FnOnce() -> Result<bitcoin_rs_consensus::latch::LatchReader, RpcError>,
     ) -> Result<Value, RpcError> {
         let row = crate::registry::REGISTRY
             .iter()
@@ -132,13 +131,13 @@ impl Handler {
             })
             .transpose()?;
         let _active = self.ctx.active_calls.begin(method);
-        let cancellation = self.stop.reader();
         match handler {
             crate::registry::Dispatch::Immediate(handler) => handler(&self.ctx, params),
             crate::registry::Dispatch::Cancellable(handler) => {
+                let cancellation = self.stop.reader();
                 handler(&self.ctx, params, &cancellation)
             }
-            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, cancel),
+            crate::registry::Dispatch::LongPoll(handler) => handler(&self.ctx, params, &cancel()?),
         }
     }
 }
@@ -206,7 +205,8 @@ pub(crate) fn bind_named_params<'a>(
             values.push(value.clone());
         }
     }
-    if let Some(args) = params.get("args").and_then(|value| value.as_array()) {
+    let positional_prefix = params.get("args");
+    if let Some(args) = positional_prefix.and_then(|value| value.as_array()) {
         if let Some((index, group)) = first_named
             && args.len() > index
         {
@@ -218,6 +218,10 @@ pub(crate) fn bind_named_params<'a>(
         let mut prefixed = args.to_vec();
         prefixed.extend(values.into_iter().skip(args.len()));
         values = prefixed;
+    } else if names.is_empty()
+        && let Some(value) = positional_prefix
+    {
+        return Err(wrong_type_plain(value, "array"));
     }
     if let Some(key) = object
         .iter()
@@ -842,6 +846,12 @@ mod registry_tests {
         let (ctx, _) = test_context();
         let handler = Arc::new(Handler::new(Arc::clone(&ctx)));
         handler.configure_blocking_admission(1);
+        for method in ["savemempool", "importmempool"] {
+            assert!(matches!(
+                handler.dispatch(method, &json!({})),
+                Err(RpcError::Misc(_))
+            ));
+        }
         assert!(
             handler
                 .dispatch("waitforblockheight", &json!([-1]))
@@ -969,6 +979,9 @@ mod registry_tests {
                 json!([txid.as_str(), false, "extra"]),
             ),
             ("estimatesmartfee", json!([2, "conservative", 1])),
+            ("estimaterawfee", json!([2, 0.95, 1])),
+            ("logging", json!([[], [], "extra"])),
+            ("getblockfrompeer", json!([genesis.as_str(), 1, "extra"])),
             (
                 "getdescriptorinfo",
                 json!(["addr(1111111111111111111114oLvT2)", "extra"]),
@@ -1014,7 +1027,6 @@ mod registry_tests {
         }
 
         for (method, positional) in [
-            ("estimaterawfee", json!([2, 0.95, 1])),
             ("getmemoryinfo", json!(["stats", "extra"])),
             ("verifychain", json!([0, 0, 0])),
             ("getchaintxstats", json!([10, null, "extra"])),

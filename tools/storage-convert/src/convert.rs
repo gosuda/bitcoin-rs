@@ -59,7 +59,7 @@ use bitcoin_rs_storage::utxo::{
     SnapshotCoin, SnapshotCoinObserver, UtxoError, read_snapshot_strict_v4_observed,
 };
 use bitcoin_rs_storage::{
-    BlockFilePosition, Bytes, ColumnFamily, FlatFileBlockStore, KvStore, StorageBackend,
+    BlockFilePosition, Bytes, CoinKey, ColumnFamily, FlatFileBlockStore, KvStore, StorageBackend,
 };
 use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
@@ -83,9 +83,8 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
     let target_epoch = match source_epoch {
         2 => 3,
         3 => return run_step_3_to_4(&args, &roots, target_engine),
-        4 => return run_step_4_to_8(&args, &roots, target_engine),
-        5 => return run_step_5_to_8(&args, &roots, target_engine),
-        6 | 7 | CURRENT_SCHEMA_VERSION => CURRENT_SCHEMA_VERSION,
+        4 | 5 => return run_snapshot_step(&args, &roots, source_epoch, target_engine),
+        6..=8 | CURRENT_SCHEMA_VERSION => CURRENT_SCHEMA_VERSION,
         _ => return Err(ConvertError::UnknownEpoch(source_epoch)),
     };
 
@@ -106,11 +105,7 @@ pub(crate) fn run_conversion(args: CliArgs) -> Result<ConversionReport, ConvertE
             from_root: &roots.from_dir,
             to_root: &roots.to_dir,
         };
-        let report = if matches!(source_epoch, 6 | 7) {
-            convert_namespace_with_undo_recode(paths, source_epoch, target_engine)?
-        } else {
-            convert_namespace(paths, source_epoch, target_engine)?
-        };
+        let report = convert_namespace(paths, source_epoch, target_engine)?;
         namespaces_report.push(report);
     }
 
@@ -310,34 +305,36 @@ fn convert_namespace(
     let (source_ns, engine_label) = SourceNamespace::open(paths.scratch_path, Some(engine))?;
     let dest_store = open_destination_store(paths.dst_path, target_engine)?;
 
-    let mut family_reports = Vec::new();
+    let recode_undo =
+        matches!(source_epoch, 3..=5) || (matches!(source_epoch, 6 | 7) && paths.name != "ledger");
+    let recode_coins = paths.name == GENERATION_ENGINE_DIR && matches!(source_epoch, 4..=8);
+    let mut family_reports = Vec::with_capacity(ColumnFamily::ALL.len());
 
     for cf in ColumnFamily::ALL.iter().copied() {
         let mut source_digest = FamilyDigest::new();
         let mut writer = BatchWriter::new(dest_store.as_ref());
 
         let row_count = source_ns.for_each_row(cf, |key, value| {
-            source_digest.update(key, value)?;
-            writer.put(cf, key, value)?;
-            Ok(())
+            let undo;
+            let converted = match cf {
+                ColumnFamily::Coins if recode_coins => recode_legacy_coin_row(key, value)?,
+                ColumnFamily::UndoData if recode_undo => {
+                    undo = recode_legacy_undo_row(key, value, source_epoch)?;
+                    undo.as_slice()
+                }
+                _ => value,
+            };
+            source_digest.update(key, converted)?;
+            writer.put(cf, key, converted)
         })?;
         writer.flush()?;
 
-        let src_digest_hex = source_digest.finalize_hex();
-
-        let (dst_count, dst_digest_hex) = compute_destination_digest(dest_store.as_ref(), cf)?;
-        if row_count != dst_count || src_digest_hex != dst_digest_hex {
-            return Err(ConvertError::DigestMismatch {
-                namespace: paths.report_name.to_string(),
-                family: cf.name().to_string(),
-            });
-        }
-
-        family_reports.push(FamilyReport {
-            family: cf.name().to_string(),
-            row_count,
-            digest: src_digest_hex,
-        });
+        family_reports.push(verified_family_report(
+            dest_store.as_ref(),
+            paths.report_name,
+            cf,
+            (row_count, source_digest.finalize_hex()),
+        )?);
     }
 
     drop(dest_store);
@@ -351,113 +348,38 @@ fn convert_namespace(
         families: family_reports,
     })
 }
-fn convert_namespace_with_undo_recode(
-    paths: NamespacePaths<'_>,
-    source_epoch: u32,
-    target_engine: StorageBackend,
-) -> Result<NamespaceReport, ConvertError> {
-    let src_dir = match paths.from_root.open_dir_nofollow(paths.name) {
-        Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(NamespaceReport {
-                namespace: paths.name.to_string(),
-                engine: "empty".to_string(),
-                families: Vec::new(),
-            });
-        }
-        Err(err) => return Err(ConvertError::Io(err)),
-    };
-    let scratch_base_name = ".convert-src";
-    match paths.to_root.open_dir_nofollow(scratch_base_name) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            paths.to_root.create_dir(scratch_base_name)?;
-        }
-        Err(err) => return Err(ConvertError::Io(err)),
-    }
-    let scratch_base_dir = paths.to_root.open_dir_nofollow(scratch_base_name)?;
-    match scratch_base_dir.open_dir_nofollow(paths.name) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            scratch_base_dir.create_dir(paths.name)?;
-        }
-        Err(err) => return Err(ConvertError::Io(err)),
-    }
-    let scratch_dir = scratch_base_dir.open_dir_nofollow(paths.name)?;
-    copy_dir_recursive(&src_dir, &scratch_dir)?;
-    sync_dir(&scratch_dir)?;
-    let detected = detect_engine(paths.scratch_path, &scratch_dir, source_epoch)?;
-    let Some(engine) = detected else {
-        return Ok(NamespaceReport {
-            namespace: paths.name.to_string(),
-            engine: "empty".to_string(),
-            families: Vec::new(),
-        });
-    };
-    match paths.to_root.open_dir_nofollow(paths.name) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            paths.to_root.create_dir(paths.name)?;
-        }
-        Err(err) => return Err(ConvertError::Io(err)),
-    }
-    let dst_dir = paths.to_root.open_dir_nofollow(paths.name)?;
-    let (source_ns, engine_label) = SourceNamespace::open(paths.scratch_path, Some(engine))?;
-    let dest_store = open_destination_store(paths.dst_path, target_engine)?;
-    let mut family_reports = Vec::new();
-    for cf in ColumnFamily::ALL.iter().copied() {
-        if cf == ColumnFamily::UndoData {
-            let mut writer = BatchWriter::new(dest_store.as_ref());
-            let row_count = source_ns.for_each_row(cf, |key, value| {
-                let recoded = recode_legacy_undo_row(key, value, source_epoch)?;
-                writer.put(cf, key, &recoded)?;
-                Ok(())
-            })?;
-            writer.flush()?;
-            let (dst_count, dst_digest_hex) = compute_destination_digest(dest_store.as_ref(), cf)?;
-            if row_count != dst_count {
-                return Err(ConvertError::DigestMismatch {
-                    namespace: paths.name.to_string(),
-                    family: cf.name().to_string(),
-                });
-            }
-            family_reports.push(FamilyReport {
-                family: cf.name().to_string(),
-                row_count,
-                digest: dst_digest_hex,
-            });
-            continue;
-        }
-        let mut source_digest = FamilyDigest::new();
-        let mut writer = BatchWriter::new(dest_store.as_ref());
-        let row_count = source_ns.for_each_row(cf, |key, value| {
-            source_digest.update(key, value)?;
-            writer.put(cf, key, value)?;
-            Ok(())
-        })?;
-        writer.flush()?;
-        let src_digest_hex = source_digest.finalize_hex();
-        let (dst_count, dst_digest_hex) = compute_destination_digest(dest_store.as_ref(), cf)?;
-        if row_count != dst_count || src_digest_hex != dst_digest_hex {
-            return Err(ConvertError::DigestMismatch {
-                namespace: paths.name.to_string(),
-                family: cf.name().to_string(),
-            });
-        }
-        family_reports.push(FamilyReport {
-            family: cf.name().to_string(),
-            row_count,
-            digest: src_digest_hex,
+
+fn verified_family_report(
+    store: &dyn KvStore,
+    namespace: &str,
+    cf: ColumnFamily,
+    expected: (u64, String),
+) -> Result<FamilyReport, ConvertError> {
+    if compute_destination_digest(store, cf)? != expected {
+        return Err(ConvertError::DigestMismatch {
+            namespace: namespace.to_owned(),
+            family: cf.name().to_owned(),
         });
     }
-    drop(dest_store);
-    drop(source_ns);
-    sync_dir(&dst_dir)?;
-    Ok(NamespaceReport {
-        namespace: paths.name.to_string(),
-        engine: engine_label.to_string(),
-        families: family_reports,
+    let (row_count, digest) = expected;
+    Ok(FamilyReport {
+        family: cf.name().to_owned(),
+        row_count,
+        digest,
     })
+}
+
+fn recode_legacy_coin_row<'a>(key: &[u8], value: &'a [u8]) -> Result<&'a [u8], ConvertError> {
+    let key = CoinKey::from_slice(key)
+        .map_err(|_| ConvertError::IncompatibleData("coin key is not a 32-byte txid".into()))?;
+    let payload = value
+        .strip_prefix(key.as_bytes().as_slice())
+        .ok_or_else(|| {
+            ConvertError::IncompatibleData("legacy coin txid does not match its key".into())
+        })?;
+    UtxoRecord::validate_encoded(payload)
+        .map_err(|error| ConvertError::IncompatibleData(format!("corrupt coin record: {error}")))?;
+    Ok(payload)
 }
 
 /// Recodes one retired undo row to the explicit form of the current codec.
@@ -934,6 +856,23 @@ fn open_or_create_dir_nofollow(parent: &Dir, name: &str) -> Result<Dir, ConvertE
     }
 }
 
+fn recode_memory_coins(
+    memory: &bitcoin_rs_storage::memory_kv::MemoryKvStore,
+    namespace: &str,
+) -> Result<FamilyReport, ConvertError> {
+    let cf = ColumnFamily::Coins;
+    let mut expected = FamilyDigest::new();
+    let mut count = 0_u64;
+    for row in memory.iter_prefix(cf, &[])? {
+        let (key, value) = row?;
+        let payload = recode_legacy_coin_row(&key, &value)?;
+        expected.update(&key, payload)?;
+        memory.put(cf, &key, payload)?;
+        count = count.saturating_add(1);
+    }
+    verified_family_report(memory, namespace, cf, (count, expected.finalize_hex()))
+}
+
 fn convert_generation_image(
     src_root: &Dir,
     dst_root: &Dir,
@@ -982,6 +921,9 @@ fn convert_generation_image(
     let engine_dir = match src_gen.open_dir_nofollow(GENERATION_ENGINE_DIR) {
         Ok(dir) => dir,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if manifest.engine.is_some() {
+                return Err(ConvertError::MissingCheckpoint);
+            }
             record_generation(ctx, root_name, old_reference, old_manifest_sha256, None)?;
             sync_dir(&dst_gen)?;
             return Ok(());
@@ -1045,7 +987,7 @@ fn convert_generation_image(
         to_root: &stage_dir,
     };
     let (mut report, store): (_, Box<dyn KvStore>) = if let Some(memory) = memory {
-        if ctx.source_epoch < CURRENT_SCHEMA_VERSION {
+        if ctx.source_epoch < 8 {
             for row in memory.iter_prefix(ColumnFamily::UndoData, &[])? {
                 let (key, value) = row?;
                 let recoded = recode_legacy_undo_row(&key, &value, ctx.source_epoch)?;
@@ -1054,6 +996,10 @@ fn convert_generation_image(
         }
         let mut families = Vec::new();
         for cf in ColumnFamily::ALL.iter().copied() {
+            if cf == ColumnFamily::Coins && ctx.source_epoch <= 8 {
+                families.push(recode_memory_coins(&memory, &report_name)?);
+                continue;
+            }
             let (row_count, digest) = compute_destination_digest(&memory, cf)?;
             families.push(FamilyReport {
                 family: cf.name().to_owned(),
@@ -1070,12 +1016,11 @@ fn convert_generation_image(
             Box::new(memory),
         )
     } else {
-        let report = if ctx.source_epoch < CURRENT_SCHEMA_VERSION {
-            convert_namespace_with_undo_recode(paths, ctx.source_epoch, ctx.target_engine)?
-        } else {
-            convert_namespace(paths, ctx.source_epoch, ctx.target_engine)?
-        };
+        let report = convert_namespace(paths, ctx.source_epoch, ctx.target_engine)?;
         if report.engine == "empty" {
+            if manifest.engine.is_some() {
+                return Err(ConvertError::MissingCheckpoint);
+            }
             record_generation(ctx, root_name, old_reference, old_manifest_sha256, None)?;
             drop(stage_dir);
             cleanup_scratch(&dst_gen)?;
@@ -1085,7 +1030,7 @@ fn convert_generation_image(
         let store = open_destination_store(&stage_store_path, ctx.target_engine)?;
         (report, store)
     };
-    if ctx.source_epoch < CURRENT_SCHEMA_VERSION {
+    if ctx.source_epoch < 8 {
         let blocks = if ctx.source_epoch <= 6 {
             UndoBlockSource::Uncompressed(ctx.from_root)
         } else {
@@ -1673,13 +1618,11 @@ fn scan_destination_coins(
         let (key, value) = row?;
         digest.update(&key, &value)?;
         count = count.saturating_add(1);
-        let key_bytes: [u8; 32] = key
-            .as_slice()
-            .try_into()
+        let key = CoinKey::from_slice(&key)
             .map_err(|_| ConvertError::IncompatibleData("coin key is not a 32-byte txid".into()))?;
-        let txid = Hash256::from_le_bytes(&key_bytes);
-        let record = UtxoRecord::from_encoded(value.into_boxed_slice())
+        let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())
             .map_err(|e| ConvertError::IncompatibleData(format!("corrupt coin record: {e}")))?;
+        let txid = record.txid();
         for out in record.outputs() {
             stats.observe_coin(SnapshotCoin {
                 txid,
@@ -1977,11 +1920,12 @@ fn replay_block_coin_effects(
     }
 
     for txid in adds_by_txid.keys() {
-        let overwritten = store.get(ColumnFamily::Coins, &txid.to_le_bytes())?;
+        let key = CoinKey(txid.to_le_bytes());
+        let overwritten = store.get(ColumnFamily::Coins, key.as_bytes())?;
         let Some(bytes) = overwritten else {
             continue;
         };
-        let record = UtxoRecord::from_encoded(bytes.into_boxed_slice())
+        let record = UtxoRecord::from_encoded(&key, bytes.into_boxed_slice())
             .map_err(|e| ConvertError::IncompatibleData(format!("corrupt coin record: {e}")))?;
         let spent = spent_by_txid.get(txid);
         for out in record.outputs() {
@@ -2011,12 +1955,13 @@ fn replay_block_coin_effects(
         if spent_vouts.is_empty() {
             continue;
         }
+        let key = CoinKey(txid.to_le_bytes());
         let existing_bytes = store
-            .get(ColumnFamily::Coins, &txid.to_le_bytes())?
+            .get(ColumnFamily::Coins, key.as_bytes())?
             .ok_or_else(|| {
                 ConvertError::IncompatibleData(format!("missing coin record for spent txid {txid}"))
             })?;
-        let existing_record = UtxoRecord::from_encoded(existing_bytes.into_boxed_slice())
+        let existing_record = UtxoRecord::from_encoded(&key, existing_bytes.into_boxed_slice())
             .map_err(|e| ConvertError::IncompatibleData(format!("corrupt coin record: {e}")))?;
         let mut remaining: Vec<OwnedUtxoOut> = existing_record
             .outputs()
@@ -2032,12 +1977,12 @@ fn replay_block_coin_effects(
         remaining.sort_by_key(|o| o.vout);
 
         if remaining.is_empty() {
-            batch.delete(ColumnFamily::Coins, &txid.to_le_bytes());
+            batch.delete(ColumnFamily::Coins, key.as_bytes());
         } else {
             let updated = UtxoRecord::from_owned_outputs(txid, &remaining).map_err(|e| {
                 ConvertError::IncompatibleData(format!("re-encode utxo record: {e}"))
             })?;
-            batch.put(ColumnFamily::Coins, &txid.to_le_bytes(), updated.bytes());
+            batch.put(ColumnFamily::Coins, key.as_bytes(), updated.bytes());
         }
     }
 
@@ -2443,7 +2388,7 @@ fn run_step_3_to_4(
             from_root: &roots.from_dir,
             to_root: &roots.to_dir,
         };
-        let report = convert_namespace_with_undo_recode(paths, 3, target_engine)?;
+        let report = convert_namespace(paths, 3, target_engine)?;
         namespaces_report.push(report);
     }
 
@@ -2467,7 +2412,7 @@ fn run_step_3_to_4(
             from_root: pool_from_dir,
             to_root: pool_to_dir,
         };
-        let report = convert_namespace_with_undo_recode(paths, 3, target_engine)?;
+        let report = convert_namespace(paths, 3, target_engine)?;
         namespaces_report.push(report);
     }
 
@@ -2885,9 +2830,10 @@ fn finalize_snapshot_base(
     })
 }
 
-fn run_step_4_to_8(
+fn run_snapshot_step(
     args: &CliArgs,
     roots: &crate::fs_util::OpenedRoots,
+    source_epoch: u32,
     target_engine: StorageBackend,
 ) -> Result<ConversionReport, ConvertError> {
     let (_, to_path) = args.convert_roots()?;
@@ -2905,7 +2851,7 @@ fn run_step_4_to_8(
             from_root: &roots.from_dir,
             to_root: &roots.to_dir,
         };
-        let report = convert_namespace_with_undo_recode(paths, 4, target_engine)?;
+        let report = convert_namespace(paths, source_epoch, target_engine)?;
         namespaces_report.push(report);
     }
     if let (Some(_), Some(pool_to_path)) = (&args.pool_from, &args.pool_to) {
@@ -2926,7 +2872,7 @@ fn run_step_4_to_8(
             from_root: pool_from_dir,
             to_root: pool_to_dir,
         };
-        let report = convert_namespace_with_undo_recode(paths, 4, target_engine)?;
+        let report = convert_namespace(paths, source_epoch, target_engine)?;
         namespaces_report.push(report);
     }
     let mut copied_files = Vec::new();
@@ -2962,7 +2908,7 @@ fn run_step_4_to_8(
         from_root: &roots.from_dir,
         to_root: &roots.to_dir,
         to_base: to_path,
-        source_epoch: 4,
+        source_epoch,
         target_engine,
         copied_files: &mut copied_files,
         reports: &mut namespaces_report,
@@ -2989,123 +2935,7 @@ fn run_step_4_to_8(
     }
     publish_current_schema(&roots.to_dir, CURRENT_SCHEMA_VERSION)?;
     Ok(ConversionReport {
-        source_epoch: 4,
-        target_epoch: CURRENT_SCHEMA_VERSION,
-        namespaces: namespaces_report,
-        copied_files,
-        recoded_block_files,
-        checkpoint_stats,
-        final_stats,
-        normalized_undo_rows: Vec::new(),
-        carried_markers,
-        published_checkpoint,
-    })
-}
-fn run_step_5_to_8(
-    args: &CliArgs,
-    roots: &crate::fs_util::OpenedRoots,
-    target_engine: StorageBackend,
-) -> Result<ConversionReport, ConvertError> {
-    let (_, to_path) = args.convert_roots()?;
-    let mut namespaces_report = Vec::new();
-    let node_namespaces = [("chainstate", "chainstate"), ("txindex", "txindex")];
-    for &(ns_name, rel_path) in &node_namespaces {
-        let dst_path = to_path.join(rel_path);
-        let scratch_base = to_path.join(".convert-src");
-        let scratch_path = scratch_base.join(rel_path);
-        let paths = NamespacePaths {
-            name: ns_name,
-            report_name: ns_name,
-            dst_path: &dst_path,
-            scratch_path: &scratch_path,
-            from_root: &roots.from_dir,
-            to_root: &roots.to_dir,
-        };
-        let report = convert_namespace_with_undo_recode(paths, 5, target_engine)?;
-        namespaces_report.push(report);
-    }
-    if let (Some(_), Some(pool_to_path)) = (&args.pool_from, &args.pool_to) {
-        let pool_from_dir = roots.pool_from_dir.as_ref().ok_or_else(|| {
-            ConvertError::InvalidOperation("missing pool source directory".into())
-        })?;
-        let pool_to_dir = roots.pool_to_dir.as_ref().ok_or_else(|| {
-            ConvertError::InvalidOperation("missing pool target directory".into())
-        })?;
-        let dst_path = pool_to_path.join("ledger");
-        let scratch_base = pool_to_path.join(".convert-src");
-        let scratch_path = scratch_base.join("ledger");
-        let paths = NamespacePaths {
-            name: "ledger",
-            report_name: "ledger",
-            dst_path: &dst_path,
-            scratch_path: &scratch_path,
-            from_root: pool_from_dir,
-            to_root: pool_to_dir,
-        };
-        let report = convert_namespace_with_undo_recode(paths, 5, target_engine)?;
-        namespaces_report.push(report);
-    }
-    let mut copied_files = Vec::new();
-    copy_independent_files(
-        &roots.from_dir,
-        &roots.to_dir,
-        &mut copied_files,
-        IndependentCopyPlan {
-            blocks: false,
-            journal: false,
-            checkpoints: false,
-            historical_checkpoints: false,
-            assumeutxo_archive: false,
-        },
-    )?;
-    compact_live_undo_rows(
-        UndoBlockSource::Uncompressed(&roots.from_dir),
-        to_path,
-        target_engine,
-        &mut namespaces_report,
-    )?;
-    let mut recoded_block_files = Vec::new();
-    let (block_offsets, _) = recode_live_blocks(
-        roots,
-        to_path,
-        target_engine,
-        ExtentPolicy::Exact,
-        &mut namespaces_report,
-        &mut recoded_block_files,
-    )?;
-    let mut ctx = NestedImageContext {
-        block_offsets: Some(&block_offsets),
-        from_root: &roots.from_dir,
-        to_root: &roots.to_dir,
-        to_base: to_path,
-        source_epoch: 5,
-        target_engine,
-        copied_files: &mut copied_files,
-        reports: &mut namespaces_report,
-        historical_generations: BTreeMap::new(),
-        checkpoint_generations: BTreeMap::new(),
-    };
-    convert_nested_checkpoint_images(&mut ctx)?;
-    let SnapshotStepOutcome {
-        checkpoint_stats,
-        final_stats,
-        published_checkpoint,
-    } = finalize_snapshot_base(roots, to_path, target_engine, &mut namespaces_report)?;
-    let mut carried_markers = copy_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?;
-    if carried_markers.is_empty() {
-        carried_markers = carry_full_revalidation_marker(&roots.from_dir, &roots.to_dir)?;
-    }
-    cleanup_scratch(&roots.to_dir)?;
-    if let Some(pool_to_dir) = &roots.pool_to_dir {
-        cleanup_scratch(pool_to_dir)?;
-    }
-    sync_dir(&roots.to_dir)?;
-    if let Some(pool_to_dir) = &roots.pool_to_dir {
-        sync_dir(pool_to_dir)?;
-    }
-    publish_current_schema(&roots.to_dir, CURRENT_SCHEMA_VERSION)?;
-    Ok(ConversionReport {
-        source_epoch: 5,
+        source_epoch,
         target_epoch: CURRENT_SCHEMA_VERSION,
         namespaces: namespaces_report,
         copied_files,
@@ -3127,6 +2957,152 @@ mod tests {
     };
     use bitcoin_rs_storage::memory_kv::MemoryKvStore;
     use bitcoin_rs_storage::utxo::contract::{decode_undo_record, encode_undo_record};
+
+    fn conversion_args(from: &Path, to: &Path) -> CliArgs {
+        CliArgs {
+            command: None,
+            from: Some(from.to_owned()),
+            to: Some(to.to_owned()),
+            to_engine: "rocksdb".to_owned(),
+            pool_from: None,
+            pool_to: None,
+        }
+    }
+
+    // RCV-09
+    #[test]
+    fn epoch8_refuses_a_wrong_coin_key_or_payload_before_publication() -> Result<(), ConvertError> {
+        let key = [0x39; 32];
+        let payload = [1, 0, 0, 0, 0x81, 0x11, 7, 4, 1, 2, 7, 0x51];
+        for (case, row_key, prefix, body) in [
+            ("key-length", &key[..31], &key[..31], &payload[..]),
+            ("wrong-txid", &key[..], &[0x38; 32][..], &payload[..]),
+            ("truncated", &key[..], &key[..], &payload[..11]),
+        ] {
+            let root = tempfile::tempdir()?;
+            let source = root.path().join("source");
+            std::fs::create_dir(&source)?;
+            std::fs::write(source.join("CURRENT_SCHEMA"), b"8\n")?;
+            let store =
+                open_destination_store(&source.join("chainstate"), StorageBackend::RocksDb)?;
+            store.put(ColumnFamily::Coins, row_key, &[prefix, body].concat())?;
+            store.flush()?;
+            drop(store);
+            let destination = root.path().join(case);
+            assert!(matches!(
+                run_conversion(conversion_args(&source, &destination)),
+                Err(ConvertError::IncompatibleData(_))
+            ));
+            assert!(!destination.join("CURRENT_SCHEMA").try_exists()?);
+            assert_eq!(std::fs::read(source.join("CURRENT_SCHEMA"))?, b"8\n");
+        }
+        Ok(())
+    }
+
+    // RCV-09, RCV-10
+    #[test]
+    fn epoch8_rebinds_the_checkpoint_to_keyed_coins_without_recoding_v3_undo()
+    -> Result<(), ConvertError> {
+        use bitcoin_rs_storage::memory_kv::MEMORY_KV_FILE;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let to = root.path().join("converted");
+        let checkpoint = source.join(CHECKPOINT_ROOT);
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/epoch3-regtest")
+            .join(CHECKPOINT_ROOT);
+        let mut current: CurrentV1 =
+            sonic_rs::from_slice(&fs::read(fixture.join(CURRENT_FILE))?)
+                .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        let template = fixture.join(&current.directory);
+        let generation = checkpoint.join(&current.directory);
+        fs::create_dir_all(&generation)?;
+        fs::write(source.join("CURRENT_SCHEMA"), b"8\n")?;
+        for name in [HEADERS_FILE, COINSTATS_FILE] {
+            fs::copy(template.join(name), generation.join(name))?;
+        }
+        let memory = MemoryKvStore::new();
+        let mut snapshot = fs::File::open(template.join(UTXO_FILE))?;
+        stream_snapshot_v4_records(&mut snapshot, |txid, record| {
+            let key = txid.to_le_bytes();
+            let legacy = [key.as_slice(), record.bytes()].concat();
+            memory
+                .put(ColumnFamily::Coins, &key, &legacy)
+                .map_err(UtxoError::Storage)
+        })
+        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        let hash = Hash256::from_le_bytes(&[0x43; 32]);
+        let undo_key = block_undo_key(1, hash);
+        let undo = [&[3][..], &hash.to_le_bytes(), &[0, 0]].concat();
+        memory.put(ColumnFamily::UndoData, &undo_key, &undo)?;
+        let image = generation.join(GENERATION_ENGINE_DIR);
+        memory.checkpoint(&image)?;
+        let original = fs::read(image.join(MEMORY_KV_FILE))?;
+        let mut manifest: CheckpointManifestV1 =
+            sonic_rs::from_slice(&fs::read(template.join(MANIFEST_FILE))?)
+                .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        manifest.utxo = None;
+        manifest.engine = Some(
+            digest_engine_dir(&Dir::open_ambient_dir(&image, ambient_authority())?)
+                .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?,
+        );
+        let bytes = sonic_rs::to_vec(&manifest)
+            .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        fs::write(generation.join(MANIFEST_FILE), &bytes)?;
+        current.manifest_sha256 = hex_encode(&Sha256::digest(&bytes));
+        fs::write(
+            checkpoint.join(CURRENT_FILE),
+            sonic_rs::to_vec(&current)
+                .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?,
+        )?;
+
+        let report = run_conversion(conversion_args(&source, &to))?;
+        assert_eq!((report.source_epoch, report.target_epoch), (8, 9));
+        assert_eq!(fs::read(image.join(MEMORY_KV_FILE))?, original);
+        let published = to.join(CHECKPOINT_ROOT);
+        let selected: CurrentV1 = sonic_rs::from_slice(&fs::read(published.join(CURRENT_FILE))?)
+            .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        assert_ne!(selected.manifest_sha256, current.manifest_sha256);
+        let converted = published.join(&selected.directory);
+        let bytes = fs::read(converted.join(MANIFEST_FILE))?;
+        assert_eq!(
+            selected.manifest_sha256,
+            hex_encode(&Sha256::digest(&bytes))
+        );
+        let manifest: CheckpointManifestV1 = sonic_rs::from_slice(&bytes)
+            .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        let restored = converted.join(GENERATION_ENGINE_DIR);
+        verify_engine_artifact(
+            &Dir::open_ambient_dir(&restored, ambient_authority())?,
+            manifest
+                .engine
+                .as_ref()
+                .ok_or(ConvertError::MissingCheckpoint)?,
+        )
+        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        let store = MemoryKvStore::open_checkpoint(&restored)?;
+        for row in memory.iter_prefix(ColumnFamily::Coins, &[])? {
+            let (key, legacy) = row?;
+            let value = store.get(ColumnFamily::Coins, &key)?;
+            assert_eq!(value.as_deref(), Some(&legacy[32..]));
+        }
+        assert_eq!(store.get(ColumnFamily::UndoData, &undo_key)?, Some(undo));
+        assert!(matches!(
+            run_conversion(conversion_args(&source, &to)),
+            Err(ConvertError::DestinationNotEmpty(_))
+        ));
+        assert_eq!(fs::read(image.join(MEMORY_KV_FILE))?, original);
+        fs::rename(&image, root.path().join("detached-image"))?;
+        let incomplete = root.path().join("incomplete");
+        assert!(matches!(
+            run_conversion(conversion_args(&source, &incomplete)),
+            Err(ConvertError::MissingCheckpoint)
+        ));
+        assert!(!incomplete.join("CURRENT_SCHEMA").try_exists()?);
+        Ok(())
+    }
 
     fn overwrite_fixture() -> Result<(u32, Hash256, Block, OutPoint, MemoryKvStore), String> {
         let (height, hash) = BIP30_DUPLICATE_TXID_EXCEPTIONS[0];
