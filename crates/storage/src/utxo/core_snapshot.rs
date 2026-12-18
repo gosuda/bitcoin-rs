@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 
 use bitcoin_rs_consensus::primitives::{AssumeUtxoData, Hash256, Network, varint};
+use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::utxo::{
@@ -463,21 +464,7 @@ pub fn write_core_v2<W: Write + ?Sized>(
     writer: &mut W,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<CoreV2WriteReport, SnapshotError> {
-    if should_stop() {
-        return Err(SnapshotError::Interrupted);
-    }
-    write_v2_header(writer, base)?;
-    let mut encoder = CoreV2Encoder {
-        writer,
-        base_height: base.base_height,
-        coins_count: base.coins_count,
-        coins_written: 0,
-        last_polled_coins: 0,
-        total_bytes: HEADER_BYTES,
-        commitment: SerializedUtxoHasher::new(),
-        varint_buf: Vec::with_capacity(10),
-        should_stop,
-    };
+    let mut encoder = CoreV2Encoder::start(writer, base, should_stop)?;
     for shard_idx in 0_u8..=u8::MAX {
         let shard = view.shard(usize::from(shard_idx));
         shard.with_table(|table| encoder.write_table(table))?;
@@ -495,21 +482,7 @@ pub fn write_core_v2_snapshot<W: Write + ?Sized>(
     writer: &mut W,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<CoreV2WriteReport, SnapshotError> {
-    if should_stop() {
-        return Err(SnapshotError::Interrupted);
-    }
-    write_v2_header(writer, base)?;
-    let mut encoder = CoreV2Encoder {
-        writer,
-        base_height: base.base_height,
-        coins_count: base.coins_count,
-        coins_written: 0,
-        last_polled_coins: 0,
-        total_bytes: HEADER_BYTES,
-        commitment: SerializedUtxoHasher::new(),
-        varint_buf: Vec::with_capacity(10),
-        should_stop,
-    };
+    let mut encoder = CoreV2Encoder::start(writer, base, should_stop)?;
     let mut previous: Option<crate::coins::CoinKey> = None;
     let rows = snapshot
         .iter_prefix(crate::ColumnFamily::Coins, &[])
@@ -521,10 +494,7 @@ pub fn write_core_v2_snapshot<W: Write + ?Sized>(
             return Err(SnapshotError::TransactionOrder);
         }
         previous = Some(key);
-        let record = UtxoRecord::from_encoded(value.into_boxed_slice())?;
-        if key.as_bytes() != &record.txid().to_le_bytes() {
-            return Err(SnapshotError::Utxo(UtxoError::CorruptRecord));
-        }
+        let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
         encoder.write_record(&record)?;
     }
     encoder.finish()
@@ -537,31 +507,44 @@ pub struct CoreV2Base {
     pub coins_count: u64,
 }
 
-fn write_v2_header<W: Write + ?Sized>(
-    writer: &mut W,
-    base: &CoreV2Base,
-) -> Result<(), SnapshotError> {
-    writer.write_all(&MAGIC)?;
-    writer.write_all(&VERSION.to_le_bytes())?;
-    writer.write_all(&base.network.magic())?;
-    writer.write_all(&base.base_hash.to_le_bytes())?;
-    writer.write_all(&base.coins_count.to_le_bytes())?;
-    Ok(())
-}
-
 struct CoreV2Encoder<'w, W: Write + ?Sized> {
     writer: &'w mut W,
     base_height: u32,
     coins_count: u64,
     coins_written: u64,
-    last_polled_coins: u64,
     total_bytes: u64,
     commitment: SerializedUtxoHasher,
     varint_buf: Vec<u8>,
     should_stop: &'w dyn Fn() -> bool,
 }
 
-impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
+impl<'w, W: Write + ?Sized> CoreV2Encoder<'w, W> {
+    fn start(
+        writer: &'w mut W,
+        base: &CoreV2Base,
+        should_stop: &'w dyn Fn() -> bool,
+    ) -> Result<Self, SnapshotError> {
+        if should_stop() {
+            return Err(SnapshotError::Interrupted);
+        }
+        let mut encoder = Self {
+            writer,
+            base_height: base.base_height,
+            coins_count: base.coins_count,
+            coins_written: 0,
+            total_bytes: 0,
+            commitment: SerializedUtxoHasher::new(),
+            varint_buf: Vec::with_capacity(crate::utxo::compress::VARINT_MAX_LEN),
+            should_stop,
+        };
+        encoder.write_counted(&MAGIC)?;
+        encoder.write_counted(&VERSION.to_le_bytes())?;
+        encoder.write_counted(&base.network.magic())?;
+        encoder.write_counted(&base.base_hash.to_le_bytes())?;
+        encoder.write_counted(&base.coins_count.to_le_bytes())?;
+        Ok(encoder)
+    }
+
     fn write_table(&mut self, table: &ShardTable) -> Result<(), SnapshotError> {
         let mut records: Vec<&UtxoRecord> = table.table.iter().collect();
         records.sort_unstable_by(|left, right| {
@@ -575,15 +558,13 @@ impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
 
     fn write_record(&mut self, record: &UtxoRecord) -> Result<(), SnapshotError> {
         let txid_bytes = record.txid().to_le_bytes();
-        let mut outputs: Vec<OneUtxoOut<'_>> = record.outputs().collect();
+        let mut outputs: SmallVec<[OneUtxoOut<'_>; 2]> = record.outputs().collect();
         if outputs.is_empty() {
             return Ok(());
         }
         outputs.sort_unstable_by(|left, right| {
             crate::utxo::compress::cmp_core_varint_key(left.vout, right.vout)
         });
-        let mut commitment_outputs: Vec<_> = record.outputs().collect();
-        commitment_outputs.sort_unstable_by_key(|output| output.vout);
 
         let group_count =
             u64::try_from(outputs.len()).map_err(|_| SnapshotError::LimitExceeded {
@@ -595,28 +576,59 @@ impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
         self.write_counted(&txid_bytes)?;
         let group_encoded = varint::encode(group_count);
         self.write_counted(group_encoded.as_slice())?;
-        for output in outputs {
-            let entry_bytes =
-                write_output_entry(self.writer, &output, self.base_height, &mut self.varint_buf)?;
-            self.add_bytes(entry_bytes)?;
+        for output in &outputs {
+            self.write_output(output)?;
             self.count_coin()?;
         }
-        for output in commitment_outputs {
+        outputs.sort_unstable_by_key(|output| output.vout);
+        for output in outputs {
             self.commitment
                 .add(txid_bytes, output, Some(self.base_height))?;
         }
         Ok(())
     }
 
-    fn write_counted(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
-        self.writer.write_all(bytes)?;
-        self.add_bytes(u64::try_from(bytes.len()).unwrap_or(0))
+    fn write_output(&mut self, output: &OneUtxoOut<'_>) -> Result<(), SnapshotError> {
+        let code = entry_code(output, self.base_height)?;
+        self.write_counted(varint::encode(u64::from(output.vout)).as_slice())?;
+        self.write_core_integer(u64::from(code))?;
+        self.write_core_integer(crate::utxo::compress::compress_amount(output.value)?)?;
+        let script = output.script_pubkey;
+        let (tag, payload) = match crate::utxo::compress::compress_script(script) {
+            Some(compressed) => compressed,
+            None => {
+                let length =
+                    u64::try_from(script.len()).map_err(|_| SnapshotError::VarIntOverflow)?;
+                if length > MAX_SCRIPT_BYTES {
+                    return Err(SnapshotError::InvalidScriptLength { length });
+                }
+                (
+                    length + crate::utxo::compress::SCRIPT_SPECIAL_SCRIPTS_COUNT,
+                    script,
+                )
+            }
+        };
+        self.write_core_integer(tag)?;
+        self.write_counted(payload)
     }
 
-    fn add_bytes(&mut self, extra: u64) -> Result<(), SnapshotError> {
+    fn write_core_integer(&mut self, value: u64) -> Result<(), SnapshotError> {
+        self.varint_buf.clear();
+        crate::utxo::compress::write_core_varint(value, &mut self.varint_buf);
+        self.writer.write_all(&self.varint_buf)?;
+        self.add_bytes(self.varint_buf.len())
+    }
+
+    fn write_counted(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
+        self.writer.write_all(bytes)?;
+        self.add_bytes(bytes.len())
+    }
+
+    fn add_bytes(&mut self, count: usize) -> Result<(), SnapshotError> {
+        let count = u64::try_from(count).map_err(|_| SnapshotError::VarIntOverflow)?;
         self.total_bytes = self
             .total_bytes
-            .checked_add(extra)
+            .checked_add(count)
             .ok_or(SnapshotError::VarIntOverflow)?;
         Ok(())
     }
@@ -632,11 +644,8 @@ impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
                 actual: self.coins_written,
             });
         }
-        if self.coins_written.saturating_sub(self.last_polled_coins) >= 5000 {
-            self.last_polled_coins = self.coins_written;
-            if (self.should_stop)() {
-                return Err(SnapshotError::Interrupted);
-            }
+        if self.coins_written.is_multiple_of(5_000) && (self.should_stop)() {
+            return Err(SnapshotError::Interrupted);
         }
         Ok(())
     }
@@ -656,31 +665,6 @@ impl<W: Write + ?Sized> CoreV2Encoder<'_, W> {
     }
 }
 
-fn write_output_entry<W: Write + ?Sized>(
-    writer: &mut W,
-    output: &OneUtxoOut<'_>,
-    base_height: u32,
-    varint_buf: &mut Vec<u8>,
-) -> Result<u64, SnapshotError> {
-    let code = entry_code(output, base_height)?;
-    let mut written = 0_u64;
-    written = add_written(written, write_vout_entry(writer, output.vout)?)?;
-    written = add_written(
-        written,
-        write_core_varint_entry(writer, u64::from(code), varint_buf)?,
-    )?;
-    let compressed_amount = crate::utxo::compress::compress_amount(output.value)?;
-    written = add_written(
-        written,
-        write_core_varint_entry(writer, compressed_amount, varint_buf)?,
-    )?;
-    written = add_written(
-        written,
-        write_script_entry(writer, output.script_pubkey, varint_buf)?,
-    )?;
-    Ok(written)
-}
-
 fn entry_code(output: &OneUtxoOut<'_>, base_height: u32) -> Result<u32, SnapshotError> {
     if output.vout == u32::MAX {
         return Err(SnapshotError::InvalidOutpoint {
@@ -695,72 +679,6 @@ fn entry_code(output: &OneUtxoOut<'_>, base_height: u32) -> Result<u32, Snapshot
     }
     let raw_code = (u64::from(output.height) << 1) | u64::from(output.coinbase);
     u32::try_from(raw_code).map_err(|_| SnapshotError::VarIntOverflow)
-}
-
-fn write_vout_entry<W: Write + ?Sized>(writer: &mut W, vout: u32) -> Result<u64, SnapshotError> {
-    let encoded = varint::encode(u64::from(vout));
-    writer.write_all(encoded.as_slice())?;
-    Ok(counted(encoded.len()))
-}
-
-fn write_core_varint_entry<W: Write + ?Sized>(
-    writer: &mut W,
-    value: u64,
-    varint_buf: &mut Vec<u8>,
-) -> Result<u64, SnapshotError> {
-    varint_buf.clear();
-    crate::utxo::compress::write_core_varint(value, varint_buf);
-    writer.write_all(varint_buf)?;
-    Ok(counted(varint_buf.len()))
-}
-
-fn write_script_entry<W: Write + ?Sized>(
-    writer: &mut W,
-    script: &[u8],
-    varint_buf: &mut Vec<u8>,
-) -> Result<u64, SnapshotError> {
-    let Some((script_code, payload)) = crate::utxo::compress::compress_script(script) else {
-        return write_raw_script_entry(writer, script, varint_buf);
-    };
-    let mut written = write_core_varint_entry(writer, script_code, varint_buf)?;
-    writer.write_all(payload)?;
-    written = written
-        .checked_add(counted(payload.len()))
-        .ok_or(SnapshotError::VarIntOverflow)?;
-    Ok(written)
-}
-
-fn write_raw_script_entry<W: Write + ?Sized>(
-    writer: &mut W,
-    script: &[u8],
-    varint_buf: &mut Vec<u8>,
-) -> Result<u64, SnapshotError> {
-    let script_len = script.len();
-    if script_len > 10_000 {
-        return Err(SnapshotError::InvalidScriptLength {
-            length: u64::try_from(script_len).unwrap_or(u64::MAX),
-        });
-    }
-    let script_code = u64::try_from(script_len)
-        .map_err(|_| SnapshotError::VarIntOverflow)?
-        .checked_add(6)
-        .ok_or(SnapshotError::VarIntOverflow)?;
-    let mut written = write_core_varint_entry(writer, script_code, varint_buf)?;
-    writer.write_all(script)?;
-    written = written
-        .checked_add(counted(script.len()))
-        .ok_or(SnapshotError::VarIntOverflow)?;
-    Ok(written)
-}
-
-fn counted(extra: usize) -> u64 {
-    u64::try_from(extra).unwrap_or(0)
-}
-
-fn add_written(total: u64, extra: u64) -> Result<u64, SnapshotError> {
-    total
-        .checked_add(extra)
-        .ok_or(SnapshotError::VarIntOverflow)
 }
 
 fn check_limit(resource: &'static str, actual: u64, limit: u64) -> Result<(), SnapshotError> {
@@ -1697,6 +1615,33 @@ mod tests {
             report.txoutset_hash.to_string_be(),
             "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a"
         );
+    }
+
+    // RCV-17
+    #[test]
+    fn engine_snapshot_writer_rejects_malformed_keys_before_decoding_values() {
+        use crate::utxo::UtxoError;
+        use crate::{ColumnFamily, KvStore, MemoryKvStore, StorageError};
+
+        let base = CoreV2Base {
+            network: Network::Regtest,
+            base_hash: Hash256::default(),
+            base_height: 200,
+            coins_count: 1,
+        };
+        for len in [31, 33] {
+            let store = MemoryKvStore::new();
+            store
+                .put(ColumnFamily::Coins, &[0x42; 33][..len], &[0xff; 3])
+                .expect("put");
+            let snapshot = store.snapshot().expect("snapshot");
+            assert!(matches!(
+                super::write_core_v2_snapshot(snapshot.as_ref(), &base, &mut io::sink(), &|| false),
+                Err(SnapshotError::Utxo(UtxoError::Storage(
+                    StorageError::InvalidOperation(_)
+                )))
+            ));
+        }
     }
 
     #[test]

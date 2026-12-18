@@ -1,47 +1,118 @@
-use std::cell::RefCell;
 use std::collections::HashSet;
 
+use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 
-const MAX_ENTRIES: usize = 64;
+type Key = [u8; 32];
+
+const LOCAL_ENTRIES: usize = 64;
+const SHARED_BYTES: usize = 32 * 1024 * 1024;
+const BUCKET_COUNT: usize = SHARED_BYTES / size_of::<Mutex<Bucket>>();
+const WAYS: usize = 4;
+
+static SHARED_BUCKETS: [Mutex<Bucket>; BUCKET_COUNT] =
+    [const { Mutex::new(Bucket::EMPTY) }; BUCKET_COUNT];
+
+struct Bucket {
+    keys: [Key; WAYS],
+    len: usize,
+    next: usize,
+}
+
+impl Bucket {
+    const EMPTY: Self = Self {
+        keys: [[0; 32]; WAYS],
+        len: 0,
+        next: 0,
+    };
+
+    fn contains(&self, key: &Key) -> bool {
+        self.keys[..self.len].contains(key)
+    }
+
+    fn insert(&mut self, key: Key) {
+        if !self.contains(&key) {
+            self.keys[self.next] = key;
+            self.next = (self.next + 1) % WAYS;
+            self.len = (self.len + 1).min(WAYS);
+        }
+    }
+}
+
+fn shared_bucket(key: &Key) -> &'static Mutex<Bucket> {
+    let mut prefix = [0; size_of::<usize>()];
+    prefix.copy_from_slice(&key[..size_of::<usize>()]);
+    &SHARED_BUCKETS[usize::from_ne_bytes(prefix) % BUCKET_COUNT]
+}
 
 const DOMAIN: &[u8] = b"btcrs-sigcache-v1\x00";
 const TAG_ECDSA: &[u8] = b"ecdsa-v1\x00";
 const TAG_SCHNORR: &[u8] = b"schnorr-v1\x00";
 
 #[derive(Debug)]
-pub struct SignatureCache {
-    inner: RefCell<HashSet<[u8; 32]>>,
+enum Storage {
+    Local(Mutex<HashSet<Key>>),
+    Shared,
 }
+
+#[derive(Debug)]
+pub struct SignatureCache(Storage);
 
 impl SignatureCache {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            inner: RefCell::new(HashSet::new()),
+        Self(Storage::Local(Mutex::default()))
+    }
+
+    #[must_use]
+    pub fn shared() -> &'static Self {
+        static SHARED: SignatureCache = SignatureCache(Storage::Shared);
+        &SHARED
+    }
+
+    fn contains(&self, key: &Key) -> bool {
+        match &self.0 {
+            Storage::Local(keys) => keys.lock().contains(key),
+            Storage::Shared => shared_bucket(key).lock().contains(key),
         }
     }
 
-    pub(crate) fn contains(&self, key: &[u8; 32]) -> bool {
-        self.inner.borrow().contains(key)
+    fn insert(&self, key: Key) {
+        match &self.0 {
+            Storage::Local(keys) => {
+                let mut keys = keys.lock();
+                if keys.len() < LOCAL_ENTRIES {
+                    keys.insert(key);
+                }
+            }
+            Storage::Shared => shared_bucket(&key).lock().insert(key),
+        }
     }
 
-    pub(crate) fn insert(&self, key: [u8; 32]) {
-        let mut inner = self.inner.borrow_mut();
-        if inner.contains(&key) {
-            return;
+    pub(super) fn verify(
+        cache: Option<&Self>,
+        key: impl FnOnce() -> Key,
+        verify: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(cache) = cache else {
+            return verify();
+        };
+        let key = key();
+        if cache.contains(&key) {
+            return true;
         }
-        if inner.len() >= MAX_ENTRIES {
-            return;
+        if !verify() {
+            return false;
         }
-        inner.insert(key);
+        cache.insert(key);
+        true
     }
 
-    pub(crate) fn ecdsa_key(message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> [u8; 32] {
+    pub(super) fn ecdsa_key(message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> Key {
         cache_key(TAG_ECDSA, message, sig, pubkey)
     }
 
-    pub(crate) fn schnorr_key(message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> [u8; 32] {
+    pub(super) fn schnorr_key(message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> Key {
         cache_key(TAG_SCHNORR, message, sig, pubkey)
     }
 }
@@ -52,7 +123,7 @@ impl Default for SignatureCache {
     }
 }
 
-fn cache_key(tag: &[u8], message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> [u8; 32] {
+fn cache_key(tag: &[u8], message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> Key {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN);
     hasher.update(tag);
@@ -137,5 +208,90 @@ mod tests {
         cache.insert(extra);
         assert!(!cache.contains(&extra));
         assert!(cache.contains(&first));
+    }
+
+    // SCR-06, VAL-02
+    #[test]
+    fn shared_bucket_eviction_never_accepts_an_empty_or_displaced_key() {
+        let mut bucket = super::Bucket::EMPTY;
+        let mut key = [0; 32];
+        assert!(!bucket.contains(&key));
+        for byte in 0..=u8::MAX {
+            key[31] = byte;
+            assert!(!bucket.contains(&key));
+            bucket.insert(key);
+            for recent in byte.saturating_sub(3)..=byte {
+                key[31] = recent;
+                assert!(bucket.contains(&key));
+            }
+            if let Some(displaced) = byte.checked_sub(4) {
+                key[31] = displaced;
+                assert!(!bucket.contains(&key));
+            }
+        }
+        assert!(!bucket.contains(&[0; 32]));
+        assert!(std::mem::size_of_val(&super::SHARED_BUCKETS) <= 32 * 1024 * 1024);
+    }
+
+    // SCR-06, VAL-02
+    #[test]
+    fn native_block_success_reaches_other_workers_but_not_isolated_caches() {
+        use crate::kernel::{PreparedTx, verify_prepared_input};
+        use crate::primitives::{Amount, LockTime, SighashCache, Tx, TxIn, TxOut};
+        use crate::script::{
+            PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags, opcode, push_data,
+        };
+        use secp256k1::{Message, PublicKey, SecretKey, ecdsa};
+
+        const UNDEFINED_HASHTYPE: u8 = 0x41;
+        let secret = SecretKey::from_secret_bytes([0x6d; 32])
+            .unwrap_or_else(|error| panic!("fixture key: {error}"));
+        let pubkey = PublicKey::from_secret_key(&secret).serialize();
+        let mut code = push_data(&pubkey);
+        code.push(opcode::OP_CHECKSIG);
+        let mut tx = Tx {
+            version: 2,
+            lock_time: LockTime::from_consensus(748_163),
+            inputs: vec![TxIn::default()],
+            outputs: Vec::new(),
+        };
+        let digest = SighashCache::new(&tx)
+            .legacy_signature_hash(0, &code, u32::from(UNDEFINED_HASHTYPE))
+            .unwrap_or_else(|error| panic!("fixture digest: {error}"));
+        let mut sig = ecdsa::sign(Message::from_digest(*digest.as_byte_array()), &secret)
+            .serialize_der()
+            .to_vec();
+        sig.push(UNDEFINED_HASHTYPE);
+        tx.inputs[0].script_sig = push_data(&sig).into();
+        let prevout = TxOut {
+            value: Amount::from_sat(57_631),
+            script_pubkey: code.into(),
+        };
+        let rows = [(tx.inputs[0].previous_output, prevout)];
+        let prepare = || {
+            PreparedTransaction::new(&tx, &rows)
+                .unwrap_or_else(|error| panic!("fixture prevout: {error}"))
+        };
+        let key = SignatureCache::ecdsa_key(digest.as_byte_array(), &sig, &pubkey);
+        assert_eq!(
+            prepare().verify_input(0, VerifyFlags::MANDATORY, None),
+            Ok(true)
+        );
+        assert!(!SignatureCache::shared().contains(&key));
+        verify_prepared_input(&PreparedTx::Native(prepare()), 0, VerifyFlags::MANDATORY)
+            .unwrap_or_else(|error| panic!("native block spend: {error}"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let shared = SignatureCache::shared();
+                assert!(shared.contains(&key));
+                assert!(!SignatureCache::new().contains(&key));
+                assert_eq!(
+                    prepare().verify_input(0, VerifyFlags::STANDARD, Some(shared)),
+                    Err(ScriptError::Invalid {
+                        code: ScriptErrCode::SigHashtype,
+                    })
+                );
+            });
+        });
     }
 }

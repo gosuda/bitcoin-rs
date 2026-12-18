@@ -30,7 +30,7 @@ sonic-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 parking_lot.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 sonic-rs.workspace = true
 tempfile.workspace = true
 bitcoin.workspace = true
@@ -38,6 +38,9 @@ bitcoin-rs-wire = { workspace = true }
 bitcoin-rs-e2e.workspace = true
 ml-dsa.workspace = true
 slh-dsa.workspace = true
+fn-dsa-kgen.workspace = true
+fn-dsa-sign.workspace = true
+sha2.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true

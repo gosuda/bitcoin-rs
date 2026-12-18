@@ -1111,6 +1111,32 @@ impl TxIndexSnapshot for SegmentSnapshot<'_> {
         Ok(None)
     }
 
+    fn stale_compact_filter(&self, hash: &[u8; 32]) -> Result<Option<BasicFilter>, IndexError> {
+        let key = format::encode_stale_filter_key(hash);
+        let Some(mut value) = self
+            .kv
+            .get_bounded(ColumnFamily::IdxMeta, &key, format::FILTER_ROW_LIMIT)
+            .map_err(StorageError::backend)?
+        else {
+            return Ok(None);
+        };
+        let (block_hash, filter_hash, header, gcs) =
+            format::decode_filter_value(&value).ok_or_else(|| malformed("stale filters value"))?;
+        if &block_hash != hash
+            || gcs.is_empty()
+            || bitcoin_rs_consensus::primitives::encode::double_sha256(gcs).to_le_bytes()
+                != filter_hash
+        {
+            return Err(malformed("stale filters value"));
+        }
+        value.drain(..format::FILTER_HEADER_PREFIX_LEN);
+        Ok(Some(BasicFilter {
+            filter: value,
+            hash: filter_hash,
+            header,
+        }))
+    }
+
     fn capability_published(&self, capability: IndexCapability) -> Result<bool, IndexError> {
         Ok(capability == IndexCapability::ScriptLive
             || self.published[capability.index()].is_some())

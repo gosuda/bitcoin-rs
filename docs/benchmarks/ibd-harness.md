@@ -19,7 +19,7 @@ scripts/ci-ibd.sh smoke
 TMPDIR=/var/tmp scripts/ci-ibd.sh measure
 ```
 
-The `IBD performance` workflow runs `check` when benchmark files change in a PR. All three stages are available on manual dispatch. `smoke` and `measure` write artifacts to `target/benchmarks/ibd` by default. Set `IBD_OUTPUT_DIR` to use another directory locally. To compare a measurement with a matched baseline, pass its JSON path as the second argument to `measure` locally or supply its workflow run ID on manual dispatch.
+The `IBD performance` workflow runs `check` on pull requests that touch the node binary, crates, workspace manifest or lockfile, Rust toolchain pin, CI setup, benchmark code, or benchmark documentation. The path list is in `.github/workflows/ibd-performance.yml`. All three stages are available on manual dispatch. `smoke` and `measure` write artifacts to `target/benchmarks/ibd` by default. Set `IBD_OUTPUT_DIR` to use another directory locally. To compare a measurement with a matched baseline, pass its JSON path as the second argument to `measure` locally or supply its workflow run ID on manual dispatch.
 
 The Rust targets require the `ibd-bench` feature. The Python `run` command enables it when it builds the harness.
 
@@ -81,6 +81,8 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run \
   --output target/benchmarks/baseline.json
 ```
 
+Use `--harness-bin` to measure a prebuilt `sync_pipeline` executable. Build it in a Git checkout. The source revision, branch, tracked changes, compiler, profile family and optimization level describe the build, not the directory that starts the run. The runner checks the executable's SHA-256 against every workload. If the harness does not report its build identity, rebuild it before using `run`.
+
 ### Run full `bitcoin-rs` binary (offline replay + real TCP P2P loopback with `/metrics` scrape)
 
 ```bash
@@ -98,6 +100,8 @@ TMPDIR=/var/tmp python3 tools/benchmark-campaign/ibd_bench.py run-binary \
 For a sliced archive that starts at height `N > 0`, pass `--seed-datadir` with a directory certified by offline import at height `N - 1`. The certified tip must be the parent of the first archive block. Keep the seed free of auxiliary indexes for offline replay. For an archive that starts at genesis, omit `--seed-datadir`. Each arm must reach the stop height and hash in the manifest.
 
 Both binary arms use the same temporary mount. The runner refuses tmpfs, ramfs, and mounts it cannot identify. Use `--allow-volatile-tmp` for diagnostic runs. The loopback arm uses v1 transport because the corpus peer implements v1 framing.
+
+A replay must measure at least one block after genesis. For the in-process harness, the measured range starts after the seed height. For `run-binary`, the first archive entry counts unless it is genesis. A one-block archive above genesis is valid with its predecessor as the seed. The loopback peer must serve every measured block. A repeated delivery cannot replace a missing block.
 
 Before each timed run, the runner asks the benchmark-enabled executable for its build, hardware, and resolved configuration identities using the same arguments as that run. The configuration digest excludes the temporary data path and the loopback port numbers chosen for the harness. The SHA-256 of the probed executable must match the measured binary. The report records the source commit and whether the binary's build checkout had tracked changes. It does not read the commit of the runner's checkout. The runner excludes genesis from the block, transaction, and byte counts.
 
@@ -117,7 +121,7 @@ python3 tools/benchmark-campaign/ibd_bench.py compare \
   --markdown-out target/benchmarks/compare.md
 ```
 
-Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. Matched binary comparisons also require each report's build source revision, but the revisions do not have to match. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
+Matched comparison requires complete and equal build, hardware, mount, and resolved configuration identities. Each report must identify its own build. The two revisions and executable digests can differ. To inspect older harness reports that lack build metadata, use `--allow-unmatched` for a diagnostic comparison only. To measure an older executable that cannot report these identities, pass `--diagnostic-no-identity` to `run-binary` and `--allow-unmatched` to `compare`.
 
 ### Prepare and verify Core-framed corpora
 

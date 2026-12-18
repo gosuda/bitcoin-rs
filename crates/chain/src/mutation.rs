@@ -53,10 +53,14 @@ impl<O: ConnectObserver> HeldEpoch<O> {
         if !self.state.matches_prefix(payloads) {
             return Err(self.refuse_prefix());
         }
-        let held = self.state.len();
-        let applied = self.state.connect(&self.chainstate, &payloads[held..]);
+        let added = &payloads[self.state.len()..];
+        let applied = self.state.connect(&self.chainstate, added);
+        let applied = self.chainstate.capture_window(payloads, applied);
         match settle_followers(&self.chainstate, payloads, &self.observer, applied) {
-            Ok(committed) => Ok(committed),
+            Ok(committed) => {
+                self.state.bind_held_suffix(added);
+                Ok(committed)
+            }
             Err(error) => {
                 if error.disposition == WindowApplyDisposition::Fatal {
                     self.state.abandon(&self.chainstate);
@@ -75,6 +79,7 @@ impl<O: ConnectObserver> HeldEpoch<O> {
             return Err(self.refuse_prefix());
         }
         let applied = self.state.close(&self.chainstate);
+        let applied = self.chainstate.capture_window(payloads, applied);
         let result = settle_followers(&self.chainstate, payloads, &self.observer, applied);
         self.finish(result)
     }
@@ -515,6 +520,107 @@ mod tests {
         assert_eq!(chain.durable_head.load()?, prior);
         assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.height), Some(0));
         assert!(chain.is_closed_for_recovery());
+        Ok(())
+    }
+
+    // SYNC-02, SYNC-04
+    #[test]
+    fn epoch_refuses_a_witness_swap_before_extending_the_prefix() -> TestResult {
+        let chain = Arc::new(handles(Network::Regtest, Arc::new(UtxoSet::new())));
+        let genesis = Network::Regtest.genesis_block();
+        let block = crate::test_fixtures::witness_child(genesis.block_hash(), 1)?;
+        let child = BlockImage::from_local(mined_regtest_child_at(block.block_hash(), 2)?);
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        let prior = chain.durable_head.load()?;
+        let mut altered = block.clone();
+        altered.txs[0].inputs[0].witness =
+            bitcoin_rs_consensus::primitives::Witness::from_stack(vec![vec![1; 32]]);
+        let valid = BlockImage::from_local(block);
+        let altered = BlockImage::from_local(altered);
+        assert_eq!(valid.block_hash(), altered.block_hash());
+        assert_eq!(valid.tx(0).txid(), altered.tx(0).txid());
+        assert_eq!(valid.bytes().len(), altered.bytes().len());
+        assert_ne!(valid.tx(0).wtxid(), altered.tx(0).wtxid());
+        let mut epoch = chain
+            .hold_epoch(Fence::default())
+            .map_err(|_| TestError::Missing("epoch reservation"))?;
+        let staged = epoch
+            .connect_window(&[&valid])
+            .map_err(|_| TestError::Missing("staged witness block"))?;
+        assert!(staged.is_empty());
+        let refused = epoch.connect_window(&[&altered, &child]);
+        assert!(matches!(
+            refused,
+            Err(error) if error.disposition == WindowApplyDisposition::Fatal
+                && error.committed.is_empty()
+                && matches!(
+                    *error.source,
+                    ConnectFailure::Apply(ApplyError::EpochPrefixMismatch)
+                )
+        ));
+        assert!(epoch.is_empty());
+        assert_eq!(chain.coins.dirty_bytes(), 0);
+        assert_eq!(chain.durable_head.load()?, prior);
+        assert_eq!(chain.applied_tip_snapshot().map(|tip| tip.height), Some(0));
+        assert!(chain.is_closed_for_recovery());
+        Ok(())
+    }
+
+    // BUD-06, SYNC-02, SYNC-05
+    #[test]
+    fn held_epoch_releases_old_images_and_commits_independent_identical_bytes() -> TestResult {
+        let mut chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        chain.set_capture_flags(true, false);
+        let chain = Arc::new(chain);
+        let genesis = Network::Regtest.genesis_block();
+        let first = mined_regtest_child_at(genesis.block_hash(), 1)?;
+        let second = mined_regtest_child_at(first.block_hash(), 2)?;
+        chain.apply_block(&BlockImage::from_local(genesis))?;
+        let replacement = BlockImage::from_local(first.clone());
+        let tail = BlockImage::from_local(second.clone());
+        let first_owner = Arc::new(());
+        let second_owner = Arc::new(());
+        let first_pin = Arc::downgrade(&first_owner);
+        let second_pin = Arc::downgrade(&second_owner);
+        let first = BlockImage::from_local(first)
+            .with_owned_backing(|_| Ok::<_, TestError>(first_owner))?;
+        let second = BlockImage::from_local(second)
+            .with_owned_backing(|_| Ok::<_, TestError>(second_owner))?;
+        let mut epoch = chain
+            .hold_epoch(Fence::default())
+            .map_err(|_| TestError::Missing("epoch reservation"))?;
+        let staged = epoch
+            .connect_window(&[&first])
+            .map_err(|_| TestError::Missing("first window"))?;
+        assert!(staged.is_empty());
+        drop(first);
+        assert!(first_pin.upgrade().is_some());
+        let staged = epoch
+            .connect_window(&[&replacement, &second])
+            .map_err(|_| TestError::Missing("independent prefix"))?;
+        assert!(staged.is_empty());
+        drop(second);
+        assert!(first_pin.upgrade().is_none());
+        assert!(second_pin.upgrade().is_some());
+        let committed = epoch
+            .commit(&[&replacement, &tail])
+            .map_err(|_| TestError::Missing("independent close"))?;
+        assert!(second_pin.upgrade().is_none());
+        assert_eq!(committed.len(), 2);
+        for (outcome, image) in committed.iter().zip([&replacement, &tail]) {
+            assert_eq!(outcome.hash, image.block_hash().0);
+            assert_eq!(&outcome.block_bytes, image.bytes());
+            assert_eq!(
+                outcome.raw_txs.as_deref(),
+                Some([image.tx(0).span_bytes().to_vec()].as_slice())
+            );
+        }
+        assert_eq!(
+            chain.durable_head.load()?.map(|head| head.tip),
+            Some(tail.block_hash().0)
+        );
+        assert!(!chain.is_closed_for_recovery());
         Ok(())
     }
 

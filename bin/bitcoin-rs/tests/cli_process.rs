@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process};
 use sonic_rs::{JsonValueTrait as _, Value};
 
 const STARTUP_DEADLINE: Duration = Duration::from_secs(30);
@@ -29,8 +30,6 @@ enum TestError {
     ExitTimeout(Duration, String),
     #[error("rpc reply is not a JSON-RPC result: HTTP {status} {body}")]
     RpcNotJson { status: u16, body: String },
-    #[error("signal delivery failed: {0}")]
-    Signal(ExitStatus),
 }
 
 struct Run {
@@ -218,23 +217,11 @@ impl Node {
     }
 
     fn terminate(&mut self) -> Result<ExitStatus, TestError> {
-        self.send_sigterm()?;
+        kill_process(Pid::from_child(&self.child), Signal::TERM).map_err(std::io::Error::from)?;
         let Some(status) = await_exit(&mut self.child, EXIT_DEADLINE)? else {
             return Err(TestError::ExitTimeout(EXIT_DEADLINE, read_log(&self.log)?));
         };
         Ok(status)
-    }
-
-    fn send_sigterm(&self) -> Result<(), TestError> {
-        let pid = self.child.id().to_string();
-        let status = Command::new("kill")
-            .args(["-TERM", pid.as_str()])
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(TestError::Signal(status))
-        }
     }
 
     fn stop(mut self) -> Result<(), TestError> {
@@ -283,21 +270,35 @@ fn base64(input: &[u8]) -> String {
 // IBD-02
 #[test]
 fn benchmark_identity_reports_the_build_checkout_commit() -> Result<(), TestError> {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let expected = if repository.join(".git").exists() {
-        let head = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repository)
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repository = package.join("../..");
+    let mut expected = None;
+    if repository.join(".git").exists() {
+        let manifests = Command::new("git")
+            .args([
+                "ls-files",
+                "--full-name",
+                "--with-tree=HEAD",
+                "--",
+                "../../Cargo.toml",
+                "Cargo.toml",
+            ])
+            .current_dir(package)
             .output()?;
-        assert!(
-            head.status.success(),
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&head.stderr)
-        );
-        Some(String::from_utf8(head.stdout)?)
-    } else {
-        None
-    };
+        assert!(manifests.status.success(), "cannot inspect the source tree");
+        if manifests.stdout == b"Cargo.toml\nbin/bitcoin-rs/Cargo.toml\n" {
+            let head = Command::new("git")
+                .args(["rev-parse", "--verify", "HEAD"])
+                .current_dir(package)
+                .output()?;
+            assert!(
+                head.status.success(),
+                "git rev-parse HEAD failed: {}",
+                String::from_utf8_lossy(&head.stderr)
+            );
+            expected = Some(String::from_utf8(head.stdout)?);
+        }
+    }
     let root = tempfile::tempdir()?;
     let mut command = build(
         root.path(),
@@ -323,6 +324,10 @@ fn benchmark_identity_reports_the_build_checkout_commit() -> Result<(), TestErro
     assert_eq!(
         report["revision"]["commit"].as_str(),
         expected.as_deref().map(str::trim)
+    );
+    assert_eq!(
+        report["revision"]["dirty"].as_bool().is_some(),
+        expected.is_some()
     );
     Ok(())
 }

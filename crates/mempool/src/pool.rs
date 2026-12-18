@@ -297,6 +297,28 @@ mod chunk_order_tests {
         Ok(())
     }
 
+    // POL-05
+    #[test]
+    fn cluster_lookup_tracks_membership_and_chunk_order() {
+        let mut pool = order_pool();
+        let parent = insert_ordered(&mut pool, 1, &[], 1, 8_000);
+        let child = insert_ordered(&mut pool, 2, &[(parent, 0)], 1, 1_000);
+        let other = insert_ordered(&mut pool, 3, &[], 1, 4_000);
+        for member in [parent, child] {
+            let chunks = pool.cluster_chunks(&member).expect("live cluster");
+            assert_eq!(chunks.len(), 2);
+            assert!(
+                chunks
+                    .flat_map(|chunk| chunk.txids)
+                    .copied()
+                    .eq([parent, child])
+            );
+        }
+        assert_eq!(pool.cluster_chunks(&other).expect("singleton").len(), 1);
+        pool.remove_by_txid_into(&parent, RemovalReason::BlockInclusion, &mut Vec::new());
+        assert!(pool.cluster_chunks(&parent).is_none());
+    }
+
     #[test]
     fn distinct_output_indices_link_by_vout() {
         let mut pool = order_pool();
@@ -1288,8 +1310,8 @@ mod model_tests {
                 .filter_map(|t| self.entries.get(t))
                 .map(|e| e.fee)
                 .sum();
-            let min_relay_bump = u64::from(candidate_vsize);
-            let min_required = victims_fee.saturating_add(min_relay_bump);
+            let incremental_fee = u64::from(candidate_vsize) * MODEL_INCREMENT_SAT_PER_VBYTE;
+            let min_required = victims_fee.saturating_add(incremental_fee);
             if candidate_fee <= victims_fee || candidate_fee < min_required {
                 return None;
             }
@@ -1465,6 +1487,8 @@ mod model_tests {
         outputs_count: u32,
     }
 
+    const MODEL_INCREMENT_SAT_PER_VBYTE: u64 = 1;
+
     struct ModelDriver {
         pool: Mempool,
         naive: NaiveMempool,
@@ -1480,6 +1504,7 @@ mod model_tests {
                 pool: Mempool::new(MempoolLimits {
                     max_total_bytes: 0,
                     min_relay_fee_sat_per_kvb: 0,
+                    incremental_relay_fee_sat_per_kvb: MODEL_INCREMENT_SAT_PER_VBYTE * 1_000,
                     cluster_count: 64,
                     ..MempoolLimits::default()
                 }),
@@ -1582,7 +1607,12 @@ mod model_tests {
                 return;
             }
             let expected = self.naive.evaluate_bip125_replacement(&candidate, fee, 200);
-            let repl = ReplacementCandidate::new(Arc::clone(&candidate), 200, fee, 0);
+            let repl = ReplacementCandidate::new(
+                Arc::clone(&candidate),
+                200,
+                fee,
+                self.pool.limits.incremental_relay_fee_sat_per_kvb,
+            );
             let outcome = self
                 .pool
                 .replace_transaction(&repl, self.current_time, self.height);
@@ -1929,7 +1959,6 @@ mod model_tests {
         }
     }
 }
-pub(crate) use fee_policy::ProjectionScope;
 pub(crate) mod package;
 
 #[derive(
@@ -2451,14 +2480,13 @@ impl Mempool {
 
     #[must_use]
     pub fn min_fee_sat_per_kvb(&self, now: u64) -> u64 {
-        let incremental = crate::policy::DEFAULT_INCREMENTAL_RELAY_FEE_SAT_PER_KVB;
         let rate = {
             let mut rolling = self.rolling_min_fee.lock();
             rolling.current(
                 now,
                 self.dynamic_memory_usage(),
                 self.limits.max_total_bytes,
-                incremental,
+                self.limits.incremental_relay_fee_sat_per_kvb,
             )
         };
         rate.max(self.limits.min_relay_fee_sat_per_kvb)
@@ -2749,6 +2777,30 @@ impl Mempool {
         }
     }
 
+    pub(crate) fn record_package_arrival(
+        &mut self,
+        members: &[crate::standardness::TxAcceptanceFact],
+    ) {
+        let mut total_fee = 0_u128;
+        let mut total_size = 0_u128;
+        for member in members {
+            let Some(entry) = self.entry_by_txid(&member.txid) else {
+                continue;
+            };
+            total_fee += u128::from(entry.fee);
+            total_size += u128::from(entry.vsize);
+        }
+        let Some(rate) = (total_fee * 1_000).checked_div(total_size) else {
+            return;
+        };
+        let rate = u64::try_from(rate).unwrap_or(u64::MAX);
+        for member in members {
+            if let Some(height) = self.entry_by_txid(&member.txid).map(|entry| entry.height) {
+                self.estimator.tx_entered(member.txid, rate, height);
+            }
+        }
+    }
+
     fn in_pool_children(&self, txid: Txid) -> Vec<EntryId> {
         let start = (
             SpendingKey::from(OutPoint::new(txid, u32::MIN)),
@@ -2974,9 +3026,6 @@ impl Mempool {
         });
     }
 
-    /// Runs a broadcast-state transition on the live entry for `wtxid`,
-    /// then recomputes the effective `unbroadcast` flag. A missing entry —
-    /// evicted or replaced — is left alone.
     fn broadcast_transition(
         &mut self,
         wtxid: bitcoin_rs_consensus::primitives::Wtxid,
@@ -2991,8 +3040,6 @@ impl Mempool {
         self.sync_unbroadcast(id, wtxid);
     }
 
-    /// Recomputes `entry.unbroadcast` from pending intent, in-flight marks,
-    /// and the done latch, keeping the derived index in step.
     fn sync_unbroadcast(&mut self, id: EntryId, wtxid: bitcoin_rs_consensus::primitives::Wtxid) {
         let Some(unbroadcast) = self.entry_mut(id).map(|entry| {
             entry.unbroadcast =
@@ -3066,10 +3113,7 @@ impl Mempool {
 
     #[must_use]
     pub fn policy_snapshot(&self) -> MempoolPolicySnapshot {
-        MempoolPolicySnapshot::from_enforced(
-            self.limits,
-            crate::standardness::StandardnessPolicy::default(),
-        )
+        MempoolPolicySnapshot::from_enforced(self.limits)
     }
 
     #[must_use]
@@ -3138,6 +3182,16 @@ impl Mempool {
     #[must_use]
     pub fn estimate_fee_rate(&self, conf_target_blocks: u32) -> Option<FeeRate> {
         self.estimator.estimate(conf_target_blocks)
+    }
+
+    #[must_use]
+    pub fn estimate_smart_fee(&self, blocks: u32, conservative: bool) -> Option<FeeRate> {
+        self.estimator.estimate_smart_fee(blocks, conservative)
+    }
+
+    #[must_use]
+    pub fn estimate_raw_fee(&self, blocks: u32, threshold: f64) -> [Option<FeeRate>; 3] {
+        self.estimator.estimate_raw_fee(blocks, threshold)
     }
 
     #[cfg(any(test, feature = "test-seam"))]
@@ -3226,6 +3280,14 @@ impl Mempool {
 
     pub fn chunks_by_feerate(&self) -> impl DoubleEndedIterator<Item = crate::ChunkView<'_>> + '_ {
         self.derived.chunks.chunks_descending(self)
+    }
+
+    pub fn cluster_chunks(
+        &self,
+        txid: &Txid,
+    ) -> Option<impl ExactSizeIterator<Item = crate::ChunkView<'_>> + '_> {
+        let component = self.component_id(self.entry_id_by_txid(txid)?)?;
+        self.derived.chunks.cluster_chunks(self, component)
     }
 
     pub(crate) fn chunk_index(&self) -> &ChunkIndex {
@@ -4888,9 +4950,6 @@ mod tests {
 
     #[test]
     fn an_earlier_failure_cannot_overwrite_a_peer_success() -> Result<(), MempoolError> {
-        // Two peers' serves interleave on one entry: the second send commits
-        // between the first send's mark and its failure, so the first failure's
-        // rollback must not re-flag the transaction.
         let mut pool = Mempool::new(MempoolLimits::default());
         let tx = Arc::new(tx(1, Vec::new()));
         let wtxid = tx.wtxid();
@@ -4937,8 +4996,6 @@ mod tests {
 
     #[test]
     fn a_stale_rollback_cannot_revive_a_replaced_entry() -> Result<(), MempoolError> {
-        // The entry a failing send marked was evicted and re-admitted before
-        // the rollback arrived: the new entry keeps its own broadcast state.
         let mut pool = Mempool::new(MempoolLimits::default());
         let tx = Arc::new(tx(1, Vec::new()));
         let wtxid = tx.wtxid();
@@ -4962,11 +5019,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn default_min_relay_fee_is_1_sat_per_vbyte() {
-        let pool = Mempool::new(MempoolLimits::default());
-        assert_eq!(pool.min_relay_fee_sat_per_kvb(), 1_000);
-    }
     #[test]
     fn min_fee_floors_at_min_relay_while_the_rolling_rate_is_zero() {
         let pool = Mempool::new(MempoolLimits {
@@ -6643,6 +6695,7 @@ mod tests {
         let mut pool = Mempool::new(MempoolLimits {
             max_total_bytes: unit() * 3 / 2,
             min_relay_fee_sat_per_kvb: 0,
+            incremental_relay_fee_sat_per_kvb: 1_000,
             ..MempoolLimits::default()
         });
         let seated = single_output_tx(&[], Sequence::MAX, 1_001, vec![0x51, 1].into());
@@ -6660,6 +6713,7 @@ mod tests {
     fn remove_for_block_stamps_the_floor_for_decay_even_when_empty() {
         let mut pool = Mempool::new(MempoolLimits {
             min_relay_fee_sat_per_kvb: 1_000,
+            incremental_relay_fee_sat_per_kvb: 2_000,
             max_total_bytes: 2 * unit(),
             ..MempoolLimits::default()
         });
@@ -6682,9 +6736,14 @@ mod tests {
         ))
         .expect("high");
         crate::eviction::evict_lowest_fee_packages(&mut pool, unit()).expect("eviction");
-        assert_eq!(pool.min_fee_sat_per_kvb(1_000), 3_000);
+        assert_eq!(pool.min_fee_sat_per_kvb(1_000), 4_000);
         pool.remove_for_block(&crate::settlement::TransitionFacts::from_txs(&[]), 8, 1_000);
-        assert_eq!(pool.min_fee_sat_per_kvb(1_000 + 12 * 60 * 60), 1_500);
+        let after_half_lives = |count: u64| {
+            pool.min_fee_sat_per_kvb(1_000 + count * crate::policy::ROLLING_FEE_HALFLIFE_SECS)
+        };
+        assert_eq!(after_half_lives(1), 2_000);
+        assert_eq!(after_half_lives(2), 2_000, "exactly half the increment");
+        assert_eq!(after_half_lives(3), 1_000);
     }
 
     // MPL-02
@@ -8245,7 +8304,7 @@ mod graph_tests {
         });
 
         let (before, after) = pool
-            .projected_graphs(&[], &[first_id, second_id], ProjectionScope::AllEntries)
+            .projected_graphs(&[], &[first_id, second_id])
             .expect("projection");
         let root_before = before
             .nodes

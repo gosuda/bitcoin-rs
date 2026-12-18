@@ -1318,7 +1318,9 @@ mod tests {
         let mut authorization = String::new();
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line)?;
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
             let line = line.trim_end();
             if line.is_empty() {
                 break;
@@ -1332,13 +1334,17 @@ mod tests {
                 }
             }
         }
+        if length == 0 {
+            return Ok(());
+        }
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
-        let request: Value = sonic_rs::from_slice(&body).unwrap_or_default();
+        let request: Value = sonic_rs::from_slice(&body)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
         let method = request
             .get("method")
             .and_then(|method| method.as_str())
-            .unwrap_or_default();
+            .ok_or(std::io::ErrorKind::InvalidData)?;
         let params = request.get("params").cloned().unwrap_or_default();
         let (status, envelope, delay) = {
             let mut model = model.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2609,6 +2615,27 @@ mod tests {
                 "reference tip {reference_tip}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_without_a_request_body_is_not_an_rpc_call() -> Result<(), TestError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let model = Mutex::new(Model::new(chain(11, 0, 10)));
+        for prefix in [
+            b"".as_slice(),
+            b"POST / HTTP/1.1\r\n",
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(listener.local_addr()?)?;
+            let (peer, _) = listener.accept()?;
+            client.write_all(prefix)?;
+            client.shutdown(std::net::Shutdown::Write)?;
+            serve(peer, &model)?;
+        }
+        let model = model.into_inner().unwrap_or_else(PoisonError::into_inner);
+        assert!(model.calls.is_empty(), "unexpected RPCs: {:?}", model.calls);
         Ok(())
     }
 

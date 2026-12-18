@@ -10,7 +10,7 @@ use cap_std::fs::{Dir, File, OpenOptions};
 pub const CURRENT_SCHEMA_FILE: &str = "CURRENT_SCHEMA";
 pub const DATA_DIR_LOCK_FILE: &str = ".lock";
 const CURRENT_SCHEMA_TEMP_FILE: &str = ".CURRENT_SCHEMA.tmp";
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 pub fn open_data_dir(path: &Path) -> io::Result<Dir> {
     Dir::open_ambient_dir(path, ambient_authority())
@@ -397,8 +397,6 @@ fn check_confined_endpoint(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Name of the nested engine-image directory a staged checkpoint generation
-/// writes under itself (`CheckpointStage::checkpoint_store`).
 pub(crate) const STAGED_STORE_DIR: &str = "chainstate";
 
 fn remove_engine_dir_content(dir: &Dir) -> io::Result<()> {
@@ -437,4 +435,44 @@ pub(crate) fn remove_known_dir(root: &CheckpointRoot, name: &str) -> io::Result<
     }
     drop(dir);
     root.remove_dir(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CURRENT_SCHEMA_FILE, CURRENT_SCHEMA_TEMP_FILE, ensure_current_schema, open_data_dir,
+    };
+    use crate::test_support::TestResult;
+
+    // RCV-09
+    #[test]
+    fn only_exact_epoch_9_opens_without_changing_existing_data() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let data = open_data_dir(root.path())?;
+        let marker = root.path().join(CURRENT_SCHEMA_FILE);
+        let temp = root.path().join(CURRENT_SCHEMA_TEMP_FILE);
+        let store = root.path().join("chainstate");
+        std::fs::create_dir(&store)?;
+        let coins = store.join("coins");
+        std::fs::write(&coins, b"original coins")?;
+        std::fs::write(&temp, b"pending")?;
+
+        for bytes in [b"8\n".as_slice(), b"10\n", b"09\n", b"9", b"9\r\n"] {
+            std::fs::write(&marker, bytes)?;
+            assert!(matches!(
+                ensure_current_schema(&data),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+            ));
+            assert_eq!(std::fs::read(&marker)?, bytes);
+            assert_eq!(std::fs::read(&temp)?, b"pending");
+            assert_eq!(std::fs::read(&coins)?, b"original coins");
+        }
+
+        std::fs::write(&marker, b"9\n")?;
+        ensure_current_schema(&data)?;
+        assert_eq!(std::fs::read(&marker)?, b"9\n");
+        assert_eq!(std::fs::read(&temp)?, b"pending");
+        assert_eq!(std::fs::read(&coins)?, b"original coins");
+        Ok(())
+    }
 }

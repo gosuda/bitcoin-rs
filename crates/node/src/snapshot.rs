@@ -8,11 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bitcoin_rs_chain::{ApplyError, Chainstate};
 use bitcoin_rs_consensus::latch::LatchReader;
 use bitcoin_rs_consensus::primitives::{Hash256, Network, unix_time_secs};
+use bitcoin_rs_storage::KvSnapshot;
 use bitcoin_rs_storage::checkpoint::fs::{HAS_ATOMIC_NOREPLACE_RENAME, rename_noreplace};
 use bitcoin_rs_storage::checkpoint::{create_file, open_data_dir, sync_dir};
 use bitcoin_rs_storage::utxo::core_snapshot::{
-    CoreV2Base, CoreV2WriteReport, SnapshotError, write_core_v2,
+    CoreV2Base, CoreV2WriteReport, SnapshotError, write_core_v2_snapshot,
 };
+use bitcoin_rs_storage::utxo::{UtxoError, UtxoReader};
 use bitcoin_rs_wire::context::{
     ChainstateInfo, ChainstatesInfo, SnapshotControlError, SnapshotExport,
 };
@@ -66,7 +68,7 @@ pub(crate) enum SnapshotExportError {
     #[error("could not encode snapshot: {0}")]
     Codec(#[from] SnapshotError),
     #[error("could not read snapshot coins: {0}")]
-    Utxo(#[from] bitcoin_rs_storage::utxo::UtxoError),
+    Utxo(#[from] UtxoError),
     #[error("could not write snapshot: {0}")]
     Write(std::io::Error),
     #[error("snapshot file holds {actual} bytes but the encoder wrote {expected}")]
@@ -146,6 +148,12 @@ struct Encoded {
     report: CoreV2WriteReport,
     base_hash: Hash256,
     base_height: u32,
+    nchaintx: u64,
+}
+
+struct PinnedView<'a> {
+    coins: Box<dyn KvSnapshot + 'a>,
+    base: CoreV2Base,
     nchaintx: u64,
 }
 
@@ -311,20 +319,17 @@ impl SnapshotControl {
         sink: &mut W,
         stop: &dyn Fn() -> bool,
     ) -> Result<Encoded, SnapshotExportError> {
+        let utxo = self.chainstate.utxo_reader();
         let transition = self.stable.lock();
-        if self.chainstate.is_closed_for_recovery() {
-            return Err(ApplyError::Shutdown.into());
-        }
         let permitted = quanta::Instant::now();
-        let encoded = self.encode_under_view(sink, stop);
+        let pinned = self.pin_applied_view(&utxo);
         drop(transition);
         let held_us = permitted.elapsed().as_micros();
-        match &encoded {
-            Ok(done) => tracing::info!(
+        match &pinned {
+            Ok(view) => tracing::info!(
                 held_us,
-                coins = done.report.coins,
-                bytes = done.report.bytes,
-                base_height = done.base_height,
+                coins = view.base.coins_count,
+                base_height = view.base.base_height,
                 "snapshot export released the chain transition"
             ),
             Err(error) => tracing::warn!(
@@ -333,39 +338,38 @@ impl SnapshotControl {
                 "snapshot export released the chain transition without a snapshot"
             ),
         }
-        encoded
+        let pinned = pinned?;
+        let report = write_core_v2_snapshot(pinned.coins.as_ref(), &pinned.base, sink, stop)?;
+        Ok(Encoded {
+            report,
+            base_hash: pinned.base.base_hash,
+            base_height: pinned.base.base_height,
+            nchaintx: pinned.nchaintx,
+        })
     }
 
-    fn encode_under_view<W: Write>(
+    fn pin_applied_view<'a>(
         &self,
-        sink: &mut W,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<Encoded, SnapshotExportError> {
-        let utxo = self.chainstate.utxo_reader();
-        let view = utxo.lock_stable_view()?;
+        utxo: &'a UtxoReader,
+    ) -> Result<PinnedView<'a>, SnapshotExportError> {
+        if self.chainstate.is_closed_for_recovery() {
+            return Err(ApplyError::Shutdown.into());
+        }
         let snapshot = self.chainstate.snapshot();
         let tip = snapshot.applied.ok_or(SnapshotExportError::NoAppliedTip)?;
         let nchaintx = snapshot
             .chain_tx_count
             .get()
             .ok_or(SnapshotExportError::ChainTxCountUnknown)?;
-        let coins = u64::try_from(view.len())
-            .map_err(|error| SnapshotExportError::Write(std::io::Error::other(error)))?;
-        let report = write_core_v2(
-            &view,
-            &CoreV2Base {
+        let coins = utxo.scan_coin_snapshot().map_err(UtxoError::from)?;
+        Ok(PinnedView {
+            coins,
+            base: CoreV2Base {
                 network: self.network,
                 base_hash: tip.hash,
                 base_height: tip.height,
-                coins_count: coins,
+                coins_count: self.chainstate.coin_stats_handle().snapshot().utxo_count,
             },
-            sink,
-            stop,
-        )?;
-        Ok(Encoded {
-            report,
-            base_hash: tip.hash,
-            base_height: tip.height,
             nchaintx,
         })
     }
@@ -498,6 +502,86 @@ mod tests {
         Ok(())
     }
 
+    // API-33, RCV-19
+    #[test]
+    fn export_never_publishes_a_snapshot_with_a_mismatched_coin_count() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let state = applied_fixture(dir.path())?;
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out)?;
+        let output = out.join("counts.dat");
+        let listener = state.chainstate().coin_stats_handle();
+        let mut stats = listener.snapshot();
+        for count in [199, 201] {
+            stats.utxo_count = count;
+            listener.reset(stats.clone());
+            assert!(matches!(
+                state.snapshots.export_until(&output, &|| false),
+                Err(SnapshotExportError::Codec(
+                    SnapshotError::DeclaredCoinCountMismatch { declared, actual: 200 }
+                )) if declared == count
+            ));
+            assert_eq!(entry_names(&out)?, Vec::<String>::new());
+        }
+        Ok(())
+    }
+
+    // API-33, SYNC-03, SYNC-05
+    #[test]
+    fn export_keeps_the_captured_coins_and_tip_during_a_commit() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let state = applied_fixture(dir.path())?;
+        let chain = state.chainstate();
+        let base = chain
+            .applied_tip_snapshot()
+            .ok_or(TestError::Missing("applied tip"))?;
+        let base_time = chain
+            .block_tree_reader()
+            .read()
+            .node(base.tip_id)
+            .map_err(|_| TestError::Missing("applied tip header"))?
+            .header
+            .time;
+        let block = bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time(
+            base.hash.into(),
+            base_time + 1,
+            base.height + 1,
+        )?;
+        let next_hash = Hash256::from(block.block_hash());
+        let next = BlockImage::from_local(block);
+        let commit = std::cell::OnceCell::new();
+        let mut output = Vec::new();
+        let encoded = state.snapshots.encode_at_applied_tip(&mut output, &|| {
+            commit
+                .get_or_init(|| {
+                    if state.stable_read().try_lock().is_none() {
+                        return Err(TestError::ExpectationFailed("encoder held the transition"));
+                    }
+                    std::thread::scope(|scope| scope.spawn(|| state.apply_block(&next)).join())
+                        .map_err(|_| TestError::ThreadPanicked)?
+                        .map_err(TestError::from)
+                })
+                .is_err()
+        });
+        let advanced = commit.into_inner().ok_or(TestError::Missing("commit"))??;
+        assert_eq!((advanced.height, advanced.hash), (201, next_hash));
+        assert_eq!(chain.coin_stats_handle().snapshot().utxo_count, 201);
+        let encoded = encoded?;
+        assert_eq!(
+            output,
+            include_bytes!("../../../testdata/storage/fixtures/core-v2/core200.dat").as_slice()
+        );
+        assert_eq!((encoded.base_height, encoded.base_hash), (200, base.hash));
+        assert_eq!(encoded.nchaintx, 201);
+        assert_eq!(encoded.report.coins, 200);
+        assert_eq!(
+            encoded.report.txoutset_hash.to_string_be(),
+            "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a"
+        );
+        Ok(())
+    }
+
+    // API-33
     #[test]
     fn interrupted_export_publishes_nothing_and_removes_its_staged_file() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
@@ -520,7 +604,16 @@ mod tests {
         let polls = std::cell::Cell::new(0_u32);
         let stop = || {
             polls.set(polls.get() + 1);
-            polls.get() > 1
+            if polls.get() == 1 {
+                return false;
+            }
+            assert!(matches!(
+                state
+                    .snapshots
+                    .export_until(&out.join("overlap.dat"), &|| false),
+                Err(SnapshotExportError::ExportInProgress)
+            ));
+            true
         };
         let error = state
             .snapshots
@@ -534,6 +627,18 @@ mod tests {
         assert!(matches!(
             SnapshotControlError::from(error),
             SnapshotControlError::Interrupted
+        ));
+        assert_eq!(entry_names(&out)?, Vec::<String>::new());
+        polls.set(0);
+        let expire_before_publish = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 2
+        };
+        assert!(matches!(
+            state
+                .snapshots
+                .export_until(&output, &expire_before_publish),
+            Err(SnapshotExportError::Interrupted)
         ));
         assert_eq!(entry_names(&out)?, Vec::<String>::new());
 

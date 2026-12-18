@@ -19,13 +19,19 @@ retry() {
 
 CURL_FLAGS=(--retry 5 --retry-delay 4 --retry-max-time 600 --connect-timeout 10 --max-time 600 --speed-limit 1024 --speed-time 30)
 
+[[ $# -gt 0 ]] || exit 2
 if [ "$1" = changed ]; then
+  [[ $# == 2 && -n $2 ]] || exit 2
   [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || exit 0
-  retry git fetch -q --depth=1 origin "$GITHUB_BASE_REF" || exit 2
+  [[ ${CI_BASE_SHA:-} =~ ^[[:xdigit:]]{40}$ ]] || exit 2
   changed_file="$(mktemp "${TMPDIR:-/tmp}/ci-changed.XXXXXX")" || exit 2
   trap 'rm -f "$changed_file"' EXIT
-  git diff --name-only FETCH_HEAD HEAD > "$changed_file" || exit 2
-  grep -Eq "$2" "$changed_file"
+  if ! git diff --no-renames --name-only -z "$CI_BASE_SHA" HEAD -- > "$changed_file" 2>/dev/null; then
+    if git cat-file -e "$CI_BASE_SHA^{commit}" 2>/dev/null; then exit 2; fi
+    git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null || exit 2
+    git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$changed_file" || exit 2
+  fi
+  LC_ALL=C grep -zE -e '^(\.github/workflows/ci\.yml|scripts/ci-(setup|pr)\.sh)$' -e "$2" "$changed_file" >/dev/null
   exit
 fi
 
@@ -41,6 +47,9 @@ tool() {
   echo "$3  $d/t.tgz" | sha256sum --check --strict -
   tar -xzf "$d/t.tgz" -C "$d"
   sudo install -m 0755 "$(find "$d" -type f -name "$1" | head -n 1)" "/usr/local/bin/$1"
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    printf '%s\n' /usr/local/bin >> "$GITHUB_PATH"
+  fi
 }
 binary() {
   local d; d="$(mktemp -d)"
@@ -55,7 +64,7 @@ for t in "$@"; do
       retry sudo apt-get update -qq
       retry sudo apt-get install -y -qq cmake libboost-dev libclang-dev mold ripgrep
     fi ;;
-    nextest) tool cargo-nextest "$gh/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a ;;
+    nextest) tool cargo-nextest "$gh/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz" 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
     deny) tool cargo-deny "$gh/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
     mdbook) tool mdbook "$gh/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz" 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7 ;;
     fuzz) tool cargo-fuzz "$gh/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz" b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c ;;

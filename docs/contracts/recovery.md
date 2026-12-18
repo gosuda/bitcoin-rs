@@ -39,13 +39,13 @@ R = (tip, height, CommitId, coins_version, coins, body_extent, undo_extent, refs
 - `height` is the block height as a compact big-endian integer.
 - `CommitId` is a strictly monotonic durable serial advancing on every committed connect and every committed disconnect.
 - `coins_version` equals the current `CommitId` at commit time, never derived from coin contents.
-- `coins` is the authoritative UTXO set in the engine `coins` keyspace (`ColumnFamily::Coins`), keyed by the 32-byte little-endian txid and valued as `UtxoRecord` bytes (`crates/storage/src/coins.rs`).
+- `coins` is the authoritative UTXO set in the engine `coins` keyspace (`ColumnFamily::Coins`). In schema epoch 9, the key alone stores the 32-byte little-endian txid. Each reader MUST validate the key as a `CoinKey` before it decodes the `UtxoRecord` value with that key. The value starts with the output count, not the txid (`crates/storage/src/coins.rs`).
 - `body_extent` and `undo_extent` are the committed durable high-water bounds for body and undo segment files.
 - `refs` maps `(height, block_hash, Body|Undo)` to the durable byte range in the matching segment file.
 - Undo and body references include the block hash, never `height` alone.
 - `historical_checkpoint` optionally names a complete historical checkpoint generation with its generation, `height`, and hash.
 
-`DurableHead` is the persisted form, landed in `crates/storage/src/durable_head.rs` as one versioned, CRC32C-framed row in the `UtxoMeta` family of the chainstate key-value store:
+`DurableHead` is the persisted form, defined in `crates/storage/src/durable_head.rs` as one versioned, CRC32C-framed row in the `UtxoMeta` family of the chainstate key-value store:
 
 ```rust
 struct DurableHead {
@@ -62,7 +62,7 @@ struct DurableHead {
 - Any malformed row MUST fail closed at load instead of decoding to absence.
 - The head record lives in the chainstate key-value store and the ordered protocol is owned by `crates/chain`.
 - One epoch or one disconnect commits one atomic named-family batch.
-- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-19`) when the coin store tracks coin statistics and the batch writes a new durable head, and the script attestation row. Coins and the head commit together. Coin statistics join that batch when the preceding condition holds.
+- The `write_durable_if` receipt covers the head row, the undo rows, the body locator rows, the block-file maximum-height rows, the coin rows, the coin statistics row (`RCV-22`) when the coin store tracks coin statistics and the batch writes a new durable head, and the script attestation row.
 - Appended body bytes and the blocks directory are synced before the batch MAY name them.
 - Coins commit directly in the engine `coins` keyspace in the atomic storage batch.
 - Undo records, body locators, and coin replacements in the batch make the committed tip recoverable.
@@ -103,7 +103,7 @@ The apply owner collects fully verified windows into one epoch:
    - Body locator records.
    - Block-file maximum-height rows.
    - The dirty coin records of the epoch, as puts and deletes in the engine `coins` keyspace (`ColumnFamily::Coins = 11`).
-   - The coin statistics row (`RCV-19`), when the coin store tracks coin statistics and the batch writes a new durable head.
+   - The coin statistics row (`RCV-22`), when the coin store tracks coin statistics and the batch writes a new durable head.
    Wait for durable batch completion.
    A successful commit on this batch makes prior deferred body-index writes on the same store durable with the head.
 5. Mark the committed coin records clean in the resident coin cache (`CoinCache`). When the batch wrote the coin statistics row, add the coin statistics change of the batch to the coin statistics listener. A failed or ambiguous batch drops all dirty coin records.
@@ -282,6 +282,9 @@ The crash and error points produce exactly these results:
 - The checkpoint header formats in "Checkpoint header artifact and side branches" are approved same-schema exceptions.
 - An incompatible datadir returns `incompatible_schema` at open.
 - Rejected authoritative data is not reset or upgraded in place.
+- The node accepts only schema epoch 9. It MUST refuse an epoch 8 datadir before it opens the authoritative stores. It MUST NOT try a second coin format on a decode error.
+- For [offline conversion from epoch 8 to 9](../policies/db-migration.md#epoch-8-to-9-conversion), stop the node and use an empty or absent target. The source and target MUST be disjoint. Neither can contain the other. The converter MUST leave the source unchanged.
+- In the live chainstate and each ordinary and historical checkpoint image, the converter MUST validate each 32-byte coin key against the old value's txid prefix. It MUST validate the remaining record with that key and preserve those bytes under the same key. The target row count and digest MUST match the converted source rows. A failure MUST prevent publication of the target `CURRENT_SCHEMA`.
 - Epoch 6 durable-head frame v4 keeps its length and checksum algorithm. The checksum covers the status area. The guarded retirement write recomputes the checksum in the same frame. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
 - As a same-schema admission exception, a finalized head can retire its status in the same frame only after the ordinary checkpoint image verifies at the durable tip, the anchor matches the applied ancestry, and the canonical script attestation satisfies the requested validation mode. The guarded write MUST preserve the canonical head identity and MUST NOT upgrade attestation.
 - A fresh replay uses a separately named directory with explicit resync instructions.
@@ -303,6 +306,7 @@ The crash and error points produce exactly these results:
 - The durable root and the ordered atomic commit protocol are the only recovery authority.
 - Checkpoints are created as a maintenance and export mechanism, published under the generation protocol (manifest, `CURRENT`, sync, rename).
 - Checkpoints do not write a standalone UTXO snapshot file; coins reside directly in the cloned `coins` column family in the engine image.
+- An offline conversion MUST recompute the engine artifact for each converted image and the digest of its rewritten manifest. Before it rebinds `CURRENT` or a historical reference in the durable head, it MUST match the source root, generation, and manifest digest. It MUST sync the converted images, manifests, and references before it publishes the target schema marker.
 - No code path treats a checkpoint as chainstate authority.
 - State restoration uses the accepted checkpoint plus its certified committed suffix replayed from canonical block files and undo records.
 - `install_engine_checkpoint` compares checkpoint and live engine rows in key order. It copies only missing rows from the `UndoData`, `BlockBodies`, and `Coins` families. It validates each image coin key. It skips undo and body locator rows below the prune line and leaves the durable head unchanged.
@@ -313,7 +317,7 @@ The crash and error points produce exactly these results:
 - `CURRENT_SCHEMA` is the authoritative chainstate schema version.
 - `CURRENT_SCHEMA` increments only when the durable root format changes.
 - The fee estimator carries its own estimator-owned version.
-- The P2P discovery store its own discovery-owned version.
+- The P2P discovery store carries its own discovery-owned version.
 - The index carries its own durability marker (`[0x00, b'V']`, currently row-format 11) with full-reset rebuild on mismatch.
 - None of these increment `CURRENT_SCHEMA`.
 - A missing or unknown owner-local version never fails node startup.
@@ -416,7 +420,7 @@ The crash and error points produce exactly these results:
 - Field limits: `source` is 1 to 64 bytes, `reason` is 1 to 512 bytes, and `detail` is at most 1024 bytes. No field holds a control character. `block_hash` is 64 lowercase hex digits. The read and the write check these limits. A set cleans the text of its evidence before it writes. It cuts `source`, `reason`, and `detail` at the limit on a character boundary, and it replaces each control character with a space. It gives an empty `source` or `reason` the text `unspecified`. Thus a report with unclean text still quarantines the node. A set does not repair `block_hash`: the RPC refuses a malformed `blockhash` before any state changes (`API-39`).
 - Proof: `recovery_evidence::tests::consensus_quarantine_record_survives_reopen_until_cleared`, `unreadable_consensus_quarantine_record_never_reads_as_clear`, and `consensus_quarantine_evidence_is_bounded` check the codec. `quarantine::tests::a_set_refused_by_a_record_already_on_disk_publishes_that_record` checks the re-read after a failed set. `quarantine::tests::a_set_whose_record_cannot_be_written_still_quarantines_the_node` checks that a failed write leaves the node quarantined. `quarantine::tests::the_next_set_writes_the_held_record_and_keeps_its_evidence` checks the retry. `quarantine::tests::a_clear_ends_a_quarantine_whose_record_was_never_written` checks the clear. `quarantine::tests::retry_unsaved_keeps_the_quarantine_until_the_fault_clears_and_then_writes_the_record` checks the retry of the held record and its survival of a restart. `maintenance::tests::maintenance_writes_an_unsaved_quarantine_record_once_the_fault_clears` checks the retry at the maintenance tick. `lifecycle::tests::teardown_writes_a_quarantine_record_that_could_not_be_written_when_the_set_answered` checks the last write at teardown through the node lifecycle owner. `lifecycle::tests::a_quarantine_set_whose_record_cannot_be_written_stays_set_and_the_next_set_writes_it` checks the `-32603` answer, the `unsaved_record` field, the refusal of a template, and the retry through the node lifecycle owner. `lifecycle::tests::consensus_quarantine_survives_teardown_and_reopen_and_its_clear_is_durable` checks teardown, reopen, a refused first template, a durable clear, and a corrupt record through the node lifecycle owner. `recovery_evidence::tests::cleaned_evidence_always_passes_the_record_check_and_valid_evidence_is_unchanged` and `quarantine::tests::a_set_with_unclean_text_still_quarantines_with_cleaned_evidence` check the cleaning. `recovery_evidence::tests::the_record_that_is_already_on_disk_can_be_written_again_and_a_different_one_cannot` and `quarantine::tests::a_failed_write_adopts_a_different_record_on_disk_but_not_its_own_unsynced_record` check the repeated write and the classification of a failed write.
 - Proof gap: the module injects a directory-sync failure only for the marker. No test makes the directory sync fail for the quarantine record. Thus no test observes the repeated directory sync or a clear whose directory sync fails. No test takes a real write through the case of a record that is on disk but not synced.
-### `RCV-19`: Coin statistics row
+### `RCV-22`: Coin statistics row
 
 - The coin statistics row is derived data. It is not a chain authority.
 - When the node tracks coin statistics, a batch that writes a new durable head MUST write one coin statistics row in the same atomic batch. Connect batches and disconnect batches write the row.
@@ -538,5 +542,5 @@ The crash and error points produce exactly these results:
 
 ## Vocabulary
 
-Terms used above are defined in [`../../CONCEPTS.md`](../../CONCEPTS.md): ordered commit protocol, durable root, `DurableHead`, `CommitId`, `CapabilityState`.
+Shared project vocabulary lives in [`../../CONCEPTS.md`](../../CONCEPTS.md). This contract defines the ordered commit protocol, the durable root, `DurableHead`, and `CommitId` where they first appear; `CapabilityState` is defined in `crates/index/src/capabilities.rs`.
 

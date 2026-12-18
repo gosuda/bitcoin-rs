@@ -2,11 +2,19 @@ use parking_lot::RwLock;
 
 use std::path::Path;
 
+#[cfg(feature = "silent-payments")]
+use crate::types::TweakIndexError;
 use crate::{
     ConsumerCursorUpdate, IndexCapabilities, IndexError, IndexWatermark, IndexWatermarks,
     IndexWriteFence, IndexWriter, PreparedBatch, PreparedBlock, SpentCoins,
 };
+#[cfg(feature = "silent-payments")]
+use bitcoin_rs_consensus::BlockRuleContext;
+#[cfg(feature = "silent-payments")]
+use bitcoin_rs_consensus::primitives::BlockImage;
 use bitcoin_rs_storage::ColumnFamily;
+#[cfg(feature = "silent-payments")]
+use bitcoin_rs_storage::CommittedBlock;
 
 pub struct TxLookupAttachment<'a> {
     pub headers: &'a [&'a [u8; crate::types::HEADER_ROW_SIZE]],
@@ -37,6 +45,21 @@ pub struct CompactFilterAttachment<'a> {
 
 pub trait TxIndexWriter: Send + Sync {
     fn fenced_watermarks(&self) -> Result<(IndexWriteFence, IndexWatermarks), IndexError>;
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks_watermark(&self) -> Result<Option<IndexWatermark>, TweakIndexError>;
+    #[cfg(feature = "silent-payments")]
+    fn commit_block_tweaks(
+        &self,
+        block: &CommittedBlock,
+        image: &BlockImage,
+        rules: BlockRuleContext,
+        taproot_active: bool,
+    ) -> Result<IndexWatermark, TweakIndexError>;
+    #[cfg(feature = "silent-payments")]
+    fn rollback_block_tweaks(
+        &self,
+        current: IndexWatermark,
+    ) -> Result<Option<IndexWatermark>, TweakIndexError>;
     fn prepare_block_with_spent_scripts(
         &self,
         capabilities: IndexCapabilities,
@@ -98,7 +121,6 @@ pub trait TxIndexWriter: Send + Sync {
         cursor: ConsumerCursorUpdate<'_>,
         spent_scripts: &dyn SpentCoins,
     ) -> Result<(), IndexError>;
-
     fn reset_capabilities(&self, capabilities: IndexCapabilities) -> Result<(), IndexError>;
     fn reset_unpublished_script_live(&self) -> Result<bool, IndexError>;
     fn anchor_watermark(
@@ -119,12 +141,47 @@ pub trait TxIndexWriter: Send + Sync {
     }
 }
 
+pub(crate) trait ReconcileWriter: TxIndexWriter {
+    fn filter_header_for(&self, block: IndexWatermark) -> Result<Option<[u8; 32]>, IndexError>;
+    fn retain_replayed_filter(
+        &self,
+        fence: IndexWriteFence,
+        block: PreparedBlock,
+        previous: [u8; 32],
+    ) -> Result<(), IndexError>;
+}
+
 impl<S> TxIndexWriter for RwLock<IndexWriter<S>>
 where
     S: bitcoin_rs_storage::KvStore + Send + Sync + 'static,
 {
     fn fenced_watermarks(&self) -> Result<(IndexWriteFence, IndexWatermarks), IndexError> {
         self.write().fenced_watermarks()
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks_watermark(&self) -> Result<Option<IndexWatermark>, TweakIndexError> {
+        self.read().block_tweaks_watermark()
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn commit_block_tweaks(
+        &self,
+        block: &CommittedBlock,
+        image: &BlockImage,
+        rules: BlockRuleContext,
+        taproot_active: bool,
+    ) -> Result<IndexWatermark, TweakIndexError> {
+        self.write()
+            .commit_block_tweaks(block, image, rules, taproot_active)
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn rollback_block_tweaks(
+        &self,
+        current: IndexWatermark,
+    ) -> Result<Option<IndexWatermark>, TweakIndexError> {
+        self.write().rollback_block_tweaks(current)
     }
 
     fn prepare_block_with_spent_scripts(

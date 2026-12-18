@@ -31,12 +31,8 @@ impl CoinCommitment {
         for item in rows {
             let (key_bytes, value) = item.map_err(UtxoError::Storage)?;
             let key = CoinKey::from_slice(&key_bytes)?;
-            let record = UtxoRecord::from_encoded(value.into_boxed_slice())?;
+            let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
             let txid = record.txid();
-            let txid_le = txid.to_le_bytes();
-            if key.as_bytes() != &txid_le {
-                return Err(UtxoError::CorruptRecord);
-            }
             let mut outputs: Vec<_> = record.outputs().collect();
             outputs.sort_unstable_by_key(|output| output.vout);
             for output in outputs {
@@ -48,7 +44,7 @@ impl CoinCommitment {
                     height: output.height,
                     coinbase: output.coinbase,
                 });
-                hasher.add(txid_le, output, snapshot_height)?;
+                hasher.add(key.0, output, snapshot_height)?;
             }
         }
         Ok(Self {
@@ -186,19 +182,14 @@ fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
-fn decode_row(txid: Hash256, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
-    let Some(bytes) = row else {
-        return Ok(None);
-    };
-    let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-        StorageError::IncompatibleData(format!("coin row is not a valid UTXO record: {error:?}"))
-    })?;
-    if record.txid() != txid {
-        return Err(StorageError::IncompatibleData(
-            "coin row txid does not match its key".to_owned(),
-        ));
-    }
-    Ok(Some(record))
+fn decode_row(key: &CoinKey, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+    row.map(|bytes| UtxoRecord::from_encoded(key, bytes.as_ref().into()))
+        .transpose()
+        .map_err(|error| {
+            StorageError::IncompatibleData(format!(
+                "coin row is not a valid UTXO record: {error:?}"
+            ))
+        })
 }
 
 fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
@@ -411,8 +402,8 @@ impl CoinStore {
                     record_stats_change(
                         &mut stats,
                         txid,
-                        decode_row(txid, before.as_ref())?.as_ref(),
-                        decode_row(txid, record.as_ref())?.as_ref(),
+                        decode_row(key, before.as_ref())?.as_ref(),
+                        decode_row(key, record.as_ref())?.as_ref(),
                     );
                     Ok::<_, StorageError>(stats)
                 })
@@ -901,35 +892,32 @@ mod commitment_tests {
     }
 
     #[test]
-    fn commitment_validates_key_record_integrity_and_length() {
+    fn commitment_uses_the_whole_key_and_rejects_malformed_rows() {
         let txid = Hash256::from_le_bytes(&[5_u8; 32]);
-        let valid_record = UtxoRecord::from_owned_outputs(txid, &[output(0)]).expect("record");
-        let valid_key = txid.to_le_bytes().to_vec();
-        let valid_val = valid_record.bytes().to_vec();
+        let record = UtxoRecord::from_owned_outputs(txid, &[output(0)]).expect("record");
+        let original = engine_with(&record).commitment(10, None).expect("original");
+        let mut other_key = txid.to_le_bytes();
+        other_key[31] ^= 1;
+        let moved = CoinCommitment::from_rows(
+            [Ok((other_key.to_vec(), record.bytes().to_vec()))],
+            10,
+            None,
+        )
+        .expect("same outputs under a different txid");
+        assert_ne!(original.hash_serialized, moved.hash_serialized);
+        assert_ne!(original.stats.muhash, moved.stats.muhash);
 
-        let control_rows = vec![Ok((valid_key.clone(), valid_val.clone()))];
-        assert!(CoinCommitment::from_rows(control_rows, 10, None).is_ok());
-
-        let mut miskeyed = valid_key.clone();
-        miskeyed[0] ^= 0xff;
-        let miskeyed_rows = vec![Ok((miskeyed, valid_val.clone()))];
-        assert!(matches!(
-            CoinCommitment::from_rows(miskeyed_rows, 10, None),
-            Err(UtxoError::CorruptRecord)
-        ));
-
-        let short_key = vec![5_u8; 31];
-        let invalid_len_rows = vec![Ok((short_key, valid_val.clone()))];
-        assert!(matches!(
-            CoinCommitment::from_rows(invalid_len_rows, 10, None),
-            Err(UtxoError::Storage(StorageError::InvalidOperation(_)))
-        ));
+        for len in [31, 33] {
+            let rows = [Ok((vec![5_u8; len], record.bytes().to_vec()))];
+            assert!(matches!(
+                CoinCommitment::from_rows(rows, 10, None),
+                Err(UtxoError::Storage(StorageError::InvalidOperation(_)))
+            ));
+        }
 
         let store = Arc::new(MemoryKvStore::new());
-        let mut bad_key = txid.to_le_bytes().to_vec();
-        bad_key[0] ^= 0xaa;
         store
-            .put(ColumnFamily::Coins, &bad_key, &valid_val)
+            .put(ColumnFamily::Coins, &txid.to_le_bytes(), &[0xff; 3])
             .expect("put");
         let coin_store = CoinStore::open(store, 1 << 20);
         assert!(matches!(

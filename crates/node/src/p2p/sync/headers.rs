@@ -6,8 +6,7 @@ use super::HeaderRequestKind;
 use super::HeaderRequestState;
 use super::LOCATOR_MAX_ENTRIES;
 use super::chain::HeaderAdmission;
-use super::frontier::ChainFrontier;
-use super::frontier::SyncFrontier;
+use super::frontier::{ChainFrontier, SyncFrontier, UsablePeer};
 use super::headers_presync::HeaderAnchor;
 use super::headers_presync::HeaderSyncError;
 use super::headers_presync::HeadersSyncPhase;
@@ -68,7 +67,11 @@ impl BlockSync {
         });
     }
 
-    pub(super) fn drain_inbound_headers(&self) {
+    pub(super) fn drain_inbound_headers(
+        &self,
+    ) -> smallvec::SmallVec<[PeerSource; MAX_HEADER_BATCHES_PER_TICK]> {
+        let mut embedded = smallvec::SmallVec::new();
+        let mut responses = smallvec::SmallVec::<[PeerSource; MAX_HEADER_BATCHES_PER_TICK]>::new();
         let mut total_headers = 0_usize;
         let mut credit_refresh_needed = false;
         let mut direct_fetch: Vec<(PeerSource, Hash256)> = Vec::new();
@@ -84,6 +87,11 @@ impl BlockSync {
             else {
                 break;
             };
+            if wire_response {
+                responses.extend(source);
+            } else {
+                embedded.extend(source);
+            }
             let batch_len = headers.len();
             total_headers = total_headers.saturating_add(batch_len);
             if source.is_some_and(|source| !self.peer_table.is_current(source)) {
@@ -141,6 +149,8 @@ impl BlockSync {
             );
         }
         self.post_headers_drain(credit_refresh_needed, direct_fetch, total_headers);
+        self.header_ingress.finish(&responses);
+        embedded
     }
 
     fn handle_header_admission(
@@ -260,6 +270,13 @@ impl BlockSync {
 
     fn drain_block_announcements(&self) {
         let pending = std::mem::take(&mut *self.block_announcements.lock());
+        self.process_block_announcements(pending);
+    }
+
+    fn process_block_announcements(
+        &self,
+        pending: hashbrown::HashMap<PeerSource, BlockAnnouncement>,
+    ) {
         if pending.is_empty() {
             return;
         }
@@ -279,7 +296,19 @@ impl BlockSync {
                 }
                 announcement = BlockAnnouncement::HeadersOnly;
             }
-            if self.scheduler.lock().header_request().is_some() {
+            let pending = {
+                let scheduler = self.scheduler.lock();
+                let now = Instant::now();
+                scheduler
+                    .header_request()
+                    .is_some_and(|request| request.is_live(now))
+                    || scheduler
+                        .headers_sync
+                        .get(&source)
+                        .and_then(|owned| owned.request)
+                        .is_some_and(|request| request.is_live(now))
+            };
+            if pending {
                 deferred.push((source, announcement));
             } else {
                 self.request_headers_from(Some(source));
@@ -568,20 +597,28 @@ impl BlockSync {
         self.send_getheaders(source, header_height, target_height, self.build_locator());
     }
 
+    pub(super) fn request_ready_headers(
+        &self,
+        peer: &UsablePeer,
+        header_height: u32,
+    ) -> GetheadersOutcome {
+        if !header_probe_eligible(&peer.info) {
+            return GetheadersOutcome::Suppressed;
+        }
+        self.send_getheaders(
+            peer.source,
+            header_height,
+            headers_target_height(peer.headers_horizon, Some(&peer.info)),
+            self.build_locator(),
+        )
+    }
+
     pub(super) fn request_headers_from_eligible(&self) {
-        let required = bitcoin::p2p::ServiceFlags::NETWORK.to_u64()
-            | bitcoin::p2p::ServiceFlags::WITNESS.to_u64();
         let source = self
             .peer_table
-            .sessions()
+            .usable_peers()
             .into_iter()
-            .filter(|session| {
-                !session.lease.is_cancelled()
-                    && session
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.services & required == required)
-            })
+            .filter(|session| session.info.as_ref().is_some_and(header_probe_eligible))
             .min_by_key(|session| session.endpoint)
             .map(|session| session.lease.source(session.endpoint));
         self.request_headers_from(source);
@@ -1217,6 +1254,12 @@ impl SchedulerState {
     }
 }
 
+fn header_probe_eligible(info: &PeerInfo) -> bool {
+    let required =
+        bitcoin::p2p::ServiceFlags::NETWORK.to_u64() | bitcoin::p2p::ServiceFlags::WITNESS.to_u64();
+    info.services & required == required
+}
+
 fn headers_target_height(horizon: Option<u32>, info: Option<&PeerInfo>) -> i32 {
     let claimed = info.map_or(i32::MAX, |info| info.best_known_height);
     match horizon {
@@ -1236,9 +1279,12 @@ fn presync_salt() -> [u8; 16] {
 mod stale_tip_routing_tests {
     use super::super::BlockSync;
     use super::super::test_support::fixture_endpoint;
+    use crate::test_support::TestResult;
+    use bitcoin::hashes::Hash as _;
     use bitcoin_rs_chain::chain::{BlockTree, NodeStatus};
     use bitcoin_rs_consensus::header_rules::ChainWork;
     use bitcoin_rs_consensus::primitives::{Hash256, Network};
+    use bitcoin_rs_p2p::{InboundHeaders, Message};
     use std::sync::Arc;
 
     fn routing_sync(
@@ -1332,6 +1378,248 @@ mod stale_tip_routing_tests {
         tree
     }
 
+    // P2P-12, SYNC-03
+    #[test]
+    fn missing_parent_probe_skips_address_fetch_connections() -> TestResult {
+        use bitcoin_rs_p2p::test_support::{address_fetch_channel, synthetic_peer, test_addr};
+
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, _headers) = routing_sync(regtest_tree_with_main(), floor);
+        let addr = test_addr(18440, 0)?;
+        let (fetch, incoming) = address_fetch_channel();
+        peers.register(addr, fetch.clone());
+        assert!(peers.publish_info(addr, &fetch, synthetic_peer(addr, 8)));
+        sync.request_headers_from_eligible();
+        assert!(incoming.is_empty());
+        let (_regular, relay) = connected_peer(&peers, 18441, 8);
+        sync.request_headers_from_eligible();
+        assert!(matches!(relay.try_recv()?, Message::GetHeaders(_)));
+        assert!(incoming.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_exchange_once_per_connection_despite_equal_or_stale_height() -> TestResult {
+        let tree = regtest_tree_with_main();
+        let tip = tree.tip().ok_or("missing local tip")?;
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, headers_tx) = routing_sync(tree, floor);
+        let (other, other_rx) = connected_peer(&peers, 18448, 2);
+        sync.on_peer_ready(other);
+        sync.tick();
+        assert!(matches!(other_rx.try_recv()?, Message::GetHeaders(_)));
+
+        let mut previous = None;
+        for height in [2, 1, -1] {
+            let (source, rx) = connected_peer(&peers, 18449, height);
+            if let Some(stale) = previous {
+                sync.on_peer_ready(stale);
+                sync.tick();
+                assert!(rx.is_empty(), "a stale event cannot target its replacement");
+            }
+            sync.on_peer_ready(source);
+            sync.on_peer_ready(source);
+            sync.tick();
+            let Message::GetHeaders(request) = rx.try_recv()? else {
+                panic!("the new link must discover the fork even with another request live");
+            };
+            assert_eq!(
+                request
+                    .locator_hashes
+                    .first()
+                    .map(|hash| *hash.as_byte_array()),
+                Some(*tip.hash.as_byte_array())
+            );
+            assert_eq!(
+                request
+                    .locator_hashes
+                    .last()
+                    .map(|hash| *hash.as_byte_array()),
+                Some(*Network::Regtest.genesis_block_hash().as_byte_array())
+            );
+            assert!(rx.is_empty());
+            headers_tx.send(InboundHeaders {
+                headers: vec![Network::Regtest.genesis_block().header],
+                source: Some(source),
+                wire_response: true,
+            })?;
+            sync.tick();
+            sync.on_peer_ready(source);
+            sync.tick();
+            assert!(
+                rx.is_empty(),
+                "a completed exchange must not rearm on a duplicate event"
+            );
+            previous = Some(source);
+        }
+        assert!(other_rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_exchange_empty_answers_pace_but_do_not_lose_a_later_inv() -> TestResult {
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, headers_tx) = routing_sync(regtest_tree_with_main(), floor);
+        let (first, first_rx) = connected_peer(&peers, 18453, 2);
+        let (second, second_rx) = connected_peer(&peers, 18454, 2);
+        for (source, rx) in [(first, &first_rx), (second, &second_rx)] {
+            sync.on_peer_ready(source);
+            sync.tick();
+            assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
+            headers_tx.send(InboundHeaders {
+                headers: vec![],
+                source: Some(source),
+                wire_response: true,
+            })?;
+        }
+        sync.tick();
+        sync.announce_block(second, Hash256::from_le_bytes(&[0x44; 32]));
+        sync.tick();
+        assert!(first_rx.is_empty() && second_rx.is_empty());
+        for source in [first, second] {
+            {
+                let mut scheduler = sync.scheduler.lock();
+                let request = scheduler
+                    .headers_sync
+                    .get_mut(&source)
+                    .and_then(|owned| owned.request.as_mut())
+                    .ok_or("missing empty answer pacing deadline")?;
+                request.requested_at = std::time::Instant::now()
+                    .checked_sub(request.timeout())
+                    .ok_or("test instant underflow")?;
+            }
+            sync.tick();
+            assert!(first_rx.is_empty());
+            if source == first {
+                assert!(second_rx.is_empty());
+            }
+        }
+        assert!(matches!(second_rx.try_recv()?, Message::GetHeaders(_)));
+        sync.tick();
+        assert!(second_rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_exchange_discovers_equal_and_heavier_rejoining_forks() -> TestResult {
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        for (claim, last) in [(2, 102), (1, 103)] {
+            let (sync, peers, headers_tx) = routing_sync(regtest_tree_with_main(), floor);
+            let (source, rx) = connected_peer(&peers, 18450, claim);
+            sync.on_peer_ready(source);
+            sync.tick();
+            assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
+
+            let mut prev = Network::Regtest.genesis_block().block_hash();
+            let mut headers = Vec::new();
+            for height in 101..=last {
+                let header =
+                    bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_header(prev, height)?;
+                prev = header.compute_hash();
+                headers.push(header);
+            }
+            headers_tx.send(InboundHeaders {
+                headers,
+                source: Some(source),
+                wire_response: true,
+            })?;
+            sync.tick();
+            let fork = Hash256::from(prev);
+            assert!(sync.chain.block_tree().lookup(fork).is_some());
+            if last == 103 {
+                assert_eq!(sync.chain.chain_tip().ok_or("missing fork tip")?.hash, fork);
+                assert!(
+                    rx.try_iter()
+                        .any(|message| matches!(message, Message::GetData(_)))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ready_exchange_requires_published_header_services_on_inbound_links() -> TestResult {
+        use bitcoin::p2p::ServiceFlags;
+        use bitcoin_rs_p2p::test_support::{message_channel, synthetic_peer, test_addr};
+
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), floor);
+        let addr = test_addr(18455, 0)?;
+        for services in [
+            ServiceFlags::NETWORK,
+            ServiceFlags::WITNESS,
+            ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        ] {
+            let (tx, rx) = message_channel();
+            let lease = bitcoin_rs_p2p::PeerLease::new_inbound(tx);
+            peers.register(addr, lease.clone());
+            let source = lease.source(addr.endpoint());
+            sync.on_peer_ready(source);
+            let mut info = synthetic_peer(addr, 2);
+            info.inbound = true;
+            info.services = services.to_u64();
+            peers.publish_info(addr, &lease, info);
+            sync.tick();
+            assert!(
+                rx.is_empty(),
+                "an event before publication is not readiness"
+            );
+            sync.on_peer_ready(source);
+            sync.tick();
+            if services == (ServiceFlags::NETWORK | ServiceFlags::WITNESS) {
+                assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
+            }
+            assert!(rx.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ready_exchange_skips_disabled_sessions_before_and_after_notification() -> TestResult {
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), floor);
+        for disable_first in [true, false] {
+            let (source, rx) = connected_peer(&peers, 18451, 2);
+            let lease = peers.lease_source(source).ok_or("missing peer lease")?;
+            if disable_first {
+                lease.cancel();
+            }
+            sync.on_peer_ready(source);
+            if !disable_first {
+                lease.cancel();
+            }
+            sync.tick();
+            assert!(rx.is_empty(), "network disable cancels the exchange");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ready_exchange_retries_a_saturated_outbound_budget() -> TestResult {
+        use bitcoin_rs_p2p::connection::SharedOutboundBudget;
+        use bitcoin_rs_p2p::test_support::{hog, message_channel, synthetic_peer};
+
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), floor);
+        let aggregate = Arc::new(SharedOutboundBudget::with_limits(512, 0));
+        let hold = hog(&aggregate, 512);
+        let (tx, rx) = message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new(tx).with_shared_budget(&aggregate);
+        let endpoint = bitcoin_rs_p2p::PeerEndpoint::Ip(([127, 0, 0, 1], 18452).into());
+        peers.register(endpoint, lease.clone());
+        peers.publish_info(endpoint, &lease, synthetic_peer(endpoint.into(), 2));
+        let source = lease.source(Some(endpoint));
+        sync.on_peer_ready(source);
+        sync.tick();
+        assert!(peers.is_current(source) && rx.is_empty());
+        drop(hold);
+        sync.tick();
+        assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
+        sync.tick();
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
     // P2P-07
     #[test]
     fn known_block_does_not_hide_a_new_announcement_before_the_drain() {
@@ -1406,6 +1694,99 @@ mod stale_tip_routing_tests {
             Ok(crate::p2p::Message::GetHeaders(_))
         ));
         assert!(rx.try_recv().is_err());
+        assert!(sync.block_announcements.lock().is_empty());
+    }
+
+    // P2P-07
+    #[test]
+    fn deferred_headers_preserve_later_known_tip_credit_with_or_without_another_unknown() {
+        for mixed in [false, true] {
+            let (sync, peers, _headers_tx) =
+                routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+            let (owner, owner_rx) = connected_peer(&peers, 18448, 2);
+            let (source, rx) = connected_peer(&peers, 18449, 2);
+            let genesis = Hash256::from(Network::Regtest.genesis_block().block_hash());
+            let tip = sync
+                .chain
+                .chain_tip()
+                .unwrap_or_else(|| panic!("tree has a tip"))
+                .hash;
+            let credited = |hash| {
+                peers.sessions().iter().any(|peer| {
+                    peer.lease.source(peer.endpoint) == source
+                        && peer.all_demonstrated_tips().contains(&hash)
+                })
+            };
+            sync.request_headers_from(Some(owner));
+            assert!(matches!(
+                owner_rx.try_recv(),
+                Ok(crate::p2p::Message::GetHeaders(_))
+            ));
+            sync.announce_block(source, genesis);
+            sync.announce_block(source, Hash256::from_le_bytes(&[42; 32]));
+            sync.drain_block_announcements();
+            assert!(credited(genesis));
+            assert!(!credited(tip));
+            assert_eq!(sync.scheduler.lock().header_request_owner, Some(owner));
+            assert!(rx.try_recv().is_err());
+
+            if mixed {
+                let earlier = std::mem::take(&mut *sync.block_announcements.lock());
+                sync.announce_block(source, tip);
+                sync.announce_block(source, Hash256::from_le_bytes(&[43; 32]));
+                sync.process_block_announcements(earlier);
+                assert!(!credited(tip));
+            } else {
+                sync.announce_block(source, tip);
+            }
+            sync.drain_block_announcements();
+            assert!(credited(tip));
+            assert_eq!(sync.scheduler.lock().header_request_owner, Some(owner));
+            assert!(rx.try_recv().is_err());
+            assert!(owner_rx.try_recv().is_err());
+
+            sync.clear_header_request_for(owner);
+            sync.drain_block_announcements();
+            assert_eq!(sync.scheduler.lock().header_request_owner, Some(source));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(crate::p2p::Message::GetHeaders(_))
+            ));
+            assert!(rx.try_recv().is_err());
+            assert!(sync.block_announcements.lock().is_empty());
+        }
+    }
+
+    // P2P-07
+    #[test]
+    fn unknown_announcers_take_turns_after_header_request_release() {
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let (a, a_rx) = connected_peer(&peers, 18448, 2);
+        let (b, b_rx) = connected_peer(&peers, 18449, 2);
+        sync.announce_block(a, Hash256::from_le_bytes(&[42; 32]));
+        sync.announce_block(b, Hash256::from_le_bytes(&[43; 32]));
+        sync.drain_block_announcements();
+
+        let (first, second, waiting_rx) = match (a_rx.try_recv(), b_rx.try_recv()) {
+            (Ok(crate::p2p::Message::GetHeaders(_)), Err(_)) => (a, b, &b_rx),
+            (Err(_), Ok(crate::p2p::Message::GetHeaders(_))) => (b, a, &a_rx),
+            _ => panic!("exactly one announcer must receive getheaders"),
+        };
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(first));
+        sync.drain_block_announcements();
+        assert!(a_rx.try_recv().is_err());
+        assert!(b_rx.try_recv().is_err());
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(first));
+
+        sync.clear_header_request_for(first);
+        sync.drain_block_announcements();
+        assert!(matches!(
+            waiting_rx.try_recv(),
+            Ok(crate::p2p::Message::GetHeaders(_))
+        ));
+        assert_eq!(sync.scheduler.lock().header_request_owner, Some(second));
+        assert!(a_rx.try_recv().is_err());
+        assert!(b_rx.try_recv().is_err());
         assert!(sync.block_announcements.lock().is_empty());
     }
 

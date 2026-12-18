@@ -2442,30 +2442,10 @@ mod tests {
         Ok(())
     }
 
-    use crate::chain::regtest_fixture;
+    use crate::test_fixtures::witness_child;
     use crate::test_support::MemoryBodies;
-    use bitcoin_rs_consensus::primitives::encode::double_sha256;
     use bitcoin_rs_storage::block_body::BlockBodyStore;
     use bitcoin_rs_storage::utxo::UtxoSet;
-
-    fn witness_child(
-        parent: bitcoin_rs_consensus::primitives::BlockHash,
-        height: u32,
-    ) -> Result<Block, regtest_fixture::RegtestFixtureError> {
-        let mut coinbase = regtest_fixture::coinbase(height);
-        coinbase.inputs[0].witness = Witness::from_stack(vec![vec![0; 32]]);
-        let commitment = double_sha256(&[0; 64]);
-        coinbase.outputs.push(TxOut {
-            value: Amount::ZERO,
-            script_pubkey: [
-                vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed],
-                commitment.as_byte_array().to_vec(),
-            ]
-            .concat()
-            .into(),
-        });
-        regtest_fixture::mined_block_with_prev_hash(parent, height, vec![coinbase])
-    }
 
     #[test]
     fn preserved_witness_body_is_bound_before_commit_and_disconnect_keeps_exact_bytes() -> TestResult
@@ -3221,7 +3201,6 @@ struct BlockOutcomeInputs<'a, 'b> {
 struct PersistedPayload {
     undo_record: UndoRecord,
     tip: TipSnapshot,
-    block_bytes: bytes::Bytes,
     block_connected_dur: std::time::Duration,
 }
 
@@ -3244,20 +3223,14 @@ fn persist_payload(
     );
     metrics::histogram!("node.apply_block.undo_persist_seconds")
         .record(undo_encode_started.elapsed().as_secs_f64());
-    let block_bytes: bytes::Bytes = {
-        let needs_body =
-            input.handles.block_body_store.is_some() || input.handles.capture_block_bytes;
-        if needs_body {
-            input.payload.bytes().clone()
-        } else {
-            bytes::Bytes::new()
-        }
-    };
-
     let block_body_persist_started = quanta::Instant::now();
     let block_body_persist_result = match &input.handles.block_body_store {
         Some(store) => store
-            .persist_block_body_value(input.height, input.block_hash, block_bytes.clone())
+            .persist_block_body_value(
+                input.height,
+                input.block_hash,
+                input.payload.bytes().clone(),
+            )
             .map_err(ApplyError::BlockBodyPersistence),
         None => Ok(()),
     };
@@ -3278,7 +3251,6 @@ fn persist_payload(
     Ok(PersistedPayload {
         undo_record,
         tip,
-        block_bytes,
         block_connected_dur,
     })
 }
@@ -3334,19 +3306,14 @@ fn finish_block_outcome(
         total_us = total_dur.as_micros(),
         "apply_block: profile"
     );
-    let raw_txs = handles.capture_rawtx.then(|| {
-        (0..input.payload.tx_count())
-            .map(|index| input.payload.tx(index).span_bytes().to_vec())
-            .collect::<Vec<_>>()
-    });
     let outcome = ConnectOutcome {
         tip: persisted.tip,
         commit_id: 0,
         height: input.height,
         hash: input.block_hash,
         txids: input.txids,
-        block_bytes: persisted.block_bytes,
-        raw_txs,
+        block_bytes: bytes::Bytes::new(),
+        raw_txs: None,
         committed_facts: None,
     };
     (outcome, persisted.undo_record)
@@ -3439,6 +3406,7 @@ impl Publication<'_, '_, '_> {
                     outcome.tip = receipt.certify(outcome.tip);
                 }
                 outcome.commit_id = commit_id;
+                outcome.capture_payload(handles, image);
                 outcome.committed_facts =
                     committed_facts_for_publish(handles, &outcome, image, &undo);
             }
@@ -3447,7 +3415,7 @@ impl Publication<'_, '_, '_> {
                     committed_facts_for_publish(handles, &outcome, image, &undo);
                 epoch.stage(PendingBlockCommit {
                     outcome,
-                    body: image.bytes().clone(),
+                    payload_digest: None,
                     undo_record,
                     prev_hash,
                     attestation,
@@ -3498,7 +3466,7 @@ fn replay_coin_delta(
             .get(&key)
             .map_err(ApplyError::DurableHeadCommit)?
         {
-            Some(bytes) => UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())
+            Some(bytes) => UtxoRecord::from_encoded(&key, bytes.to_vec().into_boxed_slice())
                 .map_err(ApplyError::UtxoCommit)?
                 .outputs()
                 .map(|out| OwnedUtxoOut {

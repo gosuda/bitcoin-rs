@@ -3,7 +3,9 @@ use alloc::{sync::Arc, vec::Vec};
 use bitcoin_rs_consensus::primitives::unix_time_secs;
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Tx, TxOut, Txid, Wtxid};
 use hashbrown::{HashMap, HashSet};
+use std::time::Instant;
 
+use crate::snapshot::SnapshotBudget;
 use crate::standardness::{AcceptanceRejectReason, StandardnessPolicy, is_standard_tx};
 use crate::{
     AdmissionOrigin, AdmissionRequest, AdmitError, AdmitOutcome, LocalOrigin, MempoolGateway,
@@ -12,17 +14,34 @@ use crate::{
 
 pub(crate) const MAX_ADMISSION_RETRIES: usize = 4;
 
+#[cfg(test)]
+const ORPHAN_WAIT: &str = "mempool::import::orphan_wait";
+
 #[derive(Clone, Copy)]
-pub(crate) enum AdmissionFence {
+pub(crate) enum AdmissionFence<'a> {
+    Preview,
     Stable,
+    Import(SnapshotBudget<'a>),
     ChainChange(u64),
 }
 
-impl AdmissionFence {
+impl AdmissionFence<'_> {
     pub(crate) fn current(self, gateway: &MempoolGateway) -> Option<u64> {
         match self {
-            Self::Stable => gateway.stable_generation(),
+            Self::Preview => gateway.stable_generation(),
+            Self::Import(budget) if Instant::now() >= budget.deadline => None,
+            Self::Stable | Self::Import(_) => gateway.admission_generation(),
             Self::ChainChange(odd) => (gateway.chain_generation() == odd).then_some(odd),
+        }
+    }
+
+    pub(crate) fn read(
+        self,
+        gateway: &MempoolGateway,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, crate::Mempool>> {
+        match self {
+            Self::Import(budget) => budget.wait(|end| gateway.pool.try_read_until(end)),
+            _ => Some(gateway.read()),
         }
     }
 }
@@ -340,7 +359,7 @@ impl MempoolGateway {
             AdmissionMode::PackageTest
         };
         'attempt: for _ in 0..MAX_ADMISSION_RETRIES {
-            let Some(generation) = self.stable_generation() else {
+            let Some(generation) = AdmissionFence::Preview.current(self) else {
                 continue;
             };
             let (sequence, stamp, mempool_inputs) = {
@@ -351,7 +370,7 @@ impl MempoolGateway {
                         &pool,
                         generation,
                         sequence,
-                        AdmissionFence::Stable,
+                        AdmissionFence::Preview,
                         None,
                     )
                     .is_err()
@@ -387,7 +406,7 @@ impl MempoolGateway {
                         &pool,
                         generation,
                         sequence,
-                        AdmissionFence::Stable,
+                        AdmissionFence::Preview,
                         Some(stamp),
                     )
                     .is_err()
@@ -401,7 +420,7 @@ impl MempoolGateway {
                             &pool,
                             request,
                             mode,
-                            AdmissionFence::Stable,
+                            AdmissionFence::Preview,
                             self.engine(),
                         )
                     })
@@ -418,7 +437,7 @@ impl MempoolGateway {
                 crate::package::finish_preview(txs, &requests, &mut prepared, package_checks);
             let pool = self.pool.read();
             if self
-                .check_admission_state(&pool, generation, sequence, AdmissionFence::Stable, None)
+                .check_admission_state(&pool, generation, sequence, AdmissionFence::Preview, None)
                 .is_err()
             {
                 continue;
@@ -429,7 +448,7 @@ impl MempoolGateway {
                         &pool,
                         generation,
                         sequence,
-                        AdmissionFence::Stable,
+                        AdmissionFence::Preview,
                         Some(row.stamp),
                     )
                     .is_err()
@@ -458,6 +477,24 @@ impl MempoolGateway {
             chain,
             None,
             AdmissionFence::Stable,
+        )
+    }
+
+    pub(crate) fn submit_import(
+        &self,
+        tx: Arc<Tx>,
+        time: u64,
+        chain: &dyn AdmissionChain,
+        budget: SnapshotBudget<'_>,
+    ) -> Result<SubmitOutcome, SubmitError> {
+        self.submit_transaction_claimed(
+            tx,
+            AdmissionOrigin::Snapshot,
+            None,
+            time,
+            chain,
+            None,
+            AdmissionFence::Import(budget),
         )
     }
 
@@ -533,16 +570,17 @@ impl MempoolGateway {
         time: u64,
         chain: &dyn AdmissionChain,
         claim: Option<(&crate::orphan::HeldOrphan, &PeerToken)>,
-        fence: AdmissionFence,
+        fence: AdmissionFence<'_>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let txid = tx.txid();
         let peer = matches!(origin, AdmissionOrigin::Peer(_));
+        let importing = matches!(fence, AdmissionFence::Import(_));
         for _ in 0..MAX_ADMISSION_RETRIES {
             let Some(generation) = fence.current(self) else {
                 continue;
             };
             let (sequence, mempool_prevouts, unspendable_input, standardness) = {
-                let pool = self.pool.read();
+                let pool = fence.read(self).ok_or(SubmitError::RetryExhausted)?;
                 let sequence = pool.sequence_number();
                 if self
                     .check_admission_state(&pool, generation, sequence, fence, None)
@@ -570,6 +608,11 @@ impl MempoolGateway {
                 )
             };
             let snapshot = if mempool_prevouts.is_some() {
+                if let AdmissionFence::Import(budget) = fence
+                    && budget.check().is_err()
+                {
+                    return Err(SubmitError::RetryExhausted);
+                }
                 let Some(snapshot) = chain.snapshot(&tx) else {
                     continue;
                 };
@@ -577,7 +620,12 @@ impl MempoolGateway {
             } else {
                 None
             };
-            let confirmed = if peer && snapshot.is_some() {
+            let confirmed = if (peer || importing) && snapshot.is_some() {
+                if let AdmissionFence::Import(budget) = fence
+                    && budget.check().is_err()
+                {
+                    return Err(SubmitError::RetryExhausted);
+                }
                 let Some(confirmed) = chain.is_confirmed(txid) else {
                     continue;
                 };
@@ -585,15 +633,27 @@ impl MempoolGateway {
             } else {
                 false
             };
-            if peer && confirmed {
-                let pool = self.pool.read();
+            if confirmed {
+                let (pool, mut lifecycle) = match fence {
+                    AdmissionFence::Import(budget) => budget
+                        .lock_for_update(
+                            || Some((self.pool.try_read()?, self.lifecycle.try_lock()?)),
+                            |end| {
+                                let pool = self.pool.try_read_until(end)?;
+                                #[cfg(test)]
+                                bitcoin_rs_consensus::test_gate::point(ORPHAN_WAIT);
+                                Some((pool, self.lifecycle.try_lock_until(end)?))
+                            },
+                        )
+                        .ok_or(SubmitError::RetryExhausted)?,
+                    _ => (self.read(), self.lifecycle.lock()),
+                };
                 if self
                     .check_admission_state(&pool, generation, sequence, fence, None)
                     .is_err()
                 {
                     continue;
                 }
-                let mut lifecycle = self.lifecycle.lock();
                 if claim.is_some_and(|(claim, announcer)| {
                     !lifecycle.orphans.is_current(claim, announcer)
                 }) {
@@ -643,11 +703,14 @@ impl MempoolGateway {
     pub(crate) fn check_admitted_residency(
         &self,
         origin: AdmissionOrigin,
-        fence: AdmissionFence,
+        fence: AdmissionFence<'_>,
         admitted: &[Txid],
     ) -> Result<(), SubmitError> {
         let readmission = matches!(origin, AdmissionOrigin::Reorg)
-            || matches!(fence, AdmissionFence::ChainChange(_));
+            || matches!(
+                fence,
+                AdmissionFence::ChainChange(_) | AdmissionFence::Import(_)
+            );
         if readmission {
             return Ok(());
         }
@@ -2131,6 +2194,160 @@ mod tests {
         ));
     }
 
+    // MPL-04
+    #[test]
+    fn confirmed_import_retires_only_matching_orphan_variants_and_ready_claims() {
+        let gateway = gateway();
+        let (parent, first, second) = p2wsh_parent_and_variants();
+        let (_, unrelated) = parent_and_child();
+        for body in [&first, &second, &unrelated] {
+            assert!(matches!(
+                gateway.submit_transaction(
+                    Arc::clone(body),
+                    AdmissionOrigin::Peer(source()),
+                    None,
+                    1,
+                    &Coins(vec![])
+                ),
+                Ok(SubmitOutcome::Held { .. })
+            ));
+        }
+        assert_eq!(gateway.orphan_count(), 3);
+        gateway.chain_changed(&[parent.txid()]);
+
+        let budget = SnapshotBudget {
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            cancelled: &|| false,
+        };
+        assert_eq!(
+            gateway.submit_import(first, 1, &Confirmed(Coins(vec![])), budget),
+            Ok(SubmitOutcome::AlreadyConfirmed)
+        );
+        assert_eq!(gateway.orphan_count(), 1);
+        assert!(gateway.held_orphan(unrelated.wtxid()).is_some());
+        assert!(gateway.retry_orphans(&Coins(vec![]), 2).is_empty());
+        assert_eq!(gateway.read().sequence_number(), 0);
+    }
+
+    // MPL-04
+    #[test]
+    fn import_cancelled_during_confirmation_preserves_the_ready_orphan() {
+        use std::sync::atomic::AtomicBool;
+
+        struct CancelOnConfirmation(AtomicBool);
+        impl AdmissionChain for CancelOnConfirmation {
+            fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+                Some(ChainAdmissionSnapshot::default())
+            }
+
+            fn is_confirmed(&self, _: Txid) -> Option<bool> {
+                self.0.store(true, Ordering::Relaxed);
+                Some(true)
+            }
+        }
+
+        let gateway = gateway();
+        let (parent, child) = parent_and_child();
+        assert!(matches!(
+            gateway.submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &Coins(vec![])
+            ),
+            Ok(SubmitOutcome::Held { .. })
+        ));
+        gateway.chain_changed(&[parent.txid()]);
+        let chain = CancelOnConfirmation(AtomicBool::new(false));
+        let budget = SnapshotBudget {
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            cancelled: &|| {
+                assert!(gateway.pool.try_write().is_some());
+                assert!(gateway.lifecycle.try_lock().is_some());
+                chain.0.load(Ordering::Relaxed)
+            },
+        };
+        assert_eq!(
+            gateway.submit_import(Arc::clone(&child), 1, &chain, budget),
+            Err(SubmitError::RetryExhausted)
+        );
+        let retried = gateway.retry_orphans(&Confirmed(Coins(vec![])), 2);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].wtxid, child.wtxid());
+        assert_eq!(retried[0].result, Ok(SubmitOutcome::AlreadyConfirmed));
+    }
+
+    // MPL-04
+    #[test]
+    fn cancelled_import_cannot_clean_up_orphans_after_a_lock_wait() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let gateway = gateway();
+        let (parent, child) = parent_and_child();
+        assert!(matches!(
+            gateway.submit_transaction(
+                Arc::clone(&child),
+                AdmissionOrigin::Peer(source()),
+                None,
+                1,
+                &Coins(vec![])
+            ),
+            Ok(SubmitOutcome::Held { .. })
+        ));
+        gateway.chain_changed(&[parent.txid()]);
+        let cancelled = AtomicBool::new(false);
+        let bound = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (armed, gate) = std::sync::mpsc::sync_channel(1);
+            let (gateway, child, cancelled) = (&gateway, &child, &cancelled);
+            let lifecycle = gateway.lifecycle.lock();
+            let admission = scope.spawn(move || {
+                assert!(
+                    armed
+                        .send(bitcoin_rs_consensus::test_gate::arm(ORPHAN_WAIT))
+                        .is_ok()
+                );
+                gateway.submit_import(
+                    Arc::clone(child),
+                    1,
+                    &Confirmed(Coins(vec![])),
+                    SnapshotBudget {
+                        deadline: Instant::now() + bound,
+                        cancelled: &|| {
+                            assert!(!gateway.pool.is_locked());
+                            let stopped = cancelled.load(Ordering::Acquire);
+                            if stopped {
+                                assert!(gateway.lifecycle.try_lock().is_some());
+                            }
+                            stopped
+                        },
+                    },
+                )
+            });
+            let Ok(gate) = gate.recv_timeout(bound) else {
+                panic!("import did not arm the orphan wait");
+            };
+            assert!(
+                gate.wait_reached(bound).is_ok(),
+                "import did not reach the contended orphan wait"
+            );
+            assert!(gateway.pool.try_write().is_none());
+            cancelled.store(true, Ordering::Release);
+            drop(lifecycle);
+            drop(gate);
+            let Ok(result) = admission.join() else {
+                panic!("import worker panicked");
+            };
+            assert_eq!(result, Err(SubmitError::RetryExhausted));
+        });
+        let retried = gateway.retry_orphans(&Confirmed(Coins(vec![])), 2);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].wtxid, child.wtxid());
+        assert_eq!(retried[0].result, Ok(SubmitOutcome::AlreadyConfirmed));
+    }
+
     struct UnreadableConfirmation(Coins);
     impl AdmissionChain for UnreadableConfirmation {
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
@@ -2669,6 +2886,38 @@ mod tests {
                 submitted
             );
         }
+        Ok(())
+    }
+
+    // MPL-04, POL-03
+    #[test]
+    fn stopped_admission_preserves_preview_facts_but_not_during_chain_change()
+    -> Result<(), crate::test_error::TestError> {
+        let gateway = gateway();
+        let (valid, chain) = witness_spend();
+        let mut invalid = (*valid).clone();
+        invalid.inputs[0].witness = Witness::from_stack(vec![vec![0x00]]);
+        gateway.stop_admission();
+        let change = gateway.begin_chain_change()?;
+        assert_eq!(
+            gateway.preview_transactions(core::slice::from_ref(valid.as_ref()), None, &chain),
+            Err(SubmitError::RetryExhausted)
+        );
+        change.finish()?;
+        let allowed =
+            gateway.preview_transactions(core::slice::from_ref(valid.as_ref()), None, &chain)?;
+        assert_eq!(allowed.results[0].allowed, Some(true));
+        let refused = gateway.preview_transactions(&[invalid], None, &chain)?;
+        assert_eq!(
+            refused.results[0].reject_reason,
+            Some(AcceptanceRejectReason::ScriptVerify)
+        );
+        assert_eq!(
+            gateway.submit_local_transaction(valid, LocalOrigin::Rpc, None, 1, &chain),
+            Err(SubmitError::RetryExhausted)
+        );
+        assert_eq!(gateway.read().sequence_number(), 0);
+        assert!(gateway.read().is_empty());
         Ok(())
     }
 
@@ -3224,6 +3473,42 @@ mod tests {
         Ok(())
     }
 
+    // MPL-04
+    #[test]
+    fn chain_settlement_finishes_without_reopening_stopped_admission()
+    -> Result<(), crate::test_error::TestError> {
+        let observer = Arc::new(ReorgRecording::default());
+        let gateway = observed_gateway(&observer);
+        let (tx, chain) = witness_spend();
+        let change = gateway.begin_chain_change()?;
+        gateway.stop_admission();
+        let committed = gateway.reconsider_disconnected(&change, &chain, 1, [Arc::clone(&tx)]);
+        assert_eq!(committed.len(), 1);
+        change.finish()?;
+        assert!(gateway.stable_generation().is_some());
+        assert!(gateway.read().contains_txid(&tx.txid()));
+
+        let next = standard_spend(
+            OutPoint::new(Txid(Hash256::from_le_bytes(&[60; 32])), 0),
+            12,
+        );
+        let next_chain = funded_chain(next.inputs[0].previous_output, 20_000);
+        let result = gateway.submit_local_transaction(
+            Arc::new(next),
+            LocalOrigin::Rpc,
+            None,
+            1,
+            &next_chain,
+        );
+        assert_eq!(result, Err(SubmitError::RetryExhausted));
+        assert_eq!(gateway.read().sequence_number(), 1);
+        assert_eq!(
+            *observer.0.lock(),
+            vec![(tx.txid(), AdmissionOrigin::Reorg)]
+        );
+        Ok(())
+    }
+
     #[test]
     #[expect(clippy::expect_used)]
     fn reconsider_disconnected_admits_parent_then_child_under_the_guard() {
@@ -3773,17 +4058,16 @@ mod tests {
         for package in [false, true] {
             for fee in [100, 11_000] {
                 for expire_first in [false, true] {
-                    let log = Arc::new(ReorgBatchLog::default());
-                    let observer: Arc<dyn crate::MempoolObserver> = log.clone();
                     let gateway = MempoolGateway::new(
                         Arc::new(RwLock::new(Mempool::new(crate::MempoolLimits {
                             max_total_bytes: one_entry_ceiling(),
                             ..crate::MempoolLimits::default()
                         }))),
-                        Some((observer, crate::BodyInterest::Metadata)),
+                        None,
                         ValidationEngine::Native,
                         None,
                     );
+                    let initial_floor = gateway.read().min_fee_sat_per_kvb(unix_time_secs());
                     let (stale, _) = independent_spend(70);
                     let stale_id = stale.txid();
                     insert_stale(&gateway, stale);
@@ -3811,28 +4095,11 @@ mod tests {
                             .map(|_| ())
                     };
                     let pool = gateway.read();
-                    let events = log
-                        .0
-                        .lock()
-                        .iter()
-                        .map(|(_, changes)| {
-                            changes
-                                .iter()
-                                .map(|(_, outcome)| *outcome)
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>();
-                    println!(
-                        "B package={package} fee={fee} expire_first={expire_first} now={now} stale_time=0 limit=100 result={result:?} stale={} fresh={} count={} vbytes={} floor={} events={events:?}",
-                        pool.contains_txid(&stale_id),
-                        pool.contains_txid(&fresh_id),
-                        pool.len(),
-                        pool.total_vsize(),
-                        pool.min_fee_sat_per_kvb(now)
-                    );
+                    assert!(!pool.contains_txid(&stale_id));
+                    assert!(pool.contains_txid(&fresh_id));
                     assert!(result.is_ok());
                     assert_eq!(pool.total_vsize(), u64::from(fresh_vsize));
-                    assert_eq!(pool.min_fee_sat_per_kvb(now), 1_000);
+                    assert_eq!(pool.min_fee_sat_per_kvb(now), initial_floor);
                 }
             }
         }

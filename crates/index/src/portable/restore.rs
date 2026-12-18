@@ -5,7 +5,7 @@ use super::artifact::{
 use super::artifact::{HashedFile, IO_BUFFER_BYTES};
 use super::chain::{BaseCount, BodyReader, ChainBase, Located};
 use super::compact_filters::{
-    RECORD_FIXED_LEN, Rows, SpillFile, chain_header, decode_fixed, decode_run_row, encode_record,
+    RECORD_FIXED_LEN, Rows, SpillFile, decode_fixed, decode_run_row, encode_record,
 };
 use super::export::create_new_file;
 use super::manifest::{
@@ -589,8 +589,6 @@ struct DecodedSpend {
     len: u32,
 }
 
-/// Decodes one spending record: an outpoint prefix, an output index, a spending
-/// height, and one position for each spending transaction with that identity.
 fn decode_spend_record(key: &[u8], value: &[u8]) -> Result<Vec<DecodedSpend>, IndexBundleError> {
     let mut height_bytes = [0_u8; 4];
     height_bytes.copy_from_slice(&key[key.len() - 4..]);
@@ -1391,14 +1389,6 @@ struct Staged {
     runs: Vec<crate::segment::spill::RunFile>,
 }
 
-/// Largest compact filter a bundle record may carry. A block holds at most
-/// `MAX_BLOCK_SERIALIZED_SIZE / 9` basic-filter elements: an output script
-/// costs at least 9 block bytes and a spent script at least one 41-byte
-/// input. BIP158 Golomb-Rice coding with `P = 19` and `M = 784931` spends
-/// fewer than `N * (M / 2^P + P + 1)` bits on `N` elements, which stays
-/// under 1_194_300 bytes with the CompactSize prefix.
-const MAX_COMPACT_FILTER_BYTES: u32 = 1_200_000;
-
 fn stage_verified(
     mut hashed: HashedFile,
     header: &ArtifactHeader,
@@ -1434,7 +1424,10 @@ fn stage_verified(
         if total > payload_left {
             return Err(framing("record overruns the declared payload"));
         }
-        if fields.length > MAX_COMPACT_FILTER_BYTES {
+        if usize::try_from(fields.length)
+            .ok()
+            .is_none_or(|len| len > crate::segment::format::MAX_COMPACT_FILTER_BYTES)
+        {
             return Err(framing("filter exceeds the BIP158 size bound"));
         }
         let mut filter = Vec::new();
@@ -1449,7 +1442,7 @@ fn stage_verified(
         if double_sha256(&filter).to_le_bytes() != fields.filter_hash {
             return Err(framing("filter hash does not match the filter bytes"));
         }
-        if chain_header(&fields.filter_hash, &previous) != fields.header {
+        if crate::segment::format::filter_header(&fields.filter_hash, &previous) != fields.header {
             return Err(framing("filter header chain is broken"));
         }
         previous = fields.header;

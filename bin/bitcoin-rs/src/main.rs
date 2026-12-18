@@ -14,10 +14,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(test)]
 #[allow(clippy::result_large_err)]
 fn load(
-    args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<bitcoin_rs_node::NodeConfig, tests::TestError> {
-    let cli = <config::CliArgs as clap::Parser>::try_parse_from(args)?;
+    let cli = config::parse_cli(args)?;
     Ok(config::resolve(cli, vars)?)
 }
 
@@ -47,14 +47,7 @@ fn version_notice() -> String {
 }
 
 fn main() -> ExitCode {
-    let args = std::env::args_os().map(|arg| {
-        if arg == "-deprecatedrpc=bip125" {
-            "--deprecatedrpc=bip125".into()
-        } else {
-            arg
-        }
-    });
-    let cli = match <config::CliArgs as clap::Parser>::try_parse_from(args) {
+    let cli = match config::parse_cli(std::env::args_os()) {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
