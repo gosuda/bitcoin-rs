@@ -33,11 +33,8 @@ pub(crate) const INBOUND_BLOCK_STAGE_CHUNK: usize =
     at_least_one(RECEIVED_BLOCK_BYTE_BUDGET / PENDING_BLOCK_BYTE_ESTIMATE);
 pub(crate) const PEER_INFLIGHT_BUDGET: usize = PENDING_BUDGET;
 pub(crate) const MAX_BLOCKS_IN_TRANSIT_PER_PEER: usize = 16;
-/// Seconds of a peer's measured delivery rate that its in-flight requests may hold in fan-out.
 pub(crate) const PEER_QUEUE_TARGET: Duration = Duration::from_secs(1);
-/// Delivery rate assumed for a peer until its own deliveries show its rate.
 pub(crate) const PEER_INITIAL_RATE_BYTES_PER_SEC: usize = 2 * 1024 * 1024;
-/// Time constant of the per-peer delivery rate average.
 pub(crate) const PEER_RATE_TIME_CONSTANT: Duration = Duration::from_secs(4);
 pub(crate) const MIN_PEERS_FOR_FANOUT: usize = 8;
 

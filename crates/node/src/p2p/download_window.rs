@@ -101,8 +101,6 @@ pub(crate) struct AnsweredRequest {
     requested_at: Instant,
 }
 
-/// A peer's delivery rate: a time-weighted average of the bytes it delivered over the time it
-/// had requests outstanding.
 #[derive(Clone, Copy, Debug)]
 struct PeerRate {
     bytes_per_sec: usize,
@@ -307,7 +305,6 @@ fn micros(duration: Duration) -> usize {
 fn bytes_in(bytes_per_sec: usize, duration: Duration) -> usize {
     bytes_per_sec.saturating_mul(micros(duration)) / MICROS_PER_SEC
 }
-/// Retained bytes per wire byte assumed until a staged block shows the real ratio.
 const INITIAL_RETAINED_PER_WIRE_PERMILLE: usize = 2 * PERMILLE;
 
 fn count_stall_episode_cleared(reason: &'static str) {
@@ -487,8 +484,6 @@ impl DownloadWindow {
             .min(self.budget.max_peer_inflight)
     }
 
-    /// The peer's measured delivery rate. A peer that has not delivered yet is taken to run
-    /// at the median measured rate.
     fn peer_rate(&self, source: PeerSource) -> usize {
         self.peer_rates.get(&source).map_or_else(
             || {
@@ -513,9 +508,6 @@ impl DownloadWindow {
         Some(*median)
     }
 
-    /// Bytes a peer may have in flight in fan-out: `PEER_QUEUE_TARGET` of its delivery rate,
-    /// so no peer holds a request queue that takes longer than that to drain. Before any peer
-    /// has delivered, each peer takes its stripe of the window.
     fn peer_byte_budget(&self, source: PeerSource) -> usize {
         if !self.fanout_active() || self.peer_rates.is_empty() {
             return usize::MAX;
@@ -523,7 +515,6 @@ impl DownloadWindow {
         bytes_in(self.peer_rate(source), PEER_QUEUE_TARGET).max(self.ewma_block_bytes)
     }
 
-    /// Time the peer's in-flight requests take to drain at its delivery rate.
     fn peer_queue_time(&self, source: PeerSource) -> Duration {
         let (_, owned_bytes) = self.pending_load_for(source);
         let rate = self.peer_rate(source).max(1);
@@ -595,12 +586,6 @@ impl DownloadWindow {
             .min(retained_headroom)
     }
 
-    /// Wire bytes the window can still request without the staged-image ledger evicting a
-    /// staged block. The ledger charges a staged block its wire bytes and its decoded heap,
-    /// charges the open epoch its drained blocks and records, and charges each block that a
-    /// peer decodes a transient `decode_reservation`. Pending blocks count at the
-    /// retained-to-wire ratio of the staged blocks, and the headroom keeps one decode
-    /// reservation for each peer with blocks in flight.
     fn retained_wire_headroom(&self, stager: &BlockStager) -> usize {
         let ratio = self.retained_per_wire_permille;
         let pending_retained = self.pending_bytes.saturating_mul(ratio) / PERMILLE;
@@ -614,8 +599,6 @@ impl DownloadWindow {
             / ratio
     }
 
-    /// Retained bytes that staged and pending blocks may fill: the retained budget less one
-    /// decode reservation per downloading peer, at most a quarter of the budget.
     fn retained_staging_limit(&self) -> usize {
         let per_decode =
             decode_reservation(self.ewma_block_bytes).saturating_sub(self.ewma_block_bytes);
@@ -627,8 +610,6 @@ impl DownloadWindow {
             .saturating_sub(decode_reserve)
     }
 
-    /// Records the bytes the staged-image ledger holds, which include the open epoch and the
-    /// decodes in progress as well as the staged blocks.
     pub(crate) const fn observe_staged_image_charge(&mut self, bytes: usize) {
         self.staged_image_charge = bytes;
     }
@@ -3527,6 +3508,7 @@ mod tests {
         assert_eq!(single.peer_byte_budget(slow), usize::MAX);
     }
 
+    // SYNC-06
     #[test]
     fn a_slow_peer_gets_a_shorter_request_than_a_fast_peer() {
         let start = Instant::now();

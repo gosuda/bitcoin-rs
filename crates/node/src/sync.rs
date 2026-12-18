@@ -74,8 +74,6 @@ impl SyncEndpoint {
         self.minimum_chain_work
     }
 
-    /// Bytes charged to the staged-image ledger: staged and drained blocks, the open epoch's
-    /// records, resolved prevouts, and the decodes in progress.
     pub(crate) fn staged_image_charge(&self) -> usize {
         usize::try_from(
             self.budget
