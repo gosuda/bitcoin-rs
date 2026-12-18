@@ -1361,8 +1361,12 @@ mod tests {
             .collect()
     }
 
-    fn table_property(store: &RocksDbStore, name: &str) -> Result<Option<u64>, StorageError> {
-        let cf = store.cf_handle(ColumnFamily::UndoData)?;
+    fn table_property(
+        store: &RocksDbStore,
+        cf: ColumnFamily,
+        name: &str,
+    ) -> Result<Option<u64>, StorageError> {
+        let cf = store.cf_handle(cf)?;
         let properties = store
             .db
             .property_value_cf(cf, "rocksdb.aggregated-table-properties")
@@ -1375,7 +1379,7 @@ mod tests {
     }
 
     fn assert_filter_below_one_byte_for_each_key(store: &RocksDbStore) -> Result<(), StorageError> {
-        let filter_bytes = table_property(store, "filter block size")?;
+        let filter_bytes = table_property(store, ColumnFamily::UndoData, "filter block size")?;
         assert!(
             filter_bytes.is_some_and(|bytes| bytes > 0 && bytes < u64::from(FILTER_KEYS)),
             "{filter_bytes:?} filter bytes for {FILTER_KEYS} keys"
@@ -1420,8 +1424,40 @@ mod tests {
             scratch.path(),
         )?;
 
-        assert_eq!(table_property(&store, "# data blocks")?, Some(1));
+        assert_eq!(
+            table_property(&store, ColumnFamily::UndoData, "# data blocks")?,
+            Some(1)
+        );
         assert_filter_below_one_byte_for_each_key(&store)
+    }
+
+    #[test]
+    fn block_body_sst_is_cut_into_point_read_blocks() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..32_u32)
+            .map(|row| (row.to_be_bytes().to_vec(), vec![0; 8 * 1024]))
+            .collect();
+        let row_bytes: usize = rows
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        assert!(row_bytes < super::DEFAULT_BLOCK_SIZE);
+
+        store.ingest_sorted(
+            ColumnFamily::BlockBodies,
+            &mut rows.into_iter(),
+            scratch.path(),
+        )?;
+
+        let point_read_blocks = u64::try_from(row_bytes / super::POINT_READ_BLOCK_SIZE)
+            .map_err(|_| StorageError::InvalidOperation("block count does not fit u64"))?;
+        assert_eq!(
+            table_property(&store, ColumnFamily::BlockBodies, "# data blocks")?,
+            Some(point_read_blocks)
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
