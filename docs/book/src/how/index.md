@@ -59,7 +59,7 @@ Absence means absent in the returned range on the returned chain. It never means
 
 ## Capabilities
 
-`Node::capabilities()` returns a `CapabilitySnapshot` with one row, id `txindex`. The row carries `compiled`, `enabled`, and one state: `Ready`, `CatchingUp`, `RollingBack`, `Rebuilding`, `Failed`, `Disabled`, `Opening`, or `ShutdownAbandoned`. Script-history and compact-filter state do not appear in this snapshot, so use it to judge the transaction index, not every index.
+`Node::capabilities()` returns a `CapabilitySnapshot` with one row, id `txindex`. The row carries `compiled`, `enabled`, and one state: `Ready`, `CatchingUp`, `RollingBack`, `Rebuilding`, `Failed`, `Disabled`, `Opening`, or `ShutdownAbandoned`. Script-history and compact-filter state have no separate rows in this snapshot. The single state is computed from the enabled capability set, so it is not a TxLookup-only readiness signal.
 
 RPC `getcapabilities` exposes the same extension shape. RPC `getindexinfo` is registered as implemented but not verified against Core.
 

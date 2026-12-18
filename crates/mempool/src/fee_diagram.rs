@@ -3,6 +3,8 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use thiserror::Error;
 
+mod bounded;
+
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum FeeDiagramError {
     #[error("fee diagram arithmetic overflow")]
@@ -83,40 +85,6 @@ pub(crate) fn components(parents: &[Vec<usize>]) -> Result<Vec<Vec<usize>>, FeeD
     Ok(groups)
 }
 
-pub(crate) fn ordered_chunks(
-    fees: &[FeeWeight],
-    parents: &[Vec<usize>],
-) -> Result<Vec<Chunk>, FeeDiagramError> {
-    if fees.len() != parents.len() {
-        return Err(FeeDiagramError::Dependencies);
-    }
-    let mut chunks = Vec::new();
-    for members in components(parents)? {
-        let local_fees: Vec<_> = members.iter().map(|&i| fees[i]).collect();
-        let local_parents = members
-            .iter()
-            .map(|&i| {
-                parents[i]
-                    .iter()
-                    .map(|parent| {
-                        members
-                            .binary_search(parent)
-                            .map_err(|_| FeeDiagramError::Dependencies)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for chunk in linearize(&local_fees, &local_parents)? {
-            chunks.push(Chunk {
-                members: chunk.members.into_iter().map(|i| members[i]).collect(),
-                total: chunk.total,
-            });
-        }
-    }
-    chunks.sort_by(|left, right| right.total.rate_cmp(left.total));
-    Ok(chunks)
-}
-
 fn sum_members(fees: &[FeeWeight], members: &[usize]) -> Result<FeeWeight, FeeDiagramError> {
     members
         .iter()
@@ -125,26 +93,32 @@ fn sum_members(fees: &[FeeWeight], members: &[usize]) -> Result<FeeWeight, FeeDi
         })
 }
 
-fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<(), FeeDiagramError> {
+fn validate(fees: &[FeeWeight], parents: &[Vec<usize>]) -> Result<Vec<usize>, FeeDiagramError> {
     if fees.len() != parents.len() {
         return Err(FeeDiagramError::Dependencies);
     }
+    let mut ordered = true;
     for (index, (fee, ancestors)) in fees.iter().zip(parents).enumerate() {
         if fee.weight == 0 || i32::try_from(fee.weight).is_err() {
             return Err(FeeDiagramError::Weight);
         }
         FeeWeight::default().checked_add(*fee)?;
-        if ancestors
-            .iter()
-            .any(|&parent| parent >= fees.len() || parent == index)
-        {
-            return Err(FeeDiagramError::Dependencies);
+        for &parent in ancestors {
+            if parent >= fees.len() || parent == index {
+                return Err(FeeDiagramError::Dependencies);
+            }
+            ordered &= parent < index;
         }
     }
     let members: Vec<_> = (0..fees.len()).collect();
     let _ = sum_members(fees, &members)?;
-    let _ = topological(parents, &members)?;
-    Ok(())
+    if ordered {
+        return Ok(members);
+    }
+    if fees.len() <= bounded::LIMIT {
+        return bounded::initial_order(parents, members);
+    }
+    topological(parents, &members)
 }
 
 pub(crate) fn topological(
@@ -191,60 +165,148 @@ pub(crate) fn topological(
     Ok(ordered)
 }
 
+/// In a chain, each closed set is a prefix. If the chain ends in
+/// independent children, every non-prefix choice must include the stem.
+/// The shortest maximum-rate choice then includes exactly the children
+/// above that rate: adding a missing one improves it, and dropping one
+/// at or below it improves the rate or shortens a tie. Sorting the
+/// children by decreasing rate makes this choice a prefix too.
+///
+/// A strict increase between adjacent groups rules out their boundary.
+/// Keep equal rates separate so the shortest optimal prefix wins.
+///
+/// Positive weights bound the member count by i32::MAX. Limiting fee
+/// magnitudes to u64 keeps every partial sum below 2^95 and its weighted
+/// products below 2^126. Wider inputs retain the original overflow checks.
+fn prefix_chunks(
+    mut order: Vec<usize>,
+    fees: &[FeeWeight],
+    parents: &[Vec<usize>],
+) -> Result<Option<Vec<Chunk>>, FeeDiagramError> {
+    let stem = order
+        .windows(2)
+        .position(|pair| !parents[pair[1]].contains(&pair[0]))
+        .unwrap_or(order.len());
+    if stem < order.len()
+        && (stem == 0
+            || order[stem..]
+                .iter()
+                .any(|&i| parents[i].as_slice() != [order[stem - 1]]))
+    {
+        return Ok(None);
+    }
+    if fees
+        .iter()
+        .any(|fee| fee.fee.unsigned_abs() > u128::from(u64::MAX))
+    {
+        return Ok(None);
+    }
+    order[stem..].sort_unstable_by(|&a, &b| fees[b].rate_cmp(fees[a]).then(a.cmp(&b)));
+
+    let mut ends: Vec<(usize, FeeWeight)> = Vec::with_capacity(order.len());
+    for (position, &member) in order.iter().enumerate() {
+        let mut total = fees[member];
+        while let Some(&(_, left)) = ends.last() {
+            if left.rate_cmp(total) != Ordering::Less {
+                break;
+            }
+            ends.pop();
+            total = left.checked_add(total)?;
+        }
+        ends.push((position + 1, total));
+    }
+
+    let mut chunks = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for (end, total) in ends {
+        if start < stem && stem < end {
+            order[stem..end].sort_unstable();
+        }
+        chunks.push(Chunk {
+            members: order[start..end].to_vec(),
+            total,
+        });
+        start = end;
+    }
+    Ok(Some(chunks))
+}
+
 pub(crate) fn linearize(
     fees: &[FeeWeight],
     parents: &[Vec<usize>],
 ) -> Result<Vec<Chunk>, FeeDiagramError> {
-    validate(fees, parents)?;
-    let mut remaining = vec![true; fees.len()];
+    let order = validate(fees, parents)?;
+    if fees.is_empty()
+        || fees
+            .iter()
+            .all(|&fee| fee.rate_cmp(fees[0]) == Ordering::Equal)
+    {
+        return Ok(order
+            .into_iter()
+            .map(|i| Chunk {
+                members: vec![i],
+                total: fees[i],
+            })
+            .collect());
+    }
+    if let Some(chunks) = prefix_chunks(order, fees, parents)? {
+        return Ok(chunks);
+    }
+    if let Some(chunks) = bounded::linearize(fees, parents)? {
+        return Ok(chunks);
+    }
+    let mut groups = vec![(0..fees.len()).collect::<Vec<_>>()];
+    let mut flow = Flow::new(fees.len() + 2);
     let mut chunks = Vec::new();
-    while remaining.iter().any(|&live| live) {
-        let members: Vec<_> = (0..fees.len()).filter(|&i| remaining[i]).collect();
-        let mut rate = sum_members(fees, &members)?;
-        let mut optimal = None;
-        for _ in 0..=members.len() {
-            let (flow, gain) = closure(fees, parents, &remaining, rate)?;
-            if gain == 0 {
-                optimal = Some(flow);
-                break;
-            }
-            let reached = flow.reachable(fees.len());
-            let next: Vec<_> = members.iter().copied().filter(|&i| reached[i]).collect();
-            if next.is_empty() {
-                return Err(FeeDiagramError::Dependencies);
-            }
-            let next_rate = sum_members(fees, &next)?;
-            if next_rate.rate_cmp(rate) != Ordering::Greater {
-                return Err(FeeDiagramError::Dependencies);
-            }
-            rate = next_rate;
+    while let Some(members) = groups.pop() {
+        if members.len() == 1 {
+            chunks.push(Chunk {
+                total: fees[members[0]],
+                members,
+            });
+            continue;
         }
-        let flow = optimal.ok_or(FeeDiagramError::Dependencies)?;
-        let reaches_sink = flow.reverse_reachable(fees.len() + 1);
-        let mut minimal: Option<Vec<usize>> = None;
-        for &member in &members {
-            if reaches_sink[member] {
-                continue;
-            }
-            let reached = flow.reachable(member);
-            let closed: Vec<_> = members.iter().copied().filter(|&i| reached[i]).collect();
-            if minimal
-                .as_ref()
-                .is_none_or(|best| (closed.len(), &closed) < (best.len(), best))
-            {
-                minimal = Some(closed);
-            }
-        }
-        let members = minimal.ok_or(FeeDiagramError::Dependencies)?;
         let total = sum_members(fees, &members)?;
-        if total.rate_cmp(rate) != Ordering::Equal {
+        if members
+            .iter()
+            .all(|&i| fees[i].rate_cmp(total) == Ordering::Equal)
+        {
+            for i in topological(parents, &members)? {
+                chunks.push(Chunk {
+                    members: vec![i],
+                    total: fees[i],
+                });
+            }
+            continue;
+        }
+        let gain = flow.closure(fees, parents, &members, total)?;
+        if gain != 0 {
+            let high = flow.reachable(fees.len());
+            let (first, last): (Vec<_>, Vec<_>) = members.into_iter().partition(|&i| high[i]);
+            if first.is_empty() || last.is_empty() {
+                return Err(FeeDiagramError::Dependencies);
+            }
+            groups.push(last);
+            groups.push(first);
+            continue;
+        }
+        let first = flow.minimal_closure(&members);
+        let value = sum_members(fees, &first)?;
+        if value.rate_cmp(total) != Ordering::Equal {
             return Err(FeeDiagramError::Dependencies);
         }
-        let members = topological(parents, &members)?;
-        for &member in &members {
-            remaining[member] = false;
+        if first.len() != members.len() {
+            groups.push(
+                members
+                    .into_iter()
+                    .filter(|i| first.binary_search(i).is_err())
+                    .collect(),
+            );
         }
-        chunks.push(Chunk { members, total });
+        chunks.push(Chunk {
+            members: topological(parents, &first)?,
+            total: value,
+        });
     }
     Ok(chunks)
 }
@@ -258,12 +320,16 @@ struct Edge {
 
 struct Flow {
     edges: Vec<Vec<Edge>>,
+    active: Vec<bool>,
+    pending: Vec<usize>,
 }
 
 impl Flow {
     fn new(nodes: usize) -> Self {
         Self {
             edges: vec![Vec::new(); nodes],
+            active: vec![false; nodes],
+            pending: Vec::new(),
         }
     }
 
@@ -282,35 +348,38 @@ impl Flow {
         });
     }
 
-    fn reachable(&self, start: usize) -> Vec<bool> {
-        let mut reached = vec![false; self.edges.len()];
-        let mut queue = VecDeque::from([start]);
-        reached[start] = true;
-        while let Some(node) = queue.pop_front() {
+    fn reachable(&mut self, start: usize) -> &[bool] {
+        self.active.fill(false);
+        self.active[start] = true;
+        self.pending.push(start);
+        while let Some(node) = self.pending.pop() {
             for edge in &self.edges[node] {
-                if edge.capacity > 0 && !reached[edge.to] {
-                    reached[edge.to] = true;
-                    queue.push_back(edge.to);
+                if edge.capacity > 0 && !self.active[edge.to] {
+                    self.active[edge.to] = true;
+                    self.pending.push(edge.to);
                 }
             }
         }
-        reached
+        &self.active
     }
 
-    fn reverse_reachable(&self, start: usize) -> Vec<bool> {
-        let mut reached = vec![false; self.edges.len()];
-        let mut queue = VecDeque::from([start]);
-        reached[start] = true;
-        while let Some(node) = queue.pop_front() {
-            for edge in &self.edges[node] {
-                let capacity = self.edges[edge.to][edge.reverse].capacity;
-                if capacity > 0 && !reached[edge.to] {
-                    reached[edge.to] = true;
-                    queue.push_back(edge.to);
+    fn minimal_closure(&mut self, members: &[usize]) -> Vec<usize> {
+        let mut best = members.to_vec();
+        for &member in members {
+            let reached = self.reachable(member);
+            let selected = members.iter().copied().filter(|&i| reached[i]);
+            let count = selected.clone().count();
+            if count < best.len()
+                || (count == best.len() && selected.clone().lt(best.iter().copied()))
+            {
+                best.clear();
+                best.extend(selected);
+                if count == 1 {
+                    break;
                 }
             }
         }
-        reached
+        best
     }
 
     fn send(
@@ -342,9 +411,12 @@ impl Flow {
 
     fn maximum(&mut self, source: usize, sink: usize, bound: u128) -> u128 {
         let mut total = 0;
+        let mut levels = vec![usize::MAX; self.edges.len()];
+        let mut queue = VecDeque::with_capacity(self.edges.len());
+        let mut next = vec![0; self.edges.len()];
         while total < bound {
-            let mut levels = vec![usize::MAX; self.edges.len()];
-            let mut queue = VecDeque::from([source]);
+            levels.fill(usize::MAX);
+            queue.push_back(source);
             levels[source] = 0;
             while let Some(node) = queue.pop_front() {
                 for edge in &self.edges[node] {
@@ -357,7 +429,7 @@ impl Flow {
             if levels[sink] == usize::MAX {
                 break;
             }
-            let mut next = vec![0; self.edges.len()];
+            next.fill(0);
             loop {
                 let sent = self.send(source, sink, bound - total, &levels, &mut next);
                 if sent == 0 {
@@ -368,55 +440,56 @@ impl Flow {
         }
         total
     }
-}
 
-fn closure(
-    fees: &[FeeWeight],
-    parents: &[Vec<usize>],
-    remaining: &[bool],
-    rate: FeeWeight,
-) -> Result<(Flow, u128), FeeDiagramError> {
-    let source = fees.len();
-    let sink = source + 1;
-    let mut flow = Flow::new(sink + 1);
-    let mut positive = 0_u128;
-    for (index, fee) in fees.iter().enumerate() {
-        if !remaining[index] {
-            continue;
+    fn closure(
+        &mut self,
+        fees: &[FeeWeight],
+        parents: &[Vec<usize>],
+        members: &[usize],
+        rate: FeeWeight,
+    ) -> Result<u128, FeeDiagramError> {
+        let source = fees.len();
+        let sink = source + 1;
+        for edges in &mut self.edges {
+            edges.clear();
         }
-        let candidate_value = fee
-            .fee
-            .checked_mul(i128::from(rate.weight))
-            .ok_or(FeeDiagramError::Arithmetic)?;
-        let threshold = rate
-            .fee
-            .checked_mul(i128::from(fee.weight))
-            .ok_or(FeeDiagramError::Arithmetic)?;
-        let gain = candidate_value
-            .checked_sub(threshold)
-            .ok_or(FeeDiagramError::Arithmetic)?;
-        if gain > 0 {
-            let gain = gain.unsigned_abs();
-            positive = positive
-                .checked_add(gain)
+        self.active.fill(false);
+        let mut positive = 0_u128;
+        for &index in members {
+            self.active[index] = true;
+            let fee = fees[index];
+            let candidate_value = fee
+                .fee
+                .checked_mul(i128::from(rate.weight))
                 .ok_or(FeeDiagramError::Arithmetic)?;
-            flow.add(source, index, gain);
-        } else if gain < 0 {
-            flow.add(index, sink, gain.unsigned_abs());
+            let threshold = rate
+                .fee
+                .checked_mul(i128::from(fee.weight))
+                .ok_or(FeeDiagramError::Arithmetic)?;
+            let gain = candidate_value
+                .checked_sub(threshold)
+                .ok_or(FeeDiagramError::Arithmetic)?;
+            if gain > 0 {
+                let gain = gain.unsigned_abs();
+                positive = positive
+                    .checked_add(gain)
+                    .ok_or(FeeDiagramError::Arithmetic)?;
+                self.add(source, index, gain);
+            } else if gain < 0 {
+                self.add(index, sink, gain.unsigned_abs());
+            }
         }
-    }
-    let infinite = positive.checked_add(1).ok_or(FeeDiagramError::Arithmetic)?;
-    for (child, ancestors) in parents.iter().enumerate() {
-        if remaining[child] {
-            for &parent in ancestors {
-                if remaining[parent] {
-                    flow.add(child, parent, infinite);
+        let infinite = positive.checked_add(1).ok_or(FeeDiagramError::Arithmetic)?;
+        for &child in members {
+            for &parent in &parents[child] {
+                if self.active[parent] {
+                    self.add(child, parent, infinite);
                 }
             }
         }
+        let sent = self.maximum(source, sink, positive);
+        Ok(positive - sent)
     }
-    let sent = flow.maximum(source, sink, positive);
-    Ok((flow, positive - sent))
 }
 
 fn points(chunks: &[FeeWeight]) -> Result<Vec<FeeWeight>, FeeDiagramError> {
@@ -541,6 +614,112 @@ mod tests {
         Ok(())
     }
 
+    // POL-05
+    #[test]
+    fn forced_order_keeps_the_shortest_tied_prefix() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(-4, 2), (-7, 1), (1, 1), (15, 3), (4, 2)]);
+        let parents = [vec![2], vec![3], vec![4], vec![0, 4], vec![]];
+        let expected = vec![
+            Chunk {
+                members: vec![4],
+                total: FeeWeight { fee: 4, weight: 2 },
+            },
+            Chunk {
+                members: vec![2, 0, 3],
+                total: FeeWeight { fee: 12, weight: 6 },
+            },
+            Chunk {
+                members: vec![1],
+                total: FeeWeight { fee: -7, weight: 1 },
+            },
+        ];
+        assert_eq!(linearize(&fees, &parents)?, expected);
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn terminal_children_keep_dependency_order_and_break_ties_by_index()
+    -> Result<(), FeeDiagramError> {
+        let fees = values(&[(6, 1), (9, 1), (0, 1), (10, 2), (5, 1), (-1, 1), (8, 1)]);
+        let parents = [vec![2], vec![2], vec![6], vec![2], vec![2], vec![2], vec![]];
+        let chunks = linearize(&fees, &parents)?;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.members.as_slice())
+                .collect::<Vec<_>>(),
+            [&[6][..], &[2, 0, 1], &[3], &[4], &[5]]
+        );
+        assert_eq!(chunks[1].total, FeeWeight { fee: 15, weight: 3 });
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn a_second_branch_can_pay_for_its_own_parent() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(0, 1), (1, 1), (0, 1), (20, 1)]);
+        let parents = [vec![], vec![0], vec![0], vec![2]];
+        let chunks = linearize(&fees, &parents)?;
+        assert_eq!(chunks[0].members, [0, 2, 3]);
+        assert_eq!(chunks[1].members, [1]);
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn forced_order_preserves_overflow_after_removing_the_first_chunk() {
+        let max = i128::MAX / i128::from(i32::MAX);
+        let fees = values(&[(max, 1), (-max, 1), (-max, 1), (max, 1)]);
+        let parents = [vec![], vec![0], vec![1], vec![2]];
+        assert_eq!(linearize(&fees, &parents), Err(FeeDiagramError::Arithmetic));
+    }
+
+    // POL-05
+    #[test]
+    fn shared_parent_requires_rerouting_the_first_child() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(3, 1), (1, 1), (-3, 1), (-1, 1)]);
+        let parents = [vec![2, 3], vec![2], vec![], vec![]];
+        assert_eq!(
+            linearize(&fees, &parents)?,
+            [Chunk {
+                members: vec![2, 1, 3, 0],
+                total: FeeWeight { fee: 0, weight: 4 },
+            }]
+        );
+        Ok(())
+    }
+
+    // POL-05
+    #[test]
+    fn tied_closures_prefer_size_then_sorted_members_before_dependency_order()
+    -> Result<(), FeeDiagramError> {
+        let high = i128::from(u64::MAX) + i128::from(i64::MAX);
+        let mut fees = vec![
+            FeeWeight {
+                fee: high,
+                weight: 1
+            };
+            64
+        ];
+        let mut parents = vec![Vec::new(); 64];
+        for (i, row) in parents.iter_mut().take(31).enumerate() {
+            *row = vec![63 - i, 63 - i];
+            fees[63 - i].fee = -high;
+        }
+        fees[31].fee = 0;
+        fees[32].fee = 0;
+        let chunks = linearize(&fees, &parents)?;
+        let mut expected = vec![vec![31], vec![32]];
+        expected.extend((0..31).map(|i| vec![63 - i, i]));
+        assert!(chunks.iter().all(|x| x.total.fee == 0));
+        assert_eq!(
+            chunks.into_iter().map(|x| x.members).collect::<Vec<_>>(),
+            expected
+        );
+        Ok(())
+    }
+
     #[test]
     fn shared_parent_requires_a_joint_chunk() -> Result<(), FeeDiagramError> {
         let fees = values(&[(0, 100), (90, 100), (90, 100)]);
@@ -636,6 +815,22 @@ mod tests {
         );
     }
 
+    // POL-05
+    #[test]
+    fn equal_rate_closures_split_in_minimal_dependency_order() -> Result<(), FeeDiagramError> {
+        let fees = values(&[(0, 1), (2, 1), (0, 1), (2, 1), (1, 1), (3, 1), (-1, 1)]);
+        let parents = [vec![], vec![0], vec![], vec![2, 1], vec![], vec![], vec![3]];
+        let chunks = linearize(&fees, &parents)?;
+        assert!(chunks.into_iter().map(|chunk| chunk.members).eq([
+            vec![5],
+            vec![4],
+            vec![0, 1],
+            vec![2, 3],
+            vec![6]
+        ]));
+        Ok(())
+    }
+
     #[test]
     fn maximum_default_cluster_shared_parent() -> Result<(), FeeDiagramError> {
         let mut fees = vec![
@@ -717,6 +912,11 @@ mod tests {
                             fee * i128::from(chunk.total.weight) <= chunk.total.fee * weight,
                             "nonoptimal chunk {chunk:?}; subset {subset:b}; fees {fees:?}; parents {parents:?}"
                         );
+                        if fee * i128::from(chunk.total.weight) == chunk.total.fee * weight {
+                            let mut chosen = chunk.members.clone();
+                            chosen.sort_unstable();
+                            assert!((chosen.len(), chosen) <= (members.len(), members));
+                        }
                     }
                     done |= selected;
                 }

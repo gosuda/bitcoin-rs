@@ -14,7 +14,7 @@ use bitcoin_rs_consensus::primitives::{
     encode::{consensus_bytes, double_sha256},
     varint,
 };
-use bitcoin_rs_consensus::script::VerifyFlags;
+use bitcoin_rs_consensus::script::{self, VerifyFlags};
 use bitcoin_rs_consensus::transaction_sigop_cost;
 use compact_str::CompactString;
 use ruint::Uint;
@@ -200,6 +200,8 @@ pub enum JobError {
     Budget(MiningError),
     #[error("candidate coinbase is not a one-input coinbase with at least one output")]
     CoinbaseShape,
+    #[error("solo coinbase must pay the full reward to the configured destination")]
+    SoloPayout,
     #[error(
         "coinbase tag and extranonce need {needed} scriptSig bytes but only {room} remain under the consensus limit"
     )]
@@ -519,6 +521,15 @@ pub struct Job {
     coinbase_suffix: Vec<u8>,
     merkle_branch: Vec<Hash256>,
     extra_outputs: Vec<TxOut>,
+}
+
+/// Checks the script shape only. Check the address network before decoding it.
+#[must_use]
+pub fn is_solo_destination(destination: &[u8]) -> bool {
+    script::is_p2pkh(destination)
+        || script::is_p2sh(destination)
+        || script::witness_program(destination)
+            .is_some_and(|(version, program)| version != 0 || matches!(program.len(), 20 | 32))
 }
 
 fn validate_extra_outputs(
@@ -999,6 +1010,7 @@ struct JobEntry {
 #[derive(Debug)]
 pub struct JobBook {
     config: JobBookConfig,
+    solo_destination: Option<Vec<u8>>,
     sessions: SessionTable,
     jobs: VecDeque<JobEntry>,
     next_job: u32,
@@ -1014,6 +1026,7 @@ impl JobBook {
         let sessions = SessionTable::new(config.extranonce, config.max_sessions);
         Ok(Self {
             config,
+            solo_destination: None,
             sessions,
             jobs: VecDeque::new(),
             next_job: 1,
@@ -1022,6 +1035,17 @@ impl JobBook {
             scratch: Vec::new(),
             last_installed: None,
         })
+    }
+
+    pub(super) fn solo(config: JobBookConfig, destination: Vec<u8>) -> Result<Self, JobError> {
+        if !is_solo_destination(&destination) {
+            return Err(JobError::InvalidConfig(
+                "solo payout requires an address script",
+            ));
+        }
+        let mut book = Self::new(config)?;
+        book.solo_destination = Some(destination);
+        Ok(book)
     }
 
     #[must_use]
@@ -1084,6 +1108,18 @@ impl JobBook {
         candidate: Arc<Candidate>,
         extra_outputs: Vec<TxOut>,
     ) -> Result<Installed, JobError> {
+        if let Some(destination) = &self.solo_destination {
+            let Some((reward, rest)) = candidate.coinbase.outputs.split_first() else {
+                return Err(JobError::CoinbaseShape);
+            };
+            if reward.script_pubkey.as_bytes() != destination.as_slice()
+                || reward.value.to_sat() != candidate.coinbase_value
+                || rest.iter().any(|output| output.value != Amount::ZERO)
+                || !extra_outputs.is_empty()
+            {
+                return Err(JobError::SoloPayout);
+            }
+        }
         if let Some(newest) = self.jobs.back()
             && newest.state == JobState::Active
             && newest.job.candidate.template_id == candidate.template_id

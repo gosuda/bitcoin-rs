@@ -2064,7 +2064,6 @@ mod mining {
                     p2p: state.p2p(),
                     local_services: state.p2p().local_services().to_u64(),
                     user_agent: state.p2p().user_agent().to_owned(),
-                    v2_transport: state.config().p2p.v2_transport,
                 },
                 mining: MiningHandles {
                     mining_control: Some(mining_control),
@@ -7145,7 +7144,7 @@ mod overhaul_fee_history {
         assert_eq!(
             pool.read().estimate_fee_rate(1008),
             None,
-            "no history: beyond-horizon target must refuse"
+            "no history: the longest supported target must refuse"
         );
         assert_eq!(
             pool.read().estimator_last_decayed_height(),
@@ -7232,11 +7231,9 @@ mod overhaul_fee_history {
             .read()
             .estimate_fee_rate(2)
             .expect("confirmed-in-one history must qualify target 2");
-        assert!(
-            estimate_long < estimate_short,
-            "longer horizon must demand a lower rate: {} vs {}",
-            estimate_long.as_sat_per_kvb(),
-            estimate_short.as_sat_per_kvb()
+        assert_eq!(
+            estimate_long, estimate_short,
+            "neither low-fee transaction has confirmed yet"
         );
         assert_eq!(
             pool.read().estimator_last_decayed_height(),
@@ -7248,6 +7245,14 @@ mod overhaul_fee_history {
         mine_and_apply(&state, tip, 2, 0, low.to_vec())?;
         shadow.block_connected(&txids(&low), 2);
         assert_matches_declared_semantics(&state, &shadow);
+        let two_block_rate = pool
+            .read()
+            .estimate_fee_rate(2)
+            .expect("both tiers have now confirmed within two blocks");
+        assert!(
+            two_block_rate < estimate_short && two_block_rate.as_sat_per_kvb() <= low_rate,
+            "the second block supplies evidence for the low tier only at longer targets"
+        );
         assert_eq!(pool.read().len(), 0, "both tiers must be confirmed out");
         assert_eq!(
             pool.read().estimator_last_decayed_height(),
@@ -8744,18 +8749,9 @@ mod sync_smoke {
         expected: &CoinStats,
     ) -> Result<(), TestError> {
         let reader = handles.utxo_reader();
-        let snapshot = reader.scan_coin_snapshot()?;
-        let coins = UtxoSet::new();
-        for row in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::Coins, &[])? {
-            let (_key, value) = row?;
-            coins.insert_parsed_record(
-                bitcoin_rs_storage::utxo::UtxoRecord::from_encoded(value.into_boxed_slice())
-                    .map_err(TestError::Utxo)?,
-            );
-        }
-        let scanned = coins.with_stable_view(|view| {
-            bitcoin_rs_storage::utxo::stats::scan_coin_stats(view, expected.height, true)
-        })?;
+        let view = reader.lock_stable_view()?;
+        let scanned =
+            bitcoin_rs_storage::utxo::stats::scan_coin_stats(&view, expected.height, true)?;
         assert_eq!(
             handles
                 .applied_tip_snapshot()

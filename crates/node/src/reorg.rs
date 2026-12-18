@@ -11,6 +11,7 @@ use hashbrown::HashSet;
 const MAX_DISCONNECTED_TX_BYTES: usize = 20_000_000;
 
 struct NodeReorgObserver<'a> {
+    chain: &'a Chainstate,
     followers: &'a ChainFollowers,
     connected_body: &'a mut dyn FnMut(Hash256),
     reconnected: HashSet<Txid>,
@@ -23,8 +24,13 @@ struct NodeReorgObserver<'a> {
 }
 
 impl<'a> NodeReorgObserver<'a> {
-    fn new(followers: &'a ChainFollowers, connected_body: &'a mut dyn FnMut(Hash256)) -> Self {
+    fn new(
+        chain: &'a Chainstate,
+        followers: &'a ChainFollowers,
+        connected_body: &'a mut dyn FnMut(Hash256),
+    ) -> Self {
         Self {
+            chain,
             followers,
             connected_body,
             reconnected: HashSet::new(),
@@ -46,6 +52,11 @@ impl ReorgObserver for NodeReorgObserver<'_> {
 
     fn disconnected(&mut self, outcome: &DisconnectOutcome) {
         self.disconnected_blocks += 1;
+        if let Some(index) = self.followers.derived_index()
+            && let Some(parent) = self.chain.applied_tip_snapshot()
+        {
+            index.note_filter_disconnect(outcome, &parent);
+        }
         self.followers.on_disconnect(outcome);
     }
 
@@ -209,7 +220,7 @@ pub fn invalidate_block(
     hash: Hash256,
 ) -> core::result::Result<InvalidationOutcome, ReorgError> {
     let mut connected_body = |_| {};
-    let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
+    let mut observer = NodeReorgObserver::new(handles, followers, &mut connected_body);
     let outcome = bitcoin_rs_chain::reorg::invalidate_block(
         handles,
         &mut observer,
@@ -225,7 +236,7 @@ pub fn reconsider_block(
     hash: Hash256,
 ) -> core::result::Result<InvalidationOutcome, ReorgError> {
     let mut connected_body = |_| {};
-    let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
+    let mut observer = NodeReorgObserver::new(handles, followers, &mut connected_body);
     let outcome = bitcoin_rs_chain::reorg::reconsider_block(
         handles,
         &mut observer,
@@ -246,7 +257,7 @@ where
     F: FnMut(Hash256) -> Option<bitcoin_rs_consensus::primitives::BlockImage>,
     G: FnMut(Hash256),
 {
-    let mut observer = NodeReorgObserver::new(followers, &mut connected_body);
+    let mut observer = NodeReorgObserver::new(handles, followers, &mut connected_body);
     let outcome = bitcoin_rs_chain::reorg::switch_to_branch(
         handles,
         target,

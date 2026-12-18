@@ -785,6 +785,7 @@ pub struct PeerLease {
     inbound: bool,
     role: crate::peer_info::PeerRole,
     manual: bool,
+    addconnection_kind: Option<crate::peer_info::AddConnectionKind>,
     no_ban: bool,
     connected: Instant,
 }
@@ -816,6 +817,16 @@ impl PeerLease {
         role: crate::peer_info::PeerRole,
     ) -> Self {
         Self::with_direction(outbound, false, role, true)
+    }
+
+    #[must_use]
+    pub(crate) fn new_addconnection(
+        outbound: Sender<QueuedFrame>,
+        kind: crate::peer_info::AddConnectionKind,
+    ) -> Self {
+        let mut lease = Self::with_direction(outbound, false, kind.role(), false);
+        lease.addconnection_kind = Some(kind);
+        lease
     }
 
     #[must_use]
@@ -866,6 +877,7 @@ impl PeerLease {
             inbound,
             role,
             manual,
+            addconnection_kind: None,
             no_ban: false,
             connected: Instant::now(),
         }
@@ -949,6 +961,11 @@ impl PeerLease {
     #[must_use]
     pub const fn is_manual(&self) -> bool {
         self.manual
+    }
+
+    #[must_use]
+    pub const fn addconnection_kind(&self) -> Option<crate::peer_info::AddConnectionKind> {
+        self.addconnection_kind
     }
 
     #[must_use]

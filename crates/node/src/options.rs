@@ -73,6 +73,10 @@ pub enum OptionParseError {
         value: String,
         expected: &'static str,
     },
+    #[error(
+        "expected a nonnegative BTC/kvB fee within MAX_MONEY with at most eight decimal places"
+    )]
+    RelayFee,
     #[error("p2p magic must be exactly eight hexadecimal characters")]
     P2pMagic,
     #[error("connect peer `{value}` must include a port")]
@@ -94,6 +98,33 @@ pub enum OptionParseError {
     BlankOnlynetList,
     #[error("{expected}")]
     PeerNetwork { expected: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayFee(u64);
+
+impl RelayFee {
+    #[must_use]
+    pub const fn sat_per_kvb(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::str::FromStr for RelayFee {
+    type Err = OptionParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text.split_once('.').is_some_and(|(_, part)| part.len() > 8) {
+            return Err(OptionParseError::RelayFee);
+        }
+        let amount = bitcoin::Amount::from_str_in(text, bitcoin::Denomination::Bitcoin)
+            .map_err(|_| OptionParseError::RelayFee)?;
+        if amount > bitcoin::Amount::MAX_MONEY {
+            return Err(OptionParseError::RelayFee);
+        }
+        Ok(Self(amount.to_sat()))
+    }
 }
 
 pub fn parse_validation_mode(value: &str) -> std::result::Result<ValidationMode, OptionParseError> {
@@ -174,12 +205,34 @@ fn parse_onlynet_list(value: &str) -> Result<Vec<bitcoin_rs_p2p::PeerNetwork>, O
     parse_peer_networks(value)
 }
 
-fn parse_socket_list(value: &str) -> Result<Vec<SocketAddr>, std::net::AddrParseError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct P2pBind {
+    pub(crate) address: SocketAddr,
+    pub(crate) onion: bool,
+}
+
+impl std::str::FromStr for P2pBind {
+    type Err = std::net::AddrParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let tagged = value.strip_suffix("=onion");
+        Ok(Self {
+            address: tagged.unwrap_or(value).parse()?,
+            onion: tagged.is_some(),
+        })
+    }
+}
+
+fn parse_p2p_binds(value: &str) -> Result<Vec<P2pBind>, std::net::AddrParseError> {
     value
         .split(',')
         .filter(|part| !part.trim().is_empty())
         .map(|part| part.trim().parse())
         .collect()
+}
+
+fn parse_rpc_binds(value: &str) -> Result<Vec<SocketAddr>, std::net::AddrParseError> {
+    value.split(',').map(|part| part.trim().parse()).collect()
 }
 
 fn parse_connect_list(value: &str) -> Result<Vec<String>, OptionParseError> {
@@ -261,6 +314,25 @@ macro_rules! toml_row {
     ($key:ident, $($slot:ident).*, $map:ident, $matched:ident, native($want:literal)) => {
         if $key == $want {
             $($slot).* = Some($map.next_value()?);
+            $matched = true;
+        }
+    };
+    ($key:ident, $($slot:ident).*, $map:ident, $matched:ident, one_or_more($want:literal)) => {
+        if $key == $want {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum OneOrMore<T> {
+                One(T),
+                Many(Vec<T>),
+            }
+            let entries = match $map.next_value()? {
+                OneOrMore::One(entry) => vec![entry],
+                OneOrMore::Many(entries) => entries,
+            };
+            if entries.is_empty() {
+                return Err(A::Error::custom(concat!($want, " must not be empty")));
+            }
+            $($slot).* = Some(entries);
             $matched = true;
         }
     };
@@ -504,6 +576,60 @@ macro_rules! option_rows {
                     env["BITCOIN_RS_PERSIST_MEMPOOL", parse_bool]
                     toml native("persist_mempool")
                 }
+                minrelaytxfee: Option<$crate::options::RelayFee> {
+                    cli[#[arg(long = "minrelaytxfee", value_name = "BTC/kvB")]]
+                    env["BITCOIN_RS_MINRELAYTXFEE", str::parse]
+                    toml text("minrelaytxfee", str::parse)
+                    conf["minrelaytxfee"]
+                }
+                incrementalrelayfee: Option<$crate::options::RelayFee> {
+                    cli[#[arg(long = "incrementalrelayfee", value_name = "BTC/kvB")]]
+                    env["BITCOIN_RS_INCREMENTALRELAYFEE", str::parse]
+                    toml text("incrementalrelayfee", str::parse)
+                    conf["incrementalrelayfee"]
+                }
+                maxmempool: Option<u64> {
+                    cli[#[arg(long = "maxmempool", value_name = "MB")]]
+                    env["BITCOIN_RS_MAXMEMPOOL", str::parse]
+                    toml native("maxmempool")
+                    conf["maxmempool"]
+                }
+                dustrelayfee: Option<$crate::options::RelayFee> {
+                    cli[#[arg(long = "dustrelayfee", value_name = "BTC/kvB")]]
+                    env["BITCOIN_RS_DUSTRELAYFEE", str::parse]
+                    toml text("dustrelayfee", str::parse)
+                    conf["dustrelayfee"]
+                }
+                datacarrier: Option<bool> {
+                    cli[#[arg(long = "datacarrier", num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]]
+                    env["BITCOIN_RS_DATACARRIER", parse_bool]
+                    toml native("datacarrier")
+                    conf["datacarrier"]
+                }
+                datacarriersize: Option<usize> {
+                    cli[#[arg(long = "datacarriersize", value_name = "BYTES")]]
+                    env["BITCOIN_RS_DATACARRIERSIZE", str::parse]
+                    toml native("datacarriersize")
+                    conf["datacarriersize"]
+                }
+                permitbaremultisig: Option<bool> {
+                    cli[#[arg(long = "permitbaremultisig", num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]]
+                    env["BITCOIN_RS_PERMITBAREMULTISIG", parse_bool]
+                    toml native("permitbaremultisig")
+                    conf["permitbaremultisig"]
+                }
+                limitclustercount: Option<u64> {
+                    cli[#[arg(long = "limitclustercount", value_name = "COUNT")]]
+                    env["BITCOIN_RS_LIMITCLUSTERCOUNT", str::parse]
+                    toml native("limitclustercount")
+                    conf["limitclustercount"]
+                }
+                limitclustersize: Option<u64> {
+                    cli[#[arg(long = "limitclustersize", value_name = "kvB")]]
+                    env["BITCOIN_RS_LIMITCLUSTERSIZE", str::parse]
+                    toml native("limitclustersize")
+                    conf["limitclustersize"]
+                }
                 mempool_snapshot_max_mb: Option<u64> {
                     cli[#[arg(long = "mempool-snapshot-max-mb")]]
                     env["BITCOIN_RS_MEMPOOL_SNAPSHOT_MAX_MB", str::parse]
@@ -550,10 +676,11 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_P2P_MAGIC", parse_p2p_magic]
                         toml text("p2p_magic", parse_p2p_magic)
                     }
-                    listen as p2p_listen: Option<Vec<SocketAddr>> {
-                        cli[#[arg(long = "p2p-listen", value_delimiter = ',')]]
-                        env["BITCOIN_RS_P2P_LISTEN", parse_socket_list]
-                        toml native("p2p_listen")
+                    listen as p2p_listen: Option<Vec<$crate::options::P2pBind>> {
+                        cli[#[arg(long = "p2p-listen", value_delimiter = ',', value_name = "IP:PORT[=onion]")]]
+                        env["BITCOIN_RS_P2P_LISTEN", parse_p2p_binds]
+                        toml each("p2p_listen", str::parse::<P2pBind>)
+                        conf["bind"]
                     }
                     dns_seeds as dns_seeds_enabled: Option<bool> {
                         cli[#[arg(long = "dns-seeds-enabled")]]
@@ -633,11 +760,23 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_FAST_SYNC", parse_bool]
                         toml native("fast_sync")
                     }
+                    blocksonly as blocksonly: Option<bool> {
+                        cli[#[arg(long = "blocksonly", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_BLOCKSONLY", parse_bool]
+                        toml native("blocksonly")
+                        conf["blocksonly"]
+                    }
                     v2_transport as v2_transport: Option<bool> {
-                        cli[#[arg(long = "v2transport", num_args = 0..=1, default_missing_value = "true")]]
+                        cli[#[arg(long = "v2transport", visible_alias = "v2-transport", num_args = 0..=1, default_missing_value = "true")]]
                         env["BITCOIN_RS_V2_TRANSPORT", parse_bool]
                         toml native("v2_transport")
                         conf["v2transport"]
+                    }
+                    v2_only as v2_only: Option<bool> {
+                        cli[#[arg(long = "v2only", num_args = 0..=1, default_missing_value = "true")]]
+                        env["BITCOIN_RS_V2_ONLY", parse_bool]
+                        toml native("v2_only")
+                        conf["v2only"]
                     }
                     package_relay as p2p_package_relay: Option<bool> {
                         cli[#[arg(long = "p2p-package-relay", num_args = 0..=1, default_missing_value = "true")]]
@@ -677,10 +816,11 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_COMPRESSED_TRANSACTIONS", parse_bool]
                         toml native("compressed_transactions")
                     }
-                    bind as rpc_bind: Option<SocketAddr> {
-                        cli[#[arg(long = "rpc-bind")]]
-                        env["BITCOIN_RS_RPC_BIND", str::parse]
-                        toml native("rpc_bind")
+                    bind as rpc_bind: Option<Vec<SocketAddr>> {
+                        cli[#[arg(long = "rpc-bind", value_delimiter = ',', help = "RPC listener address (repeatable; IP:PORT or [IPv6]:PORT)")]]
+                        env["BITCOIN_RS_RPC_BIND", parse_rpc_binds]
+                        toml one_or_more("rpc_bind")
+                        conf["rpcbind"]
                     }
                     public_bind as public_bind: Option<SocketAddr> {
                         cli[#[arg(long = "public-bind")]]
@@ -834,6 +974,11 @@ macro_rules! option_rows {
                         env["BITCOIN_RS_POOL", parse_bool]
                         toml native("pool")
                     }
+                    solo as pool_solo: Option<String> {
+                        cli[#[arg(long = "pool-solo", value_name = "ADDRESS")]]
+                        env["BITCOIN_RS_POOL_SOLO", parse_text]
+                        toml native("pool_solo")
+                    }
                     datadir as pool_datadir: Option<PathBuf> {
                         cli[#[arg(long = "pool-datadir")]]
                         env["BITCOIN_RS_POOL_DATADIR", parse_path]
@@ -925,6 +1070,31 @@ option_rows!(emit_user_config);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // POL-01
+    #[test]
+    fn relay_fee_requires_exact_nonnegative_btc_per_kvb() -> Result<(), OptionParseError> {
+        for (text, sats) in [
+            ("0", 0),
+            ("0.00000001", 1),
+            ("1.23000001", 123_000_001),
+            ("21000000", 2_100_000_000_000_000),
+        ] {
+            assert_eq!(text.parse::<RelayFee>()?.sat_per_kvb(), sats);
+        }
+        for text in [
+            "",
+            "-1",
+            "1e-8",
+            "0.000000001",
+            "0.000000010",
+            "21000000.00000001",
+            "184467440737.09551616",
+        ] {
+            assert!(text.parse::<RelayFee>().is_err(), "{text:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn parse_network_maps_an_unknown_name_to_the_network_variant() {

@@ -1,6 +1,6 @@
 use crate::PeerRemote;
 
-use crate::peer_info::PeerRole;
+use crate::peer_info::{AddConnectionKind, PeerRole};
 use crate::wire::Message;
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +36,14 @@ impl NetTrace {
             node_id,
             peer,
             connection_type: "manual",
+        }
+    }
+
+    pub(crate) fn addconnection(node_id: u64, peer: PeerRemote, kind: AddConnectionKind) -> Self {
+        Self {
+            node_id,
+            peer,
+            connection_type: kind.name(),
         }
     }
 }
@@ -153,5 +161,16 @@ mod tests {
             "block-relay-only"
         );
         assert_eq!(NetTrace::manual_outbound(1, addr).connection_type, "manual");
+        for (kind, expected) in [
+            (AddConnectionKind::OutboundFullRelay, "outbound-full-relay"),
+            (AddConnectionKind::BlockRelayOnly, "block-relay-only"),
+            (AddConnectionKind::AddrFetch, "addr-fetch"),
+            (AddConnectionKind::Feeler, "feeler"),
+        ] {
+            assert_eq!(
+                NetTrace::addconnection(1, addr, kind).connection_type,
+                expected
+            );
+        }
     }
 }

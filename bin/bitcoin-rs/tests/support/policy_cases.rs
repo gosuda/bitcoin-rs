@@ -36,7 +36,21 @@ impl Pair {
                     },
                 )
             });
-            let node = scope.spawn(|| ProcessNode::spawn(Kind::BitcoinRs));
+            let node = scope.spawn(|| {
+                ProcessNode::spawn_with(
+                    Kind::BitcoinRs,
+                    &SpawnOptions {
+                        extra_args: &[
+                            "--minrelaytxfee=0.00001000",
+                            "--incrementalrelayfee=0.00001000",
+                            "--dustrelayfee=0.00003000",
+                            "--datacarriersize=83",
+                        ],
+                        timeout: Some(START_TIMEOUT),
+                        ..Default::default()
+                    },
+                )
+            });
             (
                 core.join().expect("reference launch panicked"),
                 node.join().expect("candidate launch panicked"),
@@ -361,7 +375,7 @@ fn submitpackage_cpfp_partial_acceptance_and_guards() {
     submitpackage_cpfp_and_resident_members(&mut pair);
     submitpackage_fee_sigop_and_truc_guards(&mut pair);
     submitpackage_structure_burn_and_size_guards(&mut pair);
-    submitpackage_refuses_wider_tree(&mut pair);
+    submitpackage_requires_independent_parents(&mut pair);
 }
 
 fn submitpackage_cpfp_and_resident_members(pair: &mut Pair) {
@@ -609,28 +623,42 @@ fn submitpackage_structure_burn_and_size_guards(pair: &mut Pair) {
     assert_eq!(oversized["package_msg"], json!("package-too-large"));
 }
 
-fn submitpackage_refuses_wider_tree(pair: &mut Pair) {
+fn submitpackage_requires_independent_parents(pair: &mut Pair) {
     let first = transaction(&[pair.coins[15].clone()], 1, 0, 2);
     let second = transaction(&[pair.coins[16].clone()], 1, 0, 2);
     let child = transaction(&[output(&first, 0), output(&second, 0)], 1, 4_000, 2);
+    let package = [first, second, child];
+    let accepted = submit_pair(pair, &package, &[]);
+    assert_eq!(accepted["package_msg"], json!("success"));
+
+    let root = transaction(&[pair.coins[17].clone()], 2, 1_000, 2);
+    let dependent = transaction(&[output(&root, 0)], 1, 1_000, 2);
+    let child = transaction(&[output(&root, 1), output(&dependent, 0)], 1, 4_000, 2);
     let args = json!([[
-        serialize_hex(&first),
-        serialize_hex(&second),
+        serialize_hex(&root),
+        serialize_hex(&dependent),
         serialize_hex(&child)
     ]]);
-    let before = pair
-        .node
-        .rpc("getrawmempool", &json!([false, true]))
-        .expect("before wider package");
-    assert!(
-        matches!(pair.node.rpc("submitpackage", &args), Err(Error::Rpc { code: -25, ref message, .. }) if message.contains("at most one parent and one child"))
-    );
-    assert_eq!(
-        pair.node
+    for process in [&mut pair.core, &mut pair.node] {
+        let before = process
             .rpc("getrawmempool", &json!([false, true]))
-            .expect("after wider refusal"),
-        before
-    );
+            .expect("after independent parents");
+        let members = before["txids"].as_array().expect("mempool members");
+        for tx in &package {
+            assert!(members.contains(&json!(tx.compute_txid().to_string())));
+        }
+        let result = process.rpc("submitpackage", &args);
+        assert!(
+            matches!(result, Err(Error::Rpc { code: -25, ref message, .. }) if message.contains("package topology disallowed")),
+            "{result:?}"
+        );
+        assert_eq!(
+            process
+                .rpc("getrawmempool", &json!([false, true]))
+                .expect("after dependent parents"),
+            before
+        );
+    }
 }
 
 #[test]

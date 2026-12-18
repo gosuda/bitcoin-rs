@@ -17,6 +17,7 @@ use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(test, feature = "test-seam"))]
 use std::sync::mpsc;
+use std::time::Instant;
 
 struct PrevoutMap<'a> {
     index: HashMap<OutPoint, &'a TxOut>,
@@ -166,12 +167,25 @@ pub(crate) enum AdmissionMode {
 )]
 enum ReplacementStage {
     Rejected,
-    Package,
+    Package {
+        conflicts: Vec<crate::EntryId>,
+        sibling_eviction: bool,
+    },
     Captured(crate::rbf::ReplacementInputs),
     Verified(crate::rbf::PreparedPoolChange),
 }
 
 impl PreparedAdmission {
+    pub(crate) fn package_conflicts(&self) -> (&[crate::EntryId], bool) {
+        match &self.replacement {
+            ReplacementStage::Package {
+                conflicts,
+                sibling_eviction,
+            } => (conflicts, *sibling_eviction),
+            _ => (&[], false),
+        }
+    }
+
     pub(crate) fn check_package_max_feerate(&mut self, maximum: Option<u64>) {
         if self.rejection.is_none()
             && self.fact.vsize != 0
@@ -263,8 +277,8 @@ impl PreparedAdmission {
                     self.reject(replacement_rejection(error), default_scope);
                 }
             }
-        } else if matches!(replacement, ReplacementStage::Package) {
-            self.replacement = ReplacementStage::Package;
+        } else if matches!(replacement, ReplacementStage::Package { .. }) {
+            self.replacement = replacement;
         } else {
             self.reject(AdmitError::MempoolChanged, default_scope);
         }
@@ -284,7 +298,7 @@ impl PreparedAdmission {
             return;
         };
         let default_scope = rejection_scope(&request.tx, None);
-        let signature_cache = bitcoin_rs_consensus::script::SignatureCache::new();
+        let signature_cache = bitcoin_rs_consensus::script::SignatureCache::shared();
         let standard_pass = {
             let chain = PrevoutMap::new(&self.prevouts);
             verify_transaction(
@@ -294,7 +308,7 @@ impl PreparedAdmission {
                 request.locktime_cutoff,
                 VerifyFlags::STANDARD.union(request.next_block_script_flags),
                 self.engine,
-                Some(&signature_cache),
+                Some(signature_cache),
             )
         };
         if let Err(error) = standard_pass {
@@ -345,7 +359,7 @@ impl PreparedAdmission {
             request.locktime_cutoff,
             flags,
             self.engine,
-            Some(&signature_cache),
+            Some(signature_cache),
         ) {
             tracing::warn!(
                 txid = %request.tx.txid(),
@@ -558,6 +572,11 @@ std::thread_local! {
     static IN_DRAIN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+enum DeliverySlot {
+    Reserved,
+    Stopped,
+}
+
 struct PublishState {
     queue: VecDeque<MutationEnvelope>,
     draining: bool,
@@ -604,6 +623,7 @@ pub struct MempoolGateway {
     publish_ready: Condvar,
     pub(crate) extra_txn: Mutex<ExtraTxnRing>,
     chain_generation: AtomicU64,
+    admission_stopped: AtomicBool,
     engine: ValidationEngine,
     script_cache: Option<Arc<ScriptExecutionCache>>,
     #[cfg(any(test, feature = "test-seam"))]
@@ -647,6 +667,7 @@ impl MempoolGateway {
             publish_ready: Condvar::new(),
             extra_txn: Mutex::new(ExtraTxnRing::default()),
             chain_generation: AtomicU64::new(0),
+            admission_stopped: AtomicBool::new(false),
             engine,
             script_cache,
             #[cfg(any(test, feature = "test-seam"))]
@@ -701,6 +722,21 @@ impl MempoolGateway {
     pub fn stable_generation(&self) -> Option<u64> {
         let value = self.chain_generation.load(Ordering::Acquire);
         value.is_multiple_of(2).then_some(value)
+    }
+
+    pub fn stop_admission(&self) {
+        let publish = self.publish.lock();
+        self.admission_stopped.store(true, Ordering::Release);
+        drop(publish);
+        self.publish_ready.notify_all();
+        drop(self.commit_order.lock());
+    }
+
+    pub(crate) fn admission_generation(&self) -> Option<u64> {
+        if self.admission_stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        self.stable_generation()
     }
 
     pub(crate) fn chain_generation(&self) -> u64 {
@@ -770,7 +806,6 @@ impl MempoolGateway {
         origin: AdmissionOrigin,
         entry: MempoolEntry,
     ) -> Result<MutationResult, MempoolError> {
-        // Keep ownership of entry across bounded optimistic retries.
         for _ in 0..crate::admission::MAX_ADMISSION_RETRIES {
             let inputs = self
                 .pool
@@ -866,10 +901,10 @@ impl MempoolGateway {
         &self,
         request: &AdmissionRequest,
         claim: Option<(&crate::orphan::HeldOrphan, &crate::PeerToken)>,
-        fence: crate::admission::AdmissionFence,
+        fence: crate::admission::AdmissionFence<'_>,
     ) -> Result<AdmitOutcome, AdmitError> {
         let mut prepared = {
-            let pool = self.pool.read();
+            let pool = fence.read(self).ok_or(AdmitError::GenerationChanged)?;
             self.check_admission_state(
                 &pool,
                 request.expected_generation,
@@ -892,8 +927,13 @@ impl MempoolGateway {
 
         let cache_key = prepared.script_cache_key;
 
-        let outcome = self.commit(
+        let budget = match fence {
+            crate::admission::AdmissionFence::Import(budget) => Some(budget),
+            _ => None,
+        };
+        let outcome = self.commit_until(
             request.origin,
+            budget,
             |pool| {
                 self.check_admission_state(
                     pool,
@@ -916,7 +956,9 @@ impl MempoolGateway {
                     return Ok(AdmitOutcome::AlreadyKnown);
                 }
                 if let Some((error, scope)) = prepared.rejection {
-                    if let Some(bump) = prepared.refused_bump {
+                    if budget.is_none()
+                        && let Some(bump) = prepared.refused_bump
+                    {
                         if pool.track_refused_trim(bump).is_err() {
                             return Err(AdmitError::MempoolChanged);
                         }
@@ -929,6 +971,9 @@ impl MempoolGateway {
                 let ReplacementStage::Verified(plan) = prepared.replacement else {
                     return Err(AdmitError::MempoolChanged);
                 };
+                if budget.is_some() && !plan.removals.is_empty() {
+                    return Err(AdmitError::Policy(MempoolError::Full.into()));
+                }
                 let replaced: Vec<_> = plan
                     .replaced_entries(pool)
                     .map(|entry| (entry.txid, entry.wtxid, Arc::clone(&entry.tx)))
@@ -963,7 +1008,7 @@ impl MempoolGateway {
         pool: &Mempool,
         expected_generation: u64,
         expected_sequence: u64,
-        fence: crate::admission::AdmissionFence,
+        fence: crate::admission::AdmissionFence<'_>,
         stamp: Option<crate::pool::fee_policy::PolicyStamp>,
     ) -> Result<(), AdmitError> {
         if fence.current(self) != Some(expected_generation) {
@@ -982,7 +1027,7 @@ impl MempoolGateway {
         pool: &Mempool,
         request: &AdmissionRequest,
         mode: AdmissionMode,
-        fence: crate::admission::AdmissionFence,
+        fence: crate::admission::AdmissionFence<'_>,
         engine: ValidationEngine,
     ) -> PreparedAdmission {
         let policy = pool.policy_snapshot();
@@ -1099,7 +1144,15 @@ impl MempoolGateway {
                 | AdmissionMode::PackageSubmit
                 | AdmissionMode::PackageRpcSubmit(_)
         ) {
-            if !pool.contains_txid(&request.tx.txid())
+            let sibling_policy = if mode == AdmissionMode::PackageTest
+                || request.origin == AdmissionOrigin::Snapshot
+            {
+                crate::truc::SiblingEviction::Forbidden
+            } else {
+                crate::truc::SiblingEviction::Allowed
+            };
+            if sibling_policy == crate::truc::SiblingEviction::Forbidden
+                && !pool.contains_txid(&request.tx.txid())
                 && !pool.conflicts_for(&request.tx).is_empty()
             {
                 prepared.reject(
@@ -1110,12 +1163,13 @@ impl MempoolGateway {
                 );
             }
             if prepared.rejection.is_none() {
-                match pool.truc_conflicts(
-                    &request.tx,
-                    prepared.fact.vsize,
-                    crate::truc::SiblingEviction::Forbidden,
-                ) {
-                    Ok(_) => prepared.replacement = ReplacementStage::Package,
+                match pool.truc_conflicts(&request.tx, prepared.fact.vsize, sibling_policy) {
+                    Ok((conflicts, sibling_eviction)) => {
+                        prepared.replacement = ReplacementStage::Package {
+                            conflicts,
+                            sibling_eviction,
+                        };
+                    }
                     Err(error) => {
                         prepared.reject(
                             replacement_rejection(error),
@@ -1424,18 +1478,34 @@ impl MempoolGateway {
         IN_DRAIN.with(|active| active.get())
     }
 
-    fn reserve_delivery(&self) -> bool {
-        if self.observer.is_none() || Self::in_drain() {
-            return false;
-        }
-        let mut publish = self.publish.lock();
+    fn reserve_delivery(
+        &self,
+        origin: AdmissionOrigin,
+        deadline: Option<Instant>,
+    ) -> Option<DeliverySlot> {
+        let mut publish = match deadline {
+            Some(end) => self.publish.try_lock_until(end)?,
+            None => self.publish.lock(),
+        };
         publish.waiters += 1;
         while publish.queue.len() + publish.reserved >= DELIVERY_QUEUE_CAPACITY {
-            self.publish_ready.wait(&mut publish);
+            if !matches!(origin, AdmissionOrigin::Reorg | AdmissionOrigin::Block)
+                && self.admission_stopped.load(Ordering::Acquire)
+            {
+                publish.waiters -= 1;
+                return Some(DeliverySlot::Stopped);
+            } else if let Some(end) = deadline {
+                if self.publish_ready.wait_until(&mut publish, end).timed_out() {
+                    publish.waiters -= 1;
+                    return None;
+                }
+            } else {
+                self.publish_ready.wait(&mut publish);
+            }
         }
         publish.waiters -= 1;
         publish.reserved += 1;
-        true
+        Some(DeliverySlot::Reserved)
     }
 
     fn release_reservation(&self) {
@@ -1462,6 +1532,17 @@ impl MempoolGateway {
         mutation: impl FnOnce(&T) -> Option<&MutationResult>,
         refused: impl FnOnce() -> E,
     ) -> Result<T, E> {
+        self.commit_until(origin, None, mutate, mutation, refused)
+    }
+
+    fn commit_until<T, E>(
+        &self,
+        origin: AdmissionOrigin,
+        budget: Option<crate::snapshot::SnapshotBudget<'_>>,
+        mutate: impl FnOnce(&mut Mempool) -> Result<T, E>,
+        mutation: impl FnOnce(&T) -> Option<&MutationResult>,
+        refused: impl FnOnce() -> E,
+    ) -> Result<T, E> {
         if self.reentrant_over_ceiling() {
             return Err(refused());
         }
@@ -1469,12 +1550,36 @@ impl MempoolGateway {
             .observer
             .as_ref()
             .is_some_and(|observer| observer.wants_bodies());
-        let reserved = self.reserve_delivery();
-        let order = self.commit_order.lock();
+        let reserved = self.observer.is_some() && !Self::in_drain();
+        if reserved {
+            let slot = match budget {
+                Some(budget) => budget.wait(|end| self.reserve_delivery(origin, Some(end))),
+                None => self.reserve_delivery(origin, None),
+            };
+            if !matches!(slot, Some(DeliverySlot::Reserved)) {
+                return Err(refused());
+            }
+        }
+        let locks = match budget {
+            Some(budget) => budget.lock_for_update(
+                || Some((self.pool.try_write()?, self.commit_order.try_lock()?)),
+                |end| {
+                    let pool = self.pool.try_write_until(end)?;
+                    Some((pool, self.commit_order.try_lock_until(end)?))
+                },
+            ),
+            None => Some((self.pool.write(), self.commit_order.lock())),
+        };
+        let Some((pool, order)) = locks else {
+            if reserved {
+                self.release_reservation();
+            }
+            return Err(refused());
+        };
         let mut elected = false;
         let mut pending = None;
         let outcome = {
-            let mut pool = self.pool.write();
+            let mut pool = pool;
             pool.accepted_capture = bodies_wanted.then(Vec::new);
             let outcome = mutate(&mut pool);
             let captured = pool.accepted_capture.take().unwrap_or_default();
@@ -1611,7 +1716,7 @@ impl MempoolGateway {
         self.extra_txn.lock().insert(txid, wtxid, tx);
     }
 
-    fn retain_replaced(&self, replaced: &[(Txid, Wtxid, Arc<Tx>)]) {
+    pub(crate) fn retain_replaced(&self, replaced: &[(Txid, Wtxid, Arc<Tx>)]) {
         if replaced.is_empty() {
             return;
         }
@@ -2312,7 +2417,7 @@ mod tests {
         let gateway = gateway_with(Some(dyn_observer(&observer)));
         let before = gateway.read().sequence_number();
 
-        let poor = MempoolEntry::new(Arc::new(tx(4)), 100, 50, 1, 7, 0);
+        let poor = MempoolEntry::new(Arc::new(tx(4)), 100, 0, 1, 7, 0);
         assert!(gateway.insert_entry(AdmissionOrigin::Rpc, poor).is_err());
         let stranger = tx(5);
         gateway
@@ -2903,6 +3008,75 @@ mod tests {
         Ok(())
     }
 
+    // MPL-01, MPL-04
+    #[test]
+    fn stopping_admission_releases_a_full_queue_waiter_without_losing_commits()
+    -> Result<(), crate::test_error::TestError> {
+        use std::time::{Duration, Instant};
+
+        let bound = Duration::from_secs(5);
+        let (entered, stalled) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let observer = Arc::new(BackpressureObserver {
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(Some(resume)),
+            stream: Mutex::new(Vec::new()),
+        });
+        let gateway = gateway_with(Some(dyn_observer(&observer)));
+        let first = Arc::clone(&gateway);
+        let drainer =
+            std::thread::spawn(move || insert_contended(&first, &backpressure_tx(200, 0)));
+        stalled.recv_timeout(bound)?;
+        for index in 0..u32::try_from(DELIVERY_QUEUE_CAPACITY)? {
+            insert_contended(&gateway, &backpressure_tx(10, index));
+        }
+        let before = gateway.read().sequence_number();
+        let candidate = standard_tx(83);
+        let request = admit_request(&gateway, &candidate, AdmissionOrigin::Rpc);
+        let waiting = Arc::clone(&gateway);
+        let (finished, done) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _ = finished.send(waiting.admit_transaction(request));
+        });
+        let import = admit_request(&gateway, &standard_tx(84), AdmissionOrigin::Snapshot);
+        let imported_id = import.tx.txid();
+        let importing = Arc::clone(&gateway);
+        let (submitted, imported) = mpsc::channel();
+        let importer = std::thread::spawn(move || {
+            let budget = crate::snapshot::SnapshotBudget {
+                deadline: Instant::now() + Duration::from_secs(30),
+                cancelled: &|| false,
+            };
+            let _ = submitted.send(importing.admit_transaction_claimed(
+                &import,
+                None,
+                crate::admission::AdmissionFence::Import(budget),
+            ));
+        });
+        let deadline = Instant::now() + bound;
+        while gateway.publish_waiters() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "both writers must wait for publication"
+            );
+            std::thread::yield_now();
+        }
+        gateway.stop_admission();
+        let outcome = done.recv_timeout(bound);
+        let import_outcome = imported.recv_timeout(bound);
+        drop(release);
+        drainer.join().expect("drain committed batches");
+        writer.join().expect("stopped writer");
+        importer.join().expect("stopped importer");
+        assert_eq!(outcome?, Err(AdmitError::DeliveryQueueFull));
+        assert_eq!(import_outcome?, Err(AdmitError::DeliveryQueueFull));
+        assert_eq!(gateway.read().sequence_number(), before);
+        assert!(!gateway.read().contains_txid(&candidate.txid()));
+        assert!(!gateway.read().contains_txid(&imported_id));
+        assert_eq!(*observer.stream.lock(), (1..=before).collect::<Vec<_>>());
+        Ok(())
+    }
+
     // MPS-04
     #[test]
     fn bounded_delivery_queue_never_exceeds_capacity_and_keeps_sequence_order()
@@ -3449,6 +3623,7 @@ mod tests {
         let gateway = MempoolGateway::new(
             Arc::new(RwLock::new(Mempool::new(MempoolLimits {
                 min_relay_fee_sat_per_kvb: 0,
+                incremental_relay_fee_sat_per_kvb: 1_000,
                 max_total_bytes: unit() * 3 / 2,
                 ..MempoolLimits::default()
             }))),
@@ -4987,6 +5162,7 @@ mod tests {
         let gateway = MempoolGateway::new(
             Arc::new(RwLock::new(Mempool::new(MempoolLimits {
                 min_relay_fee_sat_per_kvb: 0,
+                incremental_relay_fee_sat_per_kvb: 1_000,
                 max_total_bytes: unit() * 3 / 2,
                 ..MempoolLimits::default()
             }))),
@@ -5145,6 +5321,7 @@ mod tests {
         let gateway = MempoolGateway::new(
             Arc::new(RwLock::new(Mempool::new(MempoolLimits {
                 min_relay_fee_sat_per_kvb: 1_000,
+                incremental_relay_fee_sat_per_kvb: 1_000,
                 max_total_bytes: 2 * unit(),
                 ..MempoolLimits::default()
             }))),

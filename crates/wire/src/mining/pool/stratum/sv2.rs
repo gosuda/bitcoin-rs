@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod authority_keypair;
 mod session;
 
+pub use authority_keypair::AuthorityKeypair;
 pub use mining_sv2::ERROR_CODE_SUBMIT_SHARES_STALE_SHARE;
 pub use session::{
     AdmitError, AdmitUser, BlockSubmission, ChannelInfo, ChannelKind, CloseReason,
@@ -24,7 +26,6 @@ use codec_sv2::{
 use framing_sv2::SV2_FRAME_HEADER_SIZE;
 use noise_sv2::{AEAD_MAC_LEN, ELLSWIFT_ENCODING_SIZE, Responder};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 pub const SPEC_REVISION: &str = "025e2f76802d5942a10f6f3fea07941522b108ca";
 pub const SRI_RELEASE: &str = "v1.13.0";
@@ -198,32 +199,6 @@ impl Error {
     }
 }
 
-pub struct AuthorityKeypair {
-    public: [u8; 32],
-    secret: Zeroizing<[u8; 32]>,
-}
-
-impl AuthorityKeypair {
-    #[must_use]
-    pub fn from_bytes(public: [u8; 32], secret: Zeroizing<[u8; 32]>) -> Self {
-        Self { public, secret }
-    }
-
-    #[must_use]
-    pub fn public(&self) -> &[u8; 32] {
-        &self.public
-    }
-}
-
-impl fmt::Debug for AuthorityKeypair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthorityKeypair")
-            .field("public", &self.public)
-            .field("secret", &"<redacted>")
-            .finish()
-    }
-}
-
 enum Stage {
     Handshake(Option<Handshake<Responder>>),
     Open {
@@ -339,13 +314,13 @@ impl Transport {
                 continue;
             }
             let want = self.decoder.read_len();
-            if self.inbuf.len() < want {
-                break;
-            }
             if self.fed.saturating_add(want) > self.ceiling() {
                 return Err(TransportError::FrameTooLarge {
                     limit: self.max_payload,
                 });
+            }
+            if self.inbuf.len() < want {
+                break;
             }
             let window = self.decoder.read_buf();
             window.copy_from_slice(&self.inbuf[..want]);

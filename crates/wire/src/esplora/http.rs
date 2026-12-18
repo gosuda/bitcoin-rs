@@ -49,6 +49,7 @@ pub(super) fn dispatch_error(e: crate::RpcError) -> Response {
         | crate::RpcError::InvalidParameter(_)
         | crate::RpcError::ScanInProgress(_)
         | crate::RpcError::InvalidAddressOrKey(_)
+        | crate::RpcError::ClientNodeCapacityReached(_)
         | crate::RpcError::ClientNotConnected(_)
         | crate::RpcError::ClientInInitialDownload(_)
         | crate::RpcError::Misc(_)

@@ -9,7 +9,6 @@ use bitcoin_rs_e2e::{Error, Kind, ProcessNode, Result, SpawnOptions, ValueExt};
 use sonic_rs::{JsonValueTrait as _, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const EPOCH3_FIXTURE_BLOCKS: u32 = 30;
 const EPOCH3_SUFFIX_FEE_SATS: u64 = 1_000;
@@ -130,9 +129,7 @@ fn regenerate_epoch3_suffix_fixture() -> Result<()> {
             "the stale fork must not displace the canonical tip".into(),
         ));
     }
-    node.send_sigkill();
-    let _ = node.wait_exit_code(Duration::from_secs(30));
-    let datadir = node.take_datadir()?;
+    let datadir = node.kill_keep_datadir()?;
 
     let target = epoch3_suffix_fixture_dir();
     if target.exists() {

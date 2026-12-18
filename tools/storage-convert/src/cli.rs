@@ -14,11 +14,11 @@ pub(crate) struct CliArgs {
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 
-    /// Path to the source datadir.
+    /// Source datadir of a stopped node. The converter leaves it unchanged.
     #[arg(long = "from", value_name = "DIR")]
     pub(crate) from: Option<PathBuf>,
 
-    /// Path to the destination datadir.
+    /// Separate destination datadir. It must be empty or not yet exist.
     #[arg(long = "to", value_name = "DIR")]
     pub(crate) to: Option<PathBuf>,
     /// Target storage engine (rocksdb, surrealkv, mdbx).

@@ -35,6 +35,7 @@ import secrets
 import shlex
 import sys
 import time
+from typing import Optional
 
 DROP_LOG_NAME = "wrapper-dropped-flags.log"
 DERIVED_CONF_NAME = "bitcoin-rs-derived.conf"
@@ -92,7 +93,7 @@ NET_POLICY_DROP = {
     "noconnect", "addnode", "seednode", "externalip", "discover", "dns",
     "fixedseeds", "listenonion", "natpmp", "upnp", "maxconnections", "par",
     "peertimeout", "timeout", "bantime", "netthreads", "networkactive",
-    "nonetworkactive", "peerbloomfilters", "blocksonly", "maxuploadtarget",
+    "nonetworkactive", "peerbloomfilters", "maxuploadtarget",
 }
 # RPC server options with no bitcoin-rs equivalent.
 RPC_DROP = {
@@ -104,12 +105,17 @@ RPC_DROP = {
 VALUE_FLAG_MAP = {
     "dbcache": ("--dbcache-mb", "int"),
     "prune": ("--prune-target-mb", "int"),
+    "blocksonly": ("--blocksonly", "bool"),
+    "v2transport": ("--v2transport", "bool"),
     "txindex": ("--txindex", "bool"),
     "blockfilterindex": ("--blockfilterindex", "bool"),
     "rest": ("--rest", "bool"),
     "persistmempool": ("--persist-mempool", "bool"),
     "proxyrandomize": ("--proxy-randomize-credentials", "bool"),
     "i2pacceptincoming": ("--i2p-accept", "bool"),
+}
+NEGATED_BOOL_FLAGS = {
+    "no" + key: key for key, (_, style) in VALUE_FLAG_MAP.items() if style == "bool"
 }
 # Core socket-valued flags with a kebab-case bitcoin-rs equivalent.
 SOCKET_FLAG_MAP = {
@@ -122,7 +128,7 @@ SOCKET_FLAG_MAP = {
 # carry verbatim when the value satisfies the node's strict parser.
 CONF_PASSTHROUGH = {
     "dbcache", "prune", "txindex", "blockfilterindex", "rest", "dnsseed",
-    "v2transport", "proxyrandomize", "i2pacceptincoming", "uacomment",
+    "blocksonly", "v2transport", "proxyrandomize", "i2pacceptincoming", "uacomment",
 }
 CONF_SOCKET_KEYS = {"proxy", "onion", "i2psam", "torcontrol"}
 # conf key -> bitcoin-rs CLI flag prefix it duplicates when both are present.
@@ -132,7 +138,7 @@ CONF_SOCKET_KEYS = {"proxy", "onion", "i2psam", "torcontrol"}
 CONF_KEY_TO_FLAG = {
     "dbcache": "--dbcache-mb", "prune": "--prune-target-mb",
     "txindex": "--txindex", "blockfilterindex": "--blockfilterindex",
-    "rest": "--rest", "v2transport": "--v2transport",
+    "rest": "--rest", "blocksonly": "--blocksonly", "v2transport": "--v2transport",
     "proxyrandomize": "--proxy-randomize-credentials",
     "i2pacceptincoming": "--i2p-accept", "dnsseed": "--dns-seeds-enabled",
     "onlynet": "--onlynet", "proxy": "--proxy", "onion": "--onion-proxy",
@@ -316,9 +322,6 @@ class Translation:
             else:
                 self.drop("argv", raw, "onlynet value not understood by bitcoin-rs")
             return
-        if key == "v2transport":
-            self.push_bool("--v2transport", value, raw)
-            return
         if key == "uacomment":
             # Repeatable like Core: every occurrence composes into the
             # subversion ((c1; c2)), so occurrences append instead of
@@ -358,24 +361,27 @@ class Translation:
             else:
                 self.drop("argv", raw, f"{SOCKET_FLAG_MAP[key]} requires a literal ip:port")
             return
-        if key in VALUE_FLAG_MAP:
-            flag, style = VALUE_FLAG_MAP[key]
+        name = NEGATED_BOOL_FLAGS.get(key, key)
+        if name in VALUE_FLAG_MAP:
+            flag, style = VALUE_FLAG_MAP[name]
             if style == "int":
                 if value and value.isdigit():
                     self.replace_flag(f"{flag}={value}")
                 else:
                     self.drop("argv", raw, "unparseable numeric value")
             else:
-                self.push_bool(flag, value, raw)
+                self.push_bool(flag, value, raw, negated=name != key)
             return
         self.drop("argv", raw, "no bitcoin-rs equivalent")
 
-    def push_bool(self, flag, value, raw):
-        normalized = bool_value(value) if value is not None else "true"
-        if normalized:
-            self.replace_flag(f"{flag}={normalized}")
-        else:
+    def push_bool(self, flag: str, value: Optional[str], raw: str, *, negated: bool = False) -> None:
+        normalized = bool_value(value or "1")
+        if normalized is None:
             self.drop("argv", raw, "unparseable boolean")
+            return
+        if negated:
+            normalized = "false" if normalized == "true" else "true"
+        self.replace_flag(f"{flag}={normalized}")
 
     def replace_flag(self, token):
         """Emit a value flag with Core's last-occurrence-wins rule: the
@@ -480,6 +486,7 @@ class Translation:
                 else:
                     self.drop(origin, raw, "onlynet value not understood by bitcoin-rs")
                 continue
+            key = NEGATED_BOOL_FLAGS.get(key, key)
             if key in CONF_PASSTHROUGH:
                 if self.conf_key_duplicated_on_argv(key):
                     self.drop(origin, raw, "suppressed: option already set on the command line (CLI outranks conf)")

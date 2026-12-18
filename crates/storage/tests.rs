@@ -2702,7 +2702,8 @@ mod coins {
         ))?;
         assert_eq!(bytes, encoded, "reopened record bytes must match");
 
-        let decoded = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
+        let decoded = UtxoRecord::from_encoded(&key, bytes.as_ref().into())?;
+        assert_eq!(decoded.txid(), Hash256::from_le_bytes(key.as_bytes()));
         assert_eq!(
             decoded.output_count(),
             usize::try_from(OUTPUT_COUNT).unwrap_or(0)
@@ -4878,9 +4879,6 @@ mod prune_then_reorg {
         Ok(())
     }
 
-    /// The executed frontier is a durable fact: it commits with its deletions,
-    /// a restart reconstructs exactly that boundary, and the restarted authority
-    /// refuses a lease over rows the previous process deleted.
     #[test]
     fn executed_frontier_survives_restart_and_refuses_deleted_heights() -> TestResult {
         let (store, _data_dir, block_files) = memory_store_with_block_files()?;
@@ -6988,7 +6986,7 @@ mod utxo_commit_roundtrip {
     #[test]
     fn coin_store_scans_b_framed_values_matching_oracle() -> TestResult {
         use bitcoin_rs_storage::utxo::record::{B_FRAMING_FLAG, RecordFraming, UtxoRecord};
-        use bitcoin_rs_storage::{ColumnFamily, KvStore};
+        use bitcoin_rs_storage::{CoinKey, ColumnFamily, KvStore};
 
         let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
         let coin_store = Arc::new(CoinStore::open(Arc::clone(&store), 64 * 1024 * 1024));
@@ -7023,21 +7021,20 @@ mod utxo_commit_roundtrip {
             .map_err(UtxoError::from)?
         {
             let (key, value) = item.map_err(UtxoError::from)?;
+            let key = CoinKey::from_slice(&key).map_err(UtxoError::from)?;
             scanned_rows += 1;
 
-            assert!(value.len() > 36, "coin row must have header");
+            assert!(value.len() > 4, "coin row must have header");
             assert_eq!(
-                value[36] & B_FRAMING_FLAG,
+                value[4] & B_FRAMING_FLAG,
                 B_FRAMING_FLAG,
                 "engine coin row must have b-framing discriminator set"
             );
 
-            let record = UtxoRecord::from_encoded(value.to_vec().into_boxed_slice())?;
+            let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
             assert_eq!(record.framing(), RecordFraming::B);
 
-            let mut key_bytes = [0_u8; 32];
-            key_bytes.copy_from_slice(&key);
-            let row_txid = Hash256::from_le_bytes(&key_bytes);
+            let row_txid = Hash256::from_le_bytes(key.as_bytes());
             assert_eq!(record.txid(), row_txid);
 
             if row_txid == txid1 {
@@ -7671,8 +7668,9 @@ mod utxo_reader_faults {
         Ok(())
     }
 
+    // ARCH-07a
     #[test]
-    fn miskeyed_coin_row_is_an_error_for_stable_views() -> TestResult {
+    fn stable_views_and_point_reads_use_the_full_coin_key_for_identical_values() -> TestResult {
         use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 
         let store = ReadFaultStore::new();
@@ -7686,16 +7684,27 @@ mod utxo_reader_faults {
                 COIN_HEIGHT,
             )],
         )?;
-        store.put(
-            ColumnFamily::Coins,
-            CoinKey(txid(0xB2).to_le_bytes()).as_bytes(),
-            record.bytes(),
-        )?;
+        let first = CoinKey(txid(0xB2).to_le_bytes());
+        let mut second = first;
+        second.0[31] ^= 1;
+        for key in [first, second] {
+            store.put(ColumnFamily::Coins, key.as_bytes(), record.bytes())?;
+        }
         let reader = reader_over(&store);
-        assert!(matches!(
-            reader.lock_stable_view(),
-            Err(UtxoError::CorruptRecord)
-        ));
+        let view = reader.lock_stable_view()?;
+        for key in [first, second] {
+            let point = OutPoint::new(Hash256::from_le_bytes(key.as_bytes()).into(), 0);
+            let coin = reader.get_entry(&point)?;
+            assert_eq!(coin.as_ref().map(|coin| coin.outpoint), Some(point));
+            assert_eq!(
+                coin.as_ref().map(|coin| coin.txout.value.to_sat()),
+                Some(VALUE_SATS)
+            );
+            assert_eq!(view.get_entry(&point), coin);
+        }
+        let original = outpoint(0xA1, 0);
+        assert!(reader.get_entry(&original)?.is_none());
+        assert!(view.get_entry(&original).is_none());
         Ok(())
     }
 
@@ -7703,7 +7712,6 @@ mod utxo_reader_faults {
     fn malformed_coin_key_is_an_error_for_stable_views() -> TestResult {
         use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
 
-        let store = ReadFaultStore::new();
         let record = UtxoRecord::from_owned_outputs(
             txid(0xA1),
             &[OwnedUtxoOut::new(
@@ -7714,11 +7722,14 @@ mod utxo_reader_faults {
                 COIN_HEIGHT,
             )],
         )?;
-        store.put(ColumnFamily::Coins, &[0xA1; 31], record.bytes())?;
-        assert!(matches!(
-            reader_over(&store).lock_stable_view(),
-            Err(UtxoError::Storage(StorageError::InvalidOperation(_)))
-        ));
+        for len in [31, 33] {
+            let store = ReadFaultStore::new();
+            store.put(ColumnFamily::Coins, &[0xA1; 33][..len], record.bytes())?;
+            assert!(matches!(
+                reader_over(&store).lock_stable_view(),
+                Err(UtxoError::Storage(StorageError::InvalidOperation(_)))
+            ));
+        }
         Ok(())
     }
 }

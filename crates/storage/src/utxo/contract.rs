@@ -194,11 +194,7 @@ pub fn resolve_coin_entries(
     coins: &crate::CoinStore,
     outpoints: &[OutPoint],
 ) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
-    resolve_coin_entries_with(
-        outpoints,
-        |keys| coins.multi_get(keys),
-        |bytes| bytes.to_vec().into_boxed_slice(),
-    )
+    resolve_coin_entries_with(outpoints, |keys| coins.multi_get(keys))
 }
 
 /// Largest encoded coin record that one valid transaction can produce.
@@ -208,35 +204,36 @@ pub fn resolve_coin_entries(
 /// 9 of those bytes (an 8-byte value and a script-length byte) and adds at most 41 record bytes
 /// around its script: 8 directory bytes and a 33-byte payload prologue. A record therefore exceeds
 /// the block budget by at most 32 bytes per output, for at most `MAX_BLOCK_SERIALIZED_SIZE / 9`
-/// outputs, plus its 38-byte header.
+/// outputs, plus its 6-byte header.
 const MAX_COIN_RECORD_BYTES: u64 =
-    38 + 32 * (MAX_BLOCK_SERIALIZED_SIZE / 9) + MAX_BLOCK_SERIALIZED_SIZE;
+    6 + 32 * (MAX_BLOCK_SERIALIZED_SIZE / 9) + MAX_BLOCK_SERIALIZED_SIZE;
 
 pub fn resolve_snapshot_coin_entries(
     snapshot: &dyn crate::KvSnapshot,
     outpoints: &[OutPoint],
 ) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
     let max_record_bytes = usize::try_from(MAX_COIN_RECORD_BYTES).unwrap_or(usize::MAX);
-    resolve_coin_entries_with(
-        outpoints,
-        |keys| {
-            let mut ordered: Vec<_> = keys.iter().enumerate().collect();
-            ordered.sort_unstable_by(|(_, left), (_, right)| left.as_bytes().cmp(right.as_bytes()));
-            let sorted: Vec<_> = ordered
-                .iter()
-                .map(|(_, key)| key.as_bytes().as_slice())
-                .collect();
-            let rows = snapshot
-                .get_many_sorted_bounded(crate::ColumnFamily::Coins, &sorted, max_record_bytes)
-                .map_err(coin_row_read_error)?;
-            let mut in_input_order = vec![None; keys.len()];
-            for ((position, _), row) in ordered.into_iter().zip(rows) {
-                in_input_order[position] = row;
-            }
-            Ok(in_input_order)
-        },
-        Vec::into_boxed_slice,
-    )
+    resolve_coin_entries_with(outpoints, |keys| {
+        let mut ordered: Vec<_> = keys.iter().enumerate().collect();
+        ordered.sort_unstable_by(|(_, left), (_, right)| left.as_bytes().cmp(right.as_bytes()));
+        let sorted: Vec<_> = ordered
+            .iter()
+            .map(|(_, key)| key.as_bytes().as_slice())
+            .collect();
+        let rows = snapshot
+            .get_many_sorted_bounded(crate::ColumnFamily::Coins, &sorted, max_record_bytes)
+            .map_err(coin_row_read_error)?;
+        if rows.len() != keys.len() {
+            return Err(StorageError::IncompatibleData(
+                "coin query returned an incomplete row set".into(),
+            ));
+        }
+        let mut in_input_order = vec![None; keys.len()];
+        for ((position, _), row) in ordered.into_iter().zip(rows) {
+            in_input_order[position] = row;
+        }
+        Ok(in_input_order)
+    })
 }
 
 fn coin_row_read_error(error: crate::BoundedReadError) -> StorageError {
@@ -248,11 +245,12 @@ fn coin_row_read_error(error: crate::BoundedReadError) -> StorageError {
     }
 }
 
-fn resolve_coin_entries_with<Row>(
+fn resolve_coin_entries_with<Row: AsRef<[u8]>>(
     outpoints: &[OutPoint],
     mut fetch: impl FnMut(&[crate::CoinKey]) -> Result<Vec<Option<Row>>, StorageError>,
-    into_record_bytes: impl Fn(Row) -> Box<[u8]>,
 ) -> Result<Vec<Option<UtxoCoin>>, CoinEntryError> {
+    use crate::utxo::record::CoinRow;
+
     let mut slots: HashMap<Txid, usize> = HashMap::with_capacity(outpoints.len());
     let mut keys = Vec::new();
     for outpoint in outpoints {
@@ -261,35 +259,23 @@ fn resolve_coin_entries_with<Row>(
             keys.len() - 1
         });
     }
-    let mut records: Vec<Option<crate::utxo::record::UtxoRecord>> = Vec::with_capacity(keys.len());
+    let mut records = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(COIN_ENTRY_TXIDS_PER_FETCH) {
-        for value in fetch(chunk)? {
-            records.push(
-                value
-                    .map(|row| {
-                        crate::utxo::record::UtxoRecord::from_encoded(into_record_bytes(row))
-                    })
-                    .transpose()?,
-            );
+        let rows = fetch(chunk)?;
+        if rows.len() != chunk.len() {
+            return Err(UtxoError::CorruptRecord.into());
+        }
+        for value in rows {
+            records.push(value.map(CoinRow::decode).transpose()?);
         }
     }
-    Ok(outpoints
+    outpoints
         .iter()
-        .map(|outpoint| {
-            let slot = *slots.get(&outpoint.txid)?;
-            let record = records.get(slot)?.as_ref()?;
-            let out = record.find_output(outpoint.vout)?;
-            Some(UtxoCoin {
-                outpoint: *outpoint,
-                txout: TxOut {
-                    value: bitcoin_rs_consensus::primitives::Amount::from_sat(out.value),
-                    script_pubkey: out.script_pubkey.to_vec().into(),
-                },
-                coinbase: out.coinbase,
-                height: out.height,
-            })
+        .map(|outpoint| match &records[slots[&outpoint.txid]] {
+            Some(row) => row.coin(*outpoint).map_err(CoinEntryError::from),
+            None => Ok(None),
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -483,10 +469,7 @@ pub fn populate_block_changes<T: Borrow<TxOut>>(
         let key = CoinKey(txid.to_le_bytes());
         let existing = coin_store.get(&key)?;
         let mut outputs: Vec<OwnedUtxoOut> = if let Some(bytes) = existing {
-            let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice())?;
-            if record.txid() != txid {
-                return Err(UtxoError::CorruptRecord);
-            }
+            let record = UtxoRecord::from_encoded(&key, bytes.as_ref().into())?;
             record
                 .outputs()
                 .map(|out| OwnedUtxoOut {
@@ -1072,6 +1055,7 @@ mod tests {
 
     #[test]
     fn populate_block_changes_applies_adds_and_spends_to_coin_store() -> TestResult {
+        use crate::utxo::record::UtxoRecord;
         use crate::{CoinKey, CoinStore, MemoryKvStore};
         use std::sync::Arc;
         let store = Arc::new(MemoryKvStore::new());
@@ -1089,8 +1073,7 @@ mod tests {
         let coin1 = coin_store
             .get(&key_funded)?
             .ok_or(TestError::Missing("funded exists"))?;
-        let record1 =
-            crate::utxo::record::UtxoRecord::from_encoded(coin1.to_vec().into_boxed_slice())?;
+        let record1 = UtxoRecord::from_encoded(&key_funded, coin1.as_ref().into())?;
         assert_eq!(record1.find_output(FUNDED.vout).map(|o| o.value), Some(900));
 
         let mut block2 = BlockChanges::default();
@@ -1112,8 +1095,7 @@ mod tests {
         let funded = coin_store.get(&key_funded)?.ok_or(TestError::Missing(
             "replacement and untouched outputs exist",
         ))?;
-        let funded_record =
-            crate::utxo::record::UtxoRecord::from_encoded(funded.to_vec().into_boxed_slice())?;
+        let funded_record = UtxoRecord::from_encoded(&key_funded, funded.as_ref().into())?;
         let funded_outputs: Vec<_> = funded_record
             .outputs()
             .map(|out| {
@@ -1137,8 +1119,7 @@ mod tests {
         let coin2 = coin_store
             .get(&key_created)?
             .ok_or(TestError::Missing("created exists"))?;
-        let record2 =
-            crate::utxo::record::UtxoRecord::from_encoded(coin2.to_vec().into_boxed_slice())?;
+        let record2 = UtxoRecord::from_encoded(&key_created, coin2.as_ref().into())?;
         assert_eq!(
             record2.find_output(CREATED.vout).map(|o| o.value),
             Some(850)
@@ -1545,6 +1526,78 @@ mod tests {
                     .then_with(|| a_vout.cmp(&b_vout))
             });
             assert_eq!(got_removes, expected_removes);
+        }
+        Ok(())
+    }
+
+    // ARCH-07a
+    #[test]
+    fn ordered_queries_keep_keyed_slots_and_reject_corrupt_values() -> TestResult {
+        use crate::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use crate::{CoinStore, ColumnFamily, KvStore, MemoryKvStore};
+        use std::sync::Arc;
+
+        let store = Arc::new(MemoryKvStore::new());
+        let mut p2sh = vec![0xa9, 0x14];
+        p2sh.extend_from_slice(&[0x34; 20]);
+        p2sh.push(0x87);
+        let row = UtxoRecord::from_owned_outputs(
+            CREATED.txid.0,
+            &[
+                OwnedUtxoOut::new(2, 90, p2sh.clone(), true, HEIGHT),
+                OwnedUtxoOut::new(0, 80, vec![0x51], false, HEIGHT),
+            ],
+        )?;
+        store.put(ColumnFamily::Coins, &[0x42; 32], row.bytes())?;
+        store.put(ColumnFamily::Coins, &[0x31; 32], row.bytes())?;
+        let snapshot = store.snapshot()?;
+        let coins = CoinStore::open(store.clone(), 0);
+        let other = OutPoint::new(CREATED.txid, 2);
+        let missing = OutPoint::new(CREATED.txid, 1);
+        let absent = OutPoint::new(Txid(HASH), 0);
+        let requests = [other, absent, missing, CREATED, other, FUNDED];
+        let compressed = UtxoCoin {
+            outpoint: other,
+            txout: TxOut {
+                value: Amount::from_sat(90),
+                script_pubkey: p2sh.into(),
+            },
+            coinbase: true,
+            height: HEIGHT,
+        };
+        let plain = |outpoint| UtxoCoin {
+            outpoint,
+            txout: coin(80),
+            coinbase: false,
+            height: HEIGHT,
+        };
+        let expected = [
+            Some(compressed.clone()),
+            None,
+            None,
+            Some(plain(CREATED)),
+            Some(compressed),
+            Some(plain(FUNDED)),
+        ];
+        for result in [
+            resolve_coin_entries(&coins, &requests),
+            resolve_snapshot_coin_entries(snapshot.as_ref(), &requests),
+        ] {
+            let Ok(resolved) = result else {
+                return Err(TestError::Missing("valid coin rows"));
+            };
+            assert_eq!(resolved, expected);
+        }
+        store.put(ColumnFamily::Coins, &HASH.to_le_bytes(), &[0xff; 3])?;
+        let corrupt = store.snapshot()?;
+        for result in [
+            resolve_coin_entries(&coins, &requests),
+            resolve_snapshot_coin_entries(corrupt.as_ref(), &requests),
+        ] {
+            assert!(matches!(
+                result,
+                Err(CoinEntryError::Record(UtxoError::CorruptRecord))
+            ));
         }
         Ok(())
     }

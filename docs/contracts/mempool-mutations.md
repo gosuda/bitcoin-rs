@@ -19,6 +19,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Lookups MUST go through `MempoolGateway::read`.
 - Every publishing mutation MUST flow through `commit`.
 - The ordering guard of `commit` serializes mutation, sequence assignment, admission-state updates, and FIFO enqueue.
+- The writer MUST acquire the pool write guard before the ordering guard. A writer that waits for the pool MUST NOT delay an admission stop.
 - The pool write guard is released before joining accepted bodies and taking the publication mutex.
 - The elected drainer releases the publication lock before callbacks.
 - The elected drainer returns to idle only when the queue is empty.
@@ -41,11 +42,11 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Snapshot restoration MUST NOT emit blanket relay notifications.
 - The existing P2P relay worker separately resumes saved pending initial broadcasts for successfully re-admitted entries.
 - The gateway clones one `MutationResult` into the envelope for each committed non-empty batch with an attached observer.
-- In this way, the gateway can both enqueue publication and return the original result.
+- The gateway queues the copy and returns the original result.
 - Publication of empty results enqueues nothing, allocates nothing, and spawns no thread.
 - Publication with an absent observer enqueues nothing, allocates nothing, and spawns no thread.
 - Internal admission-state updates MUST NOT depend on an observer being present or making progress.
-- Observers are best-effort mirrors.
+- Publication does not determine whether a mutation commits.
 - Observer errors and panics MUST NOT affect the committed mutation.
 - The gateway MUST NOT hold any gateway lock across an observer call.
 - An observer MAY re-enter the gateway.
@@ -73,10 +74,10 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - The pool removes those expired transactions along with their descendants.
 - Normal submission plans capacity against the post-expiry pool.
 - It then commits acceptance before expiry and remaining capacity removals in the same writer interval and ordered batch.
-- Package insertion is all-or-nothing.
+- Each package attempt inserts its new members atomically. An RPC request can contain several attempts.
 - Package insertion runs expiry after member inserts.
 - It uses the max member entry time cutoff rather than wall-clock `now`.
-- Package insertion MUST NOT capacity-evict resident transactions.
+- The pool removes replacement victims before insertion and applies planned capacity removals after expiry.
 - Expiry also runs during reorg trim.
 - Preview operations MUST NOT expire entries.
 - If expiry removes an admitted member, admission MUST return a mempool-full error.
@@ -108,18 +109,22 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 ### `MPL-04`: Generation-validated admission and chain-change fencing
 
 - `MempoolGateway` carries a `chain_generation` atomic counter.
-- Even values mean that the chain is stable and admission is open.
+- Even values mean that the chain is stable.
 - Odd values mean that a chain change is in progress and admission is closed.
 - Chain changes include connect, disconnect, or reorg.
 - `stable_generation()` returns `Some(even)` when the chain is stable.
 - It returns `None` when a chain change is active.
+- If teardown abandons a commit producer, the gateway MUST stop ordinary admission for the rest of its lifetime. It MUST wake blocked delivery waiters.
+- The writer MUST reject a single transaction or a package if admission has stopped before its final check. It MUST NOT discard committed events.
+- Before the stop returns, a writer that passed the final check MUST finish its mutation and enqueue any required event. The stop MUST NOT wait for observer callbacks.
+- The stop MUST NOT change the generation or prevent the owner of a chain change from completing settlement.
 - `begin_chain_change` takes the pool write lock.
 - It stores the next odd value.
 - It returns a `ChainChangeGuard` owning the reservation.
 - The guard has no `Drop` implementation that changes the generation.
 - Dropping or unwinding without an explicit `finish` leaves the generation odd.
 - Admission therefore stays closed.
-- Only `finish` can compare-exchange the odd value to the reserved even value to reopen admission.
+- Only `finish` can compare-exchange the odd value to the reserved even value. This operation does not override a stop.
 - One `ChainChangeGuard` covers one externally coherent chain operation.
 - Ordinary reconnect and reorganization recovery do not use a wholesale reset.
 - The reorg owner settles both sync branch switches and RPC invalidation.
@@ -148,6 +153,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - There is no second policy owner or shadow counter.
 - Stale approvals and stale rejections both retry with newly resolved facts.
 - Preview rechecks generation, sequence, and policy before returning rows.
+- A stop MUST NOT disable read-only preview. An active chain change still prevents preview.
 - It changes no membership, mutation sequence, or fee-estimator history.
 - It changes no orphan state, reject state, or observer output.
 - It preserves documented independent row package behavior and earlier-offered output lookup.
@@ -174,16 +180,19 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - Stale insertion plans remain retryable rather than becoming replacement-policy refusals.
 - The writer revalidates the same generation, sequence, and policy stamp.
 - The writer installs all members through the ordinary insertion funnel.
-- It does not register package members as fee-estimation samples.
+- For a live admission, the pool sends each newly committed transaction to the [fee estimator](mempool-policy.md#fee-estimation-and-history).
+- Members that commit together share one fee rate: the sum of their base fees divided by the sum of their policy virtual sizes.
+- The estimator tracks each member's confirmation separately. It does not include priority deltas, resident fees, or fees from earlier attempts in the shared rate.
+- A preview, a refused attempt, a duplicate, snapshot restoration, and reorg re-admission supply no new samples.
 - The writer publishes one ordered envelope.
 - Submission preserves the prepared consensus or policy error class.
 - Preview keeps its existing rejection facts.
 - Refusal changes no membership, sequence, fee overlay, estimator state, or observer output.
 - Four attempts bound stale facts.
-- Package submission does not implement package RBF.
-- RPC `submitpackage` uses this same atomic owner for singletons and 1p1c.
-- It preserves independently accepted members before reconsidering a fee-dependent pair.
-- It captures resident and modified-fee response facts under the same stamp.
+- RPC `submitpackage` uses this atomic operation for each individual admission and for the group it reconsiders together.
+- If the group fails, earlier individual admissions and their estimator observations remain committed.
+- [POL-05](mempool-policy.md#pol-05-replacement-cluster-and-package-policy) limits which submissions can replace conflicts.
+- The gateway captures resident and modified-fee response facts under the same stamp.
 - It applies the RPC modified-feerate cap before scripts.
 - Preview and native caller-cap semantics are unchanged.
 - Chain facts come through `AdmissionChain` as provisional inputs for a submission attempt.
@@ -230,7 +239,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - It drops announcements whose exact connection token is no longer live.
 - A same-address reconnect cannot inherit the old allocation.
 - A body with another live announcer stays resident.
-- These private defaults and indexes have one owner.
+- The gateway owns the orphan limits and indexes.
 - RPC missing-input rejections do not populate peer orphan state.
 - An out-of-range output index on a resident mempool parent is rejected under the same token and retry-claim checks.
 - It is not retained as an orphan awaiting an impossible parent.
@@ -269,7 +278,7 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
   - Peer policy-only rejects
 - Replaced bodies are captured before the pool commit.
 - They are inserted under the pool write lock after commit succeeds.
-- Policy rejects MUST be strictly below 100,000 serialized bytes.
+- Policy rejects MUST be strictly below 100,000 serialized bytes. The implementation checks retained heap size instead: `retains_rejected_body` calls `transaction_heap_usage`, which counts allocated capacity rather than serialized length.
 - Consensus rejects never fill it.
 - `MissingInputs` on null or invalid-outpoint bodies is excluded.
 - Policy evictions, block inclusions, reorg sweeps, and package submissions never fill it.
@@ -338,14 +347,21 @@ The gateway owns its private orphan/reject state (`crates/mempool/src/orphan.rs`
 - It runs last so the walk cannot shed a parent before its child lands.
 - Node streams disconnected bodies oldest-first.
 - Node bounds the candidate set at 20,000,000 serialized bytes (Core's `MAX_DISCONNECTED_TX_POOL_BYTES`).
-- When the cap is hit, the newest descendants are dropped.
-- Those dropped descendants later fail admission as missing inputs (the defined overload outcome).
+- Collection stops before the first transaction that would exceed the cap.
+- The node does not submit that transaction or later bodies for re-admission during this reorg.
 - `remove_for_reorg` sweeps resident entries that the current chain no longer supports while the same guard is held.
 - Unsupported entries include an input that is neither a live coin nor a resident parent.
 - They include an immature coinbase input.
 - They include a locktime or BIP68 relative lock no longer final at the next block.
 - Each failure removes the entry and its descendants as `Removed(Reorg)` in commit order.
 - The commit re-checks the exact odd generation so a moved fence removes nothing.
+- Proof: `crates/node/src/embed.rs::expired_broadcast_cannot_commit_after_shutdown_returns` checks the final writer fence.
+  `crates/mempool/src/submit_package.rs::stop_waits_for_single_and_package_writers_past_the_final_check` checks both commit paths after that fence.
+  `crates/mempool/src/submit_package.rs::stop_does_not_wait_for_a_writer_queued_behind_a_pool_reader` checks the other side of the fence.
+  `crates/mempool/src/gateway.rs::stopping_admission_releases_a_full_queue_waiter_without_losing_commits` checks waiter wake-up and delivery of committed events.
+  `crates/mempool/src/submit_package.rs::stopped_admission_cannot_install_a_package_from_in_flight_chain_facts` checks rejection of a pending package.
+  `crates/mempool/src/admission.rs::chain_settlement_finishes_without_reopening_stopped_admission` checks settlement after a stop.
+  `crates/mempool/src/admission.rs::stopped_admission_preserves_preview_facts_but_not_during_chain_change` checks preview during and after settlement.
 
 ## Verification boundaries
 

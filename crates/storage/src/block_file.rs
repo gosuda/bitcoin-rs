@@ -90,6 +90,27 @@ pub fn decode_block_file_max_height(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+pub(crate) fn stage_block_file_max_height(
+    index: &dyn KvStore,
+    batch: &mut crate::BufferedWriteBatch,
+    key: &[u8; 11],
+    height: u32,
+) -> Result<Option<[u8; 4]>, StorageError> {
+    let cf = crate::pruning::BLOCK_DATA_CF;
+    let prior = index
+        .get(cf, key)?
+        .map(|bytes| {
+            decode_block_file_max_height(&bytes).ok_or_else(|| {
+                StorageError::IncompatibleData("invalid block-file maximum height".to_owned())
+            })
+        })
+        .transpose()?;
+    if prior.is_none_or(|previous| previous < height) {
+        batch.put(cf, key, &encode_block_file_max_height(height));
+    }
+    Ok(prior.map(encode_block_file_max_height))
+}
+
 pub struct FlatFileBlockStore {
     blocks_dir: PathBuf,
     max_file_bytes: u64,

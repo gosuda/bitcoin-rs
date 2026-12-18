@@ -8,7 +8,7 @@ Owners:
   `crates/mempool/src/gateway.rs`, `crates/mempool/src/pool.rs`
 - Node dispatch: `crates/node/src/chain_effects.rs`
 - Bounded observer delivery and gap accounting:
-  `crates/wire/src/zmq.rs`, `crates/mempool/src/mutation.rs`
+  `crates/mempool/src/gateway.rs`, `crates/mempool/src/mutation.rs`, `crates/wire/src/zmq.rs`
 - Index wake and consumer reconciliation:
   `crates/index/src/runtime.rs`, `crates/index/src/reconcile.rs`
 
