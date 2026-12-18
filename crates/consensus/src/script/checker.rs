@@ -3,7 +3,7 @@ use secp256k1::{Message, PublicKey, XOnlyPublicKey, ecdsa::Signature as EcdsaSig
 
 use crate::script::eval::{OP_CODESEPARATOR, remove_all};
 use crate::script::interpreter::{ScriptErrCode, ScriptError, VerifyFlags};
-use crate::script::pq::{PqScheme, Verifiers};
+use crate::script::pq::PqScheme;
 use crate::script::signature_cache::SignatureCache;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -177,24 +177,21 @@ impl<'a> TxSignatureChecker<'a> {
         }
     }
 
-    pub(crate) fn check_pq_signature(
+    pub(crate) fn pq_signature_hash(
         &self,
-        verifiers: Verifiers,
         scheme: PqScheme,
         sig: &[u8],
-        pubkey: &[u8],
         leaf_hash: Option<&Hash256>,
         codesep_pos: u32,
-    ) -> Result<(), ScriptError> {
-        let (body, sighash_type) =
+    ) -> Result<Hash256, ScriptError> {
+        let (_, sighash_type) =
             split_sighash_type(sig, scheme.signature_len(), ScriptErrCode::PqSigSize)?;
         let leaf_hash = leaf_hash.ok_or_else(|| {
             ScriptError::Verification(
                 "post-quantum signature check requested outside a tapscript leaf".to_owned(),
             )
         })?;
-        let sighash = self
-            .cache
+        self.cache
             .signature_hash_with_key_version(
                 self.input_index,
                 self.prevouts,
@@ -202,14 +199,7 @@ impl<'a> TxSignatureChecker<'a> {
                 Some((*leaf_hash, codesep_pos, scheme.key_version())),
                 sighash_type,
             )
-            .map_err(|e| ScriptError::Verification(e.to_string()))?;
-        if verifiers.verify(scheme, pubkey, sighash.as_byte_array(), body) {
-            Ok(())
-        } else {
-            Err(ScriptError::Invalid {
-                code: ScriptErrCode::PqSig,
-            })
-        }
+            .map_err(|e| ScriptError::Verification(e.to_string()))
     }
 
     #[must_use]

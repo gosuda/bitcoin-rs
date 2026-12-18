@@ -1,4 +1,7 @@
 #[cfg(feature = "p2mr-pqsig")]
+#[path = "../../testdata/consensus/falcon_signing.rs"]
+mod falcon_signing;
+#[cfg(feature = "p2mr-pqsig")]
 mod pq_signing;
 
 mod adversarial_consensus {
@@ -7685,9 +7688,77 @@ mod script_p2mr_spend_rules {
         );
     }
 
+    // SCR-06, SCR-07
+    #[test]
+    fn cached_success_without_either_p2mr_rule_cannot_validate_a_forged_signature() {
+        use bitcoin_rs_consensus::kernel::BlockScriptSource;
+        use bitcoin_rs_consensus::primitives::{BlockImage, Network};
+        use bitcoin_rs_consensus::verify_tx::BlockScriptCache;
+        use bitcoin_rs_consensus::{
+            BlockFacts, BlockView, ConsensusError, ScriptEngine, ScriptExecutionCache,
+            ScriptStageTimings, verify_block_input_scripts,
+        };
+
+        let active = P2MR_ACTIVE.union(VerifyFlags::P2MR_PQSIG);
+        let failure = if cfg!(feature = "p2mr-pqsig") {
+            script_error(ScriptErrCode::PqSig)
+        } else {
+            ScriptError::PqVerifiersNotBuilt
+        };
+        let expected = Err(ConsensusError::Script {
+            input_index: 0,
+            reason: failure.to_string(),
+            engine: ScriptEngine::Native,
+        });
+        for id in ["ml_bitflip_sig", "slh_bitflip_sig", "falcon_bitflip_sig"] {
+            let spend = &draft_vectors()
+                .iter()
+                .find(|case| case.id == id)
+                .expect("pinned forged signature")
+                .spend;
+            let mut block = Network::Regtest.genesis_block();
+            block.txs = vec![spend.tx.clone()];
+            let image = BlockImage::from_local(block);
+            let verify = |flags, cache: BlockScriptCache<'_>| {
+                let mut view = BlockView::from_image(&image, BlockFacts::from_image(&image));
+                view.set_resolved(vec![vec![Some(spend.prevouts[0].1.clone())]]);
+                verify_block_input_scripts(
+                    &mut view,
+                    0,
+                    0,
+                    flags,
+                    &mut ScriptStageTimings::default(),
+                    &BlockScriptSource::Native,
+                    cache,
+                )
+            };
+            let wtxid = spend.tx.wtxid();
+            for weaker in [
+                P2MR_ACTIVE,
+                VerifyFlags::MANDATORY.union(VerifyFlags::P2MR_PQSIG),
+            ] {
+                assert_eq!(verify(weaker, BlockScriptCache::Uncached), Ok(()), "{id}");
+                let cache = ScriptExecutionCache::new();
+                cache.insert(wtxid, weaker);
+                assert_eq!(
+                    verify(active, BlockScriptCache::ReadForMining(&cache)),
+                    expected,
+                    "mining {id} after {weaker:?}"
+                );
+                assert_eq!(
+                    verify(active, BlockScriptCache::Consume(&cache)),
+                    expected,
+                    "block validation {id} after {weaker:?}"
+                );
+                assert!(cache.take(wtxid, weaker), "{id} lost the earlier result");
+            }
+        }
+    }
+
     #[cfg(feature = "p2mr-pqsig")]
     mod post_quantum_leaves {
         use super::*;
+        use crate::pq_signing::{LeafSignature, p2mr_leaf_sighash};
 
         const P2MR_PQ_ACTIVE: VerifyFlags = P2MR_ACTIVE.union(VerifyFlags::P2MR_PQSIG);
 
@@ -7732,6 +7803,75 @@ mod script_p2mr_spend_rules {
             let mut stack = vector.spend.witness();
             edit(&mut stack[0]);
             vector.spend.with_witness(stack)
+        }
+
+        // BUD-04, SCR-07
+        #[test]
+        fn mixed_pq_units_keep_the_first_block_error_across_worker_counts() {
+            use bitcoin_rs_consensus::kernel::BlockParse;
+            use bitcoin_rs_consensus::primitives::{Network, consensus_bytes};
+            use bitcoin_rs_consensus::verify_tx::{
+                prepare_block_script_checks, verify_prepared_units,
+            };
+            use bitcoin_rs_consensus::{BlockView, ValidationEngine};
+
+            let vector = |id: &str| {
+                draft_vectors()
+                    .iter()
+                    .find(|case| case.id == id)
+                    .expect("pinned draft spend")
+            };
+            let ml = vector("ml_valid_hashtype_00");
+            let slh = vector("p2mr_slh_4_checks_ok");
+            let falcon = vector("falcon_valid_hashtype_81");
+            let forged = with_signature(slh, |sig| sig[11] ^= 1);
+            let short = with_signature(falcon, Vec::clear);
+            for workers in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .expect("bounded test pool");
+                for (second, third, expected) in [
+                    (&slh.spend, &falcon.spend, None),
+                    (&forged, &short, Some(1)),
+                    (&slh.spend, &short, Some(2)),
+                ] {
+                    let spends = [&ml.spend, second, third];
+                    let blocks = spends.map(|spend| {
+                        let mut block = Network::Regtest.genesis_block();
+                        block.txs = vec![spend.tx.clone()];
+                        block
+                    });
+                    let parsed = blocks.each_ref().map(|block| {
+                        BlockParse::parse(&consensus_bytes(block), ValidationEngine::Native)
+                            .expect("draft transaction parses")
+                            .into_parts(&block.txs)
+                            .expect("block facts")
+                    });
+                    let mut units = Vec::new();
+                    for (index, (source, facts)) in parsed.iter().enumerate() {
+                        let mut view = BlockView::from_facts(&blocks[index].txs, facts.clone());
+                        view.set_resolved(vec![vec![Some(spends[index].prevouts[0].1.clone())]]);
+                        units.push(
+                            prepare_block_script_checks(
+                                &mut view,
+                                0,
+                                0,
+                                P2MR_PQ_ACTIVE,
+                                source,
+                                None,
+                            )
+                            .expect("one prevout per spend"),
+                        );
+                    }
+                    let failure = pool.install(|| verify_prepared_units(&units).err());
+                    assert_eq!(
+                        failure.map(|error| error.unit),
+                        expected,
+                        "{workers} workers"
+                    );
+                }
+            }
         }
 
         // SCR-07
@@ -7815,6 +7955,7 @@ mod script_p2mr_spend_rules {
         const OP_CHECKMLSIGVERIFY: u8 = 0xd1;
         const OP_CHECKMLSIGADD: u8 = 0xd2;
         const OP_CHECKSLHSIG: u8 = 0xd3;
+        const OP_CHECKSLHSIGVERIFY: u8 = 0xd4;
         const OP_CHECKFALCONSIG: u8 = 0xd6;
 
         fn push(data: &[u8]) -> Vec<u8> {
@@ -8127,6 +8268,82 @@ mod script_p2mr_spend_rules {
             );
         }
 
+        // BUD-04, SCR-07
+        #[test]
+        fn p2mr_many_checks_preserve_the_first_failure_and_the_unexecuted_branch() {
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x37; 32]),
+            );
+            let key = push(&signer.verifying_key().encode());
+            let op = [key, vec![OP_CHECKMLSIGVERIFY]].concat();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("bounded verification pool");
+            for checks in [1, 15, 16, 17, 33] {
+                let mut leaf = op.repeat(checks);
+                leaf.extend([OP_0, OP_IF, OP_CHECKSLHSIG, OP_ENDIF, OP_1]);
+                let spend = p2mr_leaf(&leaf, Vec::new());
+                let digest = leaf_sighash(&spend, &leaf, 1);
+                let sig = signer
+                    .sign_deterministic(&digest, &[])
+                    .expect("ML-DSA signature")
+                    .encode()
+                    .to_vec();
+                let verify = |mut signatures: Vec<Vec<u8>>| {
+                    signatures.extend(spend.witness());
+                    let spend = spend.with_witness(signatures);
+                    pool.install(|| spend.verify(P2MR_PQ_ACTIVE))
+                };
+                let valid = vec![sig; checks];
+                assert_eq!(verify(valid.clone()), Ok(true));
+                for index in [0, checks / 2, checks - 1] {
+                    let mut changed = valid.clone();
+                    changed[index][0] ^= 1;
+                    assert_eq!(verify(changed), Err(script_error(ScriptErrCode::PqSig)));
+                }
+                if checks > 1 {
+                    let mut competing = valid;
+                    competing[checks - 1][0] ^= 1;
+                    competing[checks - 2].clear();
+                    assert_eq!(
+                        verify(competing.clone()),
+                        Err(script_error(ScriptErrCode::PqSig))
+                    );
+                    competing.swap(checks - 2, checks - 1);
+                    assert_eq!(
+                        verify(competing),
+                        Err(script_error(ScriptErrCode::CheckSigVerify))
+                    );
+                }
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn liboqs_multi_check_leaf_rejects_a_fault_in_every_position_before_a_later_size_error() {
+            let vector = draft_vectors()
+                .iter()
+                .find(|vector| vector.id == "p2mr_slh_4_checks_ok")
+                .expect("liboqs four-signature vector");
+            assert_eq!(vector.spend.verify(P2MR_PQ_ACTIVE), Ok(true));
+            let stack = vector.spend.witness();
+            for at in 0..4 {
+                let mut bad = stack.clone();
+                bad[at][7_855] ^= 0x80;
+                if at > 0 {
+                    bad[at - 1].truncate(12);
+                }
+                let spend = vector.spend.with_witness(bad);
+                assert_eq!(
+                    spend.verify(P2MR_PQ_ACTIVE),
+                    Err(script_error(ScriptErrCode::PqSig)),
+                    "corrupt signature at witness index {at}"
+                );
+                assert_eq!(spend.verify(P2MR_ACTIVE), Ok(true));
+            }
+        }
+
         fn soft_fork_runner() -> proptest::test_runner::TestRunner {
             proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
                 cases: 256,
@@ -8257,20 +8474,21 @@ mod script_p2mr_spend_rules {
             }
         }
 
-        fn leaf_sighash(spend: &Spend, leaf: &[u8], key_version: u8) -> [u8; 32] {
-            let spent: Vec<TxOut> = spend
+        fn spent_outputs(spend: &Spend) -> Vec<TxOut> {
+            spend
                 .prevouts
                 .iter()
                 .map(|(_, output)| output.clone())
-                .collect();
-            crate::pq_signing::p2mr_leaf_sighash(
+                .collect()
+        }
+
+        fn leaf_sighash(spend: &Spend, leaf: &[u8], key_version: u8) -> [u8; 32] {
+            let spent = spent_outputs(spend);
+            p2mr_leaf_sighash(
                 &spend.tx,
                 &spent,
                 spend.input,
-                leaf,
-                key_version,
-                None,
-                u32::MAX,
+                LeafSignature::new(leaf, key_version),
             )
             .expect("BIP342 signing data")
         }
@@ -8289,6 +8507,50 @@ mod script_p2mr_spend_rules {
                 .encode()
                 .to_vec();
             (unsigned, signature)
+        }
+
+        // BUD-04, SCR-07
+        #[test]
+        fn deferred_signature_errors_outrank_the_branch_the_result_selects() {
+            const OP_ELSE: u8 = 0x67;
+            const OP_RETURN: u8 = 0x6a;
+            let pools = [1, 4].map(|workers| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()
+                    .expect("bounded verification pool")
+            });
+            for check in [OP_CHECKMLSIG, OP_CHECKMLSIGADD] {
+                let mut before = vec![
+                    OP_0,
+                    OP_IF,
+                    OP_CHECKMLSIG,
+                    OP_CHECKMLSIG,
+                    OP_CHECKMLSIG,
+                    OP_ENDIF,
+                ];
+                if check == OP_CHECKMLSIGADD {
+                    before.push(OP_0);
+                }
+                let (spend, valid) = ml_dsa_signed_leaf_spend(
+                    &[check, OP_IF, OP_RETURN, OP_ELSE, OP_1, OP_ENDIF],
+                    &before,
+                );
+                let mut forged = valid.clone();
+                forged[20] ^= 1;
+                for (signature, expected) in [
+                    (Vec::new(), Ok(true)),
+                    (valid, Err(script_error(ScriptErrCode::OpReturn))),
+                    (forged, Err(script_error(ScriptErrCode::PqSig))),
+                ] {
+                    let mut stack = spend.witness();
+                    stack.insert(0, signature);
+                    let signed = spend.with_witness(stack);
+                    for pool in &pools {
+                        assert_eq!(pool.install(|| signed.verify(P2MR_PQ_ACTIVE)), expected);
+                    }
+                }
+            }
         }
 
         // SCR-07
@@ -8320,9 +8582,97 @@ mod script_p2mr_spend_rules {
 
         // SCR-07
         #[test]
+        fn mixed_signature_checks_require_every_scheme_in_verify_and_add() {
+            const OP_3: u8 = 0x53;
+            const OP_CHECKSLHSIGADD: u8 = 0xd5;
+            const OP_CHECKFALCONSIGVERIFY: u8 = 0xd7;
+            const OP_CHECKFALCONSIGADD: u8 = 0xd8;
+
+            let ml = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from(
+                [0x24; 32],
+            ));
+            let slh = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::slh_keygen_internal(
+                &[1; 16], &[2; 16], &[3; 16],
+            );
+            let slh_key: &slh_dsa::VerifyingKey<slh_dsa::Sha2_128s> = slh.as_ref();
+            let mut falcon =
+                crate::falcon_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+            let keys = [
+                push(&ml.verifying_key().encode()),
+                push(&slh_key.to_bytes()),
+                push(&falcon.pubkey),
+            ];
+            let mut leaf = Vec::new();
+            for opcodes in [
+                [
+                    OP_CHECKMLSIGVERIFY,
+                    OP_CHECKSLHSIGVERIFY,
+                    OP_CHECKFALCONSIGVERIFY,
+                ],
+                [OP_CHECKMLSIGADD, OP_CHECKSLHSIGADD, OP_CHECKFALCONSIGADD],
+            ] {
+                for (key, opcode) in keys.iter().zip(opcodes) {
+                    leaf.extend_from_slice(key);
+                    leaf.push(opcode);
+                }
+            }
+            leaf.extend([OP_3, OP_EQUAL]);
+            let spend = p2mr_leaf(&leaf, Vec::new());
+            let digest = |version| leaf_sighash(&spend, &leaf, version);
+            let ml_sig = ml
+                .sign_deterministic(&digest(1), &[])
+                .expect("ML-DSA signature")
+                .encode()
+                .to_vec();
+            let slh_sig = slh
+                .try_sign_with_context(&digest(2), &[], None)
+                .expect("SLH-DSA signature")
+                .to_bytes()
+                .to_vec();
+            let falcon_sig = falcon.sign(&digest(3));
+            let mut witness = vec![
+                falcon_sig.clone(),
+                slh_sig.clone(),
+                ml_sig.clone(),
+                Vec::new(),
+                falcon_sig,
+                slh_sig,
+                ml_sig,
+            ];
+            witness.extend(spend.witness());
+            let verify = |stack, expected| {
+                let signed = spend.with_witness(stack);
+                assert_eq!(signed.verify(P2MR_PQ_ACTIVE), expected);
+                for flags in [
+                    VerifyFlags::MANDATORY,
+                    VerifyFlags::MANDATORY.union(VerifyFlags::P2MR_PQSIG),
+                    P2MR_ACTIVE,
+                ] {
+                    assert_eq!(signed.verify(flags), Ok(true));
+                }
+            };
+            verify(witness.clone(), Ok(true));
+            for index in [0, 1, 2, 4, 5, 6] {
+                let mut changed = witness.clone();
+                changed[index][100] ^= 1;
+                verify(changed, Err(script_error(ScriptErrCode::PqSig)));
+
+                let mut empty = witness.clone();
+                empty[index].clear();
+                let code = if index < 3 {
+                    ScriptErrCode::EvalFalse
+                } else {
+                    ScriptErrCode::CheckSigVerify
+                };
+                verify(empty, Err(script_error(code)));
+            }
+        }
+
+        // SCR-07
+        #[test]
         fn a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails() {
             let mut signer =
-                crate::pq_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+                crate::falcon_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
             let leaf = [push(&signer.pubkey), vec![OP_CHECKFALCONSIG]].concat();
             let unsigned = p2mr_leaf(&leaf, Vec::new());
             let signed_with = |signature: Vec<u8>| {
@@ -8349,27 +8699,8 @@ mod script_p2mr_spend_rules {
             );
         }
 
-        // SCR-07
-        #[test]
-        fn a_signed_spend_commits_its_input_index_annex_and_code_separator_position() {
-            const OP_CODESEPARATOR: u8 = 0xab;
-            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
-                &ml_dsa::Seed::from([0x24; 32]),
-            );
-            let pubkey = signer.verifying_key().encode().to_vec();
-            let leaf = [
-                vec![OP_1, OP_DROP],
-                push(&[0x01; 80]),
-                vec![OP_DROP, OP_CODESEPARATOR],
-                push(&pubkey),
-                vec![OP_CHECKMLSIG],
-            ]
-            .concat();
-            let codesep_opcode_index = 4;
-            let codesep_byte_offset = 85;
-            assert_eq!(leaf[codesep_byte_offset], OP_CODESEPARATOR);
-            let annex = vec![0x50, 0x01, 0x02];
-            let mut spend = p2mr_leaf(&leaf, Vec::new());
+        fn second_input(leaf: &[u8]) -> Spend {
+            let mut spend = p2mr_leaf(leaf, Vec::new());
             let other = OutPoint::new(Txid::default(), 7);
             spend.tx.inputs.insert(
                 0,
@@ -8391,20 +8722,141 @@ mod script_p2mr_spend_rules {
                 ),
             );
             spend.input = 1;
-            let spent: Vec<TxOut> = spend
-                .prevouts
-                .iter()
-                .map(|(_, output)| output.clone())
-                .collect();
+            spend
+        }
+
+        fn check_signed_scope(signed: &Spend, mode: u8) {
+            let valid = Ok(true);
+            let invalid = Err(script_error(ScriptErrCode::PqSig));
+            assert_eq!(signed.verify(P2MR_PQ_ACTIVE), valid, "mode {mode:#x}");
+            assert_eq!(signed.verify(P2MR_ACTIVE), valid);
+            let mut changed = signed.clone();
+            changed.tx.inputs[1].sequence = Sequence::MAX;
+            assert_eq!(changed.verify(P2MR_PQ_ACTIVE), invalid);
+
+            let mut changed = signed.clone();
+            changed.prevouts[0].1.value = Amount::from_sat(1);
+            let other = changed.verify(P2MR_PQ_ACTIVE);
+            assert_eq!(&other, if mode & 0x80 == 0 { &invalid } else { &valid });
+
+            for output in [0, 1] {
+                let mut changed = signed.clone();
+                changed.tx.outputs[output].value = Amount::from_sat(2);
+                let covered = matches!(mode, 1 | 0x81) || (matches!(mode, 3 | 0x83) && output == 1);
+                assert_eq!(
+                    &changed.verify(P2MR_PQ_ACTIVE),
+                    if covered { &invalid } else { &valid },
+                    "mode {mode:#x} output {output}"
+                );
+            }
+            if matches!(mode, 3 | 0x83) {
+                let mut missing = signed.clone();
+                missing.tx.outputs.truncate(1);
+                let error = bitcoin_rs_consensus::primitives::SighashError::SingleMissingOutput {
+                    input_index: 1,
+                    outputs_length: 1,
+                };
+                assert_eq!(
+                    missing.verify(P2MR_PQ_ACTIVE),
+                    Err(ScriptError::Verification(error.to_string()))
+                );
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn signed_mixed_leaf_commits_only_the_selected_inputs_and_outputs() {
+            use bitcoin::sighash::TapSighashType;
+
+            let ml = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from(
+                [0x24; 32],
+            ));
+            let slh = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::slh_keygen_internal(
+                &[1; 16], &[2; 16], &[3; 16],
+            );
+            let slh_key: &slh_dsa::VerifyingKey<slh_dsa::Sha2_128s> = slh.as_ref();
+            let mut falcon =
+                crate::falcon_signing::Falcon512::from_seed([0x35; 32]).expect("Falcon-512 key");
+            let leaf = [
+                push(&ml.verifying_key().encode()),
+                vec![OP_CHECKMLSIGVERIFY],
+                push(&slh_key.to_bytes()),
+                vec![OP_CHECKSLHSIGVERIFY],
+                push(&falcon.pubkey),
+                vec![OP_CHECKFALCONSIG],
+            ]
+            .concat();
+            let mut spend = second_input(&leaf);
+            spend.tx.outputs.push(TxOut {
+                value: Amount::from_sat(12_000),
+                script_pubkey: Script::from_bytes(vec![OP_1]),
+            });
+            let prevouts = spent_outputs(&spend);
+            for mode in [1, 2, 3, 0x81, 0x82, 0x83] {
+                let hash_type = TapSighashType::from_consensus_u8(mode).expect("BIP341 mode");
+                let digest = |version| {
+                    p2mr_leaf_sighash(
+                        &spend.tx,
+                        &prevouts,
+                        spend.input,
+                        LeafSignature {
+                            hash_type,
+                            ..LeafSignature::new(&leaf, version)
+                        },
+                    )
+                    .expect("independent signing digest")
+                };
+                let mut stack = vec![
+                    falcon.sign(&digest(3)),
+                    slh.try_sign_with_context(&digest(2), &[], None)
+                        .expect("SLH-DSA signature")
+                        .to_bytes()
+                        .to_vec(),
+                    ml.sign_deterministic(&digest(1), &[])
+                        .expect("ML-DSA signature")
+                        .encode()
+                        .to_vec(),
+                ];
+                for signature in &mut stack {
+                    signature.push(mode);
+                }
+                stack.extend(spend.witness());
+                check_signed_scope(&spend.with_witness(stack), mode);
+            }
+        }
+
+        // SCR-07
+        #[test]
+        fn a_signed_spend_commits_its_input_index_annex_and_code_separator_position() {
+            const OP_CODESEPARATOR: u8 = 0xab;
+            let signer = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(
+                &ml_dsa::Seed::from([0x24; 32]),
+            );
+            let pubkey = signer.verifying_key().encode().to_vec();
+            let leaf = [
+                vec![OP_1, OP_DROP],
+                push(&[0x01; 80]),
+                vec![OP_DROP, OP_CODESEPARATOR],
+                push(&pubkey),
+                vec![OP_CHECKMLSIG],
+            ]
+            .concat();
+            let codesep_opcode_index = 4;
+            let codesep_byte_offset = 85;
+            assert_eq!(leaf[codesep_byte_offset], OP_CODESEPARATOR);
+            let annex = vec![0x50, 0x01, 0x02];
+            let spend = second_input(&leaf);
+            let spent = spent_outputs(&spend);
             let signed = |input: usize, annex_signed: Option<&[u8]>, codesep_pos: u32| {
-                let digest = crate::pq_signing::p2mr_leaf_sighash(
+                let digest = p2mr_leaf_sighash(
                     &spend.tx,
                     &spent,
                     input,
-                    &leaf,
-                    1,
-                    annex_signed,
-                    codesep_pos,
+                    LeafSignature {
+                        annex: annex_signed,
+                        codesep_pos,
+                        ..LeafSignature::new(&leaf, 1)
+                    },
                 )
                 .expect("BIP342 signing data");
                 let signature = signer
