@@ -8,6 +8,16 @@ pub trait CompactFilterQuery: Send + Sync {
         &self,
         hash: bitcoin_rs_consensus::primitives::Hash256,
     ) -> Result<Option<crate::BasicFilter>, TxQueryError>;
+    fn block_filter_with_cancel(
+        &self,
+        hash: Hash256,
+        cancel: &bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<Option<crate::BasicFilter>, TxQueryError> {
+        if cancel.is_triggered() {
+            return Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped));
+        }
+        self.block_filter(hash)
+    }
     fn for_each_filter(
         &self,
         start: u32,
@@ -241,6 +251,20 @@ pub trait DerivedIndexQuery: Send + Sync {
         let _ = txid;
         Ok(None)
     }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        _expected: crate::IndexWatermark,
+        tip: crate::IndexWatermark,
+        _taproot_active: bool,
+    ) -> Result<crate::silent_payments::BlockTweaks, crate::TweakIndexError> {
+        Err(crate::TweakIndexError::NotReady {
+            expected: tip,
+            actual: None,
+        })
+    }
+
     fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError>;
 }
 

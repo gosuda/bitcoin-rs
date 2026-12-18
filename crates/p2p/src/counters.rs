@@ -66,8 +66,6 @@ macro_rules! message_accounts {
 
             const COUNT: usize = 0 $( + message_accounts!(@count $classification) )* + 1;
 
-            /// The bucket a frame under `command` lands in, or `None` when
-            /// no bucket carries that command name.
             fn from_command(command: &str) -> Option<Self> {
                 match command {
                     $( $command => Some(Self::$variant), )*
@@ -384,8 +382,6 @@ impl<S> CountingStream<S> {
         Ok(())
     }
 
-    /// A `shutdown` on a duplicated handle does not wake a pending `recv` on
-    /// Windows; `with_cancel` substitutes the wake with a short read timeout.
     fn retry_timed_out_read(&self, error: &std::io::Error, start: Instant) -> IoResult<bool> {
         if !matches!(
             error.kind(),
@@ -414,61 +410,105 @@ fn cancelled_read() -> std::io::Error {
     )
 }
 
-impl CountingStream<std::net::TcpStream> {
+#[derive(Clone, Debug)]
+pub(crate) struct SharedSocket(Arc<std::net::TcpStream>);
+
+impl std::borrow::Borrow<std::net::TcpStream> for SharedSocket {
+    fn borrow(&self) -> &std::net::TcpStream {
+        &self.0
+    }
+}
+
+impl Read for SharedSocket {
+    fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
+        self.0.as_ref().read(buffer)
+    }
+
+    fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> IoResult<usize> {
+        self.0.as_ref().read_vectored(buffers)
+    }
+}
+
+impl Write for SharedSocket {
+    fn write(&mut self, buffer: &[u8]) -> IoResult<usize> {
+        self.0.as_ref().write(buffer)
+    }
+
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> IoResult<usize> {
+        self.0.as_ref().write_vectored(buffers)
+    }
+
+    fn flush(&mut self) -> IoResult<()> {
+        self.0.as_ref().flush()
+    }
+}
+
+impl CountingStream<SharedSocket> {
     pub(crate) fn from_connected(
         stream: std::net::TcpStream,
         counters: Arc<PeerCounters>,
     ) -> IoResult<Self> {
         stream.set_nodelay(true)?;
-        Ok(Self::new(stream, counters))
+        Ok(Self::new(SharedSocket(Arc::new(stream)), counters))
     }
 
-    pub fn nodelay(&self) -> IoResult<bool> {
-        self.inner.nodelay()
+    pub(crate) fn writer(&self) -> Self {
+        self.writer_for(self.inner.clone())
     }
+}
 
+impl CountingStream<std::net::TcpStream> {
     pub fn try_clone(&self) -> IoResult<Self> {
-        let mut clone = Self::new(self.inner.try_clone()?, Arc::clone(&self.counters));
-        clone.send_activity = self.send_activity.clone();
-        Ok(clone)
-    }
-
-    pub fn set_read_timeout(&self, timeout: Option<core::time::Duration>) -> IoResult<()> {
-        #[cfg(windows)]
-        if self.cancel.is_some() {
-            self.read_timeout.set(timeout);
-            return self.inner.set_read_timeout(Some(CANCEL_POLL));
-        }
-        self.inner.set_read_timeout(timeout)
-    }
-
-    pub fn local_addr(&self) -> IoResult<std::net::SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    pub fn shutdown(&self, how: std::net::Shutdown) -> IoResult<()> {
-        self.inner.shutdown(how)
+        Ok(self.writer_for(self.inner.try_clone()?))
     }
 }
 
 impl<S: std::borrow::Borrow<std::net::TcpStream>> CountingStream<S> {
-    /// # Errors
-    /// Returns the error `clone` returned.
+    fn writer_for(&self, socket: S) -> Self {
+        let mut writer = Self::new(socket, Arc::clone(&self.counters));
+        writer.send_activity = self.send_activity.clone();
+        writer
+    }
+
+    pub fn nodelay(&self) -> IoResult<bool> {
+        self.inner.borrow().nodelay()
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<core::time::Duration>) -> IoResult<()> {
+        let socket = self.inner.borrow();
+        #[cfg(windows)]
+        if self.cancel.is_some() {
+            self.read_timeout.set(timeout);
+            return socket.set_read_timeout(Some(CANCEL_POLL));
+        }
+        socket.set_read_timeout(timeout)
+    }
+
+    pub fn local_addr(&self) -> IoResult<std::net::SocketAddr> {
+        self.inner.borrow().local_addr()
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> IoResult<()> {
+        self.inner.borrow().shutdown(how)
+    }
+
     pub(crate) fn with_cancel(
         mut self,
         cancel: &bitcoin_rs_consensus::latch::LatchReader,
-        clone: &dyn Fn(&std::net::TcpStream) -> IoResult<std::net::TcpStream>,
-    ) -> IoResult<Self> {
-        let socket = self.inner.borrow();
-        let shutdown_stream = std::sync::Arc::new(clone(socket)?);
+    ) -> IoResult<Self>
+    where
+        S: Clone + Send + 'static,
+    {
         #[cfg(windows)]
         {
+            let socket = self.inner.borrow();
             self.cancel = Some(cancel.clone());
             self.read_timeout.set(socket.read_timeout()?);
             socket.set_read_timeout(Some(CANCEL_POLL))?;
         }
+        let shutdown_stream = self.inner.clone();
         self.cancel_guard = Some(cancel.on_cancel(move || {
-            let _ = shutdown_stream.shutdown(std::net::Shutdown::Both);
+            let _ = shutdown_stream.borrow().shutdown(std::net::Shutdown::Both);
         }));
         Ok(self)
     }
@@ -1014,8 +1054,9 @@ mod tests {
 
     #[test]
     fn an_idle_read_unblocks_on_the_cancel_latch() -> IoResult<()> {
+        #[derive(Clone)]
         struct SignalingStream {
-            inner: std::net::TcpStream,
+            inner: SharedSocket,
             entered: crossbeam_channel::Sender<()>,
         }
 
@@ -1028,21 +1069,24 @@ mod tests {
 
         impl std::borrow::Borrow<std::net::TcpStream> for SignalingStream {
             fn borrow(&self) -> &std::net::TcpStream {
-                &self.inner
+                &self.inner.0
             }
         }
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
         let (server, _) = listener.accept()?;
         let latch = bitcoin_rs_consensus::latch::LatchWriter::new();
         let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+        let socket = CountingStream::from_connected(server, Arc::new(PeerCounters::default()))?;
+        let mut writer = socket.writer();
         let transport = SignalingStream {
-            inner: server,
+            inner: socket.inner,
             entered: entered_tx,
         };
-        let mut stream = CountingStream::new(transport, Arc::new(PeerCounters::default()))
-            .with_cancel(&latch.reader(), &std::net::TcpStream::try_clone)?;
+        let mut stream =
+            CountingStream::new(transport, socket.counters).with_cancel(&latch.reader())?;
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let reader = std::thread::spawn(move || {
             let mut buffer = [0_u8; 64];
@@ -1052,10 +1096,22 @@ mod tests {
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .map_err(|_| std::io::Error::other("the reader never entered the transport read"))?;
+        let sending = std::thread::spawn(move || {
+            writer.write_all(b"x")?;
+            Ok::<_, std::io::Error>(writer)
+        });
+        let mut byte = [0];
+        let received = client.read_exact(&mut byte);
         latch.trigger();
         let outcome = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         drop(client);
         let _ = reader.join();
+        let writer = sending
+            .join()
+            .map_err(|_| std::io::Error::other("socket writer panicked"))??;
+        received?;
+        assert_eq!(byte, *b"x");
+        assert_eq!(writer.counters().bytes_sent(), 1);
         assert!(
             outcome.is_ok(),
             "an idle socket read must return once the cancel latch triggers"
@@ -1101,8 +1157,6 @@ mod tests {
             "a socket write acceptance stamps the clock the loop observes"
         );
 
-        // The writer-thread clone of a connected stream carries the same
-        // clock, the way `run_connected_session` hands the writer its handle.
         use std::net::{TcpListener, TcpStream};
         let listener =
             TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| panic!("bind failed: {error}"));
@@ -1115,11 +1169,10 @@ mod tests {
             .accept()
             .unwrap_or_else(|error| panic!("accept failed: {error}"))
             .0;
-        let stream = CountingStream::new(connected, Arc::new(PeerCounters::default()))
+        let stream = CountingStream::from_connected(connected, Arc::new(PeerCounters::default()))
+            .unwrap_or_else(|error| panic!("connected stream failed: {error}"))
             .recording_send_activity(lease.send_activity());
-        let mut clone = stream
-            .try_clone()
-            .unwrap_or_else(|error| panic!("try_clone failed: {error}"));
+        let mut clone = stream.writer();
         assert!(
             clone.send_activity.is_some(),
             "the writer-thread clone carries the same send-activity clock"

@@ -3,7 +3,7 @@ use secp256k1::{Message, PublicKey, XOnlyPublicKey, ecdsa::Signature as EcdsaSig
 
 use crate::script::eval::{OP_CODESEPARATOR, remove_all};
 use crate::script::interpreter::{ScriptErrCode, ScriptError, VerifyFlags};
-use crate::script::pq::{PqScheme, Verifiers};
+use crate::script::pq::PqScheme;
 use crate::script::signature_cache::SignatureCache;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -108,21 +108,14 @@ impl<'a> TxSignatureChecker<'a> {
             }
         };
 
-        let message = Message::from_digest(*sighash.as_byte_array());
-        if let Some(sig_cache) = self.sig_cache {
-            let key = SignatureCache::ecdsa_key(sighash.as_byte_array(), sig, pubkey);
-            if sig_cache.contains(&key) {
-                return Ok(true);
-            }
-            let verified = secp256k1::ecdsa::verify(&ecdsa_sig, message, &secp_pubkey).is_ok();
-            if verified {
-                sig_cache.insert(key);
-            }
-            return Ok(verified);
-        }
-        let verified = secp256k1::ecdsa::verify(&ecdsa_sig, message, &secp_pubkey).is_ok();
-
-        Ok(verified)
+        Ok(SignatureCache::verify(
+            self.sig_cache,
+            || SignatureCache::ecdsa_key(sighash.as_byte_array(), sig, pubkey),
+            || {
+                let message = Message::from_digest(*sighash.as_byte_array());
+                secp256k1::ecdsa::verify(&ecdsa_sig, message, &secp_pubkey).is_ok()
+            },
+        ))
     }
 
     pub(crate) fn check_schnorr_signature(
@@ -168,50 +161,37 @@ impl<'a> TxSignatureChecker<'a> {
             )
             .map_err(|e| ScriptError::Verification(e.to_string()))?;
 
-        if let Some(sig_cache) = self.sig_cache {
-            let key = SignatureCache::schnorr_key(sighash.as_byte_array(), sig, pubkey);
-            if sig_cache.contains(&key) {
-                return Ok(true);
-            }
-            return match secp256k1::schnorr::verify(
-                &schnorr_sig,
-                sighash.as_byte_array(),
-                &xonly_pubkey,
-            ) {
-                Ok(()) => {
-                    sig_cache.insert(key);
-                    Ok(true)
-                }
-                Err(_) => Err(ScriptError::Invalid {
-                    code: ScriptErrCode::SchnorrSig,
-                }),
-            };
-        }
-        secp256k1::schnorr::verify(&schnorr_sig, sighash.as_byte_array(), &xonly_pubkey)
-            .map(|()| true)
-            .map_err(|_| ScriptError::Invalid {
+        if SignatureCache::verify(
+            self.sig_cache,
+            || SignatureCache::schnorr_key(sighash.as_byte_array(), sig, pubkey),
+            || {
+                secp256k1::schnorr::verify(&schnorr_sig, sighash.as_byte_array(), &xonly_pubkey)
+                    .is_ok()
+            },
+        ) {
+            Ok(true)
+        } else {
+            Err(ScriptError::Invalid {
                 code: ScriptErrCode::SchnorrSig,
             })
+        }
     }
 
-    pub(crate) fn check_pq_signature(
+    pub(crate) fn pq_signature_hash(
         &self,
-        verifiers: Verifiers,
         scheme: PqScheme,
         sig: &[u8],
-        pubkey: &[u8],
         leaf_hash: Option<&Hash256>,
         codesep_pos: u32,
-    ) -> Result<(), ScriptError> {
-        let (body, sighash_type) =
+    ) -> Result<Hash256, ScriptError> {
+        let (_, sighash_type) =
             split_sighash_type(sig, scheme.signature_len(), ScriptErrCode::PqSigSize)?;
         let leaf_hash = leaf_hash.ok_or_else(|| {
             ScriptError::Verification(
                 "post-quantum signature check requested outside a tapscript leaf".to_owned(),
             )
         })?;
-        let sighash = self
-            .cache
+        self.cache
             .signature_hash_with_key_version(
                 self.input_index,
                 self.prevouts,
@@ -219,14 +199,7 @@ impl<'a> TxSignatureChecker<'a> {
                 Some((*leaf_hash, codesep_pos, scheme.key_version())),
                 sighash_type,
             )
-            .map_err(|e| ScriptError::Verification(e.to_string()))?;
-        if verifiers.verify(scheme, pubkey, sighash.as_byte_array(), body) {
-            Ok(())
-        } else {
-            Err(ScriptError::Invalid {
-                code: ScriptErrCode::PqSig,
-            })
-        }
+            .map_err(|e| ScriptError::Verification(e.to_string()))
     }
 
     #[must_use]
@@ -627,6 +600,44 @@ mod tests {
                     checker.check_ecdsa_signature(&sig, &pubkey, script_code, sigversion, flags);
                 assert_eq!(got, expected, "{name}");
             }
+        }
+    }
+
+    // SCR-06, VAL-02
+    #[test]
+    fn signature_cache_does_not_turn_ecdsa_or_schnorr_failures_into_hits() {
+        use super::SignatureCache;
+        use secp256k1::{PublicKey, SecretKey};
+
+        let tx = make_tx(2, 0, SEQUENCE_FINAL);
+        let prevouts = make_prevouts();
+        let cache = SighashCache::new(&tx);
+        let checker = TxSignatureChecker::new(
+            &tx,
+            0,
+            prevouts[0].value,
+            &prevouts,
+            &cache,
+            Some(SignatureCache::shared()),
+        );
+        let secret = SecretKey::from_secret_bytes([0x2c; 32]).expect("fixed key");
+        let pubkey = PublicKey::from_secret_key(&secret).serialize();
+        let sig = low_s_der(1);
+        for _ in 0..2 {
+            assert_eq!(
+                checker.check_ecdsa_signature(
+                    &sig,
+                    &pubkey,
+                    &[0x51],
+                    SigVersion::Base,
+                    VerifyFlags::STANDARD,
+                ),
+                Ok(false)
+            );
+            assert_eq!(
+                checker.check_schnorr_signature(&[0; 64], &pubkey[1..], None, u32::MAX),
+                invalid(ScriptErrCode::SchnorrSig)
+            );
         }
     }
 

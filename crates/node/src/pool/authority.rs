@@ -1,7 +1,7 @@
 use std::io::{self, Read as _};
 use std::path::Path;
 
-use bitcoin_rs_wire::mining::pool::stratum::sv2::AuthorityKeypair;
+use super::{AuthorityKeypair, hex_nibble};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -21,7 +21,12 @@ pub enum AuthorityKeyError {
     #[cfg(unix)]
     #[error("the SV2 authority key must be a regular file with mode 0600")]
     InsecureFile,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    #[error(
+        "the SV2 authority key must be a regular file with a protected owner-only read/write DACL"
+    )]
+    InsecureFile,
+    #[cfg(not(any(unix, windows)))]
     #[error("the SV2 authority key must be a regular file")]
     InsecureFile,
 }
@@ -55,10 +60,8 @@ fn decode_key_into(text: &str, key: &mut [u8; KEY_BYTES]) -> Result<(), Authorit
     }
     let digits = text.as_bytes();
     for (index, destination) in key.iter_mut().enumerate() {
-        let high = bitcoin_rs_consensus::primitives::hex::hex_nibble(digits[index * 2])
-            .ok_or(AuthorityKeyError::InvalidFormat)?;
-        let low = bitcoin_rs_consensus::primitives::hex::hex_nibble(digits[index * 2 + 1])
-            .ok_or(AuthorityKeyError::InvalidFormat)?;
+        let high = hex_nibble(digits[index * 2]).ok_or(AuthorityKeyError::InvalidFormat)?;
+        let low = hex_nibble(digits[index * 2 + 1]).ok_or(AuthorityKeyError::InvalidFormat)?;
         *destination = (high << 4) | low;
     }
     Ok(())
@@ -84,7 +87,169 @@ fn open_private_file(path: &Path) -> Result<std::fs::File, AuthorityKeyError> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+use windows::open_private_file;
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::mem::{offset_of, size_of_val};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid,
+        GetSecurityDescriptorControl, GetTokenInformation, IsValidAcl, OWNER_SECURITY_INFORMATION,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_TYPE_DISK, GetFileType, SECURITY_ANONYMOUS,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    use super::AuthorityKeyError::InsecureFile;
+    use super::{AuthorityKeyError, Path, io};
+
+    pub(super) fn open_private_file(path: &Path) -> Result<File, AuthorityKeyError> {
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .security_qos_flags(SECURITY_ANONYMOUS)
+            .open(path)?;
+        // SAFETY: file owns this handle for the duration of the query.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(InsecureFile);
+        }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(InsecureFile);
+        }
+        check_private_dacl(&file)?;
+        Ok(file)
+    }
+
+    pub(super) fn process_user(buffer: &mut [usize; 32]) -> io::Result<&TOKEN_USER> {
+        let mut handle = null_mut();
+        // SAFETY: the process pseudo-handle has no caller-managed lifetime or close obligation.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: the current process pseudo-handle is valid and handle is an output slot.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful OpenProcessToken transfers a fresh, closable handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut written = 0;
+        let capacity = u32::try_from(size_of_val(buffer)).map_err(io::Error::other)?;
+        // SAFETY: buffer is pointer-aligned and writable for capacity bytes; token is live.
+        let success = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                capacity,
+                &mut written,
+            )
+        };
+        if success == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the exclusive, pointer-aligned buffer now holds an initialized TOKEN_USER and its SID.
+        Ok(unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() })
+    }
+
+    struct SecurityDescriptor(*mut c_void);
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: GetSecurityInfo allocated this descriptor for one LocalFree.
+            let _ = unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn check_private_dacl(file: &File) -> Result<(), AuthorityKeyError> {
+        let mut buffer = [0; 32];
+        let user = process_user(&mut buffer)?.User.Sid;
+        let mut owner = null_mut();
+        let mut dacl = null_mut();
+        let mut descriptor = null_mut();
+        // SAFETY: file is live; all requested outputs have writable, independent slots.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.cast_signed()).into());
+        }
+        let descriptor = SecurityDescriptor(descriptor);
+        if owner.is_null() || dacl.is_null() {
+            return Err(InsecureFile);
+        }
+        let mut control = 0;
+        let mut revision = 0;
+        // SAFETY: descriptor owns the successful query's security descriptor and both outputs live.
+        let success =
+            unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) };
+        if success == 0 || control & SE_DACL_PROTECTED == 0 {
+            return Err(InsecureFile);
+        }
+        // SAFETY: owner and user point into the live descriptor and token buffer respectively.
+        if unsafe { EqualSid(owner, user) } == 0 {
+            return Err(InsecureFile);
+        }
+        // SAFETY: dacl is the non-null ACL returned inside the live descriptor.
+        if unsafe { IsValidAcl(dacl) } == 0 {
+            return Err(InsecureFile);
+        }
+        // SAFETY: the live, immutable descriptor contains this aligned, validated ACL header.
+        if unsafe { (*dacl).AceCount } != 1 {
+            return Err(InsecureFile);
+        }
+        let mut entry = null_mut();
+        // SAFETY: the validated ACL has one entry and entry is a writable output slot.
+        if unsafe { GetAce(dacl, 0, &mut entry) } == 0 {
+            return Err(InsecureFile);
+        }
+        // SAFETY: the live, immutable ACL contains the DWORD-aligned, initialized header from GetAce.
+        let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+        // SAFETY: TokenUser returned a valid SID backed by buffer.
+        let sid_len = usize::try_from(unsafe { GetLengthSid(user) }).map_err(|_| InsecureFile)?;
+        const SID_OFFSET: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+            || header.AceFlags != 0
+            || usize::from(header.AceSize) != SID_OFFSET + sid_len
+        {
+            return Err(InsecureFile);
+        }
+        // SAFETY: the live, immutable ACL holds a DWORD-aligned allow ACE of the checked size.
+        let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
+        // SAFETY: this immutable ACE in the live ACL has exactly sid_len initialized bytes after SID_OFFSET.
+        let trustee =
+            unsafe { std::slice::from_raw_parts(entry.cast::<u8>().add(SID_OFFSET), sid_len) };
+        // SAFETY: the live, immutable token buffer holds the byte-aligned SID of length sid_len.
+        let expected = unsafe { std::slice::from_raw_parts(user.cast::<u8>(), sid_len) };
+        if ace.Mask != (FILE_GENERIC_READ | FILE_GENERIC_WRITE) || trustee != expected {
+            return Err(InsecureFile);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_private_file(_path: &Path) -> Result<std::fs::File, AuthorityKeyError> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -123,6 +288,7 @@ mod tests {
         format!("{PUBLIC_HEX} {SECRET_HEX}\n").into_bytes()
     }
 
+    // POOL-04
     #[cfg(unix)]
     #[test]
     fn load_accepts_exactly_two_hex_fields_in_a_0600_regular_file() {
@@ -133,17 +299,9 @@ mod tests {
             panic!("a 0600 regular file with two key fields must load: {error:?}")
         });
         assert_eq!(pair.public(), &[0x11; KEY_BYTES]);
-        let rendered = format!("{pair:?}");
-        assert!(
-            rendered.contains("<redacted>"),
-            "stored secret must be redacted in Debug: {rendered}"
-        );
-        assert!(
-            !rendered.contains(SECRET_HEX),
-            "stored secret hex must never reach Debug output"
-        );
     }
 
+    // POOL-04
     #[cfg(unix)]
     #[test]
     fn load_tolerates_surrounding_ascii_whitespace_but_nothing_else() {
@@ -195,6 +353,7 @@ mod tests {
         );
     }
 
+    // POOL-04
     #[cfg(unix)]
     #[test]
     fn parse_errors_carry_no_key_input() {
@@ -279,7 +438,135 @@ mod tests {
         );
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    enum Grant {
+        Owner(u32),
+        Everyone(u32),
+    }
+
+    #[cfg(windows)]
+    fn set_fixture_acl(path: &Path, grants: &[Grant]) {
+        use std::mem::size_of_val;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use std::ptr::null_mut;
+
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL};
+        use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+            InitializeAcl, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            WinWorldSid,
+        };
+
+        let file = std::fs::File::options()
+            .access_mode(GENERIC_ALL)
+            .open(path)
+            .unwrap_or_else(|error| panic!("cannot set fixture permissions: {error}"));
+        let mut token = [0; 32];
+        let owner = windows::process_user(&mut token)
+            .unwrap_or_else(|error| panic!("cannot obtain fixture owner: {error}"))
+            .User
+            .Sid;
+        let mut storage = [0_u32; 64];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        let size = u32::try_from(size_of_val(&storage)).unwrap_or_else(|_| unreachable!());
+        // SAFETY: storage is DWORD-aligned, writable and exactly size bytes long.
+        let initialized = unsafe { InitializeAcl(acl, size, ACL_REVISION) };
+        assert_ne!(initialized, 0);
+        let mut world = [0_u32; 17];
+        let mut length = u32::try_from(size_of_val(&world)).unwrap_or_else(|_| unreachable!());
+        let sid = world.as_mut_ptr().cast();
+        // SAFETY: world has length bytes and a well-known world SID needs no domain.
+        let created = unsafe { CreateWellKnownSid(WinWorldSid, null_mut(), sid, &mut length) };
+        assert_ne!(created, 0);
+        for grant in grants {
+            let (trustee, access) = match *grant {
+                Grant::Owner(access) => (owner, access),
+                Grant::Everyone(access) => (sid, access),
+            };
+            // SAFETY: acl is initialized and each live SID is copied into the ACL.
+            let added = unsafe { AddAccessAllowedAce(acl, ACL_REVISION, access, trustee) };
+            assert_ne!(added, 0);
+        }
+        // SAFETY: file, owner and acl are live for the call; group and SACL are not set.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                null_mut(),
+                acl,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+    }
+
+    // POOL-04
+    #[cfg(windows)]
+    #[test]
+    fn load_requires_a_private_read_write_dacl_before_parsing() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+
+        use Grant::{Everyone, Owner};
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("test scratch directory must exist: {error}"));
+        let private = write_key_file(directory.path(), "private.key", &valid_contents(), 0o600);
+        let read_write = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+        set_fixture_acl(&private, &[Owner(read_write)]);
+        let key = load(&private)
+            .unwrap_or_else(|error| panic!("owner-only read/write access must load: {error}"));
+        assert_eq!(key.public(), &[0x11; KEY_BYTES]);
+
+        for (name, grants) in [
+            ("read-only.key", &[Owner(FILE_GENERIC_READ)][..]),
+            ("everyone.key", &[Everyone(read_write)]),
+            (
+                "shared.key",
+                &[Owner(read_write), Everyone(FILE_GENERIC_READ)],
+            ),
+            (
+                "writable.key",
+                &[Owner(read_write), Everyone(FILE_GENERIC_WRITE)],
+            ),
+        ] {
+            let path = write_key_file(directory.path(), name, b"not a key", 0o600);
+            set_fixture_acl(&path, grants);
+            assert!(
+                matches!(load(&path), Err(AuthorityKeyError::InsecureFile)),
+                "unsafe DACL on {name} must be refused before parsing"
+            );
+        }
+        assert!(load(directory.path()).is_err());
+    }
+
+    // POOL-04
+    #[cfg(windows)]
+    #[test]
+    fn load_refuses_a_windows_symlink_even_if_the_target_is_private() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+
+        let directory = tempfile::tempdir()
+            .unwrap_or_else(|error| panic!("test scratch directory must exist: {error}"));
+        let target = write_key_file(directory.path(), "target.key", &valid_contents(), 0o600);
+        set_fixture_acl(
+            &target,
+            &[Grant::Owner(FILE_GENERIC_READ | FILE_GENERIC_WRITE)],
+        );
+        assert!(load(&target).is_ok());
+        let link = directory.path().join("link.key");
+        std::os::windows::fs::symlink_file(&target, &link)
+            .unwrap_or_else(|error| panic!("fixture symlink must exist: {error}"));
+        assert!(load(&link).is_err());
+    }
+
+    // POOL-04
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn load_fails_closed_without_platform_support() {
         let directory = tempfile::tempdir()

@@ -5,8 +5,7 @@ use std::time::Duration;
 use bitcoin::hex::DisplayHex as _;
 use bitcoin_rs_chain::chain::TipSnapshot;
 use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_index::silent_payments::{BlockTweaks, block_tweaks};
-use bitcoin_rs_storage::utxo::contract::{BlockSpendsError, BoundedReadError};
+use bitcoin_rs_index::{IndexWatermark, TweakIndexError, silent_payments::BlockTweaks};
 use sonic_rs::{JsonValueTrait as _, Value, json};
 
 use crate::context::{AppliedView, Context};
@@ -19,12 +18,9 @@ fn unavailable(message: &str) -> RpcError {
 }
 
 pub(crate) fn getblocktweaks(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    let service = ctx
-        .silent_payments
-        .as_ref()
-        .ok_or(RpcError::MethodDisabled(
-            "getblocktweaks is disabled; enable --silent-payments",
-        ))?;
+    let index = ctx.tweak_index.as_ref().ok_or(RpcError::MethodDisabled(
+        "getblocktweaks is disabled; enable --silent-payments",
+    ))?;
     super::ensure_at_most_params(params, 1)?;
     let params = super::params_array(params)?;
     let selector = params
@@ -40,30 +36,24 @@ pub(crate) fn getblocktweaks(ctx: &Arc<Context>, params: &Value) -> Result<Value
             "getblocktweaks is unavailable during initial block download".to_owned(),
         ));
     }
-    let _admission = service
-        .try_lock()
-        .ok_or_else(|| unavailable("busy; retry"))?;
     let (height, hash) = select_block(ctx, &view, selector)?;
-    let materialization = ctx
-        .try_acquire_block_render()
-        .ok_or_else(|| unavailable("full-block read limit; retry"))?;
-    let source = ctx
-        .chain
-        .block_undo_source
-        .as_ref()
-        .ok_or_else(|| unavailable("certified block inputs are not configured"))?;
-    let inputs = source
-        .block_spends(hash, tip.hash)
-        .map_err(|error| read_error(&error))?;
-    if Hash256::from(inputs.block.block_hash()) != hash {
+    let expected = IndexWatermark {
+        height,
+        hash: hash.to_le_bytes(),
+    };
+    let anchor = IndexWatermark {
+        height: tip.height,
+        hash: tip.hash.to_le_bytes(),
+    };
+    let taproot_active = ctx.chain.chain_network.is_taproot_active(height);
+    let material = index
+        .block_tweaks(expected, anchor, taproot_active)
+        .map_err(read_error)?;
+    if Hash256::from(material.hash) != hash {
         return Err(RpcError::Internal(
-            "silent payment body hash differs from selection".to_owned(),
+            "Silent payment index row differs from selection".to_owned(),
         ));
     }
-    let taproot_active = ctx.chain.chain_network.is_taproot_active(height);
-    let material = block_tweaks(&inputs, taproot_active).map_err(|error| read_error(&error))?;
-    drop(inputs);
-    drop(materialization);
     let result = render(&material, height, tip, taproot_active);
     let _stable = ctx
         .chain
@@ -73,9 +63,9 @@ pub(crate) fn getblocktweaks(ctx: &Arc<Context>, params: &Value) -> Result<Value
     if ctx.chain.closed_for_recovery.is_triggered() {
         return Err(unavailable("closed for recovery"));
     }
-    if ctx.chain.applied_view().tip().map(|tip| tip.hash) != Some(tip.hash) {
+    if !view.is_same_publication(&ctx.chain.applied_view()) {
         return Err(unavailable(
-            "applied chain changed during projection; retry",
+            "applied chain changed during index read; retry",
         ));
     }
     Ok(result)
@@ -127,19 +117,13 @@ fn select_block(
     Ok((height, hash))
 }
 
-fn read_error(error: &BlockSpendsError) -> RpcError {
+fn read_error(error: TweakIndexError) -> RpcError {
     match error {
-        BlockSpendsError::Corrupt(_)
-        | BlockSpendsError::Storage(_)
-        | BlockSpendsError::Undo(_)
-        | BlockSpendsError::BodyRead(BoundedReadError::Storage(_))
-        | BlockSpendsError::BodyRead(BoundedReadError::CorruptFrame(_))
-        | BlockSpendsError::BoundedRead(BoundedReadError::Storage(_))
-        | BlockSpendsError::BoundedRead(BoundedReadError::CorruptFrame(_)) => {
-            tracing::warn!(%error, "silent payment block input read failed");
-            RpcError::Internal("Unable to read silent payment block inputs".to_owned())
+        TweakIndexError::NotReady { .. } => unavailable("index not at the applied tip; retry"),
+        error => {
+            log::warn!("silent payment index read failed: {error}");
+            RpcError::Internal("Unable to read silent payment index".to_owned())
         }
-        _ => unavailable(&error.to_string()),
     }
 }
 
@@ -179,30 +163,44 @@ fn render(material: &BlockTweaks, height: u32, tip: &TipSnapshot, active: bool) 
 mod tests {
     use super::*;
     use bitcoin_rs_chain::chain::{NodeStatus, TipSnapshot};
-    use bitcoin_rs_consensus::primitives::{Block, Network};
-    use bitcoin_rs_storage::utxo::contract::{BlockSpends, BlockUndoSource, HistoryUnavailable};
+    use bitcoin_rs_consensus::primitives::{Block, Network, OutPoint, Tx, Txid};
+    use bitcoin_rs_index::{DerivedIndexInfo, DerivedIndexQuery, TxQueryError};
+    use bitcoin_rs_storage::utxo::contract::{BlockSpends, BlockSpendsError, BlockUndoSource};
 
-    type Result<T = ()> = std::result::Result<T, crate::test_error::TestError>;
+    type Result<T = (), E = crate::test_error::TestError> = std::result::Result<T, E>;
 
-    struct Source<F>(F);
-    impl<F> BlockUndoSource for Source<F>
+    struct Query<F>(F);
+
+    impl<F> DerivedIndexQuery for Query<F>
     where
-        F: Fn(Hash256, Hash256) -> std::result::Result<BlockSpends, BlockSpendsError> + Send + Sync,
+        F: Fn(IndexWatermark, IndexWatermark, bool) -> Result<BlockTweaks, TweakIndexError>
+            + Send
+            + Sync,
     {
-        fn block_spends(
+        fn block_tweaks(
             &self,
-            hash: Hash256,
-            tip: Hash256,
-        ) -> std::result::Result<BlockSpends, BlockSpendsError> {
-            (self.0)(hash, tip)
+            expected: IndexWatermark,
+            tip: IndexWatermark,
+            taproot_active: bool,
+        ) -> Result<BlockTweaks, TweakIndexError> {
+            (self.0)(expected, tip, taproot_active)
+        }
+
+        fn transaction(&self, _: &Txid) -> Result<Option<Tx>, TxQueryError> {
+            panic!("tweak queries must not require txindex")
+        }
+
+        fn outpoint_value(&self, _: &OutPoint) -> Result<Option<u64>, TxQueryError> {
+            panic!("tweak queries must not look up prevouts")
+        }
+
+        fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {
+            panic!("txindex readiness does not establish tweak coverage")
         }
     }
 
     fn fixture() -> Result<(Context, Block)> {
-        let mut ctx = Context::from_handles(crate::context::ContextHandles {
-            silent_payments: true,
-            ..crate::context::ContextHandles::default()
-        });
+        let mut ctx = Context::new();
         ctx.chain.chain_network = Network::Regtest;
         let mut block = Network::Regtest.genesis_block();
         block.header.time = u32::try_from(bitcoin_rs_consensus::primitives::unix_time_secs())?;
@@ -219,64 +217,92 @@ mod tests {
             }
         };
         ctx.chain.applied_tip.store(Some(Arc::new(tip)));
-        let body = block.clone();
-        ctx.chain.block_undo_source = Some(Arc::new(Source(move |hash, expected| {
-            assert_eq!(hash, Hash256::from(body.block_hash()));
-            assert_eq!(expected, hash);
-            Ok(BlockSpends {
-                block: body.clone(),
-                spent: Ok(vec![vec![]]),
+        let hash = block.block_hash();
+        let anchor = IndexWatermark {
+            height: 0,
+            hash: Hash256::from(hash).to_le_bytes(),
+        };
+        ctx.tweak_index = Some(Arc::new(Query(move |expected, tip, active: bool| {
+            assert_eq!(expected, anchor);
+            assert_eq!(tip, anchor);
+            assert!(active);
+            Ok(BlockTweaks {
+                hash,
+                transactions: Vec::new(),
             })
         })));
         Ok((ctx, block))
     }
 
     #[test]
-    fn unavailable_history_never_becomes_empty_success() -> Result {
-        for reason in [
-            HistoryUnavailable::Missing,
-            HistoryUnavailable::Pruned { below: 1 },
-            HistoryUnavailable::Reserved { below: 1 },
-            HistoryUnavailable::Shutdown,
+    fn absent_or_forked_index_never_falls_back_to_retained_inputs() -> Result {
+        struct Retained(Block);
+
+        impl BlockUndoSource for Retained {
+            fn block_spends(
+                &self,
+                _: Hash256,
+                _: Hash256,
+            ) -> Result<BlockSpends, BlockSpendsError> {
+                Ok(BlockSpends {
+                    block: self.0.clone(),
+                    spent: Ok(vec![vec![]]),
+                })
+            }
+        }
+
+        for actual in [
+            None,
+            Some(IndexWatermark {
+                height: 0,
+                hash: [0; 32],
+            }),
         ] {
             let (mut ctx, block) = fixture()?;
-            ctx.chain.block_undo_source = Some(Arc::new(Source(move |_, _| {
-                Ok(BlockSpends {
-                    block: block.clone(),
-                    spent: Err(reason),
+            ctx.chain.block_undo_source = Some(Arc::new(Retained(block)));
+            ctx.tweak_index = Some(Arc::new(Query(move |_, tip, _| {
+                Err(TweakIndexError::NotReady {
+                    expected: tip,
+                    actual,
                 })
             })));
             let error = getblocktweaks(&Arc::new(ctx), &json!([0]))
                 .err()
-                .ok_or("unavailable")?;
+                .ok_or("unavailable index")?;
             assert_eq!(error.code(), -1);
-            assert!(error.to_string().contains(&reason.to_string()));
         }
         Ok(())
     }
 
+    // API-02
     #[test]
-    fn moved_tip_and_recovery_after_source_read_refuse_publication() -> Result {
-        for close in [false, true] {
+    fn moved_tip_and_recovery_after_index_read_refuse_publication() -> Result {
+        enum Change {
+            Move,
+            MoveAndReturn,
+            Recover,
+        }
+
+        for change in [Change::Move, Change::MoveAndReturn, Change::Recover] {
             let (mut ctx, block) = fixture()?;
             let applied = ctx.chain.applied_tip.clone();
+            let original = applied.load_full().ok_or("tip")?;
             let closed = bitcoin_rs_consensus::latch::LatchWriter::new();
             ctx.chain.closed_for_recovery = closed.reader();
-            ctx.chain.block_undo_source = Some(Arc::new(Source(move |_, _| {
-                if close {
+            ctx.tweak_index = Some(Arc::new(Query(move |_, _, _| {
+                if matches!(change, Change::Recover) {
                     closed.trigger();
                 } else {
-                    let mut tip = applied
-                        .load_full()
-                        .ok_or(BlockSpendsError::Retry)?
-                        .as_ref()
-                        .clone();
-                    tip.hash = Hash256::default();
-                    applied.store(Some(Arc::new(tip)));
+                    let mut changed = original.as_ref().clone();
+                    changed.hash = Hash256::default();
+                    applied.store(Some(Arc::new(changed)));
+                    if matches!(change, Change::MoveAndReturn) {
+                        applied.store(Some(Arc::new(original.as_ref().clone())));
+                    }
                 }
-                Ok(BlockSpends {
-                    block: block.clone(),
-                    spent: Ok(vec![vec![]]),
+                Ok(BlockTweaks {
+                    hash: block.block_hash(),
+                    transactions: Vec::new(),
                 })
             })));
             let error = getblocktweaks(&Arc::new(ctx), &json!([0]))
@@ -288,57 +314,42 @@ mod tests {
     }
 
     #[test]
-    fn body_identity_and_read_errors_are_preserved() -> Result {
-        for wrap in [BlockSpendsError::BodyRead, BlockSpendsError::BoundedRead] {
-            let disk =
-                BoundedReadError::from(std::io::Error::other("private/path: disk read failed"));
-            let error = read_error(&wrap(disk));
+    fn wrong_row_identity_corruption_and_storage_failure_are_not_empty_success() -> Result {
+        for fault in 0..3 {
+            let (mut ctx, mut block) = fixture()?;
+            block.header.nonce ^= 1;
+            ctx.tweak_index = Some(Arc::new(Query(move |_, _, _| match fault {
+                0 => Ok(BlockTweaks {
+                    hash: block.block_hash(),
+                    transactions: Vec::new(),
+                }),
+                1 => Err(TweakIndexError::Corrupt { height: 0 }),
+                _ => Err(TweakIndexError::Read(
+                    std::io::Error::other("private/path: disk read failed").into(),
+                )),
+            })));
+            let error = getblocktweaks(&Arc::new(ctx), &json!([0]))
+                .err()
+                .ok_or("invalid row")?;
             assert_eq!(error.code(), RpcError::INTERNAL_ERROR);
-            let corrupt = BoundedReadError::CorruptFrame("bad frame");
-            assert_eq!(read_error(&wrap(corrupt)).code(), RpcError::INTERNAL_ERROR);
-            for refusal in [
-                BoundedReadError::Unsupported,
-                BoundedReadError::Limit { size: 2, limit: 1 },
-            ] {
-                assert_eq!(read_error(&wrap(refusal)).code(), -1);
-            }
+            assert!(!error.to_string().contains("private/path"));
         }
-        assert_eq!(read_error(&BlockSpendsError::Retry).code(), -1);
-        let (mut ctx, mut block) = fixture()?;
-        block.header.nonce ^= 1;
-        ctx.chain.block_undo_source = Some(Arc::new(Source(move |_, _| {
-            Ok(BlockSpends {
-                block: block.clone(),
-                spent: Ok(vec![vec![]]),
-            })
-        })));
-        let error = getblocktweaks(&Arc::new(ctx), &json!([0]))
-            .err()
-            .ok_or("wrong body")?;
-        assert_eq!(error.code(), RpcError::INTERNAL_ERROR);
         Ok(())
     }
 
     #[test]
-    fn shared_materialization_budget_and_transition_never_queue_tweak_work() -> Result {
+    fn index_reads_need_no_body_permit_but_cannot_publish_during_transition() -> Result {
         let (ctx, _) = fixture()?;
-        let ctx = Arc::new(ctx);
-        let held = ctx.silent_payments.as_ref().ok_or("service")?.lock();
-        assert!(getblocktweaks(&ctx, &json!([0])).is_err());
-        drop(held);
-        getblocktweaks(&ctx, &json!([0]))?;
-        getblocktweaks(&ctx, &json!([0]))?;
+        let domain = bitcoin_rs_chain::chain::TransitionDomain::new();
+        let authority = domain.authority();
+        let ctx = Arc::new(ctx.with_chain_transition(domain.stable_read()));
         let first = ctx.try_acquire_block_render().ok_or("permit")?;
         let second = ctx.try_acquire_block_render().ok_or("permit")?;
-        let error = getblocktweaks(&ctx, &json!([0]))
-            .err()
-            .ok_or("must refuse")?;
-        assert_eq!(error.code(), -1);
-        drop((first, second));
-
-        let (ctx, _) = fixture()?;
-        let ctx = Arc::new(ctx);
-        let held = ctx.chain.chain_transition.lock();
+        let reader = ctx.chain.chain_transition.lock();
+        let row = getblocktweaks(&ctx, &json!([0]))?;
+        assert_eq!(row["transactions"], json!([]));
+        drop((reader, first, second));
+        let held = authority.lock();
         let error = getblocktweaks(&ctx, &json!([0]))
             .err()
             .ok_or("must refuse")?;

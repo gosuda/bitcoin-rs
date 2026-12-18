@@ -54,6 +54,9 @@ impl Worker {
         self.writer
             .reset_capabilities(capabilities)
             .map_err(DerivedIndexWorkerError::Index)?;
+        if capabilities.contains(IndexCapability::CompactFilters) {
+            self.runtime.forget_filter_disconnects();
+        }
         self.runtime
             .publish_leg(capabilities, ReconcileLeg::Rebuilding);
         self.writer
@@ -147,6 +150,9 @@ impl Worker {
                 spent,
             )
             .map_err(DerivedIndexWorkerError::Index)?;
+        if capabilities.contains(IndexCapability::CompactFilters) {
+            self.runtime.notify_filter_readers();
+        }
         Ok(prev)
     }
 

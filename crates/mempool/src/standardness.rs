@@ -53,6 +53,7 @@ const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
 pub struct StandardnessPolicy {
     pub dust_relay_fee: u64,
     pub max_datacarrier_bytes: Option<usize>,
+    pub permit_bare_multisig: bool,
 }
 
 impl Default for StandardnessPolicy {
@@ -60,6 +61,7 @@ impl Default for StandardnessPolicy {
         Self {
             dust_relay_fee: 3_000,
             max_datacarrier_bytes: Some(83),
+            permit_bare_multisig: true,
         }
     }
 }
@@ -178,8 +180,6 @@ pub enum AcceptanceRejectReason {
     PackageOrder,
     #[error("package-not-child-with-parents")]
     PackageTopology,
-    #[error("package submission supports at most one parent and one child")]
-    PackageUnsupported,
     #[error("conflict-in-package")]
     PackageConflict,
     #[error("bip125-replacement-disallowed")]
@@ -424,7 +424,7 @@ fn check_outputs(
             }
             continue;
         }
-        if !is_standard_output_script(script, next_block_script_flags) {
+        if !is_standard_output_script(script, policy, next_block_script_flags) {
             return Err(StandardnessError::NonStandardOutput);
         }
         dust_outputs += usize::from(is_dust(output, policy.dust_relay_fee));
@@ -435,7 +435,11 @@ fn check_outputs(
     Ok(())
 }
 
-fn is_standard_output_script(script: &[u8], next_block_script_flags: VerifyFlags) -> bool {
+fn is_standard_output_script(
+    script: &[u8],
+    policy: &StandardnessPolicy,
+    next_block_script_flags: VerifyFlags,
+) -> bool {
     (next_block_script_flags.contains(VerifyFlags::P2MR) && is_p2mr(script))
         || is_p2pkh(script)
         || is_p2sh(script)
@@ -444,7 +448,7 @@ fn is_standard_output_script(script: &[u8], next_block_script_flags: VerifyFlags
         || is_p2wsh(script)
         || is_p2tr(script)
         || is_p2a(script)
-        || is_standard_multisig(script)
+        || (policy.permit_bare_multisig && is_standard_multisig(script))
 }
 
 fn is_p2mr(script: &[u8]) -> bool {
@@ -733,7 +737,7 @@ mod tests {
     use bitcoin_rs_consensus::script::{is_multisig, minimal_non_dust, opcode, push_data};
 
     const DUST_RELAY_FEE_SAT_PER_KVB: u64 = 3_000;
-    const BROADCAST_MIN_FEE_SAT_PER_KVB: u64 = 1_000;
+    const LOWER_DUST_RELAY_FEE_SAT_PER_KVB: u64 = 1_000;
 
     fn p2pkh(hash20: &[u8; 20]) -> Vec<u8> {
         let mut out = Vec::with_capacity(25);
@@ -764,10 +768,7 @@ mod tests {
     }
 
     fn policy() -> StandardnessPolicy {
-        StandardnessPolicy {
-            dust_relay_fee: DUST_RELAY_FEE_SAT_PER_KVB,
-            max_datacarrier_bytes: Some(83),
-        }
+        StandardnessPolicy::default()
     }
 
     #[test]
@@ -834,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_well_formed_bare_multisig() {
+    fn bare_multisig_policy_restricts_new_outputs_but_not_spends() {
         let key = [0x02_u8; 33];
         let mut script = vec![opcode::OP_PUSHNUM_1];
         script.extend(push_data(&key));
@@ -844,6 +845,32 @@ mod tests {
         tx.outputs[0].script_pubkey = script.into();
         assert_eq!(
             is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Ok(())
+        );
+
+        let pool = Mempool::new(crate::MempoolLimits {
+            standardness: StandardnessPolicy {
+                permit_bare_multisig: false,
+                ..policy()
+            },
+            ..crate::MempoolLimits::default()
+        });
+        let disabled = pool.policy_snapshot().standardness;
+        assert_eq!(
+            is_standard_tx(&tx, &disabled, VerifyFlags::STANDARD),
+            Err(StandardnessError::NonStandardOutput)
+        );
+
+        let mut spend = standard_tx(2);
+        let prevout = OutPoint::new(tx.txid(), 0);
+        spend.inputs[0].previous_output = prevout;
+        assert_eq!(
+            is_standard_tx(&spend, &disabled, VerifyFlags::STANDARD),
+            Ok(())
+        );
+        let prevouts = [(prevout, tx.outputs.remove(0))];
+        assert_eq!(
+            is_standard_spend(&spend, &prevouts, VerifyFlags::STANDARD),
             Ok(())
         );
     }
@@ -993,7 +1020,7 @@ mod tests {
             Ok(())
         );
         let lower_fee = StandardnessPolicy {
-            dust_relay_fee: BROADCAST_MIN_FEE_SAT_PER_KVB,
+            dust_relay_fee: LOWER_DUST_RELAY_FEE_SAT_PER_KVB,
             ..policy()
         };
         assert_eq!(
@@ -1001,7 +1028,16 @@ mod tests {
             Ok(())
         );
         assert!(tx_has_dust_outputs(&tx, DUST_RELAY_FEE_SAT_PER_KVB));
-        assert!(!tx_has_dust_outputs(&tx, BROADCAST_MIN_FEE_SAT_PER_KVB));
+        assert!(!tx_has_dust_outputs(&tx, LOWER_DUST_RELAY_FEE_SAT_PER_KVB));
+        tx.outputs.push(tx.outputs[0].clone());
+        assert_eq!(
+            is_standard_tx(&tx, &policy(), VerifyFlags::STANDARD),
+            Err(StandardnessError::DustOutput)
+        );
+        assert_eq!(
+            is_standard_tx(&tx, &lower_fee, VerifyFlags::STANDARD),
+            Ok(())
+        );
     }
 
     #[test]

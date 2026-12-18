@@ -1,6 +1,6 @@
 # RPC
 
-Send JSON-RPC over HTTP POST to the management listener. On mainnet the default bind is `127.0.0.1:8332`. On regtest it is `127.0.0.1:18443`. `--rpc-bind` changes it. `--public-bind` moves REST and Esplora reads to a second listener, and the first keeps JSON-RPC only.
+Send JSON-RPC over HTTP POST to the management listener. On mainnet the default bind is `127.0.0.1:8332`. On regtest it is `127.0.0.1:18443`. `--rpc-bind` changes it. `--public-bind` moves REST and Esplora to a second listener, and the management listener keeps JSON-RPC and the authenticated health and readiness probes.
 
 ## Authenticate
 
@@ -9,10 +9,10 @@ The node accepts HTTP Basic credentials. It has three sources:
 | Source | How it works |
 | --- | --- |
 | Generated cookie (default) | When neither `--rpc-user` nor `--rpc-password` nor `--rpc-cookie` is set, the node writes `<data-dir>/.cookie` with mode `0600` and content `__cookie__:<64 hex digits>`. |
-| Basic flags | `--rpc-user` and `--rpc-password` must both be nonempty. The password `bitcoin-rs` is refused as a known legacy default. |
+| Basic flags | `--rpc-password` alone uses the default user `bitcoin-rs`; `--rpc-user` overrides it. The resolved user and password must both be nonempty. The password `bitcoin-rs` is refused as a known legacy default. |
 | Cookie path | `--rpc-cookie <path>` reads the same `user:password` file format from a path you choose. |
 
-A non-loopback `--rpc-bind` requires explicit basic credentials. A generated cookie is allowed only on a loopback bind.
+A non-loopback `--rpc-bind` requires explicit credentials (`--rpc-password` or `--rpc-cookie`). A generated cookie is allowed only on a loopback bind.
 
 Bitcoin Core's salted `rpcauth=` line is not implemented. The `bitcoin.conf` mapping accepts `rpcuser`, `rpcpassword`, and `rpccookiefile` only.
 
@@ -165,8 +165,8 @@ REGEN_RPC_REFERENCE=1 cargo test -p bitcoin-rs-wire --test suite manifest_covera
 
 `crates/wire/core-compat.toml` pins the reference identities: the released Bitcoin Core 31.1 artifacts, the development kernel tree used by the oracle lane, and two replay corpora. Its `differential_harness` flag is currently `false`, so no row can claim `Supported`.
 
-The generated reference reports 0 Supported, 37 Deviation, 55 Implemented (unverified), 14 Extension, and 82 Unimplemented rows. "Implemented (unverified)" means the method ships. It does not mean its values were compared with Core.
+The generated reference counts methods by status. "Implemented (unverified)" means the method ships. It does not mean its values were compared with Core.
 
-The behavior clauses are owned by the external API contract, starting at [API-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-01-single-manifest-owner) and [API-02](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface). Contract gaps stay gaps.
+The behavior clauses are owned by the external API contract, starting at [API-01](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-01-single-manifest-owner) and [API-02](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/external-api.md#api-02-json-rpc-mechanics-and-the-wallet-free-surface).
 
-Next: [REST and Esplora](rest-esplora.md) run on the same listener and share the registry.
+Next: [REST and Esplora](rest-esplora.md) share the registry and, by default, the listener.

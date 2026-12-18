@@ -7,8 +7,10 @@ pub struct MempoolLimits {
     pub max_replacement_clusters: u32,
     pub max_total_bytes: u64,
     pub min_relay_fee_sat_per_kvb: u64,
+    pub incremental_relay_fee_sat_per_kvb: u64,
     pub cluster_count: u32,
     pub cluster_size_vbytes: u64,
+    pub standardness: StandardnessPolicy,
 }
 
 impl Default for MempoolLimits {
@@ -16,9 +18,11 @@ impl Default for MempoolLimits {
         Self {
             max_replacement_clusters: 100,
             max_total_bytes: 300_000_000,
-            min_relay_fee_sat_per_kvb: 1_000,
+            min_relay_fee_sat_per_kvb: DEFAULT_RELAY_FEE_SAT_PER_KVB,
+            incremental_relay_fee_sat_per_kvb: DEFAULT_RELAY_FEE_SAT_PER_KVB,
             cluster_count: 64,
             cluster_size_vbytes: 101_000,
+            standardness: StandardnessPolicy::default(),
         }
     }
 }
@@ -39,7 +43,7 @@ pub enum PolicyError {
     ClusterSizeLimit,
 }
 
-pub(crate) const DEFAULT_INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 1_000;
+const DEFAULT_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 pub(crate) const ROLLING_FEE_HALFLIFE_SECS: u64 = 12 * 60 * 60;
 
 pub(crate) const MEMPOOL_EXPIRY_SECS: u64 = 336 * 60 * 60;
@@ -57,13 +61,13 @@ pub struct MempoolPolicySnapshot {
 
 impl MempoolPolicySnapshot {
     #[must_use]
-    pub(crate) fn from_enforced(limits: MempoolLimits, standardness: StandardnessPolicy) -> Self {
+    pub(crate) fn from_enforced(limits: MempoolLimits) -> Self {
         Self {
-            standardness,
-            permit_bare_multisig: true,
+            standardness: limits.standardness,
+            permit_bare_multisig: limits.standardness.permit_bare_multisig,
             cluster_count: limits.cluster_count,
             cluster_size_vbytes: limits.cluster_size_vbytes,
-            incremental_relay_fee_sat_per_kvb: DEFAULT_INCREMENTAL_RELAY_FEE_SAT_PER_KVB,
+            incremental_relay_fee_sat_per_kvb: limits.incremental_relay_fee_sat_per_kvb,
             full_rbf: true,
             optimal: true,
         }
@@ -84,15 +88,15 @@ mod tests {
     // POL-01
     #[test]
     fn default_snapshot_projects_the_enforced_defaults() {
-        let snapshot = MempoolPolicySnapshot::from_enforced(
-            MempoolLimits::default(),
-            StandardnessPolicy::default(),
-        );
+        let pool = crate::Mempool::new(MempoolLimits::default());
+        let snapshot = pool.policy_snapshot();
+        assert_eq!(pool.min_fee_sat_per_kvb(0), 100);
+        assert_eq!(snapshot.standardness.dust_relay_fee, 3_000);
         assert!(snapshot.permit_bare_multisig);
         assert_eq!(snapshot.max_data_carrier_size(), 83);
         assert_eq!(snapshot.cluster_count, 64);
         assert_eq!(snapshot.cluster_size_vbytes, 101_000);
-        assert_eq!(snapshot.incremental_relay_fee_sat_per_kvb, 1_000);
+        assert_eq!(snapshot.incremental_relay_fee_sat_per_kvb, 100);
         assert!(snapshot.full_rbf);
         assert!(snapshot.optimal);
     }
@@ -172,14 +176,28 @@ mod tests {
     }
 
     #[test]
-    fn disabled_nulldata_projects_a_zero_carrier_budget() {
-        let snapshot = MempoolPolicySnapshot::from_enforced(
-            MempoolLimits::default(),
-            StandardnessPolicy {
+    fn operator_policy_keeps_relay_rates_independent_and_disables_nulldata() {
+        let pool = crate::Mempool::new(MempoolLimits {
+            min_relay_fee_sat_per_kvb: 125,
+            incremental_relay_fee_sat_per_kvb: 250,
+            cluster_count: 7,
+            cluster_size_vbytes: 42_000,
+            standardness: StandardnessPolicy {
+                dust_relay_fee: 1_500,
                 max_datacarrier_bytes: None,
-                ..StandardnessPolicy::default()
+                permit_bare_multisig: false,
             },
-        );
+            ..MempoolLimits::default()
+        });
+
+        let snapshot = pool.policy_snapshot();
+        assert_eq!(pool.min_fee_sat_per_kvb(0), 125);
+        assert_eq!(snapshot.incremental_relay_fee_sat_per_kvb, 250);
+        assert_eq!(snapshot.cluster_count, 7);
+        assert_eq!(snapshot.cluster_size_vbytes, 42_000);
+        assert_eq!(snapshot.standardness.dust_relay_fee, 1_500);
+        assert_eq!(snapshot.standardness.max_datacarrier_bytes, None);
         assert_eq!(snapshot.max_data_carrier_size(), 0);
+        assert!(!snapshot.permit_bare_multisig);
     }
 }

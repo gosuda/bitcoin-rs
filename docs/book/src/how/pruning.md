@@ -1,28 +1,28 @@
 # Pruning
 
-Pruning deletes block-body locator rows and undo rows below a requested height, plus whole block files whose highest block is below that line. The deletions and three metadata keys commit in one atomic batch, so a crash leaves either the old line or the new one. Two independent bounds decide the effective line: the RPC refuses a height within 288 blocks of the applied tip, and the storage layer never prunes inside the margin of the last published checkpoint.
+Pruning removes block-body locators and undo rows below the cutoff in the same batch as three metadata keys. It reclaims eligible whole block files after commit. The RPC refuses a height within 288 blocks of the applied tip. Storage also caps the cutoff at `durable_tip_height` minus 288 and honors active retention leases.
 
 [`ARCH-08`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/architecture.md#arch-08-durable-pruning-and-reorg-retention) owns durable pruning and reorg retention, [`SYNC-07`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/synchronization.md#sync-07-required-history-remains-available-until-consumed) owns required-history availability, and [`RCV-07`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/recovery.md#rcv-07-missing-disconnected-body-routes-to-canonical-rebuild) owns what a missing body does to recovery.
 
 ## What a prune deletes
 
-`prune_to_height` is the only pruning entry (`crates/storage/src/pruning.rs:149`). It stages two families and a file list:
+`prune_to_height` is the only pruning entry (`crates/storage/src/pruning.rs`). It stages two families and a file list:
 
 - body locator rows in `BLOCK_DATA_CF`, keyed by `(height, block_hash)`, 37 bytes per key;
 - undo rows under the `UndoData` prefix, keyed by the same pair;
-- block files whose `blkfile<file_no>` maximum-height row is below the line and which are not the current append file (`crates/storage/src/pruning/block_pruner.rs:72-99`).
+- block files whose `blkfile<file_no>` maximum-height row is below the line and which are not the current append file (`crates/storage/src/pruning/block_pruner.rs`).
 
-`stage_block_and_undo_prune` returns `StagedPrune { blocks, undo, file_numbers, pruned_below }` (`crates/storage/src/pruning.rs:224-257`). `pruned_below` is the highest removed height plus one, across both families. The line is exclusive: `pruneblockchain 5` removes heights 0 through 4 and keeps height 5. The live trace below confirms that boundary.
+`stage_block_and_undo_prune` returns `StagedPrune { blocks, undo, file_numbers, pruned_below }` (`crates/storage/src/pruning.rs`). `pruned_below` is the highest removed height plus one, across both families. The line is exclusive: `pruneblockchain 5` removes heights 0 through 4 and keeps height 5. The live trace below confirms that boundary.
 
-File removal happens after the metadata commit. `reclaim_staged_flat_block_files` skips the current file, unlinks each selected file, and deletes its maximum-height row (`crates/storage/src/pruning.rs:259-281`). Because the current file is never unlinked, `size_on_disk` can stay flat after a successful prune when all bodies live in the active file. The rows are what readers consult, so a removed locator is enough to make the body unavailable.
+File removal happens after the metadata commit. `reclaim_staged_flat_block_files` skips the current file, unlinks each selected file, and deletes its maximum-height row (`crates/storage/src/pruning.rs`). Because the current file is never unlinked, `size_on_disk` can stay flat after a successful prune when all bodies live in the active file. The rows are what readers consult, so a removed locator is enough to make the body unavailable.
 
 The unit is the locator row, not the byte range. The same line prunes undo rows because a disconnect below the line cannot be served anyway. The retention registry keeps a row that an in-flight consumer still needs.
 
 ## The line is bounded twice
 
-The RPC bound comes first. `pruneblockchain` refuses when pruning is disabled with `pruning is disabled`, refuses a height above the applied tip with `prune height cannot exceed applied tip`, and refuses a height above `applied - 288` with `prune height is within reorg safety margin` (`crates/wire/src/handlers/chain.rs`). The constant is `CORE_REORG_SAFETY_MARGIN = 288` (`crates/consensus/src/primitives.rs:7`).
+The RPC bound comes first. `pruneblockchain` refuses when pruning is disabled with `pruning is disabled`, refuses a height above the applied tip with `prune height cannot exceed applied tip`, and refuses a height above `applied - 288` with `prune height is within reorg safety margin` (`crates/wire/src/handlers/chain.rs`). The constant is `CORE_REORG_SAFETY_MARGIN = 288` (`crates/consensus/src/primitives.rs`).
 
-The storage bound is separate and can be tighter. `prune_to_height` recomputes `safe_prune_height = applied_tip_height - 288` and refuses again, then builds the policy line (`crates/storage/src/pruning.rs:158-171`):
+The storage bound is separate and can be tighter. `prune_to_height` recomputes `safe_prune_height = applied_tip_height - 288` and refuses again, then builds the policy line (`crates/storage/src/pruning.rs`):
 
 ```text
 pruner_tip  = pruneheight + 288
@@ -32,9 +32,7 @@ retention_depth = max(keep_below_tip, 288)
 
 `durable_tip_height` is not the applied tip. The node initializes it from the tip restored at open and updates it only when the node publishes a checkpoint (`crates/node/src/state/open.rs`, `CheckpointPublisher::publish_frozen` in `crates/chain/src/checkpoint/publisher.rs`). The chainstate maintenance worker publishes a checkpoint at most once every ten minutes while the node runs (`crates/chain/src/maintenance.rs`); [Checkpoints and recovery](checkpoints-and-recovery.md#the-publish-protocol) owns the schedule, including the completed-disconnect-debt case. So the effective line never exceeds `checkpoint_height - 288`. A prune pass that asks for more records its request but deletes only what the checkpoint base already makes safe.
 
-That clamp is visible in the live trace and is the reason two height keys exist. On a cold datadir with 300 blocks and no checkpoint yet, `pruneblockchain 5` returned 5 and stored `node:pruneheight = 5`, but every block was still served because `durable_tip_height` was 0 and the policy line was 0. After a clean stop published checkpoint generation 1 at height 300, a restart made the same call delete heights 0 through 4.
-
-`retention.reserve(policy_line)` further lowers the line to the lowest active lease floor (`crates/storage/src/pruning/lease.rs:171-181`). Pruning takes the chain transition before it reads the applied tip, so a connect cannot move the tip under an in-flight prune. `NodePruneService` (`crates/node/src/state/storage.rs`) calls `Chainstate::prune_at_applied_tip` (`crates/chain/src/lib.rs:1401`), which holds the transition lock and passes the applied height to the storage prune. `Chainstate` exposes no `PruneAuthority`, `PruneGuard`, or public transition lock. The history path used by block-spend reads carries a 288-block retention budget (`crates/node/src/state/storage.rs:191-197`); a request below the registry's refusal line returns `HistoryUnavailable::Pruned { below }` or `HistoryUnavailable::Reserved { below }`, never an empty success (`crates/storage/src/pruning/lease.rs:210-238`).
+`retention.reserve(policy_line)` further lowers the line to the lowest active lease floor (`crates/storage/src/pruning/lease.rs`). Pruning takes the chain transition before it reads the applied tip, so a connect cannot move the tip under an in-flight prune. `NodePruneService` (`crates/node/src/state/storage.rs`) calls `Chainstate::prune_at_applied_tip` (`crates/chain/src/lib.rs`), which holds the transition lock and passes the applied height to the storage prune. `Chainstate` exposes no `PruneAuthority`, `PruneGuard`, or public transition lock. The history path used by block-spend reads carries a 288-block retention budget (`crates/node/src/state/storage.rs`); a request below the registry's refusal line returns `HistoryUnavailable::Pruned { below }` or `HistoryUnavailable::Reserved { below }`, never an empty success (`crates/storage/src/pruning/lease.rs`).
 
 ## The three metadata keys
 
@@ -44,17 +42,17 @@ node:prune_executed first retained height, big-endian u32, authoritative
 node:prune_batch    pass receipt, big-endian u64, monotonic per pass
 ```
 
-`NodePruneService` loads `node:pruneheight` at open, returns it from `pruneblockchain`, and reports it as `pruneheight` in `getblockchaininfo` (`crates/node/src/state/storage.rs:346`, `crates/wire/src/handlers/chain.rs`). It is the request, not proof of deletion.
+`NodePruneService` loads `node:pruneheight` at open, returns it from `pruneblockchain`, and reports it as `pruneheight` in `getblockchaininfo` (`crates/node/src/state/storage.rs`, `crates/wire/src/handlers/chain.rs`). It is the request, not proof of deletion.
 
-`node:prune_executed` is the executed frontier: the first height that the pruning authority has not removed. `ExecutedFrontier::reconstruct` reads it, falls back to `NONE` only when no prune metadata exists at all, and otherwise fails closed (`crates/storage/src/pruning.rs:128-138`). A store that has a prune height or a batch receipt but no executed frontier returns `missing executed prune frontier; preserve this store and replay into a separately named datadir`. `NodeStorage` seeds the retention registry from this value at open, so a restart never re-admits history a previous pass removed (`crates/node/src/state/storage.rs:79-80`).
+`node:prune_executed` is the executed frontier: the first height that the pruning authority has not removed. `ExecutedFrontier::reconstruct` reads it, falls back to `NONE` only when no prune metadata exists at all, and otherwise fails closed (`crates/storage/src/pruning.rs`). A store that has a prune height or a batch receipt but no executed frontier returns `missing executed prune frontier; preserve this store and replay into a separately named datadir`. `NodeStorage` seeds the retention registry from this value at open, so a restart never re-admits history a previous pass removed (`crates/node/src/state/storage.rs`).
 
-`node:prune_batch` exists for one narrow case: proving whether *this* pass applied when `write_durable` returns an error after the batch may or may not have landed. The receipt is the previous value plus one, wrapping at `u64` (`crates/storage/src/pruning.rs:191`).
+`node:prune_batch` exists for one narrow case: proving whether *this* pass applied when `write_durable` returns an error after the batch may or may not have landed. The receipt is the previous value plus one, wrapping at `u64` (`crates/storage/src/pruning.rs`).
 
 A wrong row length is corruption, not absence: `invalid persisted pruneheight length {len}`, `invalid persisted prune frontier length {len}`, or `invalid persisted prune batch length {len}`. None of these degrades to an empty frontier.
 
 ## Crash safety of a prune
 
-A prune pass stages every deletion into a batch, calls the `before_commit` hook with `pruned_below`, puts all three metadata keys, then calls `write_durable`. The pass commits the reservation only after the batch returns. On an error, the pass reloads the three keys and decides from what is on disk (`crates/storage/src/pruning.rs:197-219`):
+A prune pass stages every deletion into a batch, calls the `before_commit` hook with `pruned_below`, puts all three metadata keys, then calls `write_durable`. The pass commits the reservation only after the batch returns. On an error, the pass reloads the three keys and decides from what is on disk (`crates/storage/src/pruning.rs`):
 
 - If the stored frontier is at least the intended frontier, the stored prune height equals the request, and the stored receipt equals the receipt this pass wrote, the batch applied. The pass commits the reservation, reclaims the staged files, and returns success.
 - If the keys are readable but do not match, the batch did not apply; the error is returned and the reservation is released.
@@ -70,17 +68,17 @@ The node refuses deletion when:
 
 ## What a pruned node advertises and refuses
 
-`--prune-target-mb` greater than zero turns on pruned mode. The node advertises `WITNESS | NETWORK_LIMITED` instead of `WITNESS | NETWORK`, adding `P2P_V2` when v2 transport is on (`crates/node/src/state/open.rs`). Outside IBD, its download policy lets a `NETWORK_LIMITED` peer serve a height only when that height is within the last 288 blocks of the peer's tip (`crates/node/src/p2p/download_window/policy.rs:18-20`, `90-156`). `getblockchaininfo` reports `"pruned": true`, the stored `pruneheight`, and `prune_target_size` set to the configured target in bytes (`--prune-target-mb` times 1,048,576), with automatic pruning enabled (`crates/wire/src/handlers/chain.rs`).
+`--prune-target-mb` greater than zero turns on pruned mode. The node advertises `WITNESS | NETWORK_LIMITED` instead of `WITNESS | NETWORK`, adding `P2P_V2` when v2 transport is on (`crates/node/src/state/open.rs`). Outside IBD, its download policy lets a `NETWORK_LIMITED` peer serve a height only when that height is within the last 288 blocks of the peer's tip (`crates/node/src/p2p/download_window/policy.rs`). `getblockchaininfo` reports `"pruned": true`, the stored `pruneheight`, and `prune_target_size` set to the configured target in bytes (`--prune-target-mb` times 1,048,576), with automatic pruning enabled (`crates/wire/src/handlers/chain.rs`).
 
 The node refuses reads that need a deleted body with distinct messages:
 
 - `getblock` returns `-1` with `Block not available (pruned data)` at every verbosity, and `getblockstats` answers the same error (`crates/wire/src/handlers/chain.rs`). A node that does not prune answers `Block not available (not fully downloaded)` for a block whose body it does not have. Both are Core's messages.
 - A retained body whose undo data was pruned still renders at verbosity 2, without a `spent` list (`crates/wire/src/handlers/chain.rs`).
 - `getrawtransaction` with a `blockhash` returns `not found: block data pruned` for a deleted body (`crates/wire/src/handlers/tx.rs`).
-- The embedding API returns `block body pruned for {hash}` (`crates/node/src/embed.rs:80-89`).
+- The embedding API returns `block body pruned for {hash}` (`crates/node/src/embed.rs`).
 - Historical reads return `HistoryUnavailable::Pruned { below }`, displayed as `history below height {below} is pruned`.
 
-Pruning is incompatible with the transaction, script, and compact-filter indexes, because each needs the history a prune deletes. Two checks enforce it: config validation and the derived-index open path (`crates/node/src/config.rs:828-834`, `crates/node/src/state.rs:515-516`). The startup refusal is one line:
+Pruning is incompatible with the transaction, script, and compact-filter indexes, because each needs the history a prune deletes. Two checks enforce it: config validation and the derived-index open path (`crates/node/src/config.rs`, `crates/node/src/state.rs`). The startup refusal is one line:
 
 ```text
 Error: transaction, script and compact-filter indexing are not compatible with -prune
@@ -159,6 +157,8 @@ test result: ok. 2 passed; 0 failed; 52 filtered out
 
 ## Boundaries
 
-Each published checkpoint, and once at startup, signals a background worker (`crates/node/src/state/storage/prune_worker.rs`) that runs one automatic size pass bounded by `--prune-target-mb`. The thread that publishes the checkpoint does not wait for that pass, so checkpoint publication and shutdown return without it. The pass deletes the lowest heights until the retained block bodies fit the target, and it never selects a height above the 288-block margin line. When that margin binds, every body from the margin line upward is kept whatever its size, so the target is a best-effort bound and retained bodies can exceed it. The deletion itself still runs under the chain transition fence, so block applies wait for one prune batch. Manual `pruneblockchain` still deletes below an explicit height with a zero-size policy (`PrunePolicy { target_size_mb: 0, keep_below_tip: 288 }`), so the height, not the target, decides that pass. `getblockchaininfo` reports the configured target in bytes as `prune_target_size`; a target too large to report is refused at config validation.
+Startup and checkpoint publication signal the automatic worker in `crates/node/src/state/storage/prune_worker.rs`. Publication does not wait. Shutdown can discard pending work and reports a panic or join timeout.
+
+The worker removes the oldest eligible heights under the chain transition lock, so block application waits for one prune batch. The 288-block margin takes priority over `--prune-target-mb`. Manual `pruneblockchain` uses the requested height instead of a size target (`PrunePolicy { target_size_mb: 0, keep_below_tip: 288 }`). `getblockchaininfo` reports `prune_target_size` in bytes. Configuration rejects targets that cannot be reported.
 
 No measurement here covers reclaim under a multi-file history, pruning during IBD, or disk-usage accounting after whole-file deletion. The safety margin is a constant, not a measured reorg depth. The write order that publishes the checkpoint bounding the line is in [Checkpoints and recovery](checkpoints-and-recovery.md#the-publish-protocol).

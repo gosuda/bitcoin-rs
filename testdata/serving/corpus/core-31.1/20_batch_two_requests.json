@@ -201,8 +201,8 @@
                 "proxy_randomize_credentials": false
               }
             ],
-            "relayfee": 1e-05,
-            "incrementalfee": 1e-05,
+            "relayfee": 1e-06,
+            "incrementalfee": 1e-06,
             "localaddresses": [],
             "warnings": []
           },
@@ -266,9 +266,11 @@
               "connections",
               "connections_in",
               "connections_out",
+              "incrementalfee",
               "localaddresses",
               "localrelay",
               "networkactive",
+              "relayfee",
               "warnings"
             ],
             "f64_bits_keys": [],
@@ -277,12 +279,10 @@
               "timeoffset"
             ],
             "gap_keys": [
-              "incrementalfee",
               "localservices",
               "localservicesnames",
               "networks",
               "protocolversion",
-              "relayfee",
               "subversion",
               "version"
             ]
@@ -303,12 +303,10 @@
   },
   "gap_paths": [
     "body[0].result.difficulty",
-    "body[1].result.incrementalfee",
     "body[1].result.localservices",
     "body[1].result.localservicesnames",
     "body[1].result.networks",
     "body[1].result.protocolversion",
-    "body[1].result.relayfee",
     "body[1].result.subversion",
     "body[1].result.version",
     "body[0].result.is_closed_for_recovery",

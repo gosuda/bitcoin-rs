@@ -339,6 +339,8 @@ pub struct DerivedIndexQueryEngine {
     applied_tip: TipReader,
     body_source: Option<Arc<dyn BlockBodySource>>,
     enabled: IndexCapabilities,
+    #[cfg(feature = "silent-payments")]
+    silent_payments: Option<bitcoin_rs_consensus::primitives::Network>,
     generation: Arc<Generation>,
     query_charge: Option<bitcoin_rs_storage::budget::ChargeHandle>,
     #[cfg(any(test, feature = "test-seam"))]
@@ -440,6 +442,8 @@ impl DerivedIndexQueryEngine {
             applied_tip,
             body_source,
             enabled: live.enabled,
+            #[cfg(feature = "silent-payments")]
+            silent_payments: None,
             generation: live.generation,
             query_charge: None,
             #[cfg(any(test, feature = "test-seam"))]
@@ -449,6 +453,15 @@ impl DerivedIndexQueryEngine {
 
     pub(crate) fn with_scripthash_limit(mut self, limit: usize) -> Self {
         self.scripthash_limit = limit;
+        self
+    }
+
+    #[cfg(feature = "silent-payments")]
+    pub(super) fn with_silent_payments(
+        mut self,
+        network: Option<bitcoin_rs_consensus::primitives::Network>,
+    ) -> Self {
+        self.silent_payments = network;
         self
     }
 
@@ -761,16 +774,17 @@ impl DerivedIndexQueryEngine {
         view.prefix_for(capability, false)
     }
 
+    fn at_expected_tip(&self, expected: IndexWatermark) -> bool {
+        self.applied_tip.load_full().is_some_and(|tip| {
+            tip.height == expected.height && tip.hash.to_le_bytes() == expected.hash
+        })
+    }
+
     pub(super) fn required_ready_at(
         &self,
         required: IndexCapabilities,
         expected: IndexWatermark,
     ) -> bool {
-        let at_expected_tip = || {
-            self.applied_tip.load_full().is_some_and(|tip| {
-                tip.height == expected.height && tip.hash.to_le_bytes() == expected.hash
-            })
-        };
         let healthy = || {
             !self.generation.is_revoked()
                 && self.query_health().is_ok()
@@ -780,7 +794,7 @@ impl DerivedIndexQueryEngine {
         if required.is_empty()
             || self.require_enabled(required).is_err()
             || !healthy()
-            || !at_expected_tip()
+            || !self.at_expected_tip(expected)
         {
             return false;
         }
@@ -800,7 +814,7 @@ impl DerivedIndexQueryEngine {
                         && (capability == IndexCapability::ScriptLive || floor == 0)
                 )
         }) && healthy()
-            && at_expected_tip()
+            && self.at_expected_tip(expected)
             && self.runtime.revision() == revision
     }
 
@@ -958,6 +972,44 @@ impl DerivedIndexQuery for DerivedIndexQueryEngine {
         Ok(self
             .charged_transaction_block(txid)?
             .map(|((transaction, _charge), block)| (transaction, block)))
+    }
+
+    #[cfg(feature = "silent-payments")]
+    fn block_tweaks(
+        &self,
+        expected: IndexWatermark,
+        tip: IndexWatermark,
+        taproot_active: bool,
+    ) -> Result<crate::silent_payments::BlockTweaks, crate::TweakIndexError> {
+        let not_ready = || crate::TweakIndexError::NotReady {
+            expected: tip,
+            actual: None,
+        };
+        let ready = || {
+            !self.generation.is_revoked()
+                && !self.runtime.should_stop()
+                && !self.runtime.tweaks_failed()
+                && self.at_expected_tip(tip)
+        };
+        let revision = self.runtime.revision();
+        if self
+            .silent_payments
+            .is_none_or(|network| network.is_taproot_active(expected.height) != taproot_active)
+            || !ready()
+        {
+            return Err(not_ready());
+        }
+
+        let _credit = BuildCredit::acquire(
+            self.query_charge.as_ref(),
+            u64::try_from(crate::types::TWEAK_DECODE_BYTES).unwrap_or(u64::MAX),
+        )
+        .ok_or_else(not_ready)?;
+        let result = self.reader.block_tweaks(expected, tip, taproot_active)?;
+        if !ready() || self.runtime.revision() != revision {
+            return Err(not_ready());
+        }
+        Ok(result)
     }
 
     fn index_info(&self) -> Result<DerivedIndexInfo, TxQueryError> {

@@ -11,6 +11,8 @@ pub mod sigops;
 mod stack;
 mod taproot;
 
+pub(crate) const MIN_PARALLEL_PQ_CHECKS: usize = 4;
+
 pub use checker::check_signature_encoding;
 pub use eval::{MAX_SCRIPT_SIZE, is_op_success, p2mr_pq_signature_opcodes};
 pub use interpreter::{

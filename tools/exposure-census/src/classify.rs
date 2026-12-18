@@ -95,6 +95,17 @@ fn multisig(body: &[u8]) -> Option<bool> {
     (count == n).then_some(valid)
 }
 
+pub(crate) fn p2pk(script: &[u8]) -> Option<bool> {
+    let (&opcode::OP_CHECKSIG, body) = script.split_last()? else {
+        return None;
+    };
+    let mut ops = instructions(body);
+    let Instruction::PushBytes(key) = ops.next()?.ok()? else {
+        return None;
+    };
+    (matches!(key.len(), 33 | 65) && ops.next().is_none()).then(|| sec_key(key).is_some())
+}
+
 fn recognize(script: &[u8]) -> (OutputType, bool) {
     if is_p2pkh(script) {
         return (OutputType::P2pkh, false);
@@ -111,22 +122,13 @@ fn recognize(script: &[u8]) -> (OutputType, bool) {
             _ => (OutputType::Other, false),
         };
     }
-    match script.split_last() {
-        Some((&opcode::OP_CHECKSIG, body)) => {
-            let mut ops = instructions(body);
-            if let Some(Ok(Instruction::PushBytes(key))) = ops.next()
-                && matches!(key.len(), 33 | 65)
-                && ops.next().is_none()
-            {
-                return (OutputType::P2pk, sec_key(key).is_some());
-            }
-        }
-        Some((&opcode::OP_CHECKMULTISIG, body)) => {
-            if let Some(valid) = multisig(body) {
-                return (OutputType::BareMultisig, valid);
-            }
-        }
-        _ => {}
+    if let Some(valid) = p2pk(script) {
+        return (OutputType::P2pk, valid);
+    }
+    if let Some((&opcode::OP_CHECKMULTISIG, body)) = script.split_last()
+        && let Some(valid) = multisig(body)
+    {
+        return (OutputType::BareMultisig, valid);
     }
     (OutputType::Other, false)
 }

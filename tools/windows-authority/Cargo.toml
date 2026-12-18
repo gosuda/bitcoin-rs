@@ -1,0 +1,39 @@
+[package]
+name = "windows-authority"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+name = "consensus_hex"
+path = "../../crates/consensus/src/primitives/hex.rs"
+test = false
+doctest = false
+
+[[test]]
+name = "authority"
+path = "authority.rs"
+
+[dependencies]
+thiserror = "=2.0.21"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

@@ -52,7 +52,6 @@ EVIDENCE_INDEX_REL = "docs/contracts/evidence-index.md"
 BUILD_AND_TEST_REL = "docs/book/src/contribute/build-and-test.md"
 CONTRIBUTING_REL = "CONTRIBUTING.md"
 GITHUB_CI_REL = ".github/workflows/ci.yml"
-DEPOT_CI_REL = ".depot/workflows/ci.yml"
 CLIPPY_SCRIPT_REL = "scripts/ci-pr.sh"
 EVIDENCE_COUNT = re.compile(r"(\d+)\s+clauses,\s*(\d+)\s+with proof artifacts,\s*(\d+)\s+gaps\.")
 TRIPLE_COUNT = re.compile(r"(\d+)\s+clauses?,\s*(\d+)\s+with\s+(?:tagged\s+)?proof artifacts?,?\s*(?:and\s+)?(\d+)\s+gap")
@@ -310,12 +309,12 @@ def clippy_lane_findings(
     return findings
 
 
-def workflow_action_uses(lane_text: str) -> frozenset[str]:
+def workflow_action_uses(workflow_text: str) -> frozenset[str]:
     """Return the action paths that a workflow's live `uses:` fields name."""
     uses: set[str] = set()
     run_block_indent: int | None = None
     with_indent: int | None = None
-    for line in lane_text.splitlines():
+    for line in workflow_text.splitlines():
         stripped = line.lstrip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -350,11 +349,11 @@ def workflow_action_uses(lane_text: str) -> frozenset[str]:
 
 
 def uncredited_action_findings(
-    visible: list[tuple[int, str]], lane_texts: tuple[str, ...]
+    visible: tuple[tuple[int, str], ...], workflow_text: str
 ) -> list[tuple[int, str]]:
     """Flag .github/actions paths that no main CI workflow `uses:` field names."""
     findings: list[tuple[int, str]] = []
-    used = frozenset().union(*(workflow_action_uses(lane) for lane in lane_texts))
+    used = workflow_action_uses(workflow_text)
     for line_no, line in visible:
         for match in ACTION_PATH.finditer(line):
             action = match.group(0)
@@ -755,11 +754,9 @@ def check_repo_doc_lints(book: Book, root: Path, findings: list[Finding]) -> Non
             )
     contributing = read_optional_text(root / CONTRIBUTING_REL)
     github_ci = read_optional_text(root / GITHUB_CI_REL)
-    depot_ci = read_optional_text(root / DEPOT_CI_REL)
     for rel, text in (
         (CONTRIBUTING_REL, contributing),
         (GITHUB_CI_REL, github_ci),
-        (DEPOT_CI_REL, depot_ci),
     ):
         if text is None:
             findings.append(
@@ -770,10 +767,9 @@ def check_repo_doc_lints(book: Book, root: Path, findings: list[Finding]) -> Non
                     "action credits are unverifiable",
                 )
             )
-    lane_texts = tuple(text for text in (github_ci, depot_ci) if text is not None)
-    if contributing is not None and lane_texts:
+    if contributing is not None and github_ci is not None:
         visible = visible_lines(contributing)[1]
-        for line_no, action in uncredited_action_findings(visible, lane_texts):
+        for line_no, action in uncredited_action_findings(visible, github_ci):
             findings.append(
                 Finding(
                     CONTRIBUTING_REL,

@@ -1,19 +1,13 @@
-"""Offline checks for the Core differential driver's workdir handling.
+"""Offline checks for the Core differential driver's workdir lifetime."""
 
-A kept --workdir (KEEP=1, the CI cache shape under target/) can restore
-stale node datadirs across runs; a restored datadir with an obsolete
-schema epoch makes bitcoin-rs refuse to open it. The driver must reset
-every node datadir before launching any node — not merely by exit time —
-so the stand-in bitcoind below inspects the datadirs at its own
-invocation and records a verdict. It exits 0 after the check, so the
-driver aborts at the cookie probe with the ordering already proven.
-"""
-
+import os
+import signal
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts/run-p2p-core-interop.sh"
@@ -45,8 +39,115 @@ exit 0
 """
 
 
+FLUSHING_CORE = r"""
+import os
+import signal
+import socket
+import sys
+from pathlib import Path
+
+pipe = socket.socket(fileno=int(sys.argv[1]))
+datadir = Path(next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("-datadir=")))
+
+def flush(signum, frame):
+    pipe.sendall(b"stopping\n")
+    if pipe.recv(1) == b"!":
+        (datadir / "flushed").touch()
+        pipe.sendall(b"flushed\n")
+    sys.exit(0)
+
+signal.alarm(4)
+signal.signal(signal.SIGTERM, flush)
+pipe.sendall(os.fsencode(datadir) + b"\n")
+signal.pause()
+"""
+
+
 class RunP2pCoreInteropTest(unittest.TestCase):
-    def test_datadirs_are_empty_when_core_launches(self):
+    def test_invalid_timeout_cannot_reset_an_existing_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workdir = Path(temporary) / "run"
+            marker = workdir / "core" / "previous-run"
+            marker.parent.mkdir(parents=True)
+            for value in ("bogus", "0", "-1", "1.5", "1+2", "9" * 18, "9" * 40):
+                with self.subTest(timeout=value):
+                    marker.write_bytes(b"keep")
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            str(SCRIPT),
+                            "--bitcoind-command",
+                            "false",
+                            "--workdir",
+                            str(workdir),
+                            "--timeout-seconds",
+                            value,
+                        ],
+                        check=False,
+                        capture_output=True,
+                        timeout=4,
+                    )
+                    self.assertTrue(marker.is_file())
+                    self.assertEqual(marker.read_bytes(), b"keep")
+                    self.assertEqual(result.returncode, 2)
+
+    def test_interrupt_removes_temporary_workdir_only_after_core_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            datadir = self.interrupt_startup(Path(temporary))
+            self.assertFalse(datadir.parent.exists())
+
+    def test_interrupt_waits_for_the_writer_behind_a_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launcher = root / "run.sh"
+            launcher.write_text('#!/bin/sh\nset -eu\n"$@"\nexit 0\n', encoding="utf-8")
+            datadir = self.interrupt_startup(root, launcher=("sh", str(launcher)))
+            self.assertFalse(datadir.parent.exists())
+
+    def test_interrupt_leaves_kept_workdir_flushed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            datadir = self.interrupt_startup(root, "--workdir", str(root / "run"))
+            self.assertTrue((datadir / "flushed").is_file())
+
+    def interrupt_startup(
+        self, root: Path, *args: str, launcher: tuple[str, ...] = ()
+    ) -> Path:
+        stub = root / "flushing-core.py"
+        stub.write_text(FLUSHING_CORE, encoding="utf-8")
+        parent, child = socket.socketpair()
+        with parent, child, parent.makefile("rb") as events:
+            parent.settimeout(2)
+            command = " ".join(
+                (*launcher, sys.executable, str(stub), str(child.fileno()))
+            )
+            run = subprocess.Popen(
+                ["bash", str(SCRIPT), "--bitcoind-command", command, *args],
+                pass_fds=(child.fileno(),),
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            child.close()
+            try:
+                ready = events.readline()
+                self.assertTrue(ready, "Core never started")
+                datadir = Path(os.fsdecode(ready.rstrip(b"\n")))
+                run.terminate()
+                self.assertEqual(events.readline(), b"stopping\n")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    run.wait(timeout=0.2)
+                self.assertTrue(datadir.is_dir())
+                parent.sendall(b"!")
+                self.assertEqual(events.readline(), b"flushed\n")
+                self.assertNotEqual(run.wait(timeout=2), 0)
+                return datadir
+            finally:
+                if run.poll() is None:
+                    os.killpg(run.pid, signal.SIGKILL)
+                    run.wait(timeout=2)
+
+    def test_datadirs_are_empty_when_core_launches(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             workdir = root / "workdir"
@@ -66,15 +167,15 @@ class RunP2pCoreInteropTest(unittest.TestCase):
                     str(stub),
                     "--workdir",
                     str(workdir),
+                    "--timeout-seconds",
+                    "008",
                 ],
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
 
-            # The stand-in exits before producing a cookie, so the driver
-            # must fail after launching it; reaching that failure proves the
-            # verdict was written.
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("starting bitcoind", result.stdout)
             verdict = (workdir / "verdict").read_text().strip()

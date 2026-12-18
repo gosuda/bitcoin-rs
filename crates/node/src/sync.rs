@@ -1967,6 +1967,7 @@ mod tests {
 
         use bitcoin_rs_chain::chain::{BlockTree, NodeStatus, regtest_fixture};
         use bitcoin_rs_consensus::primitives::{Block, BlockImage, Network};
+        use bitcoin_rs_p2p::PeerTable;
         use bitcoin_rs_storage::memory_kv::MemoryKvStore;
         use bitcoin_rs_storage::pruning::{HistoryAccess, RetentionBudget};
         use bitcoin_rs_storage::utxo::UtxoSet;
@@ -2072,12 +2073,17 @@ mod tests {
             Arc<crate::sync::BlockSync>,
             crossbeam_channel::Sender<bitcoin_rs_p2p::InboundBlock>,
         ) {
-            live_sync_with(handles, crate::chain_effects::ChainFollowers::noop())
+            live_sync_with(
+                handles,
+                crate::chain_effects::ChainFollowers::noop(),
+                Arc::default(),
+            )
         }
 
         pub(super) fn live_sync_with(
             handles: &Arc<bitcoin_rs_chain::Chainstate>,
             followers: crate::chain_effects::ChainFollowers,
+            peers: Arc<PeerTable>,
         ) -> (
             Arc<crate::sync::BlockSync>,
             crossbeam_channel::Sender<bitcoin_rs_p2p::InboundBlock>,
@@ -2094,7 +2100,7 @@ mod tests {
                     followers,
                     super::sync_unit_test_budget(),
                 )),
-                Arc::new(bitcoin_rs_p2p::PeerTable::new()),
+                peers,
                 inbound_headers_rx,
                 inbound_blocks_rx,
                 ibd,
@@ -2102,30 +2108,91 @@ mod tests {
             (sync, inbound_blocks_tx)
         }
 
+        // P2P-08, SYNC-04, SYNC-06
+        #[test]
+        fn fatal_epoch_close_credits_only_durable_blocks_from_current_sessions()
+        -> Result<(), TestError> {
+            use bitcoin_rs_consensus::primitives::Hash256;
+            use bitcoin_rs_p2p::test_support::{
+                connect_peer, current_source, synthetic_peer, test_addr,
+            };
+            use bitcoin_rs_storage::DurableHeadStore;
+
+            enum Failure {
+                Persistence,
+                Settlement,
+            }
+
+            for failure in [Failure::Persistence, Failure::Settlement] {
+                let (handles, blocks, store) = regtest_chainstate(3)?;
+                let durable = KvDurableHeadStore::new(Arc::clone(&store));
+                let genesis = Hash256::from(Network::Regtest.genesis_block().block_hash());
+                let tip = Hash256::from(blocks[1].block_hash());
+                let mut followers = crate::chain_effects::ChainFollowers::noop();
+                let (expected_tip, expected_credit) = match failure {
+                    Failure::Persistence => {
+                        store.arm_persist_fault(PersistFault::FailApply);
+                        (genesis, 0)
+                    }
+                    Failure::Settlement => {
+                        followers.before_finish =
+                            Some(Arc::new(|| Err(bitcoin_rs_chain::ApplyError::Shutdown)));
+                        (tip, 1)
+                    }
+                };
+                let peers = Arc::new(PeerTable::new());
+                let (sync, inbound) = live_sync_with(&handles, followers, Arc::clone(&peers));
+                let first = test_addr(9771, 0)?;
+                let second = test_addr(9771, 1)?;
+                let _first_rx = connect_peer(&peers, synthetic_peer(first, 3));
+                let _second_rx = connect_peer(&peers, synthetic_peer(second, 3));
+                let live = current_source(&peers, first);
+                let retired = current_source(&peers, second);
+                let credit = |source| {
+                    peers
+                        .announcement_state(source)
+                        .map(|state| state.useful_block_sequence)
+                };
+                for (block, source) in blocks.into_iter().zip([retired, live]) {
+                    let mut body = bitcoin_rs_p2p::InboundBlock::from_local(block);
+                    body.source = Some(source);
+                    inbound.send(body)?;
+                }
+                sync.tick();
+                assert_eq!(sync.chain.connected_tip().map(|t| t.hash), Some(tip));
+                assert_eq!(
+                    handles.applied_tip_snapshot().map(|t| t.hash),
+                    Some(genesis)
+                );
+                assert_eq!(durable.load()?.map(|head| head.tip), Some(genesis));
+                assert_eq!(credit(live), Some(0));
+                assert_eq!(credit(retired), Some(0));
+
+                assert!(peers.disconnect_source(retired));
+                let _replacement_rx = connect_peer(&peers, synthetic_peer(second, 3));
+                let replacement = current_source(&peers, second);
+                assert_ne!(retired, replacement);
+                for reason in ["explicit close", "shutdown"] {
+                    sync.close_epoch_now(reason);
+                    assert!(handles.is_closed_for_recovery());
+                    assert_eq!(durable.load()?.map(|head| head.tip), Some(expected_tip));
+                    assert_eq!(
+                        handles.applied_tip_snapshot().map(|t| t.hash),
+                        Some(expected_tip)
+                    );
+                    assert_eq!(credit(replacement), Some(0));
+                    assert_eq!(credit(live), Some(expected_credit));
+                }
+            }
+            Ok(())
+        }
+
         // SYNC-04, SYNC-06
         #[test]
         fn failed_durable_commit_halts_apply_and_trips_the_shutdown_latch() -> Result<(), TestError>
         {
             let (handles, blocks) = failing_commit_chain(2)?;
-            let followers = crate::chain_effects::ChainFollowers::noop();
-            let peers = Arc::new(bitcoin_rs_p2p::PeerTable::new());
-            let (_inbound_headers_tx, inbound_headers_rx) = unbounded();
-            let (inbound_blocks_tx, inbound_blocks_rx) = unbounded();
-            let ibd = Arc::new(bitcoin_rs_chain::chain::InitialBlockDownload::new(
-                handles.applied_tip_reader(),
-                handles.block_tree_reader(),
-            ));
-            let sync = Arc::new(crate::p2p::BlockSync::new(
-                Arc::new(crate::sync::SyncEndpoint::new(
-                    Arc::clone(&handles),
-                    followers,
-                    super::sync_unit_test_budget(),
-                )),
-                peers,
-                inbound_headers_rx,
-                inbound_blocks_rx,
-                ibd,
-            ));
+            let (sync, inbound_blocks_tx) = live_sync(&handles);
 
             inbound_blocks_tx
                 .send(bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone()))
@@ -2617,6 +2684,13 @@ mod tests {
             handles.applied_tip_snapshot().map(|tip| tip.height)
         }
 
+        fn blocks_below_header_frontier() -> Result<super::fatal_halt::RegtestChainstate, TestError>
+        {
+            let (handles, mut blocks, store) = regtest_chainstate(4)?;
+            blocks.truncate(3);
+            Ok((handles, blocks, store))
+        }
+
         fn assert_epoch_exclusion_during_settlement(
             settle: impl FnOnce(&SyncEndpoint, &BlockImage) -> Result<(), TestError>,
         ) -> Result<(), TestError> {
@@ -2934,7 +3008,7 @@ mod tests {
         // SYNC-03
         #[test]
         fn a_waiting_transition_ends_the_live_epoch_on_the_next_tick() -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -2974,7 +3048,7 @@ mod tests {
         #[test]
         fn the_live_epoch_closes_after_one_second_without_a_connected_block()
         -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -2988,7 +3062,7 @@ mod tests {
         // RCV-02, SYNC-03
         #[test]
         fn a_stopping_event_loop_commits_the_open_epoch() -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -3029,7 +3103,8 @@ mod tests {
                 Arc::new(crate::mining::MiningGenerationSignal::new()),
                 Some(Arc::clone(&gateway)),
             );
-            let (sync, inbound) = super::fatal_halt::live_sync_with(&handles, followers);
+            let (sync, inbound) =
+                super::fatal_halt::live_sync_with(&handles, followers, Arc::default());
             deliver(&inbound, &blocks[..2])?;
             sync.tick();
             assert!(
@@ -3045,7 +3120,7 @@ mod tests {
         // BUD-06, SYNC-03
         #[test]
         fn a_staged_image_reclaim_ends_the_live_epoch() -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -3088,7 +3163,7 @@ mod tests {
         #[test]
         fn a_branch_switch_commits_the_open_epoch_before_it_takes_the_transition()
         -> Result<(), TestError> {
-            let (handles, blocks, _store) = regtest_chainstate(3)?;
+            let (handles, blocks, _store) = blocks_below_header_frontier()?;
             let (sync, inbound) = live_sync(&handles);
             deliver(&inbound, &blocks)?;
             sync.tick();
@@ -3097,7 +3172,7 @@ mod tests {
             let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
             let mut prev = genesis.block_hash();
             let mut fork = Vec::new();
-            for height in 1..=4_u32 {
+            for height in 1..=5_u32 {
                 let block = bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time(
                     prev,
                     genesis.header.time.saturating_add(height + 1000),
@@ -3110,13 +3185,13 @@ mod tests {
             assert!(
                 matches!(
                     sync.chain.admit_headers(&fork_headers),
-                    crate::p2p::sync::chain::HeaderAdmission::Accepted { accepted: 4, .. }
+                    crate::p2p::sync::chain::HeaderAdmission::Accepted { accepted: 5, .. }
                 ),
                 "the sync owner admits headers under the held epoch"
             );
             let (done_tx, done_rx) = bounded(1);
             let switching = Arc::clone(&sync);
-            let fork_body = fork[3].clone();
+            let fork_body = fork[4].clone();
             std::thread::spawn(move || {
                 let _ = inbound.send(bitcoin_rs_p2p::InboundBlock::from_local(fork_body));
                 switching.tick();

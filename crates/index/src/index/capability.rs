@@ -9,6 +9,75 @@ pub(super) const COMPACT_FILTERS_WATERMARK_KEY: &[u8] = &[0x00, b'F'];
 
 pub(super) const SCRIPT_LIVE_WATERMARK_KEY: &[u8] = &[0x00, b'L'];
 
+pub(super) const TWEAK_PUBLICATION_KEY: &[u8] = &[0x00, b'B'];
+
+#[cfg(feature = "silent-payments")]
+#[derive(Copy, Clone, Default)]
+pub(super) struct TweakPublication {
+    pub(super) revision: u64,
+    pub(super) watermark: Option<IndexWatermark>,
+}
+
+#[cfg(feature = "silent-payments")]
+impl TweakPublication {
+    pub(super) fn read(snapshot: &dyn KvSnapshot) -> Result<Self, crate::types::TweakIndexError> {
+        use crate::types::tweak_row::{PUBLICATION_BYTES, VERSION};
+
+        let Some(bytes) = snapshot.get_bounded(
+            ColumnFamily::UtxoMeta,
+            TWEAK_PUBLICATION_KEY,
+            PUBLICATION_BYTES,
+        )?
+        else {
+            return Ok(Self::default());
+        };
+        if bytes.len() != PUBLICATION_BYTES || bytes[0] != VERSION {
+            return Err(IndexError::InvalidWatermark.into());
+        }
+        let revision = u64::from_le_bytes(
+            bytes[1..9]
+                .try_into()
+                .map_err(|_| IndexError::InvalidWatermark)?,
+        );
+        if revision == 0 {
+            return Err(IndexError::InvalidWatermark.into());
+        }
+        let watermark = match bytes[9] {
+            0 if bytes[10..] == [0; WATERMARK_LEN] => None,
+            1 => Some(IndexWatermark::from_bytes(&bytes[10..])?),
+            _ => return Err(IndexError::InvalidWatermark.into()),
+        };
+        Ok(Self {
+            revision,
+            watermark,
+        })
+    }
+
+    pub(super) fn to_bytes(self) -> [u8; crate::types::tweak_row::PUBLICATION_BYTES] {
+        let mut bytes = [0; crate::types::tweak_row::PUBLICATION_BYTES];
+        bytes[0] = crate::types::tweak_row::VERSION;
+        bytes[1..9].copy_from_slice(&self.revision.to_le_bytes());
+        if let Some(mark) = self.watermark {
+            bytes[9] = 1;
+            bytes[10..].copy_from_slice(&mark.to_bytes());
+        }
+        bytes
+    }
+
+    pub(super) fn require(
+        self,
+        expected: IndexWatermark,
+    ) -> Result<(), crate::types::TweakIndexError> {
+        if self.watermark != Some(expected) {
+            return Err(crate::types::TweakIndexError::NotReady {
+                expected,
+                actual: self.watermark,
+            });
+        }
+        Ok(())
+    }
+}
+
 pub(super) const TX_LOOKUP_FLOOR_KEY: &[u8] = &[0x00, b't'];
 
 pub(super) const SCRIPT_HISTORY_FLOOR_KEY: &[u8] = &[0x00, b's'];

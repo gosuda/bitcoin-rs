@@ -119,12 +119,6 @@ impl Mempool {
                         }
                     }
                 }
-                if self
-                    .entry_id_by_txid(&parent_id)
-                    .is_some_and(|id| !self.descendant_ids_for_entry(id).is_empty())
-                {
-                    return Err(TrucError::Descendants);
-                }
             }
         }
         Ok(())

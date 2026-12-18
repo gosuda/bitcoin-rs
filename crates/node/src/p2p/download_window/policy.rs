@@ -25,9 +25,14 @@ pub(crate) const PENDING_BLOCK_BYTE_ESTIMATE: usize = 2 * 1024 * 1024;
 const PENDING_BYTE_BUDGET: usize = PENDING_BUDGET * PENDING_BLOCK_BYTE_ESTIMATE;
 const RECEIVED_BLOCK_BYTE_BUDGET: usize = PENDING_BYTE_BUDGET;
 const RETAINED_BYTE_BUDGET: usize = 512 * 1024 * 1024;
+const MAX_SERIALIZED_BLOCK_SIZE: usize = bitcoin_rs_p2p::peer::MAX_BLOCK_SERIALIZED_SIZE_USIZE;
 const _: () = assert!(
     RECEIVED_BLOCK_BYTE_BUDGET >= RETAINED_BYTE_BUDGET / 2,
     "staged serialized bytes must reach the retained-byte staller arming threshold"
+);
+const _: () = assert!(
+    RECEIVED_BLOCK_BYTE_BUDGET >= PENDING_BUDGET / 2 * MAX_SERIALIZED_BLOCK_SIZE,
+    "staged byte budget must admit half the in-flight window at max block size"
 );
 pub(crate) const INBOUND_BLOCK_STAGE_CHUNK: usize =
     at_least_one(RECEIVED_BLOCK_BYTE_BUDGET / PENDING_BLOCK_BYTE_ESTIMATE);
@@ -36,12 +41,11 @@ pub(crate) const MAX_BLOCKS_IN_TRANSIT_PER_PEER: usize = 16;
 pub(crate) const PEER_QUEUE_TARGET: Duration = Duration::from_secs(1);
 pub(crate) const PEER_INITIAL_RATE_BYTES_PER_SEC: usize = 2 * 1024 * 1024;
 pub(crate) const PEER_RATE_TIME_CONSTANT: Duration = Duration::from_secs(4);
-pub(crate) const MIN_PEERS_FOR_FANOUT: usize = 8;
+pub(crate) const MIN_PEERS_FOR_FANOUT: usize = 2;
 
 pub(crate) const MINIMUM_CONNECT_TIME: Duration = Duration::from_secs(30);
 
 pub(super) const FAST_BLOCKS_IN_TRANSIT_PER_PEER: usize = 8;
-pub(super) const FAST_MIN_PEERS_FOR_FANOUT: usize = 2;
 pub const FAST_OUTBOUND_PEER_TARGET: usize = PENDING_BUDGET / FAST_BLOCKS_IN_TRANSIT_PER_PEER;
 pub(crate) const BLOCK_STALLING_TIMEOUT: Duration = Duration::from_secs(2);
 const BLOCK_STALLING_TIMEOUT_MAX: Duration = Duration::from_secs(64);
@@ -54,7 +58,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     FAST_OUTBOUND_PEER_TARGET * FAST_BLOCKS_IN_TRANSIT_PER_PEER <= PENDING_BUDGET
-        && FAST_MIN_PEERS_FOR_FANOUT <= FAST_OUTBOUND_PEER_TARGET,
+        && MIN_PEERS_FOR_FANOUT <= FAST_OUTBOUND_PEER_TARGET,
     "fast-sync fan-out at its outbound target must not exceed the download window"
 );
 
@@ -214,7 +218,6 @@ pub fn fast_sync_budget(network: Network) -> SyncBudget {
         max_retained_bytes: usize::try_from(crate::budget::FAST_SYNC_STAGED_IMAGE_BUDGET_BYTES)
             .unwrap_or(usize::MAX),
         fanout_peer_inflight: FAST_BLOCKS_IN_TRANSIT_PER_PEER,
-        min_peers_for_fanout: FAST_MIN_PEERS_FOR_FANOUT,
         ..default_sync_budget(network)
     }
 }

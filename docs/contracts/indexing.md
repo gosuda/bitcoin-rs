@@ -1,6 +1,6 @@
 # Indexing contract
 
-**Contract version: 1.9** (2026-12-06)
+**Contract version: 1.12** (2026-12-16)
 
 The normative contract for node-owned indexing runtimes, capability gating, and asynchronous reconciliation across restarts, reorganizations, and selective rebuilds.
 
@@ -52,6 +52,8 @@ Owners:
 - CLI `--blockfilterindex` (env `BITCOIN_RS_BLOCKFILTERINDEX`, configuration `blockfilterindex=1`) enables `CompactFilters` in that same worker and store.
 - The `CompactFilters` capability defaults to false.
 - It enables neither transaction lookup nor script indexes.
+- With the `silent-payments` build feature, `--silent-payments` enables the BIP352 tweak index in the same worker and store. It defaults to false.
+- The tweak index does not require or enable `TxLookup`, `ScriptHistory`, `ScriptLive`, or `CompactFilters`. These four ordinary capabilities form `IndexCapabilities::ALL`.
 - With all indexes off, the node opens no derived worker and no index namespace.
 - Filter generation runs only for this capability, asynchronously after validation.
 
@@ -64,6 +66,7 @@ Owners:
 - These modes support Esplora and RPC routes without advertising Core `txindex` unless `--txindex` is set.
 - `getindexinfo` reports `synced: true` if and only if the advertised capability watermark matches the active chain tip height and hash.
 - Compact filters appear as `basic block filter index` in `getindexinfo`.
+- While the filter store opens, its status is `synced: false` with no published height above zero. A worker failure or abandoned open remains an error. The node MUST NOT advertise filter service while opening.
 - `NODE_COMPACT_FILTERS` is added to new P2P handshakes and `getnetworkinfo` only while this index is healthy and caught up.
 - Existing connections cannot change their version message.
 - Every filter request still checks query readiness.
@@ -135,12 +138,15 @@ Owners:
   - `crates/index/src/runtime/query/scripts.rs`:
     - `duplicated_txid_cursor_pages_cover_the_full_history`
     - `duplicated_txid_cursor_pages_terminate_for_every_limit`
-- Ready invariant: `ready` holds if and only if `cursor == applied_tip` on the active chain.
+- For current-tip queries, each required watermark MUST match the applied tip on the active chain. A shared consumer cursor cannot establish tweak coverage.
+- `Indexer::block_tweaks` MUST read the independent tweak watermark and the requested height from one snapshot. The block hash and Taproot activation state MUST match the request.
+- A missing or damaged tweak row at or below a matching watermark is an error, not an empty block. A successful read needs no block body or undo record.
+- Proof: `crates/index/src/runtime.rs` (`tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs`).
 - `DerivedIndexQueryEngine::with_snapshot` and `index_info` MUST gate every read with three conditions:
   - 1: The worker runtime MUST be healthy (neither `failed` nor `shutdown`).
   - 2: The applied tip loaded before snapshot creation MUST match the durable capability watermark (`IndexWatermark { height, hash }`) for every consumed capability.
   - 3: The runtime revision (`DerivedIndexRuntime::revision`) and the applied tip identity MUST remain identical before and after snapshot acquisition.
-- A lagging, rebuilding, rolling-back, or concurrently advanced index MUST refuse with `TxQueryError::Retry` or `TxQueryError::Unavailable`.
+- A lagging, rebuilding, rolling-back, or concurrently advanced ordinary index MUST refuse with `TxQueryError::Retry` or `TxQueryError::Unavailable`. A tweak watermark mismatch returns `TweakIndexError::NotReady`.
 - The engine MUST never return stale, unconfirmed, or torn rows.
 - A body-store read failure is `TxQueryError::Storage`, not a missing body.
 - `unspent_outputs` consumes the `ScriptLive` watermark only.
@@ -169,7 +175,7 @@ Owners:
 ### `IDX-04`: Selective reset preserves sibling readiness
 
 - A corrupt capability watermark or a missing body on its rollback path can require a selective reset. The worker clears only the affected capability and backfills it from active history.
-- A foreign row format requires dedicated namespace recreation under `IDX-05`; a selective reset does not convert formats.
+- A foreign namespace format requires recreation under `IDX-05`. A selective reset does not convert formats.
 - Surviving sibling capabilities remain ready.
 - Resetting and rebuilding `ScriptHistory` leaves `TxLookup` and `ScriptLive` online and serving while their watermarks match the applied tip.
 - The same rule applies vice versa.
@@ -177,8 +183,13 @@ Owners:
 - Switching `full` to `utxo` resets only leftover persisted families.
 - Dropping internal `TxLookup` when explicit `--txindex` is off resets only leftover persisted families.
 - Configured families never rebuild as a side effect.
+- `reset_capabilities` preserves the tweak rows and publication even when its mask selects `IndexCapabilities::ALL`.
+- `reset_block_tweaks` removes only the tweak rows. It publishes an empty watermark with a new revision.
+- An explicit `IndexWriter::reset_index` removes the tweak rows and publication in the same atomic batch that claims all ordinary capabilities. This applies even without the `silent-payments` build feature.
 
 - Proof:
+  - `crates/index/src/index/write.rs`:
+    - `resetting_ordinary_capabilities_does_not_drop_tweaks_but_full_reset_does`
   - `crates/index/tests.rs`:
     - `script_index_reset_preserves_tx_lookup_and_shared_identity`
     - `tx_lookup_reset_preserves_script_history_directories`
@@ -190,10 +201,18 @@ Owners:
 - The store MUST never perform an in-place migration.
 - `IndexWriter::open` (`crates/index/src/index/write.rs`) accepts format 11 (`INDEX_FORMAT_VERSION_VALUE`) as the current durability marker only.
 - This format provides newest-first history-occurrence rows with inverted heights, 43-byte live rows, 6-byte positions, transaction directory rows keyed by generation, transaction id prefix, and ordinal, and spend events keyed by generation, funding outpoint prefix, spending height, and spending ordinal.
-- The row format is owned by this clause; any format change requires a new durability marker.
-- Every older marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
+- A change to an existing format 11 row requires a new durability marker. The optional tweak rows have their own version. Their absence does not invalidate a format 11 store.
+- `IdxMeta` keys `bip352/ || height_BE4` hold version 1 tweak rows. Each row binds the height, block hash, parent hash, Taproot activation state and ordered transactions to a SHA-256 checksum.
+- Each transaction stores its full id, compressed input key sum, input hash, 33-byte tweak and ordered `(vout, output key)` pairs. Equal keys at different output positions remain distinct.
+- The reader MUST bound the encoded value by `TWEAK_ROW_BYTES` before it copies the row. It MUST bound the transaction and output counts before allocation.
+- `UtxoMeta` key `00 42` holds the version, revision and optional tweak watermark. An absent publication means no coverage.
+- Proof: `crates/index/src/types.rs` (`bounded_tweak_decoder_refuses_count_bombs_and_noncanonical_rows`) and `crates/index/src/index/write.rs` (`tweak_rows_preserve_duplicates_and_refuse_damaged_coverage`).
+- An older namespace marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
 - In that case, worker startup MUST close the rejected store and recreate only its dedicated namespace before it opens the replacement store.
-- An unversioned populated store and a valid interrupted full-capability reset claim use the same path.
+- An unversioned populated store and a valid interrupted full reset use the same path.
+- A full reset claim selects all ordinary capabilities and has no surviving tweak publication. The mask alone does not authorize namespace removal.
+- If a tweak publication survives, startup MUST resume the ordinary reset in the store. This rule includes a publication with an empty watermark.
+- Proof: `crates/index/src/index/state.rs` (`interrupted_ordinary_reset_cannot_authorize_tweak_namespace_removal`).
 - Startup MUST publish and sync a `.txindex.reset` intent in the data root before it removes the namespace.
 - A crash before fixed-name intent publication can leave an unpublished temporary file in the data root.
 - Only the fixed `.txindex.reset` path with the expected intent contents authorizes namespace removal. An unpublished temporary file does not authorize removal.
@@ -212,9 +231,9 @@ Owners:
 - Proof: `crates/index/src/runtime/startup.rs` (`pending_namespace_reset_completes_before_backend_open`, `unknown_namespace_reset_intent_preserves_files_and_refuses_open`, `namespace_reset_refuses_paths_outside_the_named_child`, `namespace_reset_refuses_a_link_to_another_directory`, `surrealkv_namespace_reset_refuses_a_link_to_another_directory`, `mdbx_namespace_reset_refuses_a_link_to_another_directory`, `backend_failure_does_not_authorize_namespace_reset`, `malformed_reset_claim_does_not_authorize_namespace_reset`, `cancelled_fresh_open_releases_store_and_retains_reset_intent`, `abandoned_open_cannot_start_a_late_namespace_reset`, `revoked_generation_cannot_authorize_namespace_reset`, `compatible_linked_namespace_opens_without_recreation`, `missing_reset_intent_after_fresh_open_is_refused`).
 - A compatible namespace MAY open through a link. Only recreation requires a direct directory.
 - With no pending intent, the configured backend can open a linked target to check its index format.
-- A foreign format, an unversioned populated index, or a full-capability reset claim MUST preserve the target rows and MUST NOT publish a reset intent through the link.
+- A foreign format, an unversioned populated index, or a full reset claim MUST preserve the target rows and MUST NOT publish a reset intent through the link.
 - Backend open can run normal engine recovery and can change engine files.
-- The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full-capability claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
+- The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full reset claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
 - Offline `rebuild-index` MUST check the transaction Merkle commitment of each canonical block before it decodes positional undo for that block. If a commitment check fails during preflight, the tool MUST keep the existing index.
@@ -252,8 +271,11 @@ Owners:
 ### `IDX-10`: Atomic commit durability and recovery
 
 - `IndexWriter` is the sole owner of index mutations.
-- `commit_block` prepares all rows and commits them with the capability watermark in one store batch.
-- Its successful return is the commit point.
+- `commit_block` prepares the selected ordinary rows and commits them with their capability watermarks in one store batch.
+- `commit_block_tweaks` commits one block row and advances its own watermark in one durable batch. Even a block without eligible transactions has a row.
+- Each tweak write MUST compare the reset state and the previous tweak publication. It increments the tweak revision without changing ordinary watermarks, revision or consumer cursor.
+- Proof: `crates/index/src/index/state.rs` (`stale_tweak_publication_cannot_cross_empty_reset_or_namespace_reset`) and `crates/index/src/index/write.rs` (`tweak_reorg_and_failed_commits_leave_sibling_publications_intact`).
+- A successful return from either commit is its commit point.
 - Success implies rows and watermarks are durable per the atomic-write guarantee of the store.
 - Callers MUST treat a failed commit as ambiguous.
 - Callers MUST NOT retry blindly or mutate index column families themselves.
@@ -264,6 +286,15 @@ Owners:
 - A crash before the atomic batch is visible leaves previous watermarks and rows intact.
 - A crash after visibility leaves both the rows and the watermark.
 - Partial rows without the corresponding watermark are not queryable and reconcile on restart.
+
+#### Physical reclamation after a commit
+
+- A range delete makes rows invisible to new views. Compaction MUST preserve each open snapshot. It MUST NOT publish or retire a generation.
+- RocksDB applies deletion pressure to `TxDir`, `SpendDir`, `ScriptDict`, `ScriptPost`, `ScriptStats`, `Filters`, and `IdxMeta`. It marks a table for compaction at 1,024 point deletes in a 4,096-entry window or a delete ratio of 25%. It requests a memtable flush at 16 range deletes.
+- After a successful batch, RocksDB requests compaction for the retired generation ranges. It combines only adjacent or overlapping requests in the same family. Each request covers at most 16 generation IDs. The bounds are big-endian 64-bit prefixes, with the upper bound excluded. Other key formats and wider ranges use only automatic engine maintenance.
+- Each batch that deletes the generation-zero range or a range of tail logs counts as one cut. Every eighth cut in one open store requests compaction of `[0, 1)` in the six generation families and `[tail/log/, tail/log0)` in `IdxMeta`. A direct range delete requests compaction immediately within the same limits.
+- The store releases its write lock before nonexclusive manual compaction. The caller waits for the engine call. A maintenance request does not change the commit result. The bounds limit the requested key ranges, not the size of overlapping files, the duration of the call, or the time to remove obsolete files.
+- Proof: `crates/storage/src/rocksdb_impl.rs` (`dense_point_deletes_reclaim_filter_ssts_without_a_manual_cut`, `retired_generations_reclaim_live_ssts_and_preserve_snapshot_rows`, `tail_cuts_reclaim_filter_and_log_ssts_without_crossing_live_keys`).
 
 ### `IDX-09`: Canonical electrs row cardinality
 
@@ -281,10 +312,15 @@ Owners:
 
 - Reorganizations reconcile asynchronously across the chain-event seam (`docs/contracts/chain-events.md`).
 - `ChainFollowers` invokes `DerivedIndexRuntime::wake()` after each committed connect or disconnect.
+- The worker reconciles tweaks separately from ordinary capability groups. It starts at genesis or the first height after the tweak watermark.
+- After genesis, each block MUST extend the published hash. The worker pairs the matching block body with committed spent outputs. For historical replay it reconstructs those outputs from the block and undo.
+- Missing required history stops tweak progress before the gap. It does not reset ordinary indexes.
+- `rollback_block_tweaks` checks the current watermark and the stored parent identity. It deletes the disconnected row and rewinds the watermark atomically, without a body or undo read.
+- Proof: `crates/index/src/runtime.rs` (`tweaks_resume_from_their_own_mark_and_rewind_replaced_hashes`, `tweaks_use_live_prevouts_but_require_the_matching_body`).
 - Disconnect walk: height-keyed rows (transaction position rows) are removed using per-block watermark identity records.
 - This walk deletes exactly the rows contributed by each disconnected block from the tip down to the common ancestor.
 - Rollback depth is watermark height minus common ancestor height.
-- When rollback depth exceeds `txindex::DEFAULT_ROLLBACK_REBUILD_CUTOVER` (100,000 blocks), the worker routes to `reset_capabilities`.
+- When ordinary rollback depth exceeds `txindex::DEFAULT_ROLLBACK_REBUILD_CUTOVER` (100,000 blocks), the worker routes to `reset_capabilities`.
 - It backfills forward instead of running a long block-by-block rollback.
 - Proof: `crates/index/src/runtime.rs`:
   - `index_ahead_of_restored_tip_is_reported_once_and_rewound`
@@ -295,7 +331,7 @@ Owners:
 - Live deletes anchor on authoritative undo scripts of the block.
 - Same-block create and spend pairs cancel before the anchor is consulted.
 - Live inserts use the same admission predicate as the UTXO set, including OP_RETURN, oversize-script, and genesis exclusions.
-- Enabled capabilities whose next height is equal form one forward group.
+- Enabled ordinary capabilities whose next height is equal form one forward group.
 - Groups MUST never mix capabilities with different next heights.
 - The lowest group runs first.
 - A height that waits for historical facts (`SNP-08`) has an absent body.
@@ -320,7 +356,7 @@ Owners:
 - Each capability query gates on its own watermark (`IDX-03`).
 - Full history stays not-ready until its watermark and coverage floor satisfy readiness.
 - Undo anchors and admission order:
-  - The worker reads bounded body and undo bytes before it starts Rayon projection work. `ScriptHistory`, `ScriptLive`, and `CompactFilters` decode the undo anchor for their prepared block. Other capabilities do not read undo.
+  - The worker reads bounded body and undo bytes before it starts Rayon projection work. `ScriptHistory`, `ScriptLive`, and `CompactFilters` decode the undo anchor for their prepared block. Within an ordinary group, only `TxLookup` does not need undo.
   - The node uses the existing Rayon pool and the CPU permit table in `BUD-04`. With no permit, live preparation starts no new work.
   - The anchor is dropped after its block's rows are prepared.
   - The `IndexBuilder` owner admits one empty-batch maximum replay independently of ordinary preparation-window targets.
@@ -375,7 +411,7 @@ Owners:
 - A storage error from an undo read during forward replay or rollback stops the worker and does not reset indexes.
 - When `ScriptLive` has no watermark after restoration or reset, the worker uses complete retained-history replay if available, and otherwise reports `Unavailable`.
 - Only the offline snapshot import seeds `ScriptLive` from a verified UTXO artifact (`IDX-13`). The worker does not request artifacts.
-- Each seed batch and watermark stamp use fenced writes (reset, revision, every capability watermark).
+- The writer checks the reset state, ordinary revision and all ordinary capability watermarks for each seed batch and watermark stamp.
 - The worker writes the watermark only with the last batch.
 - Without that watermark, partial rows are never queryable.
 - No live-UTXO fallback or on-demand checkpoint is permitted.
@@ -510,10 +546,10 @@ Owners:
   - Scratch creation failures return the existing I/O refusal with the failing path.
   - Each phase removes its temporary work directory when it finishes.
   - Proof: `crates/index/tests.rs` (`export_then_restore_serves_the_same_queries_as_backfill`) starts with no receiver scratch directory, checks restored queries against backfill, and checks that temporary directories are removed.
-  - The row stream writes the receiver's 80-byte header for every height from 0 to the base (from its block tree, not the bundle).
-  - The stream then writes the `TxConfirmed` rows.
-  - A batch commits after 65,536 rows (headers included) or 8 MiB.
-  - Each batch is an ordinary fenced write.
+  - The import collects the receiver's 80-byte header for every height from 0 to the base (from its block tree, not the bundle) and writes missing headers into `BlockHeaders` during attachment.
+  - The import decodes the artifact into spill runs, orders the records, and passes them with a `tx_lookup_seal` to `attach_streamed_tx_lookup`.
+  - `stage_streamed` merges the spill runs and ingests the sorted `ColumnFamily::TxDir` rows via `ingest_sorted` under a new segment generation id.
+  - The sealing commit that writes the format marker, missing headers, segment metadata, floor, and watermark is a single ordinary fenced write (`commit_ordinary`).
   - The `TxLookup` watermark (base height and hash) and floor are written only in the final commit.
   - The watermark appears with that commit or not at all.
   - The apply pass hashes the artifact again and aborts before final commit if bytes differ from validated bytes.
@@ -667,30 +703,55 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 
 ### Compact-filter data and serving
 
-- `index/filters.rs` selects BIP158 basic-filter scripts and owns BIP157 hash and header commitments.
+- `crates/index/src/segment/tail.rs` (`build_filter`, `append_filter`) and `crates/index/src/segment/bulk_builder.rs` (`build_block_filter`, `filter_header`) select BIP158 basic-filter scripts and compute BIP157 filter hashes and chained header commitments; `crates/index/src/index/filters.rs` defines only the `BasicFilter` record.
 - `bitcoin::bip158::GcsFilterWriter` owns deduplication and encoding (P=19, M=784931), without a second block decode.
-- Proof: pinned Core-vector and same-block-spend tests in `index/filters.rs`.
+- Proof: pinned Core-vector and same-block-spend tests in `crates/index/src/segment.rs` (`core_filter_vectors_read_back_through_the_segment_snapshot`, `oversized_scripts_stay_in_basic_filters`, `same_block_spends_resolve_locally_and_empty_filters_encode_zero`).
 - Inputs are distinct nonempty output scripts excluding OP_RETURN, plus nonempty spent-prevout scripts.
 - Same-block spends resolve from the parsed block before consulting the existing authoritative undo record.
 - Genesis outputs and oversized scripts follow BIP158, not UTXO admission rules.
 - There is no second UTXO set or consensus-validation path.
-- The existing format-6 `UtxoMeta` table gains an additive namespace:
-  - `01 46 || block_hash` stores `filter_hash || filter_header || serialized_filter` (hashes in wire byte order).
-  - Watermark key `00 46` stores the usual height and hash.
+- Under the current format-11 index layout, compact-filter rows live in `ColumnFamily::Filters` alongside `UtxoMeta` metadata:
+  - In `ColumnFamily::Filters`, `generation_BE8 || height_BE4` stores `block_hash || filter_hash || filter_header || serialized_filter` (96-byte prefix; hashes in wire byte order).
+  - In `IdxMeta`, `filter/stale/ || block_hash` stores that block's original filter row. Generation scans and range deletes operate on `Filters` only.
+  - Watermark key `00 46` in `UtxoMeta` stores the usual height and hash.
 - Rows, header-chain advancement, cursor, and watermark commit atomically through the existing writer fence.
-- No storage table or schema conversion is introduced.
-- Selective reset deletes only this prefix and watermark.
+- `attach_compact_filter_segment` refuses an existing watermark with `WatermarkMismatch`. Without a watermark, it returns `CompactFiltersPopulated` if it finds legacy `01 46` rows in `UtxoMeta` or any rows in `ColumnFamily::Filters`. It does not convert either layout in place. An unsupported format at startup follows `IDX-05`.
+- Selective reset deletes the `Filters` family rows, its `IdxMeta` segment metadata, the retained filter prefix in `IdxMeta`, the legacy `01 46` prefix in `UtxoMeta`, and the watermark.
 - Rollback removes the disconnected block's row before reconnecting the active branch.
+- A tail unwind MUST copy the disconnected filter and rewind the watermark in one commit. If the write fails, the active row and watermark remain unchanged.
+- When a sealed generation retires, the writer reads exact keys after the fork through the old tip. If the fork is unknown, the writer starts at height zero. The writer MUST NOT scan the common prefix when the fork is known.
+- The writer stages hash-keyed copies in batches. It flushes at 32 MiB before reading the next row. A batch can exceed the threshold by at most one bounded record. Each flush checks the revision, reset state, and watermarks. Only the final batch retires the source and rewinds the watermark. An interruption can leave duplicate copies of previously connected blocks. The source stays published. A retry writes the same hash keys.
+- Each serialized filter MUST fit in 1,200,000 bytes. The BIP158 basic filter has at most one element per nine serialized block bytes. With P = 19 and M = 784931, the bit count is bounded by the element count times (20 + M / 2^19), plus the CompactSize prefix.
+- Proof: `crates/index/src/index/tail_writes.rs` (`filter_only_tail_rollback_retains_disconnected_filters`, `sealed_retirement_retains_only_disconnected_heights`, `corrupt_sealed_filter_refuses_rollback_without_retiring`); `crates/index/tests.rs` (`filter_rows_and_cursor_publish_atomically_and_reset_preserves_txindex`).
 - Activation after IBD backfills from genesis using existing bounded batches.
 - The node MUST retain all required block bodies and undo records.
 - Pruning and `blockfilterindex` are rejected together at configuration time.
 - An already pruned prefix or missing undo makes only filters unavailable.
 - A filter watermark is never anchored above missing history.
 - The operator MUST restore complete history before enabling filters.
-- `getblockfilter` serves only basic filters on the applied active chain.
-- Unlike Core, disconnected filters are not retained for stale-block RPC lookups.
-- A disabled index returns RPC -1, a malformed hash returns -8, and an unknown block or filter type returns -5, while catch-up/reconciliation returns RPC -1 with a retry reason.
+- `getblockfilter` serves basic filters for blocks on the applied active chain.
+- `getblockfilter` also serves a basic filter for a disconnected block when rollback retained that filter. The answer carries the filter bytes and the chained header that the block had while active.
+- Retention has no height cutoff and no time cutoff. Retention lasts until a selective reset or a rebuild clears the `Filters` family. A deep reorganization past the rollback rebuild cutover takes the rebuild path and clears the stale rows with the family.
+- A common-prefix block keeps no stale copy from a sealed retirement. The block receives a fresh active row when the index re-applies the active branch.
+- Core also indexes disconnected filters by hash. The local rebuild and history limits above still apply.
+- Blocks disconnected before this retention existed have no stale row. The query returns no filter for those blocks. No migration creates those rows. The RPC returns -5 for those blocks.
+- A header alone cannot authorize a retained row. A block that never connected has no stale filter. The RPC returns -5 with the Core message `Filter not found. Block was not connected to active chain.`
+- A committed disconnect that precedes index publication records the height, block hash, and parent hash. The chain observer MUST NOT perform index I/O. The worker processes these identities in height order after active coverage catches up. A known header or a stored body without a disconnect does not qualify.
+- Replay requires the exact parent filter header, retained body, and matching undo. The worker MUST use its ordinary history, CPU, and build limits. A replay write checks the ordinary fence and MUST NOT change a watermark or the consumer cursor. The RPC waits for a pending identity under the same publication deadline.
+- Pending identities are process-local. Their count is limited to the configured rollback cutover. Overflow drops a new hint and increments `index.filters.disconnects_dropped`. A restart before publication, unavailable history, or a rebuild can leave the filter absent. A committed copy survives restart. The node does not backfill older disconnects.
+- The worker MUST recheck the applied tip after it selects a disconnect. A missing read MUST check pending membership after snapshot capture. If replay completed across that capture, the reader must retry with a new snapshot.
+- Proof: `crates/index/src/runtime.rs` (`disconnect_before_publication_retains_only_committed_forks`, `missing_disconnected_history_never_substitutes_the_winning_branch`, `filter_status_reports_opening_but_preserves_terminal_failures`, `new_disconnect_is_not_consumed_against_an_older_covered_tip`, `disconnect_arriving_during_snapshot_capture_is_not_reported_absent`).
+- The query MUST reject a truncated row, a block hash mismatch, or a filter digest mismatch. It MUST NOT report a corrupt row as absent.
+- Range queries and P2P serving use only the captured active branch. Stale rows never enter a range answer.
+- A disabled index returns RPC -1, a malformed hash returns -8, and an unknown block or filter type returns -5.
+- For pending filter coverage only, the single-block RPC adapter waits up to one second for publication. It releases the old view, subscribes before the next read, and checks coverage again. A timeout returns RPC -1 with a retry reason. Shutdown and worker failure wake all waiters. Validation, status reads, and range queries MUST NOT wait for this adapter.
+- Proof: `crates/index/src/runtime.rs` (`single_filter_waits_for_durable_publication_without_holding_the_old_view`, `pending_filter_wait_ends_on_shutdown_or_worker_failure`, `cancelling_a_filter_read_leaves_other_readers_and_the_worker_live`).
 - The query engine captures immutable block identities and one index snapshot without acquiring chain-transition authority.
+- Single-filter and range queries require the filter watermark to match the captured applied tip (`IDX-03`).
+- If the watermark lags, the query returns `Retry` before it emits any filter.
+- Proof: `crates/index/src/runtime.rs` (`compact_filters_require_tip_coverage_before_serving_any_prefix`).
+- Single-filter queries keep the tip-coverage rule for stale rows. A lagging watermark returns `Retry` for active blocks and for retained disconnected blocks.
+- Proof: `crates/index/src/runtime.rs` (`disconnected_filters_survive_restart_and_reorg_back`).
 - P2P resolves filter stop hashes against the applied chain.
 - A competing headers-only branch does not change which filters are servable.
 - Proof: `crates/node/src/p2p/chain_query.rs` (`compact_filters_follow_applied_chain_when_competing_headers_lead`).
