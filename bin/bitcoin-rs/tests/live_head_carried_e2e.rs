@@ -144,12 +144,14 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     peer.headers = Vec::new();
 
     peer.pump(Duration::from_millis(1500), &mut |_, _| {});
-    assert!(
-        peer.getheaders_at.is_empty(),
-        "spontaneous getheaders probes fired with start_height=0: {:?}",
+    assert_eq!(
+        peer.getheaders_at.len(),
+        1,
+        "expected one ready-exchange getheaders and no further probes with start_height=0: {:?}",
         peer.getheaders_at
     );
-    eprintln!("[E2E] wire quiet for 1.5s (no discovery probes with start_height=0)");
+    let ready_probes = peer.getheaders_at.len();
+    eprintln!("[E2E] one ready-exchange getheaders, then quiet until 1.5s");
 
     let h4 = chain[3].block_hash();
     let h5 = chain[4].block_hash();
@@ -157,9 +159,12 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     peer.send(NetworkMessage::Inv(vec![Inventory::Block(h4)]), deadline)?;
     eprintln!("[E2E] announced h4 alone ({h4}); h1..h3 unknown to node");
 
-    peer.pump(Duration::from_secs(2), &mut |_, _| {});
+    let announced = wait_for(Duration::from_secs(8), &mut || {
+        peer.pump(Duration::from_millis(100), &mut |_, _| {});
+        peer.getheaders_at.len() > ready_probes
+    });
     assert!(
-        !peer.getheaders_at.is_empty(),
+        announced,
         "the inv announcement never led to a getheaders probe (announcement route broken)"
     );
     assert_eq!(

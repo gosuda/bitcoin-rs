@@ -115,6 +115,7 @@ fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
     ) || GENERATION_FAMILIES.contains(&cf);
     table_options.set_block_size(match cf {
         ColumnFamily::Coins => COIN_BLOCK_SIZE,
+        ColumnFamily::BlockBodies => POINT_READ_BLOCK_SIZE,
         _ if partitioned => POINT_READ_BLOCK_SIZE,
         _ => DEFAULT_BLOCK_SIZE,
     });
@@ -1759,6 +1760,35 @@ mod tests {
             Some(1)
         );
         assert_filter_below_one_byte_for_each_key(&store)
+    }
+
+    #[test]
+    fn block_body_sst_is_cut_into_point_read_blocks() -> Result<(), StorageError> {
+        let dir = tempfile::tempdir().map_err(StorageError::Io)?;
+        let scratch = tempfile::tempdir().map_err(StorageError::Io)?;
+        let store = RocksDbStore::open(dir.path())?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..32_u32)
+            .map(|row| (row.to_be_bytes().to_vec(), vec![0; 8 * 1024]))
+            .collect();
+        let row_bytes: usize = rows
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        assert!(row_bytes < super::DEFAULT_BLOCK_SIZE);
+
+        store.ingest_sorted(
+            ColumnFamily::BlockBodies,
+            &mut rows.into_iter(),
+            scratch.path(),
+        )?;
+
+        let point_read_blocks = u64::try_from(row_bytes / super::POINT_READ_BLOCK_SIZE)
+            .map_err(|_| StorageError::InvalidOperation("block count does not fit u64"))?;
+        assert_eq!(
+            table_property(&store, ColumnFamily::BlockBodies, "# data blocks")?,
+            Some(point_read_blocks)
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

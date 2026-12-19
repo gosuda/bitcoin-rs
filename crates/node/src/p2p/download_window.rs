@@ -98,6 +98,13 @@ pub(crate) struct AnsweredRequest {
     owner: PeerSource,
     height: u32,
     order: u64,
+    requested_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeerRate {
+    bytes_per_sec: usize,
+    last_delivery_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -288,6 +295,15 @@ const _: () = assert!(PREFIX_PROBE_WIN_BLOCKS <= PREFIX_PROBE_BLOCK_LIMIT);
 const _: () = assert!(PREFIX_PROBE_BLOCK_LIMIT <= 8);
 const PREFIX_PROBE_WIN_MASK: u8 = (1_u8 << PREFIX_PROBE_WIN_BLOCKS) - 1;
 const PREFIX_PROBE_ESTIMATED_BYTES: usize = 2 * 1024 * 1024;
+const MICROS_PER_SEC: usize = 1_000_000;
+
+fn micros(duration: Duration) -> usize {
+    usize::try_from(duration.as_micros()).unwrap_or(usize::MAX)
+}
+
+fn bytes_in(bytes_per_sec: usize, duration: Duration) -> usize {
+    bytes_per_sec.saturating_mul(micros(duration)) / MICROS_PER_SEC
+}
 
 fn count_stall_episode_cleared(reason: &'static str) {
     metrics::counter!("node.sync.stall_episodes_cleared", "reason" => reason).increment(1);
@@ -303,11 +319,13 @@ pub(crate) struct DownloadWindow {
     apply_idle_since: Option<Instant>,
     download_blocked_by_apply_since: Option<Instant>,
     ewma_block_bytes: usize,
+    staged_image_charge: usize,
     next_request_height: u32,
     next_request_order: u64,
     request_tip: Option<(Hash256, u32)>,
     owner_downloading_since: HashMap<PeerSource, Instant>,
     owner_answers: HashMap<PeerSource, OwnerAnswer>,
+    peer_rates: HashMap<PeerSource, PeerRate>,
     completed_elsewhere: HashMap<Hash256, AnsweredRequest>,
     fanout_eligible_peers: usize,
     fanout_engaged: bool,
@@ -392,11 +410,13 @@ impl DownloadWindow {
             apply_idle_since: None,
             download_blocked_by_apply_since: None,
             ewma_block_bytes: 256 * 1024,
+            staged_image_charge: 0,
             next_request_height: 1,
             next_request_order: 0,
             request_tip: None,
             owner_downloading_since: HashMap::with_capacity(budget.max_pending_blocks),
             owner_answers: HashMap::with_capacity(budget.max_pending_blocks),
+            peer_rates: HashMap::new(),
             completed_elsewhere: HashMap::new(),
             fanout_eligible_peers: 0,
             fanout_engaged: false,
@@ -460,6 +480,71 @@ impl DownloadWindow {
             .min(self.budget.max_peer_inflight)
     }
 
+    fn peer_rate(&self, source: PeerSource) -> usize {
+        self.peer_rates.get(&source).map_or_else(
+            || {
+                self.median_peer_rate()
+                    .unwrap_or(PEER_INITIAL_RATE_BYTES_PER_SEC)
+            },
+            |rate| rate.bytes_per_sec,
+        )
+    }
+
+    fn median_peer_rate(&self) -> Option<usize> {
+        let mut rates: SmallVec<[usize; 16]> = self
+            .peer_rates
+            .values()
+            .map(|rate| rate.bytes_per_sec)
+            .collect();
+        if rates.is_empty() {
+            return None;
+        }
+        let middle = rates.len() / 2;
+        let (_, median, _) = rates.select_nth_unstable(middle);
+        Some(*median)
+    }
+
+    fn peer_byte_budget(&self, source: PeerSource) -> usize {
+        if !self.fanout_active() || self.peer_rates.is_empty() {
+            return usize::MAX;
+        }
+        bytes_in(self.peer_rate(source), PEER_QUEUE_TARGET).max(self.ewma_block_bytes)
+    }
+
+    fn peer_queue_time(&self, source: PeerSource) -> Duration {
+        let (_, owned_bytes) = self.pending_load_for(source);
+        let rate = self.peer_rate(source).max(1);
+        Duration::from_micros(
+            u64::try_from(owned_bytes.saturating_mul(MICROS_PER_SEC) / rate).unwrap_or(u64::MAX),
+        )
+    }
+
+    fn record_peer_rate(
+        &mut self,
+        source: PeerSource,
+        bytes: usize,
+        requested_at: Instant,
+        now: Instant,
+    ) {
+        let previous = self.peer_rates.get(&source).copied();
+        let busy_since =
+            previous.map_or(requested_at, |rate| rate.last_delivery_at.max(requested_at));
+        let busy = now.saturating_duration_since(busy_since);
+        let prior = previous.map_or(PEER_INITIAL_RATE_BYTES_PER_SEC, |rate| rate.bytes_per_sec);
+        let weight = micros(PEER_RATE_TIME_CONSTANT);
+        let bytes_per_sec = prior
+            .saturating_mul(weight)
+            .saturating_add(bytes.saturating_mul(MICROS_PER_SEC))
+            / weight.saturating_add(micros(busy)).max(1);
+        self.peer_rates.insert(
+            source,
+            PeerRate {
+                bytes_per_sec,
+                last_delivery_at: now,
+            },
+        );
+    }
+
     pub(crate) fn pending_len(&self) -> usize {
         self.pending.len()
     }
@@ -491,6 +576,10 @@ impl DownloadWindow {
         }
     }
 
+    pub(crate) const fn observe_staged_image_charge(&mut self, bytes: usize) {
+        self.staged_image_charge = bytes;
+    }
+
     fn request_slots(
         &self,
         stager: &BlockStager,
@@ -499,7 +588,12 @@ impl DownloadWindow {
     ) -> usize {
         let live_blocks = self.pending.len().saturating_sub(expired_blocks);
         let live_bytes = self.pending_bytes.saturating_sub(expired_bytes);
-        let (slots, wire) = stager.request_headroom(live_blocks, live_bytes, self.ewma_block_bytes);
+        let (slots, wire) = stager.request_headroom(
+            live_blocks,
+            live_bytes,
+            self.ewma_block_bytes,
+            self.staged_image_charge,
+        );
         let blocks = self.budget.max_pending_blocks.saturating_sub(live_blocks);
         let pending = self.budget.max_pending_bytes.saturating_sub(live_bytes);
         let bytes = if stager.received_len() == 0 && self.budget.max_received_bytes > 0 {
@@ -516,6 +610,9 @@ impl DownloadWindow {
         if stager.byte_headroom() == 0 {
             return 0;
         }
+        if self.ewma_block_bytes == 0 {
+            return 0;
+        }
         let per_peer = self
             .budget
             .getdata_batch_limit
@@ -523,6 +620,9 @@ impl DownloadWindow {
         if per_peer == 0 {
             return 0;
         }
+        let per_peer = per_peer
+            .min(self.smallest_peer_byte_budget() / self.ewma_block_bytes)
+            .max(1);
         let (expired_blocks, expired_bytes) = self.expired_pending_capacity(now);
         let request_blocks = self.request_slots(stager, expired_blocks, expired_bytes);
         if request_blocks == 0 {
@@ -1194,13 +1294,13 @@ impl DownloadWindow {
             .get(&StallerKey::from(source))
             .filter(|strikes| now.duration_since(strikes.last_at) < decay)
             .map_or(0, |strikes| strikes.count);
-        let inflight = self
-            .pending
-            .values()
-            .filter(|pending| pending.owner == source)
-            .count();
+        let load = if self.fanout_active() {
+            usize::try_from(self.peer_queue_time(source).as_micros()).unwrap_or(usize::MAX)
+        } else {
+            self.pending_count_for(source)
+        };
         let last_body_at = self.owner_answers.get(&source).map(|answer| answer.at);
-        (strikes, inflight, core::cmp::Reverse(last_body_at))
+        (strikes, load, core::cmp::Reverse(last_body_at))
     }
 
     pub(crate) fn peer_in_staller_cooldown(&self, source: PeerSource, now: Instant) -> bool {
@@ -1286,6 +1386,7 @@ impl DownloadWindow {
     }
 
     pub(crate) fn retain_owned_by(&mut self, owns: impl Fn(&PeerSource) -> bool) {
+        self.peer_rates.retain(|peer, _| owns(peer));
         let cold_front_owned = match self.cold_front {
             Some(ColdFrontState::Waiting { owner, .. }) => owns(&owner),
             Some(ColdFrontState::Racing {
@@ -1454,11 +1555,17 @@ impl DownloadWindow {
         non_empty_request(source, entries, next_request_height)
     }
     fn compute_request_capacity(&self, stager: &BlockStager, source: PeerSource) -> usize {
-        let owned = self.pending_count_for(source);
+        let (owned, owned_bytes) = self.pending_load_for(source);
         let peer_capacity = self.effective_peer_inflight().saturating_sub(owned);
+        let peer_byte_slots = self
+            .peer_byte_budget(source)
+            .saturating_sub(owned_bytes)
+            .checked_div(self.reservation_bytes())
+            .unwrap_or(0);
         self.budget
             .getdata_batch_limit
             .min(peer_capacity)
+            .min(peer_byte_slots)
             .min(self.request_slots(stager, 0, 0))
     }
 
@@ -2082,6 +2189,9 @@ impl DownloadWindow {
     ) -> Option<AnsweredRequest> {
         let answered = self.take_pending_request(hash, now);
         if let Some(source) = source_peer {
+            if let Some(answered) = answered.filter(|answered| answered.owner == source) {
+                self.record_peer_rate(source, bytes, answered.requested_at, now);
+            }
             self.credit_delivery_from(hash, source, answered, now);
         } else if self.stalled_front_hedge.is_some() {
             let _ = self.finish_front_hedge(hash, None);
@@ -2534,6 +2644,7 @@ impl DownloadWindow {
                     self.pending.len(),
                     self.pending_bytes,
                     self.ewma_block_bytes,
+                    self.staged_image_charge,
                 );
                 if slots < 2 || wire < self.ewma_block_bytes.saturating_mul(2) {
                     return Err(BlockFetchError::Busy);
@@ -2623,6 +2734,7 @@ impl DownloadWindow {
                 owner: pending.owner,
                 height: pending.height,
                 order: pending.request_order,
+                requested_at: pending.requested_at,
             })
     }
 
@@ -2634,10 +2746,32 @@ impl DownloadWindow {
     }
 
     fn pending_count_for(&self, source: PeerSource) -> usize {
+        self.pending_load_for(source).0
+    }
+
+    fn pending_load_for(&self, source: PeerSource) -> (usize, usize) {
         self.pending
             .values()
             .filter(|pending| pending.owner == source)
-            .count()
+            .fold((0_usize, 0_usize), |(blocks, bytes), pending| {
+                (
+                    blocks.saturating_add(1),
+                    bytes.saturating_add(pending.estimated_bytes),
+                )
+            })
+    }
+
+    fn smallest_peer_byte_budget(&self) -> usize {
+        if !self.fanout_active() {
+            return usize::MAX;
+        }
+        self.peer_rates
+            .values()
+            .map(|rate| rate.bytes_per_sec)
+            .min()
+            .map_or(usize::MAX, |rate| {
+                bytes_in(rate, PEER_QUEUE_TARGET).max(self.ewma_block_bytes)
+            })
     }
 
     fn owner_address_count(&self) -> usize {
@@ -3193,8 +3327,11 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_keeps_full_request_window_for_large_blocks() {
-        let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
+    fn default_pending_byte_budget_keeps_full_request_window_for_large_blocks() {
+        let mut window = DownloadWindow::new(SyncBudget {
+            max_retained_bytes: usize::MAX,
+            ..super::default_sync_budget(Network::Regtest)
+        });
         let stager = test_stager(&window);
         window.ewma_block_bytes = 2 * 1024 * 1024;
         window.pending_bytes = window
@@ -3204,6 +3341,246 @@ mod tests {
             .saturating_mul(window.ewma_block_bytes);
 
         assert!(window.has_request_capacity(&stager));
+    }
+
+    fn retained_budget_window() -> DownloadWindow {
+        let mut window = DownloadWindow::new(SyncBudget {
+            max_retained_bytes: 64 * 1024 * 1024,
+            ..test_budget()
+        });
+        window.ewma_block_bytes = 64 * 1024;
+        window
+    }
+
+    // BUD-07
+    #[test]
+    fn requests_stop_while_the_staged_image_ledger_holds_the_retained_budget() {
+        let mut window = retained_budget_window();
+        let mut stager = test_stager(&window);
+        stage_body(&mut stager, hash(0x02), 64 * 1024, None, Instant::now());
+        assert!(window.has_request_capacity(&stager));
+
+        window.observe_staged_image_charge(window.budget.max_retained_bytes);
+        assert!(!window.has_request_capacity(&stager));
+
+        window.observe_staged_image_charge(window.budget.max_retained_bytes / 2);
+        assert!(window.has_request_capacity(&stager));
+    }
+
+    // BUD-07
+    #[test]
+    fn a_full_staged_image_ledger_leaves_the_frontier_requestable() {
+        let mut window = retained_budget_window();
+        let stager = test_stager(&window);
+        window.observe_staged_image_charge(window.budget.max_retained_bytes);
+
+        assert!(window.has_request_capacity(&stager));
+    }
+
+    fn fanout_window(now: Instant) -> DownloadWindow {
+        let mut window = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
+        window.set_fanout_eligible_peers(8, now);
+        assert!(window.fanout_active());
+        window.ewma_block_bytes = 256 * 1024;
+        window
+    }
+
+    fn deliver_every(
+        window: &mut DownloadWindow,
+        source: PeerSource,
+        bytes: usize,
+        interval: Duration,
+        count: u32,
+        start: Instant,
+    ) -> Instant {
+        let mut at = start;
+        for _ in 0..count {
+            let requested_at = at;
+            at += interval;
+            window.record_peer_rate(source, bytes, requested_at, at);
+        }
+        at
+    }
+
+    #[test]
+    fn peer_rate_follows_the_bytes_a_peer_delivers_while_busy() {
+        let start = Instant::now();
+        let mut window = fanout_window(start);
+        let fast = test_source(peer_addr(1));
+        let slow = test_source(peer_addr(2));
+
+        deliver_every(
+            &mut window,
+            fast,
+            1024 * 1024,
+            Duration::from_millis(125),
+            400,
+            start,
+        );
+        deliver_every(
+            &mut window,
+            slow,
+            64 * 1024,
+            Duration::from_millis(500),
+            100,
+            start,
+        );
+
+        let fast_rate = window.peer_rate(fast);
+        let slow_rate = window.peer_rate(slow);
+        assert!(
+            (7 * 1024 * 1024..=9 * 1024 * 1024).contains(&fast_rate),
+            "fast peer rate {fast_rate}"
+        );
+        assert!(
+            (96 * 1024..=160 * 1024).contains(&slow_rate),
+            "slow peer rate {slow_rate}"
+        );
+    }
+
+    #[test]
+    fn a_peer_idle_between_requests_is_not_charged_for_the_idle_time() {
+        let start = Instant::now();
+        let mut window = fanout_window(start);
+        let peer = test_source(peer_addr(1));
+        let mut at = start;
+        for _ in 0..200 {
+            let requested_at = at + Duration::from_secs(5);
+            at = requested_at + Duration::from_millis(250);
+            window.record_peer_rate(peer, 1024 * 1024, requested_at, at);
+        }
+
+        let rate = window.peer_rate(peer);
+        assert!(
+            (3 * 1024 * 1024..=5 * 1024 * 1024).contains(&rate),
+            "rate {rate}"
+        );
+    }
+
+    #[test]
+    fn fanout_peer_byte_budget_holds_one_queue_target_of_the_peer_rate() {
+        let start = Instant::now();
+        let mut window = fanout_window(start);
+        let fast = test_source(peer_addr(1));
+        let slow = test_source(peer_addr(2));
+        let unknown = test_source(peer_addr(3));
+        deliver_every(
+            &mut window,
+            fast,
+            1024 * 1024,
+            Duration::from_millis(125),
+            400,
+            start,
+        );
+        deliver_every(
+            &mut window,
+            slow,
+            16 * 1024,
+            Duration::from_millis(500),
+            100,
+            start,
+        );
+
+        assert_eq!(
+            window.peer_byte_budget(fast),
+            super::bytes_in(window.peer_rate(fast), super::PEER_QUEUE_TARGET)
+        );
+        assert_eq!(window.peer_byte_budget(slow), window.ewma_block_bytes);
+        let median = window.peer_rate(fast).max(window.peer_rate(slow));
+        assert_eq!(window.peer_rate(unknown), median);
+        assert_eq!(
+            window.peer_byte_budget(unknown),
+            super::bytes_in(median, super::PEER_QUEUE_TARGET)
+        );
+
+        let fresh = fanout_window(start);
+        assert_eq!(fresh.peer_byte_budget(unknown), usize::MAX);
+
+        let mut single = DownloadWindow::new(super::default_sync_budget(Network::Regtest));
+        single.peer_rates = window.peer_rates.clone();
+        assert!(!single.fanout_active());
+        assert_eq!(single.peer_byte_budget(slow), usize::MAX);
+    }
+
+    // SYNC-06
+    #[test]
+    fn a_slow_peer_gets_a_shorter_request_than_a_fast_peer() {
+        let start = Instant::now();
+        let mut window = fanout_window(start);
+        let mut stager = test_stager(&window);
+        let tree = test_tree();
+        let tip = tip_at(&tree, 64);
+        let fast = test_source(peer_addr(1));
+        let slow = test_source(peer_addr(2));
+        let now = deliver_every(
+            &mut window,
+            fast,
+            1024 * 1024,
+            Duration::from_millis(250),
+            200,
+            start,
+        );
+        deliver_every(
+            &mut window,
+            slow,
+            128 * 1024,
+            Duration::from_millis(500),
+            100,
+            start,
+        );
+        let never_refused = |_: Hash256| false;
+        let mut request_len = |peer: PeerSource| {
+            let mut refusals = super::RefusalFilter::new(&never_refused);
+            let request = window
+                .next_peer_request(&mut stager, peer, &tip, 1, 64, 0, &tree, now, &mut refusals)
+                .unwrap_or_else(|| panic!("peer must get a request"));
+            let len = request.entries().count();
+            window.mark_requested(&stager, &request, peer, now);
+            len
+        };
+
+        let slow_len = request_len(slow);
+        let fast_len = request_len(fast);
+        assert_eq!(slow_len, 1);
+        assert!(fast_len >= 8 * slow_len, "fast {fast_len}, slow {slow_len}");
+    }
+
+    #[test]
+    fn fanout_ranks_peers_by_the_time_their_queues_take_to_drain() {
+        let start = Instant::now();
+        let mut window = fanout_window(start);
+        let fast = test_source(peer_addr(1));
+        let slow = test_source(peer_addr(2));
+        let now = deliver_every(
+            &mut window,
+            fast,
+            1024 * 1024,
+            Duration::from_millis(250),
+            200,
+            start,
+        );
+        deliver_every(
+            &mut window,
+            slow,
+            128 * 1024,
+            Duration::from_millis(500),
+            100,
+            start,
+        );
+        for (byte, owner) in [(0x01, fast), (0x02, fast), (0x03, fast), (0x04, slow)] {
+            window.pending.insert(
+                hash(byte),
+                super::PendingBlock {
+                    owner,
+                    requested_at: now,
+                    request_order: u64::from(byte),
+                    height: u32::from(byte),
+                    estimated_bytes: 256 * 1024,
+                },
+            );
+        }
+
+        assert!(window.peer_priority_key(fast, now) < window.peer_priority_key(slow, now));
     }
 
     #[test]
@@ -8323,7 +8700,10 @@ mod tests {
         // SYNC-03
         #[test]
         fn small_bodies_fill_the_shared_window_without_displacing_the_frontier() {
-            let budget = super::super::default_sync_budget(Network::Regtest);
+            let budget = SyncBudget {
+                max_received_blocks: 1024,
+                ..super::super::default_sync_budget(Network::Regtest)
+            };
             let mut script = DownloadScript::new(budget);
             let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
             let (mut tip, front_body) = script.append(&genesis, 0);

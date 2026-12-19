@@ -509,12 +509,16 @@ impl BlockStager {
         pending_blocks: usize,
         pending_bytes: usize,
         estimated_wire_bytes: usize,
+        ledger_charge: usize,
     ) -> (usize, usize) {
         let (wire, retained) = self.available_bytes();
         let estimate = self.retained_bytes_per_block;
         let reserved = pending_bytes.max(estimate.saturating_mul(pending_blocks));
-        let retained_slots =
-            retained.saturating_sub(reserved) / estimate.max(estimated_wire_bytes).max(1);
+        let held_by_ledger = ledger_charge.saturating_sub(self.retained_attributed_bytes());
+        let retained_slots = retained
+            .saturating_sub(held_by_ledger)
+            .saturating_sub(reserved)
+            / estimate.max(estimated_wire_bytes).max(1);
         let frontier_slot = self.received.is_empty()
             && pending_blocks == 0
             && pending_bytes == 0
@@ -1416,9 +1420,9 @@ mod tests {
                 } else {
                     assert!(stager.retire_applied(&first));
                 }
-                assert_eq!(stager.request_headroom(0, 0, wire).0, slots);
+                assert_eq!(stager.request_headroom(0, 0, wire, 0).0, slots);
                 assert!(stager.retire_applied(&second));
-                assert_eq!(stager.request_headroom(0, 0, wire).0, slots + 1);
+                assert_eq!(stager.request_headroom(0, 0, wire, 0).0, slots + 1);
             }
         }
     }

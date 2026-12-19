@@ -267,6 +267,11 @@ impl NodeBudget {
         self.ledger.lock().charged(owner)
     }
 
+    #[must_use]
+    pub fn committed_bytes(&self, owner: BudgetOwner) -> u64 {
+        self.ledger.lock().committed(owner)
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn available_of_reservations(&self, owner: BudgetOwner) -> u64 {
