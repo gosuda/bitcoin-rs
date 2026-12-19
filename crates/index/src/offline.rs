@@ -65,15 +65,18 @@ pub struct IndexResetReport {
 /// Offline equivalent of the node's format-mismatch reset: wipes every
 /// derived row and metadata marker, then stamps the current format version so
 /// the node rebuilds the projection from retained chainstate on its next
-/// start. The datadir must be closed; the storage engine refuses a locked
-/// store. Idempotent: reruns find nothing left to remove.
+/// start. The datadir must be closed. The caller must exclude other writers
+/// until the reset completes. A repeat reset counts and replaces the marker.
 pub fn reset_offline(store: &dyn KvStore) -> Result<IndexResetReport, IndexError> {
+    let mut batch = store.new_batch();
     let mut families = Vec::with_capacity(INDEX_FAMILIES.len());
     for cf in INDEX_FAMILIES {
-        let removed = wipe_family(store, cf)?;
+        let removed = match store.stage_family_clear(cf, &mut batch)? {
+            Some(count) => count,
+            None => wipe_family(store, cf)?,
+        };
         families.push((cf, removed));
     }
-    let mut batch = store.new_batch();
     batch.put(
         ColumnFamily::UtxoMeta,
         crate::types::INDEX_FORMAT_VERSION_KEY,

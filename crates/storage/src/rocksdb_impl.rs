@@ -625,6 +625,37 @@ impl KvStore for RocksDbStore {
         self.install_ssts(cf, files)
     }
 
+    fn stage_family_clear(
+        &self,
+        cf: ColumnFamily,
+        batch: &mut BufferedWriteBatch,
+    ) -> Result<Option<u64>, StorageError> {
+        let mut options = ReadOptions::default();
+        options.fill_cache(false);
+        let mut rows = self.db.raw_iterator_cf_opt(self.cf_handle(cf)?, options);
+        rows.seek_to_first();
+        let mut removed = 0_u64;
+        while rows.valid() {
+            removed = removed
+                .checked_add(1)
+                .ok_or(StorageError::InvalidOperation("family row count overflow"))?;
+            rows.next();
+        }
+        rows.status().map_err(StorageError::backend)?;
+        if removed != 0 {
+            rows.seek_to_last();
+            rows.status().map_err(StorageError::backend)?;
+            let last = rows.key().ok_or(StorageError::InvalidOperation(
+                "nonempty family has no last key",
+            ))?;
+            if removed > 1 {
+                batch.delete_range(cf, &[], last);
+            }
+            batch.delete(cf, last);
+        }
+        Ok(Some(removed))
+    }
+
     fn delete_range(&self, cf: ColumnFamily, start: &[u8], end: &[u8]) -> Result<(), StorageError> {
         if start >= end {
             return Ok(());
@@ -1324,6 +1355,69 @@ mod tests {
 
     const ROWS: u32 = 4096;
     const VALUE_LEN: u16 = 1024;
+
+    #[test]
+    fn failed_family_clear_preserves_pending_writes() -> Result<(), crate::test_support::TestError>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = RocksDbStore::open(dir.path())?;
+        let missing = ColumnFamily::TxDir;
+        store
+            .db
+            .drop_cf(missing.name())
+            .map_err(StorageError::backend)?;
+
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::IdxMeta, b"key", b"value");
+        let before = batch.ops.clone();
+        let bytes = batch.encoded_bytes;
+        assert!(matches!(
+            store.stage_family_clear(missing, &mut batch),
+            Err(StorageError::UnknownColumnFamily(ColumnFamily::TxDir))
+        ));
+        assert_eq!(batch.encoded_bytes, bytes);
+        assert_eq!(batch.into_ops(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_clear_counts_visible_keys_and_includes_the_last_key()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let cf = ColumnFamily::TxDir;
+        let keys: &[&[u8]] = &[b"", b"\x00", b"p", b"p\x00", b"\xff", b"\xff\xff"];
+        let mut seed = store.new_batch();
+        for key in keys {
+            seed.put(cf, key, b"value");
+        }
+        seed.put(cf, b"p", b"updated");
+        seed.delete(cf, b"\x00");
+        store.write_durable(seed)?;
+
+        let old = store.snapshot()?;
+        let mut clear = store.new_batch();
+        assert_eq!(store.stage_family_clear(cf, &mut clear)?, Some(5));
+        assert_eq!(store.get(cf, b"p")?.as_deref(), Some(b"updated".as_slice()));
+        clear.put(cf, b"p", b"replacement");
+        store.write_durable(clear)?;
+        assert_eq!(old.get(cf, b"p")?.as_deref(), Some(b"updated".as_slice()));
+        drop(old);
+        drop(store);
+
+        let reopened = RocksDbStore::open(dir.path())?;
+        let kept = reopened
+            .iter_prefix(cf, &[])?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(kept, [(b"p".to_vec(), b"replacement".to_vec())]);
+        let mut clear = reopened.new_batch();
+        assert_eq!(reopened.stage_family_clear(cf, &mut clear)?, Some(1));
+        reopened.write_durable(clear)?;
+        let mut empty = reopened.new_batch();
+        assert_eq!(reopened.stage_family_clear(cf, &mut empty)?, Some(0));
+        assert!(empty.into_ops().is_empty());
+        Ok(())
+    }
 
     fn six_bit_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;

@@ -148,31 +148,6 @@ pub(crate) struct BlockArchive {
 
 type PrevoutMap = HashMap<([u8; 32], u32), (u64, FactsScript, u32, bool)>;
 
-const GENERATION_FAMILIES: [ColumnFamily; 6] = [
-    ColumnFamily::TxDir,
-    ColumnFamily::ScriptDict,
-    ColumnFamily::ScriptPost,
-    ColumnFamily::SpendDir,
-    ColumnFamily::ScriptStats,
-    ColumnFamily::Filters,
-];
-
-const GENERATION_KEY_LIMIT: [u8; 32] = [0xFF; 32];
-const GENERATION_META_START: &[u8] = b"gen/";
-const GENERATION_META_END: &[u8] = b"gen0";
-
-fn clear_generations(store: &dyn KvStore) -> Result<(), ConvertError> {
-    store.delete_range(
-        ColumnFamily::IdxMeta,
-        GENERATION_META_START,
-        GENERATION_META_END,
-    )?;
-    for cf in GENERATION_FAMILIES {
-        store.delete_range(cf, &[], &GENERATION_KEY_LIMIT)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn run_rebuild_index(
     datadir: &Path,
     budget_bytes: usize,
@@ -282,7 +257,6 @@ fn replace_index(
         .transpose()?;
     let reset = bitcoin_rs_index::reset_offline(store)
         .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
-    clear_generations(store)?;
     let coverage = match prepared {
         Some(rows) => rows.ingest()?,
         None => Coverage::new(0, 0, [0u8; 32]),
