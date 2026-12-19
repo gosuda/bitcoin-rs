@@ -7,7 +7,7 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 ### `CORE-01`: Pinned Core 31.1 bitcoind
 
 - **Owner**: `scripts/install-bitcoind.sh` (`install-bitcoind.ps1` on Windows).
-- The live lane downloads the Bitcoin Core 31.1 artifact for the host platform (`x86_64-linux-gnu`, `arm64-apple-darwin`, or `win64`) from bitcoincore.org.
+- The live lane downloads the Bitcoin Core 31.1 artifact for the host platform (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `arm64-apple-darwin`, or `win64`) from bitcoincore.org.
 - The lane checks the archive SHA-256 pinned for that platform in `core-compat.toml` before extracting `bitcoind` (`bitcoind.exe` on Windows).
 - The bash script serves POSIX shells; `install-bitcoind.ps1` serves native PowerShell.
 - The harness reuses a cached prefix only when its stamp matches that SHA-256 hash.
