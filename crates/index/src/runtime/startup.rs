@@ -761,6 +761,14 @@ mod tests {
     mod namespace_reset {
         use super::*;
 
+        fn open_rocks_index(path: &Path) -> Result<OpenDerivedIndex, DerivedIndexWorkerError> {
+            let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
+                path,
+                8 * 1024 * 1024,
+            )?);
+            open_derived_index_store_on_worker(store, crate::runtime::DEFAULT_BATCH_LIMITS, 1)
+        }
+
         // IDX-05
         #[test]
         fn missing_reset_intent_after_fresh_open_is_refused() -> Result<(), DerivedIndexWorkerError>
@@ -775,15 +783,7 @@ mod tests {
                 &path,
                 || false,
                 |path| {
-                    let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                        path,
-                        8 * 1024 * 1024,
-                    )?);
-                    let opened = open_derived_index_store_on_worker(
-                        store,
-                        crate::runtime::DEFAULT_BATCH_LIMITS,
-                        1,
-                    )?;
+                    let opened = open_rocks_index(path)?;
                     std::fs::remove_file(&marker)?;
                     Ok(opened)
                 },
@@ -836,22 +836,7 @@ mod tests {
             let path = root.path().join("txindex");
             std::os::unix::fs::symlink(target.path(), &path)?;
             std::fs::write(target.path().join("keep"), b"compatible linked index")?;
-            let mut spec = recovery_open_spec(root.path());
-            spec.open_store = Arc::new(|path| {
-                let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                    path,
-                    8 * 1024 * 1024,
-                )?);
-                open_derived_index_store_on_worker(store, crate::runtime::DEFAULT_BATCH_LIMITS, 1)
-            });
-            let opened = open_derived_index_with_timeout(
-                &spec,
-                &path,
-                Duration::from_secs(5),
-                &LatchWriter::new().reader(),
-                || false,
-                spec.epoch,
-            )?;
+            let opened = rebuild::open(root.path(), "txindex", &path, || false, open_rocks_index)?;
             drop(opened);
             assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
             assert_eq!(
@@ -878,23 +863,20 @@ mod tests {
                 }
                 let marker = dir.path().join(".txindex.reset");
                 std::fs::write(&marker, b"bitcoin-rs-derived-index-reset-v1\n")?;
-                let mut spec = recovery_open_spec(dir.path());
                 if phase == 2 {
-                    spec.open_store = Arc::new(|path| {
-                        assert!(!path.join("partly-deleted-engine").exists());
-                        Err(DerivedIndexWorkerError::Storage(
-                            bitcoin_rs_storage::StorageError::InvalidOperation(
-                                "fresh engine open fault",
-                            ),
-                        ))
-                    });
-                    let failed = open_derived_index_with_timeout(
-                        &spec,
+                    let failed = rebuild::open(
+                        dir.path(),
+                        "txindex",
                         &path,
-                        Duration::from_secs(5),
-                        &LatchWriter::new().reader(),
                         || false,
-                        spec.epoch,
+                        |path| {
+                            assert!(!path.join("partly-deleted-engine").exists());
+                            Err(DerivedIndexWorkerError::Storage(
+                                bitcoin_rs_storage::StorageError::InvalidOperation(
+                                    "fresh engine open fault",
+                                ),
+                            ))
+                        },
                     );
                     assert!(matches!(failed, Err(DerivedIndexWorkerError::Storage(_))));
                     assert!(
@@ -902,25 +884,15 @@ mod tests {
                         "failed recreation must retain the reset intent"
                     );
                 }
-                spec.open_store = Arc::new(move |path| {
-                    assert!(!path.join("partly-deleted-engine").exists());
-                    let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                        path,
-                        8 * 1024 * 1024,
-                    )?);
-                    open_derived_index_store_on_worker(
-                        store,
-                        crate::runtime::DEFAULT_BATCH_LIMITS,
-                        1,
-                    )
-                });
-                let result = open_derived_index_with_timeout(
-                    &spec,
+                let result = rebuild::open(
+                    dir.path(),
+                    "txindex",
                     &path,
-                    Duration::from_secs(5),
-                    &LatchWriter::new().reader(),
                     || false,
-                    spec.epoch,
+                    |path| {
+                        assert!(!path.join("partly-deleted-engine").exists());
+                        open_rocks_index(path)
+                    },
                 );
                 assert!(
                     result.is_ok(),
@@ -1183,26 +1155,8 @@ mod tests {
                     store.write_durable(batch)?;
                 }
                 std::fs::write(path.join("keep"), b"unrecognized reset")?;
-                let mut spec = recovery_open_spec(dir.path());
-                spec.open_store = Arc::new(|path| {
-                    let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                        path,
-                        8 * 1024 * 1024,
-                    )?);
-                    open_derived_index_store_on_worker(
-                        store,
-                        crate::runtime::DEFAULT_BATCH_LIMITS,
-                        1,
-                    )
-                });
-                let result = open_derived_index_with_timeout(
-                    &spec,
-                    &path,
-                    Duration::from_secs(5),
-                    &LatchWriter::new().reader(),
-                    || false,
-                    spec.epoch,
-                );
+                let result =
+                    rebuild::open(dir.path(), "txindex", &path, || false, open_rocks_index);
                 assert!(matches!(
                     result,
                     Err(DerivedIndexWorkerError::Index(
