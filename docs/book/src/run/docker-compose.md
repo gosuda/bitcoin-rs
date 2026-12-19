@@ -95,7 +95,7 @@ Compose sends `SIGTERM` and waits for `NODE_STOP_GRACE_PERIOD` (default `5m`). T
 ```
 {"message": "published clean chainstate checkpoint", "generation": 1}
 {"message": "saved fee-estimator history", "path": "/data/fee-estimator-history.dat", "bytes": 57965}
-{"message": "prepared mempool snapshot", "transactions": 0, "bytes": 84, "elapsed_ms": "4"}
+{"message": "prepared mempool snapshot transactions=0 bytes=84 elapsed_ms=4"}
 {"message": "bitcoin-rs node exited cleanly"}
 ```
 
