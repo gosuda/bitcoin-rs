@@ -5,7 +5,7 @@ pub(crate) const MANIFEST_TOML: &str = include_str!("../../crates/wire/core-comp
 const REQUIRED_CORPORA: [&str; 2] = ["C150", "Cmodern"];
 
 const RELEASE_CUSTODY_SHA256: &str =
-    "55517009bc1f8e0ae610c2ff346ec8ecd434c3d82c7944ac4a3a8a0491704aa5";
+    "17fb97ac3d3632bf62248c283a0b2ba92fd5e0e29ece5e572fc122afd66d5990";
 const KERNEL_CUSTODY_SHA256: &str =
     "c3af66539bbb49d08f268b569cbbeddf38b20487ccef8dee3916b048e2a1e366";
 

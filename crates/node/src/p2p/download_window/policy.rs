@@ -20,11 +20,16 @@ const NODE_NETWORK_LIMITED_RACE_BUFFER: u32 = 2;
 pub(super) const NETWORK_LIMITED: u64 = 1_u64 << 10;
 pub(crate) const PENDING_BUDGET: usize = 256;
 pub(crate) const RECEIVED_BLOCK_TIMEOUT: Duration = Duration::from_mins(1);
-pub(crate) const RECEIVED_BLOCK_BUDGET: usize = 1024;
+pub(crate) const RECEIVED_BLOCK_BUDGET: usize = 4096;
 pub(crate) const PENDING_BLOCK_BYTE_ESTIMATE: usize = 2 * 1024 * 1024;
 const PENDING_BYTE_BUDGET: usize = PENDING_BUDGET * PENDING_BLOCK_BYTE_ESTIMATE;
 const RECEIVED_BLOCK_BYTE_BUDGET: usize = PENDING_BYTE_BUDGET;
+const RETAINED_BYTE_BUDGET: usize = 512 * 1024 * 1024;
 const MAX_SERIALIZED_BLOCK_SIZE: usize = bitcoin_rs_p2p::peer::MAX_BLOCK_SERIALIZED_SIZE_USIZE;
+const _: () = assert!(
+    RECEIVED_BLOCK_BYTE_BUDGET >= RETAINED_BYTE_BUDGET / 2,
+    "staged serialized bytes must reach the retained-byte staller arming threshold"
+);
 const _: () = assert!(
     RECEIVED_BLOCK_BYTE_BUDGET >= PENDING_BUDGET / 2 * MAX_SERIALIZED_BLOCK_SIZE,
     "staged byte budget must admit half the in-flight window at max block size"
@@ -33,6 +38,9 @@ pub(crate) const INBOUND_BLOCK_STAGE_CHUNK: usize =
     at_least_one(RECEIVED_BLOCK_BYTE_BUDGET / PENDING_BLOCK_BYTE_ESTIMATE);
 pub(crate) const PEER_INFLIGHT_BUDGET: usize = PENDING_BUDGET;
 pub(crate) const MAX_BLOCKS_IN_TRANSIT_PER_PEER: usize = 16;
+pub(crate) const PEER_QUEUE_TARGET: Duration = Duration::from_secs(1);
+pub(crate) const PEER_INITIAL_RATE_BYTES_PER_SEC: usize = 2 * 1024 * 1024;
+pub(crate) const PEER_RATE_TIME_CONSTANT: Duration = Duration::from_secs(4);
 pub(crate) const MIN_PEERS_FOR_FANOUT: usize = 2;
 
 pub(crate) const MINIMUM_CONNECT_TIME: Duration = Duration::from_secs(30);
@@ -190,7 +198,7 @@ pub fn default_sync_budget(network: Network) -> SyncBudget {
         max_pending_bytes: PENDING_BYTE_BUDGET,
         max_received_blocks: RECEIVED_BLOCK_BUDGET,
         max_received_bytes: RECEIVED_BLOCK_BYTE_BUDGET,
-        max_retained_bytes: 512 * 1024 * 1024,
+        max_retained_bytes: RETAINED_BYTE_BUDGET,
         max_peer_inflight: PEER_INFLIGHT_BUDGET,
         fanout_peer_inflight: MAX_BLOCKS_IN_TRANSIT_PER_PEER,
         min_peers_for_fanout: MIN_PEERS_FOR_FANOUT,

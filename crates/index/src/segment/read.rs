@@ -14,7 +14,10 @@ use crate::{
 };
 use bitcoin_rs_consensus::primitives::{Hash256, OutPoint, Txid};
 use bitcoin_rs_storage::{ColumnFamily, KvSnapshot, PrefixScan, PrefixScanLimit, StorageError};
+use std::cmp::Reverse;
+use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::ops::ControlFlow;
 use zerocopy::IntoBytes as _;
 
 const HISTORY_POST_ROW_BYTES: usize =
@@ -90,15 +93,23 @@ fn refill_txid_rows(kv: &dyn KvSnapshot, stream: &mut TxidRowStream) -> Result<(
     Ok(())
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct SpendHead {
+    identity: [u8; SPENDING_RECORD_KEY_LEN],
+    stream: usize,
+    row: bitcoin_rs_storage::KvPair,
+}
+
 struct SpendRowStream {
     scope: Scope,
     from: Vec<u8>,
-    rows: VecDeque<(Vec<u8>, Vec<u8>)>,
+    rows: std::vec::IntoIter<bitcoin_rs_storage::KvPair>,
+    prefetch: usize,
     exhausted: bool,
 }
 
 impl SpendRowStream {
-    fn new(scope: Scope, after: Option<&[u8]>) -> Self {
+    fn new(scope: Scope, after: Option<&[u8]>, prefetch: usize) -> Self {
         let mut from = scope.prefix().to_vec();
         if let Some(after) = after {
             from.extend_from_slice(after);
@@ -107,37 +118,46 @@ impl SpendRowStream {
         Self {
             scope,
             from,
-            rows: VecDeque::new(),
+            rows: Default::default(),
+            prefetch,
             exhausted: false,
         }
     }
 
-    fn refill(&mut self, kv: &dyn KvSnapshot) -> Result<(), IndexError> {
-        while self.rows.is_empty() && !self.exhausted {
+    fn next(
+        &mut self,
+        kv: &dyn KvSnapshot,
+        stream: usize,
+    ) -> Result<Option<SpendHead>, IndexError> {
+        if self.rows.len() == 0 && !self.exhausted {
             let scan = kv.scan_prefix_from_bounded(
                 ColumnFamily::SpendDir,
                 &self.scope.prefix(),
                 &self.from,
                 PrefixScanLimit {
-                    max_rows: TX_DIR_CHUNK_ROWS,
+                    max_rows: self.prefetch,
                     max_bytes: 64 * 1024,
                 },
             )?;
             self.exhausted = scan.complete;
-            let Some((last, _)) = scan.rows.last() else {
-                if !scan.complete {
-                    return Err(malformed("spend_dir scan made no progress"));
-                }
-                break;
-            };
-            self.from = last.clone();
-            self.from.push(0);
-            for (key, value) in scan.rows {
-                spend_identity(&key)?;
-                self.rows.push_back((key, value));
+            if !scan.complete {
+                let (last, _) = scan
+                    .rows
+                    .last()
+                    .ok_or_else(|| malformed("spend_dir scan made no progress"))?;
+                self.from.clone_from(last);
+                self.from.push(0);
             }
+            self.rows = scan.rows.into_iter();
         }
-        Ok(())
+        let Some(row) = self.rows.next() else {
+            return Ok(None);
+        };
+        Ok(Some(SpendHead {
+            identity: spend_identity(&row.0)?,
+            stream,
+            row,
+        }))
     }
 }
 
@@ -248,18 +268,15 @@ impl<'a> OccurrenceStream<'a> {
         snapshot: &'a SegmentSnapshot<'a>,
         scripthash: ScriptHash,
         scope: Scope,
+        script_id: u32,
         start: u32,
     ) -> Result<Option<Self>, IndexError> {
-        let dict_key =
-            format::encode_script_dict_key(scope.segment_id(), &scripthash.to_byte_array());
-        let Some(value) = snapshot.kv.get(ColumnFamily::ScriptDict, &dict_key)? else {
+        if scope.first_height() > start {
             return Ok(None);
-        };
-        let script_id = format::decode_script_dict_value(&value)
-            .ok_or_else(|| malformed("script_dict value"))?;
+        }
         let bound = match scope {
             Scope::Sealed { .. } => {
-                let Some(bound) = snapshot.last_ordinal_at_or_below(scope, start)? else {
+                let Some(bound) = snapshot.posting_seek_bound(scope, start)? else {
                     return Ok(None);
                 };
                 Some(bound)
@@ -314,28 +331,77 @@ impl<'a> OccurrenceStream<'a> {
     }
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct ScriptHead {
+    hash: [u8; 32],
+    scope_index: usize,
+    script_id: Option<u32>,
+    prefix_rows: usize,
+}
+
 /// Newest-first merge of one prefix's (script, scope) occurrence streams.
 struct FundingPrefix<'a> {
     streams: Vec<OccurrenceStream<'a>>,
     heap: BinaryHeap<(u32, usize)>,
+    next_error: Option<IndexError>,
 }
 
 impl<'a> FundingPrefix<'a> {
     fn new(
         snapshot: &'a SegmentSnapshot<'a>,
-        scopes: &[Scope],
+        heads: &mut BinaryHeap<Reverse<ScriptHead>>,
         prefix: [u8; 8],
         stream_start: u32,
     ) -> Result<Self, IndexError> {
+        let scopes = snapshot.scopes(IndexCapability::ScriptHistory);
         let mut streams = Vec::new();
-        for scripthash in snapshot.scripts_with_prefix(scopes, prefix)? {
-            for &scope in scopes {
-                if let Some(stream) =
-                    OccurrenceStream::new(snapshot, scripthash, scope, stream_start)?
-                {
-                    streams.push(stream);
-                }
+        let mut next_error = None;
+        while let Some(&Reverse(head)) = heads.peek()
+            && head.hash.starts_with(&prefix)
+        {
+            heads.pop();
+            let scope = scopes[head.scope_index];
+            if let Some(stream) = OccurrenceStream::new(
+                snapshot,
+                ScriptHash::from_byte_array(head.hash),
+                scope,
+                head.script_id
+                    .ok_or_else(|| malformed("script_dict value"))?,
+                stream_start,
+            )? {
+                streams.push(stream);
             }
+            let mut start = head.hash;
+            if !increment_be(&mut start) {
+                continue;
+            }
+            let from = format::encode_script_dict_key(scope.segment_id(), &start);
+            let mut next = match snapshot.script_head(head.scope_index, &scope.prefix(), &from) {
+                Ok(Some(next)) => next,
+                Ok(None) => continue,
+                Err(error) => {
+                    let current = &from[..scope.prefix().len() + prefix.len()];
+                    if start.starts_with(&prefix)
+                        && !matches!(
+                            snapshot.script_head(head.scope_index, current, &from),
+                            Ok(None)
+                        )
+                    {
+                        return Err(error);
+                    }
+                    next_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if next.hash.starts_with(&prefix) {
+                if head.prefix_rows == RECORD_ROW_LIMIT {
+                    return Err(malformed(
+                        "script dictionary prefix exceeds the reader bound",
+                    ));
+                }
+                next.prefix_rows += head.prefix_rows;
+            }
+            heads.push(Reverse(next));
         }
         let mut heap = BinaryHeap::new();
         for (index, stream) in streams.iter_mut().enumerate() {
@@ -343,12 +409,16 @@ impl<'a> FundingPrefix<'a> {
                 heap.push((height, index));
             }
         }
-        Ok(Self { streams, heap })
+        Ok(Self {
+            streams,
+            heap,
+            next_error,
+        })
     }
 
     fn next_height(&mut self) -> Result<Option<(u32, Vec<ScriptHistoryOccurrence>)>, IndexError> {
         let Some((height, first)) = self.heap.pop() else {
-            return Ok(None);
+            return self.next_error.take().map_or(Ok(None), Err);
         };
         let mut parked = vec![first];
         while self.heap.peek().is_some_and(|top| top.0 == height) {
@@ -721,7 +791,7 @@ impl<'a> SegmentSnapshot<'a> {
         window: &mut HistoryWindow,
     ) -> Result<(), IndexError> {
         let segment = query.scope.segment_id();
-        let Some(bound) = self.last_ordinal_at_or_below(query.scope, query.start)? else {
+        let Some(bound) = self.posting_seek_bound(query.scope, query.start)? else {
             return Ok(());
         };
         let first = format::encode_script_post_chunk_key(segment, query.script_id, bound);
@@ -784,23 +854,23 @@ impl<'a> SegmentSnapshot<'a> {
         )
     }
 
-    fn last_ordinal_at_or_below(
-        &self,
-        scope: Scope,
-        start: u32,
-    ) -> Result<Option<u32>, IndexError> {
+    fn posting_seek_bound(&self, scope: Scope, start: u32) -> Result<Option<u32>, IndexError> {
+        if let Scope::Sealed { coverage, .. } = scope
+            && start >= coverage.last_height
+        {
+            return Ok(Some(u32::MAX));
+        }
         let within = |ordinal: u32| -> Result<bool, IndexError> {
             Ok(self
                 .resolve_ordinal(scope, ordinal)?
                 .is_some_and(|tx| tx.height <= start))
         };
-        let Some(first) = self.first_stored_ordinal(scope)? else {
+        let Some((mut low, mut high)) = self.stored_ordinal_range(scope)? else {
             return Ok(None);
         };
-        if !within(first)? {
+        if !within(low)? {
             return Ok(None);
         }
-        let (mut low, mut high) = (first, u32::MAX);
         while low < high {
             let middle = low + (high - low).div_ceil(2);
             if within(middle)? {
@@ -812,25 +882,33 @@ impl<'a> SegmentSnapshot<'a> {
         Ok(Some(low))
     }
 
-    fn first_stored_ordinal(&self, scope: Scope) -> Result<Option<u32>, IndexError> {
-        let prefix = format::tx_dir_kind_prefix(scope.segment_id(), format::TX_KIND_ORDINAL);
-        let Some((key, _)) = self
+    fn stored_ordinal_range(&self, scope: Scope) -> Result<Option<(u32, u32)>, IndexError> {
+        let segment = scope.segment_id();
+        let prefix = format::tx_dir_kind_prefix(segment, format::TX_KIND_ORDINAL);
+        let Some((first, _)) = self
             .kv
-            .first_prefix_from_bounded(
-                ColumnFamily::TxDir,
-                &prefix,
-                &prefix,
-                format::TX_ORDINAL_KEY_LEN + format::TX_ORDINAL_VALUE_LEN,
-            )
+            .first_prefix_from_bounded(ColumnFamily::TxDir, &prefix, &prefix, TX_ORDINAL_ROW_BYTES)
             .map_err(bounded_history_error)?
         else {
             return Ok(None);
         };
-        let ordinal: [u8; 4] = key
-            .get(format::TX_ORDINAL_KEY_LEN - 4..)
-            .and_then(|slice| slice.try_into().ok())
-            .ok_or_else(|| malformed("tx ordinal key"))?;
-        Ok(Some(u32::from_be_bytes(ordinal)))
+        let low =
+            format::decode_tx_ordinal_key(&first).ok_or_else(|| malformed("tx ordinal key"))?;
+        let end = format::encode_tx_ordinal_key(segment, u32::MAX);
+        let high = match self.kv.last_prefix_from_bounded(
+            ColumnFamily::TxDir,
+            &prefix,
+            &end,
+            TX_ORDINAL_ROW_BYTES,
+        ) {
+            Ok(Some((last, _))) => format::decode_tx_ordinal_key(&last)
+                .filter(|last| *last >= low)
+                .ok_or_else(|| malformed("tx ordinal key"))?,
+            Ok(None) => return Err(malformed("tx ordinal range")),
+            Err(bitcoin_rs_storage::BoundedReadError::Unsupported) => u32::MAX,
+            Err(error) => return Err(bounded_history_error(error)),
+        };
+        Ok(Some((low, high)))
     }
 
     fn history_rows(
@@ -1337,18 +1415,11 @@ fn encoded_bytes(scan: &PrefixScan) -> usize {
     })
 }
 
-// PRJ-07
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct RecordPage {
     pub(crate) rows: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) complete: bool,
-}
-
-fn record_limit() -> PrefixScanLimit {
-    PrefixScanLimit {
-        max_rows: RECORD_ROW_LIMIT,
-        max_bytes: usize::MAX,
-    }
 }
 
 fn increment_be(bytes: &mut [u8]) -> bool {
@@ -1362,140 +1433,103 @@ fn increment_be(bytes: &mut [u8]) -> bool {
     false
 }
 
-enum FundingResume {
-    Fresh,
-    SamePrefix(u32),
-    NextPrefix,
-}
-
-fn funding_resume_bound(resume: Option<([u8; 8], u32)>, prefix: [u8; 8]) -> FundingResume {
-    let Some((cursor_prefix, cursor_height)) = resume else {
-        return FundingResume::Fresh;
-    };
-    if prefix != cursor_prefix {
-        return FundingResume::Fresh;
-    }
-    match cursor_height.checked_sub(1) {
-        Some(bound) => FundingResume::SamePrefix(bound),
-        None => FundingResume::NextPrefix,
-    }
-}
-
 impl SegmentSnapshot<'_> {
     // PRJ-07
-    pub(crate) fn funding_record_page(
+    pub(crate) fn visit_funding_records<E: From<IndexError>>(
         &self,
         after: Option<&[u8]>,
-        limit: PrefixScanLimit,
-    ) -> Result<RecordPage, IndexError> {
-        let scopes = self.scopes(IndexCapability::ScriptHistory);
-        let resume: Option<([u8; 8], u32)> = after.and_then(|after| {
-            let prefix: [u8; 8] = after.get(..8)?.try_into().ok()?;
-            let height: [u8; 4] = after.get(8..)?.try_into().ok()?;
-            Some((prefix, crate::types::decode_history_height(height)))
-        });
+        mut emit: impl FnMut(&[u8], Vec<u8>) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
         let mut start = [0_u8; 32];
-        if let Some(after) = after {
-            start[..8].copy_from_slice(&after[..8]);
+        let mut bound = u32::MAX;
+        if let Some(cursor) = after {
+            let (prefix, height) = cursor
+                .split_at_checked(8)
+                .ok_or_else(|| malformed("funding record cursor"))?;
+            let height = crate::types::decode_history_height(
+                height
+                    .try_into()
+                    .map_err(|_| malformed("funding record cursor"))?,
+            );
+            start[..8].copy_from_slice(prefix);
+            if let Some(older) = height.checked_sub(1) {
+                bound = older;
+            } else if !increment_be(&mut start[..8]) {
+                return Ok(());
+            }
         }
-        let mut page = RecordPage::default();
-        let mut bytes = 0_usize;
-        loop {
-            let Some(first) = self.next_script_hash(scopes, start)? else {
-                page.complete = true;
-                return Ok(page);
+        let scopes = self.scopes(IndexCapability::ScriptHistory);
+        let mut heads = BinaryHeap::with_capacity(scopes.len());
+        for (index, scope) in scopes.iter().enumerate() {
+            let from = format::encode_script_dict_key(scope.segment_id(), &start);
+            if let Some(head) = self.script_head(index, &scope.prefix(), &from)? {
+                heads.push(Reverse(head));
+            }
+        }
+        while let Some(Reverse(first)) = heads.peek() {
+            let prefix: [u8; 8] = std::array::from_fn(|i| first.hash[i]);
+            let stream_start = if prefix == start[..8] {
+                bound
+            } else {
+                u32::MAX
             };
-            let mut prefix = [0_u8; 8];
-            prefix.copy_from_slice(&first[..8]);
-            let (stream_start, seeking) = match funding_resume_bound(resume, prefix) {
-                FundingResume::Fresh => (u32::MAX, false),
-                FundingResume::SamePrefix(bound) => (bound, true),
-                FundingResume::NextPrefix => {
-                    if !increment_be(&mut prefix) {
-                        page.complete = true;
-                        return Ok(page);
-                    }
-                    start = [0_u8; 32];
-                    start[..8].copy_from_slice(&prefix);
-                    continue;
-                }
-            };
-            let mut merger = FundingPrefix::new(self, scopes, prefix, stream_start)?;
-            let skip_before = if seeking { None } else { after };
+            let mut merger = FundingPrefix::new(self, &mut heads, prefix, stream_start)?;
             while let Some((height, occurrences)) = merger.next_height()? {
-                let mut key = prefix.to_vec();
-                key.extend_from_slice(&crate::types::encode_history_height(height));
-                if skip_before.is_some_and(|after| key.as_slice() <= after) {
-                    continue;
+                let mut key = [0; crate::HASH_PREFIX_ROW_SIZE];
+                key[..prefix.len()].copy_from_slice(&prefix);
+                key[prefix.len()..].copy_from_slice(&crate::types::encode_history_height(height));
+                if emit(&key, ScriptHistoryOccurrence::encode_all(&occurrences))?.is_break() {
+                    return Ok(());
                 }
-                let value = ScriptHistoryOccurrence::encode_all(&occurrences);
-                let row_bytes = key.len().saturating_add(value.len());
-                if !page.rows.is_empty()
-                    && (page.rows.len() >= limit.max_rows
-                        || bytes.saturating_add(row_bytes) > limit.max_bytes)
-                {
-                    return Ok(page);
-                }
-                bytes = bytes.saturating_add(row_bytes);
-                page.rows.push((key, value));
             }
-            if !increment_be(&mut prefix) {
-                page.complete = true;
-                return Ok(page);
-            }
-            start = [0_u8; 32];
-            start[..8].copy_from_slice(&prefix);
         }
+        Ok(())
     }
 
     // PRJ-07
-    pub(crate) fn spending_record_page(
+    pub(crate) fn visit_spending_records<E: From<IndexError>>(
         &self,
         after: Option<&[u8]>,
-        limit: PrefixScanLimit,
-    ) -> Result<RecordPage, IndexError> {
+        budget: PrefixScanLimit,
+        mut emit: impl FnMut(&[u8], Vec<u8>) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
         let scopes = self.scopes(IndexCapability::ScriptHistory);
         if after.is_some_and(|cursor| cursor.len() != SPENDING_RECORD_KEY_LEN) {
-            return Err(malformed("spending record cursor"));
+            return Err(malformed("spending record cursor").into());
         }
+        let row_bytes = SPENDING_RECORD_KEY_LEN + size_of::<TxPosition>();
+        let prefetch = budget
+            .max_rows
+            .min(budget.max_bytes.div_ceil(row_bytes))
+            .div_ceil(scopes.len().max(1))
+            .clamp(1, TX_DIR_CHUNK_ROWS);
         let mut streams: Vec<SpendRowStream> = scopes
             .iter()
-            .map(|&scope| SpendRowStream::new(scope, after))
+            .map(|&scope| SpendRowStream::new(scope, after, prefetch))
             .collect();
-        let mut page = RecordPage::default();
-        let mut bytes = 0_usize;
-        loop {
-            for stream in &mut streams {
-                stream.refill(self.kv.as_ref())?;
+        let mut heads = BinaryHeap::with_capacity(streams.len());
+        for (index, stream) in streams.iter_mut().enumerate() {
+            if let Some(head) = stream.next(self.kv.as_ref(), index)? {
+                heads.push(Reverse(head));
             }
-            let mut next: Option<[u8; SPENDING_RECORD_KEY_LEN]> = None;
-            for stream in &streams {
-                if let Some((key, _)) = stream.rows.front() {
-                    let identity = spend_identity(key)?;
-                    next = Some(next.map_or(identity, |current| current.min(identity)));
-                }
-            }
-            let Some(identity) = next else {
-                page.complete = true;
-                return Ok(page);
-            };
+        }
+        while let Some(Reverse(first)) = heads.peek() {
+            let identity = first.identity;
             let mut positions = Vec::new();
-            for stream in &mut streams {
-                loop {
-                    stream.refill(self.kv.as_ref())?;
-                    let same = match stream.rows.front() {
-                        Some((key, _)) => spend_identity(key)? == identity,
-                        None => false,
-                    };
-                    if !same {
-                        break;
-                    }
-                    let Some((key, value)) = stream.rows.pop_front() else {
-                        break;
-                    };
-                    if let Some(position) = self.spend_position(stream.scope, &key, &value)? {
-                        positions.push(position);
-                    }
+            while let Some(mut top) = heads.peek_mut() {
+                let Reverse(head) = &*top;
+                if head.identity != identity {
+                    break;
+                }
+                let stream = &mut streams[head.stream];
+                let (key, value) = &head.row;
+                if let Some(position) = self.spend_position(stream.scope, key, value)? {
+                    positions.push(position);
+                }
+                if let Some(next) = stream.next(self.kv.as_ref(), head.stream)? {
+                    *top = Reverse(next);
+                } else {
+                    PeekMut::pop(top);
                 }
             }
             if positions.is_empty() || after.is_some_and(|cursor| identity.as_slice() <= cursor) {
@@ -1503,66 +1537,39 @@ impl SegmentSnapshot<'_> {
             }
             positions.sort_unstable();
             positions.dedup();
-            let value = TxPositionValue::encode(&positions);
-            bytes = bytes.saturating_add(identity.len().saturating_add(value.len()));
-            page.rows.push((identity.to_vec(), value));
-            if page.rows.len() >= limit.max_rows || bytes >= limit.max_bytes {
-                return Ok(page);
+            if emit(&identity, TxPositionValue::encode(&positions))?.is_break() {
+                break;
             }
         }
+        Ok(())
     }
 
-    fn next_script_hash(
+    fn script_head(
         &self,
-        scopes: &[Scope],
-        start: [u8; 32],
-    ) -> Result<Option<[u8; 32]>, IndexError> {
-        let mut least: Option<[u8; 32]> = None;
-        for &scope in scopes {
-            let mut from = scope.prefix().to_vec();
-            from.extend_from_slice(&start);
-            let scan = self.kv.scan_prefix_from_bounded(
+        scope_index: usize,
+        prefix: &[u8],
+        from: &[u8],
+    ) -> Result<Option<ScriptHead>, IndexError> {
+        let Some((key, value)) = self
+            .kv
+            .first_prefix_from_bounded(
                 ColumnFamily::ScriptDict,
-                &scope.prefix(),
-                &from,
-                PrefixScanLimit {
-                    max_rows: 1,
-                    max_bytes: usize::MAX,
-                },
-            )?;
-            for (key, _) in scan.rows {
-                let (_, hash) = format::decode_script_dict_key(&key)
-                    .ok_or_else(|| malformed("script_dict key"))?;
-                least = Some(least.map_or(hash, |current| current.min(hash)));
-            }
-        }
-        Ok(least)
-    }
-
-    fn scripts_with_prefix(
-        &self,
-        scopes: &[Scope],
-        prefix: [u8; 8],
-    ) -> Result<Vec<ScriptHash>, IndexError> {
-        let mut hashes = Vec::new();
-        for &scope in scopes {
-            let mut scoped = scope.prefix().to_vec();
-            scoped.extend_from_slice(&prefix);
-            let scan = self.scan(ColumnFamily::ScriptDict, &scoped, record_limit())?;
-            if !scan.complete {
-                return Err(malformed(
-                    "script dictionary prefix exceeds the reader bound",
-                ));
-            }
-            for (key, _) in scan.rows {
-                let (_, hash) = format::decode_script_dict_key(&key)
-                    .ok_or_else(|| malformed("script_dict key"))?;
-                hashes.push(ScriptHash::from_byte_array(hash));
-            }
-        }
-        hashes.sort_unstable();
-        hashes.dedup();
-        Ok(hashes)
+                prefix,
+                from,
+                format::SCRIPT_DICT_KEY_LEN + format::SCRIPT_DICT_VALUE_LEN,
+            )
+            .map_err(bounded_history_error)?
+        else {
+            return Ok(None);
+        };
+        let (_, hash) =
+            format::decode_script_dict_key(&key).ok_or_else(|| malformed("script_dict key"))?;
+        Ok(Some(ScriptHead {
+            hash,
+            scope_index,
+            script_id: format::decode_script_dict_value(&value),
+            prefix_rows: 1,
+        }))
     }
 
     fn spend_position(
@@ -1593,6 +1600,53 @@ impl SegmentSnapshot<'_> {
 
 #[cfg(test)]
 impl SegmentSnapshot<'_> {
+    pub(crate) fn funding_record_page(
+        &self,
+        after: Option<&[u8]>,
+        limit: PrefixScanLimit,
+    ) -> Result<RecordPage, IndexError> {
+        let mut page = RecordPage {
+            complete: true,
+            ..Default::default()
+        };
+        let mut bytes = 0_usize;
+        self.visit_funding_records::<IndexError>(after, |key, value| {
+            let next = bytes.saturating_add(key.len()).saturating_add(value.len());
+            if !page.rows.is_empty()
+                && (page.rows.len() >= limit.max_rows || next > limit.max_bytes)
+            {
+                page.complete = false;
+                return Ok(ControlFlow::Break(()));
+            }
+            bytes = next;
+            page.rows.push((key.to_vec(), value));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(page)
+    }
+
+    pub(crate) fn spending_record_page(
+        &self,
+        after: Option<&[u8]>,
+        limit: PrefixScanLimit,
+    ) -> Result<RecordPage, IndexError> {
+        let mut page = RecordPage {
+            complete: true,
+            ..Default::default()
+        };
+        let mut bytes = 0_usize;
+        self.visit_spending_records::<IndexError>(after, limit, |key, value| {
+            bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
+            page.rows.push((key.to_vec(), value));
+            if page.rows.len() >= limit.max_rows || bytes >= limit.max_bytes {
+                page.complete = false;
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(page)
+    }
+
     pub(crate) fn tx_answer_for_test(
         &self,
         txid: &Txid,
@@ -1665,6 +1719,10 @@ mod tests {
 
     impl KvSnapshot for CountingSnapshot {
         fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.reads
+                .lock()
+                .expect("read log")
+                .push((cf.index(), key.to_vec()));
             Ok(self
                 .rows
                 .get(&cf.index())
@@ -1677,6 +1735,10 @@ mod tests {
             key: &[u8],
             max_bytes: usize,
         ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.reads
+                .lock()
+                .expect("read log")
+                .push((cf.index(), key.to_vec()));
             let value = self.rows.get(&cf.index()).and_then(|rows| rows.get(key));
             if let Some(value) = value.filter(|value| value.len() > max_bytes) {
                 return Err(bitcoin_rs_storage::BoundedReadError::Limit {
@@ -1695,6 +1757,12 @@ mod tests {
             max_bytes: usize,
         ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
         {
+            if cf == ColumnFamily::ScriptDict {
+                self.reads
+                    .lock()
+                    .expect("read log")
+                    .push((cf.index(), prefix.to_vec()));
+            }
             let row = self
                 .rows
                 .get(&cf.index())
@@ -1765,6 +1833,12 @@ mod tests {
                         rows,
                         complete: false,
                     });
+                }
+                if cf == ColumnFamily::SpendDir {
+                    self.reads
+                        .lock()
+                        .expect("read log")
+                        .push((cf.index(), key.clone()));
                 }
                 rows.push((key.clone(), value.clone()));
             }
@@ -2009,6 +2083,99 @@ mod tests {
             .expect("spending record page after the cursor");
         assert!(rest.complete);
         assert!(rest.rows.is_empty());
+    }
+
+    // PRJ-07
+    #[test]
+    fn spending_page_bounds_prefetch_without_splitting_one_identity() {
+        let mut scopes = Vec::new();
+        let mut directory = BTreeMap::new();
+        let mut spends = BTreeMap::new();
+        let mut expected = Vec::new();
+        for height in 0..8_u32 {
+            let segment_id = u64::from(height) + 1;
+            scopes.push(Scope::Sealed {
+                segment_id,
+                coverage: Coverage {
+                    first_height: height,
+                    last_height: height,
+                    last_hash: [0; 32],
+                },
+            });
+            let prefix = u64::from(height).to_be_bytes();
+            let mut positions = Vec::new();
+            for ordinal in 0..4 {
+                let offset = 80 + ordinal * 120;
+                directory.insert(
+                    format::encode_tx_ordinal_key(segment_id, ordinal).to_vec(),
+                    ordinal_value(&txid(height * 4 + ordinal), height, offset, 120),
+                );
+                positions.push(TxPosition::new(offset, 120));
+            }
+            for vout in 0..4_u32 {
+                let count: u8 = if vout == 0 { 4 } else { 1 };
+                for ordinal in 0..count {
+                    spends.insert(
+                        format::encode_spend_dir_key(&format::SpendDirKey {
+                            gen_id: segment_id,
+                            txid_prefix: prefix,
+                            vout,
+                            spending_height: height,
+                            spending_ordinal: u32::from(ordinal),
+                        })
+                        .to_vec(),
+                        Vec::new(),
+                    );
+                }
+                let mut key = prefix.to_vec();
+                key.extend_from_slice(&vout.to_be_bytes());
+                key.extend_from_slice(&height.to_be_bytes());
+                expected.push((
+                    key,
+                    TxPositionValue::encode(&positions[..usize::from(count)]),
+                ));
+            }
+        }
+        let reads = CapturedReads::default();
+        let kv = Box::new(CountingSnapshot {
+            rows: BTreeMap::from([
+                (ColumnFamily::TxDir.index(), directory),
+                (ColumnFamily::SpendDir.index(), spends),
+            ]),
+            scans: Arc::default(),
+            reads: Arc::clone(&reads),
+        });
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(scopes);
+        let snapshot = SegmentSnapshot { kv, published };
+        let limit = PrefixScanLimit {
+            max_rows: 1,
+            max_bytes: usize::MAX,
+        };
+        let mut cursor = None;
+        for row in expected {
+            let page = snapshot
+                .spending_record_page(cursor.as_deref(), limit)
+                .expect("one spend group");
+            assert_eq!(page.rows, std::slice::from_ref(&row));
+            if cursor.is_none() {
+                let fetched = reads
+                    .lock()
+                    .expect("read log")
+                    .iter()
+                    .filter(|(cf, key)| {
+                        *cf == ColumnFamily::SpendDir.index()
+                            && key.len() == format::SPEND_DIR_KEY_LEN
+                    })
+                    .count();
+                assert!(fetched <= 16, "{fetched} spend rows for one group");
+            }
+            cursor = Some(row.0);
+        }
+        let end = snapshot
+            .spending_record_page(cursor.as_deref(), limit)
+            .expect("exhausted");
+        assert!(end.complete && end.rows.is_empty());
     }
 
     // IDX-02, IDX-12
@@ -2378,6 +2545,196 @@ mod tests {
             byte_paged, expected,
             "byte-budget pages must rebuild the full sequence"
         );
+    }
+
+    // PRJ-08
+    #[test]
+    fn funding_page_visits_each_script_dictionary_row_once() {
+        let mut scopes = Vec::new();
+        let mut dict = BTreeMap::new();
+        let mut directory = BTreeMap::new();
+        let mut postings = BTreeMap::new();
+        let mut expected = BTreeMap::new();
+        for height in 0..8u32 {
+            let segment = u64::from(height) + 1;
+            scopes.push(Scope::Sealed {
+                segment_id: segment,
+                coverage: Coverage {
+                    first_height: height,
+                    last_height: height,
+                    last_hash: [0; 32],
+                },
+            });
+            directory.insert(
+                format::encode_tx_ordinal_key(segment, 0).to_vec(),
+                ordinal_value(&txid(height), height, 80, 120),
+            );
+            for id in 0..4u32 {
+                let rank = u8::try_from(id * 8 + height).expect("32 scripts");
+                let hash = [if rank == 31 { u8::MAX } else { rank }; 32];
+                dict.insert(
+                    format::encode_script_dict_key(segment, &hash).to_vec(),
+                    format::encode_script_dict_value(id).to_vec(),
+                );
+                postings.insert(
+                    format::encode_script_post_chunk_key(segment, id, 0).to_vec(),
+                    format::encode_posting_items(&[format::PostingItem {
+                        delta_ordinal: 0,
+                        flags: ScriptHistoryOccurrence::FUNDING,
+                    }]),
+                );
+                let mut key = hash[..8].to_vec();
+                key.extend_from_slice(&(!height).to_be_bytes());
+                let value = ScriptHistoryOccurrence::encode_all(&[ScriptHistoryOccurrence {
+                    scripthash: ScriptHash::from_byte_array(hash),
+                    txid: txid(height),
+                    position: TxPosition::new(80, 120),
+                    flags: ScriptHistoryOccurrence::FUNDING,
+                }]);
+                expected.insert(key, value);
+            }
+        }
+        let max_reads = dict.len() + scopes.len();
+        let reads = CapturedReads::default();
+        let kv = Box::new(CountingSnapshot {
+            rows: BTreeMap::from([
+                (ColumnFamily::ScriptDict.index(), dict),
+                (ColumnFamily::TxDir.index(), directory),
+                (ColumnFamily::ScriptPost.index(), postings),
+            ]),
+            scans: Arc::default(),
+            reads: Arc::clone(&reads),
+        });
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(scopes);
+        let snapshot = SegmentSnapshot { kv, published };
+        let page = snapshot
+            .funding_record_page(None, unlimited_scan())
+            .expect("all scripts");
+        assert!(page.complete);
+        assert_eq!(page.rows, expected.into_iter().collect::<Vec<_>>());
+        let lookups = reads
+            .lock()
+            .expect("read log")
+            .iter()
+            .filter(|(cf, _)| *cf == ColumnFamily::ScriptDict.index())
+            .count();
+        assert!(
+            lookups <= max_reads,
+            "{lookups} dictionary reads, expected at most {max_reads}"
+        );
+        for (i, (key, _)) in page.rows.iter().enumerate() {
+            let rest = snapshot
+                .funding_record_page(Some(key), unlimited_scan())
+                .expect("resume");
+            assert!(rest.complete);
+            assert_eq!(rest.rows, page.rows[i + 1..]);
+        }
+    }
+
+    fn sealed_script(last_ordinal: u32) -> (SegmentSnapshot<'static>, ScriptHash, CapturedReads) {
+        let script = ScriptHash::from_byte_array([0x51; 32]);
+        let dict = BTreeMap::from([(
+            format::encode_script_dict_key(1, &script.to_byte_array()).to_vec(),
+            format::encode_script_dict_value(5).to_vec(),
+        )]);
+        let directory = (7..=last_ordinal)
+            .map(|ordinal| {
+                (
+                    format::encode_tx_ordinal_key(1, ordinal).to_vec(),
+                    ordinal_value(&txid(ordinal), 34 + ordinal, 80, 120),
+                )
+            })
+            .collect();
+        let postings = [7, 9].map(|base| {
+            (
+                format::encode_script_post_chunk_key(1, 5, base).to_vec(),
+                format::encode_posting_items(&[format::PostingItem {
+                    delta_ordinal: 0,
+                    flags: ScriptHistoryOccurrence::FUNDING,
+                }]),
+            )
+        });
+        let reads = CapturedReads::default();
+        let kv = Box::new(CountingSnapshot {
+            rows: BTreeMap::from([
+                (ColumnFamily::ScriptDict.index(), dict),
+                (ColumnFamily::TxDir.index(), directory),
+                (ColumnFamily::ScriptPost.index(), BTreeMap::from(postings)),
+            ]),
+            scans: Arc::default(),
+            reads: Arc::clone(&reads),
+        });
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(vec![Scope::Sealed {
+            segment_id: 1,
+            coverage: Coverage {
+                first_height: 41,
+                last_height: 43,
+                last_hash: [0; 32],
+            },
+        }]);
+        (SegmentSnapshot { kv, published }, script, reads)
+    }
+
+    // PRJ-07
+    #[test]
+    fn full_script_history_reads_only_referenced_ordinals() {
+        let (snapshot, script, reads) = sealed_script(9);
+        let ordinal_reads = || {
+            std::mem::take(&mut *reads.lock().expect("read log"))
+                .into_iter()
+                .filter_map(|(cf, key)| (cf == ColumnFamily::TxDir.index()).then_some(key))
+                .collect::<Vec<_>>()
+        };
+        let expected = [9, 7].map(|ordinal| format::encode_tx_ordinal_key(1, ordinal).to_vec());
+        let full = snapshot
+            .funding_rows_from(script, 43, unlimited_scan())
+            .expect("full history");
+        assert!(full.complete);
+        assert_eq!(
+            full.rows
+                .iter()
+                .map(|row| crate::types::decode_height(row.row.height))
+                .collect::<Vec<_>>(),
+            [43, 41]
+        );
+        assert_eq!(ordinal_reads(), expected);
+        let page = snapshot
+            .funding_record_page(None, unlimited_scan())
+            .expect("first page");
+        assert!(page.complete);
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(ordinal_reads(), expected);
+        let older = snapshot
+            .funding_rows_from(script, 42, unlimited_scan())
+            .expect("partial history");
+        assert!(older.complete);
+        assert_eq!(older.rows.len(), 1);
+        assert_eq!(older.rows[0].value, full.rows[1].value);
+        let probes = ordinal_reads();
+        assert!(
+            probes.len() <= 4,
+            "{} ordinal reads for three rows",
+            probes.len()
+        );
+        assert!(probes.iter().all(|key| {
+            format::decode_tx_ordinal_key(key).is_some_and(|ordinal| (7..=9).contains(&ordinal))
+        }));
+    }
+
+    // PRJ-07
+    #[test]
+    fn full_script_history_rejects_a_posting_above_the_last_stored_ordinal() {
+        let (snapshot, script, _) = sealed_script(8);
+        assert!(matches!(
+            snapshot.funding_rows(script, unlimited_scan()),
+            Err(IndexError::Storage(StorageError::IncompatibleData(_)))
+        ));
+        assert!(matches!(
+            snapshot.funding_record_page(None, unlimited_scan()),
+            Err(IndexError::Storage(StorageError::IncompatibleData(_)))
+        ));
     }
 
     // PRJ-07
