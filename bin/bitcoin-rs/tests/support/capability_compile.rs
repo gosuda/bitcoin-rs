@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::support::TestError;
@@ -7,14 +7,18 @@ use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value};
 
 pub(super) struct ProductionConsumer {
     directory: tempfile::TempDir,
+    package: &'static str,
+}
+
+fn messages(output: &Output) -> Result<Vec<Value>> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| sonic_rs::from_str(line).map_err(Into::into))
+        .collect()
 }
 
 impl ProductionConsumer {
-    pub(super) fn with_node(root: &Path) -> Result<Self> {
-        Self::new(root)
-    }
-
-    pub(super) fn new(root: &Path) -> Result<Self> {
+    pub(super) fn new(root: &Path, package: &'static str) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let execution = sonic_rs::to_string(&root.join("crates/chain"))?;
         let wire = sonic_rs::to_string(&root.join("crates/p2p"))?;
@@ -25,7 +29,7 @@ impl ProductionConsumer {
             directory.path().join("Cargo.toml"),
             format!(
                 r#"[package]
-name = "capability-consumer"
+name = "{package}"
 version = "0.0.0"
 edition = "2024"
 
@@ -44,11 +48,11 @@ bitcoin-rs-node = {{ path = {node}, default-features = false }}
             ),
         )?;
         std::fs::copy(root.join("Cargo.lock"), directory.path().join("Cargo.lock"))?;
-        Ok(Self { directory })
+        Ok(Self { directory, package })
     }
 
     pub(super) fn with_fixture_owners(root: &Path) -> Result<Self> {
-        let consumer = Self::new(root)?;
+        let consumer = Self::new(root, "capability-fixtures")?;
         let serving = sonic_rs::to_string(&root.join("crates/wire"))?;
         let path = consumer.directory.path().join("Cargo.toml");
         let mut manifest = std::fs::read_to_string(&path)?;
@@ -59,24 +63,26 @@ bitcoin-rs-node = {{ path = {node}, default-features = false }}
         Ok(consumer)
     }
 
-    fn check(&self, source: &str, locked: bool) -> Result<Output> {
-        std::fs::write(self.directory.path().join("src/lib.rs"), source)?;
-        let target = self.directory.path().join("target");
+    fn cargo(&self, action: &str) -> Command {
+        let target = std::env::var_os("BITCOIN_RS_G17_TARGET")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| self.directory.path().join("target"));
         let mut command = Command::new(env!("CARGO"));
         command
             .current_dir(self.directory.path())
             .env("CARGO_BUILD_BUILD_DIR", &target)
-            .args([
-                "check",
-                "--offline",
-                "--no-default-features",
-                "--lib",
-                "--message-format=json",
-                "--manifest-path",
-            ])
+            .args([action, "--offline", "--manifest-path"])
             .arg(self.directory.path().join("Cargo.toml"))
             .arg("--target-dir")
-            .arg(&target);
+            .arg(target);
+        command
+    }
+
+    fn check(&self, source: &str, locked: bool) -> Result<Output> {
+        std::fs::write(self.directory.path().join("src/lib.rs"), source)?;
+        let mut command = self.cargo("check");
+        command.args(["--no-default-features", "--lib", "--message-format=json"]);
         if locked {
             command.arg("--locked");
         }
@@ -91,6 +97,25 @@ bitcoin-rs-node = {{ path = {node}, default-features = false }}
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let messages = messages(&output)?;
+        assert!(
+            messages.iter().any(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == "capability_consumer"
+                    && message["fresh"].as_bool() == Some(false)
+            }),
+            "Cargo did not compile the read control for {}",
+            self.package
+        );
+        let cleaned = self
+            .cargo("clean")
+            .args(["--locked", "--package", self.package])
+            .output()?;
+        assert!(
+            cleaned.status.success(),
+            "cannot remove the read control before testing denied access:\n{}",
+            String::from_utf8_lossy(&cleaned.stderr)
+        );
         Ok(())
     }
 
@@ -100,10 +125,7 @@ bitcoin-rs-node = {{ path = {node}, default-features = false }}
             !output.status.success(),
             "production consumer can access `{member}`"
         );
-        let messages = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(sonic_rs::from_str::<Value>)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let messages = messages(&output)?;
         let errors: Vec<_> = messages
             .iter()
             .filter(|message| {
