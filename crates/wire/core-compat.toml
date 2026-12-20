@@ -106,6 +106,12 @@ archive = "bitcoin-31.1-win64.zip"
 archive_sha256 = "c99ef173471c58e6766d9eebd12e6c35349082eeed3939bc99eed58ef57db587"
 bitcoind_sha256 = "f79eeb94e1379986df9f7be4c78c8fc8e18dc9be64a31cbaa8acad249d3db77a"
 
+[[reference.release.platforms]]
+target = "aarch64-linux-gnu"
+archive = "bitcoin-31.1-aarch64-linux-gnu.tar.gz"
+archive_sha256 = "dcf1873f2208ba4f962f3398d47e154c39c0084be8f4553e05c940d0ace3d004"
+bitcoind_sha256 = "1b279e038691c10e30d9c99a071ff967439020c4352e8ea3b156fb6b03751f83"
+
 # Replay corpora, pinned by stop identity. `manifest_sha256` is produced when
 # the corpus archive is exported; until then it stays ABSENT (a placeholder
 # digest would be an invented one, so the loader reports the corpus as
@@ -144,9 +150,9 @@ jar_sha256 = "e5223915507b65cc5f1638bd037ede60f8a4fc1644aff46355779f9b05df9262"
 reference_settings = ["-acceptnonstdtxn=0", "-minrelaytxfee=0.00001000", "-incrementalrelayfee=0.00001000", "-dustrelayfee=0.00003000", "-datacarriersize=83"]
 process_gate = "overhaul_process_harness::policy_cases"
 unsupported = [
-  "submitpackage supports singletons and 1p1c CPFP only; wider packages, replacement and capacity eviction are explicitly refused. Esplora /txs/package remains 404. Native consensus/script and numeric rejection details remain deviations.",
+  "submitpackage accepts singletons and child-with-parents packages of up to 25 transactions, with independent parents first. Singletons use single-transaction replacement rules. Package replacement covers only 1p1c direct conflicts and eligible TRUC siblings, not multi-parent packages. Esplora /txs/package remains 404.",
   "Core transient non-optimal SFL diagrams, its randomized work-budget decisions and tie ordering are not emulated by the exact closure solver; adversarial/churn parity remains unverified.",
-  "Core allocator-based capacity is not implemented; pool capacity, the rolling minimum fee, and post-block decay are measured against pool total virtual size, while each eviction trim bump derives from the removed chunk's own modified fee and charged weight (rbf::trim_bump).",
-  "Core speculative insert-and-trim failure side effects are not reproduced; candidate refusal is atomic.",
+  "Capacity eviction uses indexed chunks. Capacity and post-block rolling fee decay use the node's dynamic memory estimate, not Core's allocator accounting. Trim bumps use the removed chunk's modified fee and charged weight (rbf::trim_bump).",
+  "A refused admission does not insert then trim the candidate as Core can. Earlier individual successes in submitpackage are not rolled back.",
   "Generic consensus/script details, missing-input/max-fee numeric codes and CompactSize-inclusive nulldata accounting retain local behavior."
 ]

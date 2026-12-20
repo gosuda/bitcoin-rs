@@ -49,7 +49,17 @@ from ibd_bench import (  # noqa: E402
 )
 from test_evidence import skip_unless_tempdir_publishable  # noqa: E402
 
-_CHATTY_NODE = '''import http.server, json, sys, threading
+_FULL_VALIDATION = """import argparse
+parser = argparse.ArgumentParser(allow_abbrev=False)
+validation = parser.add_mutually_exclusive_group(required=True)
+validation.add_argument("--validation-mode", choices=["full"])
+validation.add_argument("--assume-valid-height")
+settings, _ = parser.parse_known_args()
+if settings.validation_mode != "full":
+    parser.error("replay requires full validation")
+"""
+
+_CHATTY_NODE = _FULL_VALIDATION + '''import http.server, json, sys, threading
 args = sys.argv[1:]
 assert "--v2transport=false" in args
 rpc = args[args.index("--rpc-bind") + 1].rsplit(":", 1)
@@ -65,7 +75,7 @@ class Rpc(http.server.BaseHTTPRequestHandler):
             self.server.auth_rejected = True
             self.send_error(401, "private RPC challenge")
             return
-        body = json.dumps({"result": {"blocks": 0, "bestblockhash": TIP}, "error": None}).encode()
+        body = json.dumps({"result": {"blocks": globals().get("HEIGHT", 0), "bestblockhash": TIP}, "error": None}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -115,16 +125,20 @@ def _sample_report(
     blocks_per_sec: float = 320.0,
     rss_bytes: int = 64 * 1024 * 1024,
 ) -> dict[str, object]:
+    revision = {"source": "binary-build", "commit": "ab" * 20, "branch": "dev", "dirty": False}
     return {
         "schema": CAMPAIGN_SCHEMA,
-        "revision": {"commit": "abc123", "branch": "dev", "dirty": False},
+        "revision": revision.copy(),
+        "harness_binary_sha256": "78" * 32,
         "harness_result": {
             "schema": "ibd-harness-result-v1",
+            "revision": revision,
             "backend": backend,
             "dbcache_mb": dbcache_mb,
             "delivery": "in-order",
             "peers": 4,
             "toolchain": {
+                "source_commit": revision["commit"], "opt_level": "3",
                 "profile": "release", "features": "test-seam", "allocator": "system",
                 "rustc_version": "rustc 1.99.0", "os": "linux", "os_release": "6.8", "arch": "x86_64",
             },
@@ -133,6 +147,7 @@ def _sample_report(
                 {
                     "mode": "local-indexed",
                     "identity": {
+                        "binary_sha256": "78" * 32,
                         "config_sha256": "12" * 32, "hardware": "CPU x8", "durability": "atomic-batch",
                     },
                     "corpus": {
@@ -202,6 +217,7 @@ def _hanging_binary_source(pid_file: Path) -> str:
         "import hashlib, json, os, subprocess, sys, time\n"
         "from pathlib import Path\n"
         f"PID_FILE = {str(pid_file)!r}\n"
+        f"{_FULL_VALIDATION}"
         "if '--benchmark-identity' in sys.argv:\n"
         "    print(json.dumps({\n"
         "        'identity': {\n"
@@ -387,6 +403,172 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                         )
                     )
 
+    def test_equal_reports_cannot_hide_an_empty_or_inconsistent_measured_range(self) -> None:
+        for start, stop, count in (
+            (0, 0, 0), (3, 3, 0), (3, 2, 1), (0, 3, 4), (1, 3, 1), (1, 2, True),
+        ):
+            with self.subTest(start=start, stop=stop, count=count):
+                wrapped = _sample_report()
+                raw = wrapped["harness_result"]
+                assert isinstance(raw, dict)
+                raw["workloads"][0]["corpus"].update(
+                    start_height=start, stop_height=stop, measured_blocks=count
+                )
+                with self.assertRaises(ContractError):
+                    compare_reports(raw, wrapped)
+                diagnostic, _ = compare_reports(raw, wrapped, allow_unmatched=True)
+                self.assertTrue(diagnostic["diagnostic_unmatched"])
+
+    def test_legacy_count_is_derived_from_each_producers_height_range(self) -> None:
+        legacy = _sample_report()
+        current = _sample_report()
+        harness = current["harness_result"]
+        assert isinstance(harness, dict)
+        harness["workloads"][0]["corpus"]["measured_blocks"] = 64
+        result, _ = compare_reports(legacy, current)
+        self.assertFalse(result["diagnostic_unmatched"])
+
+        raw = _sample_report()["harness_result"]
+        assert isinstance(raw, dict)
+        binary = {**raw, "schema": CAMPAIGN_SCHEMA, "binary_sha256": "78" * 32}
+        corpus = raw["workloads"][0]["corpus"]
+        corpus.update(start_height=100, stop_height=100, measured_blocks=1)
+        legacy_corpus = {k: v for k, v in corpus.items() if k != "measured_blocks"}
+        legacy = {**binary, "workloads": [{**raw["workloads"][0], "corpus": legacy_corpus}]}
+        result, _ = compare_reports(legacy, binary)
+        self.assertFalse(result["diagnostic_unmatched"])
+
+    def test_window_label_cannot_hide_an_empty_replay(self) -> None:
+        raw = _sample_report()["harness_result"]
+        assert isinstance(raw, dict)
+        workload = raw["workloads"][0]
+        workload.update(
+            schema="bitcoin-rs-window-attribution-v1",
+            revision=raw["revision"],
+            toolchain=raw["toolchain"],
+        )
+        workload["corpus"].update(start_height=64, measured_blocks=0)
+        with self.assertRaises(ContractError):
+            compare_reports(raw, raw)
+
+    def test_first_archive_block_counts_only_above_genesis(self) -> None:
+        raw = _sample_report()["harness_result"]
+        assert isinstance(raw, dict)
+        binary = {**raw, "schema": CAMPAIGN_SCHEMA, "binary_sha256": "78" * 32}
+        corpus = raw["workloads"][0]["corpus"]
+        corpus.update(start_height=100, stop_height=100, measured_blocks=1)
+        result, _ = compare_reports(binary, binary)
+        self.assertFalse(result["diagnostic_unmatched"])
+        for start, stop, count in ((0, 0, 0), (100, 100, 0), (100, 101, 1)):
+            with self.subTest(start=start, stop=stop, count=count):
+                corpus.update(start_height=start, stop_height=stop, measured_blocks=count)
+                with self.assertRaises(ContractError):
+                    compare_reports(binary, binary)
+
+    def test_comparison_rejects_a_runner_revision_or_digest_in_place_of_the_harness(self) -> None:
+        for field in ("revision", "harness_binary_sha256"):
+            candidate = _sample_report()
+            if field == "revision":
+                candidate[field] = {
+                    "source": "binary-build", "commit": "de" * 20, "branch": "runner", "dirty": False,
+                }
+            else:
+                candidate[field] = "ef" * 32
+            with self.subTest(field=field):
+                with self.assertRaises(ContractError):
+                    compare_reports(_sample_report(), candidate)
+                result, text = compare_reports(_sample_report(), candidate, allow_unmatched=True)
+                self.assertTrue(result["diagnostic_unmatched"])
+                self.assertIn("WARNING: diagnostic unmatched comparison", text)
+
+    def test_raw_and_wrapped_reports_require_a_coherent_producing_build(self) -> None:
+        for fault in ("missing revision", "wrong source", "wrong executable", "missing compiler"):
+            report = _sample_report()
+            raw = report["harness_result"]
+            assert isinstance(raw, dict)
+            if fault == "missing revision":
+                del raw["revision"]
+            elif fault == "wrong source":
+                raw["toolchain"]["source_commit"] = "cd" * 20
+            elif fault == "wrong executable":
+                raw["workloads"][0]["identity"]["binary_sha256"] = "not a digest"
+            else:
+                del raw["toolchain"]["rustc_version"]
+            for candidate in (raw, report):
+                with self.subTest(fault=fault, schema=candidate["schema"]):
+                    with self.assertRaises(ContractError):
+                        compare_reports(_sample_report(), candidate)
+                    result, _ = compare_reports(_sample_report(), candidate, allow_unmatched=True)
+                    self.assertTrue(result["diagnostic_unmatched"])
+
+    def test_compare_accepts_different_builds_of_the_same_workload(self) -> None:
+        base = _sample_report()
+        candidate = _sample_report()
+        raw = candidate["harness_result"]
+        assert isinstance(raw, dict)
+        raw["revision"].update(commit="de" * 20, branch="HEAD", dirty=True)
+        raw["toolchain"]["source_commit"] = raw["revision"]["commit"]
+        raw["workloads"][0]["identity"]["binary_sha256"] = "ef" * 32
+        candidate["revision"] = raw["revision"].copy()
+        candidate["harness_binary_sha256"] = "ef" * 32
+        for document in (raw, candidate):
+            result, _ = compare_reports(base, document)
+            self.assertFalse(result["diagnostic_unmatched"])
+            self.assertEqual(result["candidate"]["revision"]["commit"], "de" * 20)
+            self.assertEqual(result["baseline"]["revision"]["commit"], "ab" * 20)
+
+    def test_binary_comparison_binds_each_workload_to_its_own_executable(self) -> None:
+        def campaign(digest: str) -> dict[str, object]:
+            raw = _sample_report()["harness_result"]
+            assert isinstance(raw, dict)
+            workload = raw["workloads"][0]
+            return {
+                **raw,
+                "schema": CAMPAIGN_SCHEMA,
+                "binary_sha256": digest,
+                "workloads": [
+                    {
+                        **workload,
+                        "mode": mode,
+                        "identity": {**workload["identity"], "binary_sha256": digest},
+                    }
+                    for mode in ("local-no-index", "p2p-loopback")
+                ],
+            }
+
+        baseline = campaign("ab" * 32)
+        candidate = campaign("cd" * 32)
+        result, _ = compare_reports(baseline, candidate)
+        self.assertFalse(result["diagnostic_unmatched"])
+        self.assertEqual([row["mode"] for row in result["comparisons"]], ["local-no-index", "p2p-loopback"])
+        for fault in ("missing campaign", "missing workload", "mixed build", "malformed digest"):
+            report = campaign("invalid" if fault == "malformed digest" else "cd" * 32)
+            workloads = report["workloads"]
+            assert isinstance(workloads, list)
+            second = workloads[1]["identity"]
+            if fault == "missing campaign":
+                del report["binary_sha256"]
+            elif fault == "missing workload":
+                del second["binary_sha256"]
+            elif fault == "mixed build":
+                second["binary_sha256"] = baseline["binary_sha256"]
+            for left, right in ((report, candidate), (baseline, report)):
+                with self.subTest(fault=fault, arm="baseline" if left is report else "candidate"):
+                    self.assertRaises(ContractError, compare_reports, left, right)
+                    diagnostic, _ = compare_reports(left, right, allow_unmatched=True)
+                    self.assertTrue(diagnostic["diagnostic_unmatched"])
+                    self.assertTrue(any("binary_sha256" in reason for reason in diagnostic["mismatches"]))
+
+    def test_comparison_never_silently_drops_an_unnamed_workload(self) -> None:
+        for mode in (None, "", "  ", 7):
+            report = _sample_report()
+            raw = report["harness_result"]
+            assert isinstance(raw, dict)
+            raw["workloads"].append({**raw["workloads"][0], "mode": mode})
+            for diagnostic in (False, True):
+                with self.subTest(mode=mode, diagnostic=diagnostic), self.assertRaises(ContractError):
+                    compare_reports(_sample_report(), report, allow_unmatched=diagnostic)
+
     def test_duplicate_workload_is_rejected_even_for_diagnostic_comparison(self) -> None:
         candidate = _sample_report()
         workloads = candidate["harness_result"]["workloads"]
@@ -560,10 +742,6 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
                     "ibd_bench._probe_binary_identity",
                     side_effect=[(expected_identity, toolchain, revision, "00" * 32) for revision in revisions],
                 ) as probe,
-                patch(
-                    "ibd_bench._git_revision",
-                    return_value={"commit": "ab" * 20, "branch": "runner", "dirty": False},
-                ),
                 patch("ibd_bench._run_binary_p2p_arm", side_effect=p2p_arm),
             ):
                 for arm in ("control", "candidate"):
@@ -613,6 +791,12 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
         })
         result, _ = compare_reports(*reports)
         self.assertFalse(result["diagnostic_unmatched"])
+        no_level = {**reports[0], "toolchain": reports[0]["toolchain"].copy()}
+        del no_level["toolchain"]["opt_level"]
+        with self.assertRaisesRegex(ContractError, "toolchain.opt_level"):
+            compare_reports(no_level, no_level)
+        diagnostic, _ = compare_reports(no_level, no_level, allow_unmatched=True)
+        self.assertTrue(diagnostic["diagnostic_unmatched"])
         legacy_report = {
             **reports[0],
             "revision": {"commit": "ab" * 20, "branch": "runner", "dirty": False},
@@ -1060,6 +1244,33 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             self.assertIsInstance(rejected.exception.__cause__, PermissionError)
             self.assertNotIn("private RPC challenge", str(rejected.exception))
 
+    def test_a_seed_already_at_the_stop_tip_cannot_claim_a_peer_download(self) -> None:
+        header = b"\x01" * 80
+        tip = double_sha256(header)
+        corpus = ArchiveCorpus(
+            network="regtest", magic=bytes.fromhex("fabfb5da"), genesis_hash_le=tip,
+            blocks_by_hash_le={tip: header}, ordered_hashes_le=[tip], headers_by_height={100: header},
+            ordered_hashes_by_height={100: tip}, heights_by_hash_le={tip: 100},
+            start_height=100, stop_height=100, stop_hash_hex=tip[::-1].hex(),
+            total_payload_bytes=len(header), total_txs=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = Path(tmp) / "seed"
+            seed.mkdir()
+            node = Path(tmp) / "already-synced"
+            node.write_text(
+                f"#!{sys.executable}\nTIP = {corpus.stop_hash_hex!r}\nHEIGHT = 100\n"
+                f"CHATTER_BYTES = 0\nREJECT_FIRST_AUTH = False\nSERVE_METRICS = True\n{_CHATTY_NODE}",
+                encoding="utf-8",
+            )
+            node.chmod(0o700)
+            with self.assertRaisesRegex(ContractError, "served"):
+                _run_binary_p2p_arm(
+                    node, corpus, dbcache_mb=16, backend="rocksdb", txindex=False,
+                    scriptindex="off", blockfilterindex=False, engine=None,
+                    seed_datadir=seed, timeout_s=5.0,
+                )
+
     def test_binary_arm_survives_more_node_output_than_a_pipe_holds(self) -> None:
         genesis = b"\x00" * 80
         genesis_hash = double_sha256(genesis)
@@ -1153,6 +1364,77 @@ storage_writes_total{backend="rocksdb",durability="atomic"} 42
             with self.assertRaises(subprocess.TimeoutExpired):
                 _run_cli([str(stub)], timeout=5)
             self.assertLess(time.monotonic() - started, 30.0)
+
+    def test_prebuilt_run_attributes_the_executable_and_refuses_mixed_builds(self) -> None:
+        from hashlib import sha256
+
+        skip_unless_tempdir_publishable(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = root / "prebuilt"
+            harness.write_text(
+                f"#!{sys.executable}\n"
+                "import hashlib, json, sys\n"
+                "from pathlib import Path\n"
+                "path = Path(__file__)\n"
+                "doc = json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))\n"
+                "digest = hashlib.sha256(path.read_bytes()).hexdigest()\n"
+                "doc['workloads'][0]['identity']['binary_sha256'] = digest\n"
+                "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+                "out.write_text(json.dumps(doc), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            harness.chmod(0o700)
+            raw = _sample_report()["harness_result"]
+            assert isinstance(raw, dict)
+            for case in ("original", "different executable", "missing revision", "window", "window drift", "empty suffix"):
+                with self.subTest(case=case):
+                    payload = raw.copy()
+                    if case == "different executable":
+                        workload = raw["workloads"][0]
+                        other = {**workload["identity"], "binary_sha256": "fe" * 32}
+                        second = {**workload, "mode": "local-no-index", "identity": other}
+                        payload["workloads"] = [workload, second]
+                    elif case == "empty suffix":
+                        workload = raw["workloads"][0]
+                        empty = {**workload["corpus"], "start_height": 64, "measured_blocks": 0}
+                        payload["workloads"] = [{**workload, "corpus": empty}]
+                    elif case == "missing revision":
+                        del payload["revision"]
+                    elif case in ("window", "window drift"):
+                        window = {
+                            "schema": "bitcoin-rs-window-attribution-v1",
+                            "identity": raw["workloads"][0]["identity"],
+                            "revision": raw["revision"],
+                            "toolchain": raw["toolchain"].copy(),
+                        }
+                        if case == "window drift":
+                            window["toolchain"]["opt_level"] = "0"
+                        payload["workloads"] = [window]
+                    harness.with_suffix(".json").write_text(json.dumps(payload), encoding="utf-8")
+                    output = root / f"{case}.json"
+                    result = _run_cli(
+                        [
+                            str(HERE / "ibd_bench.py"),
+                            "run",
+                            "--harness-bin",
+                            str(harness),
+                            "--output",
+                            str(output),
+                        ],
+                        timeout=5,
+                    )
+                    if case not in ("original", "window"):
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertFalse(output.exists())
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    campaign = json.loads(output.read_text(encoding="utf-8"))
+                    self.assertEqual(campaign["revision"], raw["revision"])
+                    self.assertEqual(
+                        campaign["harness_binary_sha256"],
+                        sha256(harness.read_bytes()).hexdigest(),
+                    )
 
     def test_run_command_times_out_a_hung_harness_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

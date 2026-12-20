@@ -58,7 +58,7 @@ fn unknown_schema_epoch_is_rejected() -> TestResult<()> {
     let from_path = source_temp.path();
     let to_path = dest_temp.path().join("converted");
 
-    write_schema_marker(from_path, 9)?;
+    write_schema_marker(from_path, 10)?;
 
     let source_digest_before = recursive_dir_digest(from_path)?;
 
@@ -71,7 +71,7 @@ fn unknown_schema_epoch_is_rejected() -> TestResult<()> {
 
     if output.status.success() {
         return Err(TestError::Assertion(
-            "converter unexpectedly succeeded on unknown epoch 9".into(),
+            "converter unexpectedly succeeded on unknown epoch 10".into(),
         ));
     }
 

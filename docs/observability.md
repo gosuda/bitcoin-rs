@@ -38,10 +38,11 @@ is not attached to Prometheus series as global labels.
 RPC connection isolation (API-34/WF-02) exposes `rpc.connections.active`
 (gauge, admitted live workers), `rpc.connections.rejected_total` (counter,
 connection-budget refusals), and `rpc.http.request_seconds` (histogram).
-The histogram covers the complete request head through body read,
-authentication and response write, including subsequent failures; it excludes idle/head acquisition. The closed `surface`
+The timer starts after the request head is read and covers body read,
+authentication, and response write, including subsequent failures; it excludes
+idle time and head acquisition. The closed `surface`
 label is `shared`, `management`, or `public`; the histogram's closed `route`
-label is `json_rpc`, `rest`, `esplora_public`, `esplora_backend`, or `not_found`.
+label is `json_rpc`, `rest`, `esplora_public`, `esplora_backend`, `health`, or `not_found`.
 `route` records classification before the listener's route policy is checked;
 it includes refused routes. For example, `surface=management, route=rest`
 records a REST request rejected by the management listener with 404.
@@ -85,8 +86,13 @@ That pass runs after it has emptied the receiver.
 `inbound_block_queue_depth` is a post-drain residual, normally near zero, not
 a peak. It is not refreshed on passes that emit nothing.
 
-Staging policy decision (retained): production keeps the fixed 256-block /
-512 MiB wire budget. Observed once, not evidence. The run used 48 synthetic
+The scheduler allows 256 requests in flight and 1,024 pending and staged
+bodies combined. Its 512 MiB wire budget counts staged bytes and estimates
+for pending requests. The image ingress allowance can lower this ceiling.
+The stager also limits serialized bytes plus decoded heap.
+
+An earlier experiment used a fixed 256-block, 512 MiB wire budget as its
+control. It did not measure the 1,024-block window. The run used 48 synthetic
 regtest trials (4 cells x 4 policies x 3 rounds, 320 blocks applied each).
 Candidate `f24b7ded0` was committed after the matrix so source bytes match
 the gated binary (raw samples in
@@ -103,8 +109,7 @@ requested; 30 s rounds 1-2 had no refusal). Synthetic regtest only
 (early/small and modern/large-OP_RETURN corpora, 3 runs per arm); no mainnet,
 p99, or whole-node claim.
 
-The call-site audit table below is a snapshot of its audited base. It has no
-row for `index.family_planned_write_bytes`. This clause describes it.
+This clause describes `index.family_planned_write_bytes`.
 
 `index.family_planned_write_bytes{family}` is a histogram in bytes with one
 label, `family`, in `{tx_lookup, script_history, script_live, headers,
@@ -150,7 +155,7 @@ per-event durations) belong in the USDT probes of `bitcoin_rs_consensus::trace`
 (see [`tracing.md`](tracing.md), issues #1121/#1194). Probe payloads are the
 layer that must not pollute metrics cardinality. If a detailed per-event datum
 is worth keeping in production but is not operator-facing, it is a probe
-argument, not a metric label. This slice adds no new probes.
+argument, not a metric label.
 
 ### `OBS-04`: Per-event decomposition histograms are a fixed exempt set
 

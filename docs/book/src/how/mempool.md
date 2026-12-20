@@ -1,6 +1,6 @@
 # Mempool
 
-`MempoolGateway` owns every admission path. `submit_local_transaction` serves `sendrawtransaction` and `Node::broadcast`; `submit_peer_package` serves peer relay; package submission has its own atomic entry under the same owner (`POL-02`, [mempool policy contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/mempool-policy.md#pol-02-one-admission-owner-and-admission-mode)).
+`MempoolGateway` owns every admission path. `submit_local_transaction` serves `sendrawtransaction` and `Node::broadcast`; `submit_peer_package` handles peer packages. The same gateway owns atomic native submission and individual-first RPC submission (`POL-02`, [mempool policy contract](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/mempool-policy.md#pol-02-one-admission-owner-and-admission-mode)).
 
 The pool lives in [`crates/mempool`](https://github.com/gosuda/bitcoin-rs/tree/main/crates/mempool). Node wires it to RPC, P2P, mining, and chain effects; it keeps no second admission store.
 
@@ -25,28 +25,28 @@ sendrawtransaction / Node::broadcast / peer relay
 
 A transaction is prepared against a captured chain generation and the current policy settings. Any change to either makes the result retryable rather than silently admitted (`POL-03`). The gateway computes the BIP141 sigop cost itself from copied resolved outputs; a caller-supplied count never reaches an entry (`POL-04`).
 
-The check order is:
+The diagram and list group checks by purpose, not execution order. The fee floor precedes BIP68 finality. The gateway then captures TRUC conflicts and checks ephemeral spends. It verifies the graph before scripts and the caller's fee cap afterward.
 
-1. Standardness: transaction version, input and witness standardness, TRUC, ephemeral dust.
+1. Standardness: transaction version, input and witness standardness and dust outputs.
 2. Sigops: BIP141 cost with a 16,000 limit; policy weight is the larger of wire weight and sigops times 20.
 3. Finality: locktime against the next block, BIP68 relative locks, coinbase depth 100.
 4. Fee floor: minimum relay fee on the modified fee, then the rolling minimum.
 5. Script verification with a native execution cache keyed by wtxid and flags.
 6. Maximum fee: the base fee is compared with the integer charge at the caller's rate. A zero charge disables the guard.
-7. Cluster and replacement limits.
+7. Cluster and replacement limits on the captured graph, verified before scripts.
 8. Commit, sequence assignment, and publication.
 
-The default minimum relay is 1000 sat/kvB. The rolling minimum rises when the pool is above its memory limit and decays with a 12 hour half-life. `sendrawtransaction` and `Node::broadcast` cap the fee rate at 10,000,000 sat/kvB, which is Core's 0.1 BTC/kvB default.
+The minimum relay fee defaults to 100 sat/kvB. After eviction, the rolling minimum can rise immediately. Decay starts after a block connects, with a 12-hour half-life that shortens as memory use falls. `sendrawtransaction` and `Node::broadcast` cap the fee rate at 10,000,000 sat/kvB, which is Core's 0.1 BTC/kvB default.
 
 Admission returns a typed outcome. `AlreadyKnown` is an empty result, `AlreadyConfirmed` or `Held` is a policy rejection for missing inputs, and a committed transaction returns the mutation result with its sequence.
 
 ## Packages
 
-`submitpackage` and `Node::broadcast_package` accept a bounded child-with-independent-parents CPFP package. Each transaction is tried alone first; rows that fail only on minimum relay or missing inputs are retried atomically as a package. At least two such rows are required, and any other failure makes the batch non-atomic.
+`Node::broadcast_package` submits an atomic package and accepts the members in any order. RPC `submitpackage` requires the child last, after its independent direct parents. It tries each transaction alone and keeps individual successes even if the child fails. The RPC retries the child and at least one parent together only if every rejection qualifies. Eligible reasons are a low relay fee, missing inputs, missing ephemeral spends, a mempool conflict, or a full pool.
 
 Limits are 25 transactions and 404,000 weight units per package, with 400,000 as the per-transaction weight cap. Package rows are checked against resident wtxids so a witness change cannot slip through.
 
-Package RBF is not implemented. A multi-transaction replacement refuses with `bip125-replacement-disallowed`, and package prechecks imply no replacement or capacity eviction. The policy matrix keeps that difference visible.
+Only a singleton or one connected parent and child can replace residents. A wider package cannot replace them even if some parents are already in the pool. Disallowed replacements return `bip125-replacement-disallowed`. Capacity trimming can evict lower-ranked residents, but an attempt fails if the trim would remove a new member.
 
 ## Replacement and chunk ordering
 
@@ -54,7 +54,7 @@ Replacement does not depend on BIP125 signaling, and the old new-unconfirmed-inp
 
 - conflict with at most 100 distinct clusters;
 - pay an absolute fee covering the sum of the victims' modified fees;
-- pay an incremental relay fee of at least 1000 sat/kvB;
+- cover the additional charge for the replacement's virtual size at the incremental relay rate (100 sat/kvB by default);
 - pass the fee diagram check: the affected clusters' after-diagram must be strictly greater than the before-diagram, compared as checked rationals.
 
 Failure returns a typed error such as `insufficient fee`, `replacement-failed`, or `too many potential replacements`. Sibling-eviction cases carry a suffix.
@@ -65,21 +65,21 @@ Mining walks chunks in descending order and stops at the first chunk below 1 sat
 
 ## Eviction and memory
 
-The pool is limited by dynamic memory, not virtual size. The default cap is 300,000,000 bytes. When usage exceeds the cap, eviction removes the lowest-feerate chunk and raises the rolling floor at the removed chunk's rate plus the incremental relay fee.
+The pool is limited by dynamic memory, not virtual size. The default cap is 300,000,000 bytes. Eviction removes chunks in ascending fee-rate order until the pool fits. The highest removed rate plus the incremental relay fee can raise the rolling floor.
 
 Block effects run through the same gateway:
 
 - On connect, `remove_for_block` evicts confirmed transactions and their descendants that are now invalid, and records the block with the fee estimator.
-- On disconnect, `reconsider_disconnected` re-admits disconnected non-coinbase transactions under a chain-change fence, withholding descendants of a refused parent. It caps collected bytes at 20,000,000 and uses `AdmissionOrigin::Reorg`, so re-admission does not feed the fee estimator.
-- Expiry removes entries older than 336 hours. Re-admitted entries never expire by that timer.
+- On disconnect, the node collects at most 20,000,000 serialized bytes before `reconsider_disconnected` re-admits disconnected non-coinbase transactions under a chain-change fence, withholding descendants of a refused parent. It uses `AdmissionOrigin::Reorg`, so re-admission does not feed the fee estimator.
+- Expiry removes entries older than 336 hours. Re-admission defers expiry until the final reorg trim.
 
-Restart persistence is opt-in and clean-shutdown only. `persist_mempool` defaults to true, and the snapshot is capped at 64 MiB with a 14 day maximum age. A snapshot stores candidate transactions and operator fee deltas only; it does not store the cluster graph, computed fees, policy stamps, sequences, orphans, or relay state. Restored transactions do not register estimator samples and do not trigger blanket relay.
+`persist_mempool` defaults to true. When enabled, the node saves a snapshot on clean shutdown if there was no earlier error or recovery closure. The default size limit is 64 MiB. Restore skips transactions older than 14 days. The snapshot stores transactions, arrival times, sigop costs, pending initial-broadcast flags, and operator fee deltas. It omits the cluster graph, computed fees, policy stamps, sequences, orphans, and per-peer relay state. Restore does not add estimator samples or relay the entire pool.
 
 ## Fee estimation
 
-The estimator keeps per-target fee-rate estimates with a maximum of 1,000,000 sat/kvB, targets clamped to 25 blocks, a 0.85 success threshold, and a 0.998 decay factor. `estimate_fee_rate` returns `None` when the target is zero or history is insufficient.
+Smart estimates use exact deadlines from 1 to 1,008 blocks. The short, medium, and long horizons end at 12, 48, and 1,008 blocks and decay independently. Economical estimates require 85% success and conservative estimates require 95%. `estimate_fee_rate` uses the economical threshold and returns `None` for an unsupported target or insufficient evidence.
 
-History persists to `fee-estimator-history.dat` on every teardown, including startup-abort teardown. The file has a 64 MiB bound. `estimatesmartfee` reads the same estimator the node exposes through `Node::fee_estimate`.
+Once commit producers have stopped, teardown saves `fee-estimator-history.dat` even on a startup abort. It does not overwrite rejected history. The file has a 64 MiB bound. `estimatesmartfee` reads the same estimator the node exposes through `Node::fee_estimate`.
 
 ## Worked trace
 

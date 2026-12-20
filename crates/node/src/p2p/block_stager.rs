@@ -6,7 +6,7 @@ use std::{
 use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Header};
 use hashbrown::{HashMap, hash_map::Entry};
 
-use crate::p2p::download_window::SyncBudget;
+use crate::p2p::download_window::{StagedDelivery, SyncBudget};
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::inbound::block_memory::BlockMemoryCredit;
 
@@ -17,6 +17,7 @@ pub(crate) struct BlockStager {
     received_order: VecDeque<Hash256>,
     received_bytes: usize,
     decoded_bytes: usize,
+    retained_bytes_per_block: usize,
     next_received_deadline: Option<Instant>,
     received_blocks_high_water: usize,
     received_bytes_high_water: usize,
@@ -80,6 +81,7 @@ impl BlockStager {
             received_order: VecDeque::with_capacity(budget.max_received_blocks),
             received_bytes: 0,
             decoded_bytes: 0,
+            retained_bytes_per_block: 0,
             next_received_deadline: None,
             received_blocks_high_water: 0,
             received_bytes_high_water: 0,
@@ -153,6 +155,7 @@ impl BlockStager {
         self.insert_with_credit(hash, next_expected_hash, payload, source, now, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_with_credit(
         &mut self,
         hash: Hash256,
@@ -162,27 +165,51 @@ impl BlockStager {
         now: Instant,
         credit: Option<BlockMemoryCredit>,
     ) -> StagedBlock {
+        self.insert_delivery(
+            StagedDelivery {
+                hash,
+                next_expected_hash,
+                payload,
+                source,
+                now,
+                credit,
+            },
+            0,
+        )
+    }
+
+    pub(super) fn insert_delivery(
+        &mut self,
+        delivery: StagedDelivery,
+        reserved_bytes: usize,
+    ) -> StagedBlock {
+        let StagedDelivery {
+            hash,
+            next_expected_hash,
+            payload,
+            source,
+            now,
+            credit,
+        } = delivery;
+        let (wire_limit, retained_limit) = if Some(hash) == next_expected_hash {
+            (
+                self.budget.max_received_bytes,
+                self.budget.max_retained_bytes,
+            )
+        } else {
+            self.available_bytes()
+        };
         let entry = match self.received.entry(hash) {
             Entry::Occupied(_) => return StagedBlock::AlreadyStaged,
             Entry::Vacant(entry) => entry,
         };
         let bytes = payload.bytes().len();
-        let decoded_bytes = payload.retained_heap_bytes();
-        let retained = bytes.saturating_add(decoded_bytes);
-        if retained > self.budget.max_retained_bytes {
-            return StagedBlock::DroppedForRetry { hash };
-        }
-        if bytes > self.budget.max_received_bytes {
-            return StagedBlock::DroppedForRetry { hash };
-        }
-        if Some(hash) != next_expected_hash
-            && (self.received_bytes.saturating_add(bytes) > self.budget.max_received_bytes
-                || self
-                    .received_bytes
-                    .saturating_add(self.decoded_bytes)
-                    .saturating_add(retained)
-                    > self.budget.max_retained_bytes)
+        if self.budget.max_received_blocks == 0 || bytes > wire_limit.saturating_sub(reserved_bytes)
         {
+            return StagedBlock::DroppedForRetry { hash };
+        }
+        let decoded_bytes = payload.retained_heap_bytes();
+        if bytes.saturating_add(decoded_bytes) > retained_limit.saturating_sub(reserved_bytes) {
             return StagedBlock::DroppedForRetry { hash };
         }
 
@@ -347,6 +374,7 @@ impl BlockStager {
         self.gate_pending_count = self.gate_pending_count.saturating_sub(gate_pending_dropped);
         self.received_bytes = received_bytes;
         self.decoded_bytes = decoded_bytes;
+        self.refresh_retained_estimate();
         self.next_received_deadline = next_received_deadline;
         self.maybe_compact_received_order();
         dropped
@@ -475,6 +503,52 @@ impl BlockStager {
             .saturating_sub(self.received.len())
     }
 
+    #[must_use]
+    pub(super) fn request_headroom(
+        &self,
+        pending_blocks: usize,
+        pending_bytes: usize,
+        estimated_wire_bytes: usize,
+        ledger_charge: usize,
+    ) -> (usize, usize) {
+        let (wire, retained) = self.available_bytes();
+        let estimate = self.retained_bytes_per_block;
+        let reserved = pending_bytes.max(estimate.saturating_mul(pending_blocks));
+        let held_by_ledger = ledger_charge.saturating_sub(self.retained_attributed_bytes());
+        let retained_slots = retained
+            .saturating_sub(held_by_ledger)
+            .saturating_sub(reserved)
+            / estimate.max(estimated_wire_bytes).max(1);
+        let frontier_slot = self.received.is_empty()
+            && pending_blocks == 0
+            && pending_bytes == 0
+            && wire > 0
+            && retained > 0;
+        let count_slots = self.count_headroom().saturating_sub(pending_blocks);
+        (
+            count_slots.min(retained_slots.max(usize::from(frontier_slot))),
+            wire.saturating_sub(pending_bytes),
+        )
+    }
+
+    #[must_use]
+    pub(super) fn byte_headroom(&self) -> usize {
+        let (wire, retained) = self.available_bytes();
+        wire.min(retained)
+    }
+
+    fn available_bytes(&self) -> (usize, usize) {
+        let wire = self
+            .budget
+            .max_received_bytes
+            .saturating_sub(self.received_bytes);
+        let retained = self
+            .budget
+            .max_retained_bytes
+            .saturating_sub(self.retained_attributed_bytes());
+        (wire, retained)
+    }
+
     fn track_received_deadline(&mut self, received_at: Instant) {
         let deadline = received_deadline(received_at, self.budget.received_timeout);
         self.next_received_deadline = Some(
@@ -510,9 +584,9 @@ impl BlockStager {
     fn count_staged(&mut self, bytes: usize, decoded_bytes: usize) {
         self.received_bytes = self.received_bytes.saturating_add(bytes);
         self.decoded_bytes = self.decoded_bytes.saturating_add(decoded_bytes);
-        self.retained_bytes_high_water = self
-            .retained_bytes_high_water
-            .max(self.retained_attributed_bytes());
+        let retained = self.retained_attributed_bytes();
+        self.refresh_retained_estimate();
+        self.retained_bytes_high_water = self.retained_bytes_high_water.max(retained);
     }
 
     fn release(&mut self, entry: &ReceivedBlock) {
@@ -521,6 +595,15 @@ impl BlockStager {
         }
         self.received_bytes = self.received_bytes.saturating_sub(entry.bytes);
         self.decoded_bytes = self.decoded_bytes.saturating_sub(entry.decoded_bytes);
+        self.refresh_retained_estimate();
+    }
+
+    fn refresh_retained_estimate(&mut self) {
+        if !self.received.is_empty() {
+            self.retained_bytes_per_block = self
+                .retained_attributed_bytes()
+                .div_ceil(self.received.len());
+        }
     }
 
     fn received_order_contains(&self, hash: &Hash256) -> bool {
@@ -1056,16 +1139,12 @@ mod tests {
     #[test]
     fn estimate_sized_blocks_stop_at_the_retained_budget_without_eviction() {
         let budget = default_sync_budget(Network::Regtest);
-        assert_eq!(
-            budget.max_received_bytes,
-            budget
-                .max_received_blocks
-                .saturating_mul(crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE)
-        );
-        let block = block_with_total_size(crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE);
+        assert_eq!(budget.max_received_bytes, 512 * 1024 * 1024);
+        let payload = BlockImage::from_local(block_with_total_size(
+            crate::p2p::download_window::PENDING_BLOCK_BYTE_ESTIMATE,
+        ));
         let mut stager = BlockStager::new(budget);
         let now = Instant::now();
-        let payload = BlockImage::from_local(block.clone());
         let retained_per_block = payload.bytes().len() + payload.retained_heap_bytes();
         let window_slots = budget
             .max_received_blocks
@@ -1077,7 +1156,7 @@ mod tests {
             let index_bytes = u32::try_from(index).unwrap_or(u32::MAX).to_le_bytes();
             raw[..index_bytes.len()].copy_from_slice(&index_bytes);
             let hash = Hash256::from_le_bytes(&raw);
-            match stager.insert(hash, None, BlockImage::from_local(block.clone()), None, now) {
+            match stager.insert(hash, None, payload.clone(), None, now) {
                 super::StagedBlock::Memory { dropped, .. } => {
                     assert!(
                         dropped.is_empty(),
@@ -1311,6 +1390,41 @@ mod tests {
             .unwrap_or_else(|_| unreachable!("valid fat block"));
         assert!(fat.retained_heap_bytes() > lean.retained_heap_bytes());
         (lean, fat, serialized)
+    }
+
+    // SYNC-03
+    #[test]
+    fn request_slots_follow_the_surviving_body_after_release_or_expiry() {
+        let (lean, fat, serialized) = lean_and_fat_blocks();
+        let wire = serialized.len();
+        let lean_cost = wire + lean.retained_heap_bytes();
+        let fat_cost = wire + fat.retained_heap_bytes();
+        let first = Hash256::from_le_bytes(&[0x71; 32]);
+        let second = Hash256::from_le_bytes(&[0x72; 32]);
+        let now = Instant::now();
+        for prune in [false, true] {
+            for (removed, survivor, limit, slots) in [
+                (fat.clone(), lean.clone(), 3 * lean_cost, 2),
+                (lean.clone(), fat.clone(), 2 * fat_cost - 1, 0),
+            ] {
+                let budget = SyncBudget {
+                    max_retained_bytes: limit,
+                    ..default_sync_budget(Network::Regtest)
+                };
+                let mut stager = BlockStager::new(budget);
+                stager.insert(first, None, removed, None, now);
+                stager.insert(second, None, survivor, None, now + Duration::from_secs(1));
+                assert_eq!(stager.received_len(), 2);
+                if prune {
+                    assert_eq!(stager.prune_expired(now + budget.received_timeout), [first]);
+                } else {
+                    assert!(stager.retire_applied(&first));
+                }
+                assert_eq!(stager.request_headroom(0, 0, wire, 0).0, slots);
+                assert!(stager.retire_applied(&second));
+                assert_eq!(stager.request_headroom(0, 0, wire, 0).0, slots + 1);
+            }
+        }
     }
 
     #[test]

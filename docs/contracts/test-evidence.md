@@ -38,7 +38,7 @@ Maintainers may consolidate or rewrite executable evidence when the row maintain
 | --- | --- |
 | `test_comp_lanes.py` and its fixture-only `comp_lanes.py` runner | Retire the wrapper as a whole; the offline-validation and MuHash comparator suites it wrapped were removed with the benchmark apparatus. Historical fixture measurements remain archived; no live-product evidence is removed. |
 | Offline `NonVacuityProofs` | Delete assertions that expect another assertion to fail on a deliberately wrong literal. |
-| Per-engine `*_equivalence_hash` tests | Consolidate into `portable_backends_have_identical_aggregate_hashes`. Every enabled backend still runs the complete behavioral suite; multi-backend builds compare the resulting hashes without running each engine twice. Two-backend builds now compare too. |
+| Per-engine `*_equivalence_hash` tests | Consolidate into `portable_backends_have_identical_aggregate_hashes`. Run the complete behavioral suite once per enabled backend. Compare the resulting hashes whenever two or more backends are enabled. The current `crates/storage/tests.rs::rocksdb_equivalence_suite` runs `run_equivalence_suite` twice on `RocksDbStore`. This checks repeatability, not cross-backend equivalence. |
 | Separate peer-constructor direction tests | Consolidate into `constructors_preserve_direction_and_handshake_metadata`. Check both directions, shared metadata, negotiation defaults, and a version-receipt time distinct from handshake completion. |
 | `g18_hot_path_ledger` | Delete historical matrix/path/disposition gates. |
 | `overhaul_evidence` | Delete the all-cells-unmeasured assertion. The identity, overlap and repetition checks moved to the evidence bench and were removed with the benchmark apparatus. |

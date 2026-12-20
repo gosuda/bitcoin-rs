@@ -7,6 +7,7 @@ use crate::segment::format::{
     FILTER_HEADER_PREFIX_LEN, FILTER_KEY_LEN, SCRIPT_DICT_KEY_LEN, SCRIPT_DICT_VALUE_LEN,
     SCRIPT_POST_KEY_LEN, SCRIPT_STATS_KEY_LEN, SCRIPT_STATS_VALUE_LEN, SPEND_DIR_KEY_LEN,
     TX_DIR_KEY_LEN, TX_DIR_VALUE_LEN, TX_ORDINAL_KEY_LEN, TX_ORDINAL_VALUE_LEN,
+    decode_filter_value, encode_filter_key, encode_stale_filter_key,
 };
 use crate::segment::tail::{
     self, HASH_OP_LEN, LOG_HEADER_LEN, PreparedTail, STATS_OP_LEN, TailWriterState,
@@ -40,7 +41,6 @@ pub(super) enum RollbackTail {
     },
 }
 
-/// Everything one rollback step needs beyond the writer's own state.
 pub(super) struct RollbackStep<'a> {
     pub plan: RollbackTail,
     pub capabilities: IndexCapabilities,
@@ -121,7 +121,118 @@ fn group_sealed_generations(
     Ok(sealed.into_values().collect())
 }
 
+impl<S: KvStore> crate::writer::ReconcileWriter for parking_lot::RwLock<IndexWriter<S>> {
+    fn filter_header_for(&self, block: IndexWatermark) -> Result<Option<[u8; 32]>, IndexError> {
+        use crate::IndexReader;
+        let writer = self.read();
+        let snapshot = writer.snapshot()?;
+        if let Some(filter) = snapshot.stale_compact_filter(&block.hash)? {
+            return Ok(Some(filter.header));
+        }
+        Ok(snapshot
+            .compact_filter(block.height, &block.hash)?
+            .map(|row| row.header))
+    }
+
+    fn retain_replayed_filter(
+        &self,
+        fence: super::state::IndexWriteFence,
+        block: PreparedBlock,
+        previous: [u8; 32],
+    ) -> Result<(), IndexError> {
+        let writer = self.read();
+        let store = writer.indexer.store.as_ref();
+        if !block.capabilities.contains(IndexCapability::CompactFilters)
+            || block.tail.filter_bytes.is_empty()
+            || block.tail.filter_bytes.len() > segment::format::MAX_COMPACT_FILTER_BYTES
+        {
+            return Err(IndexError::CorruptTailLog {
+                height: block.height,
+            });
+        }
+        let header = segment::format::filter_header(&block.tail.filter_hash, &previous);
+        let value = segment::format::encode_filter_value(
+            &block.hash,
+            &block.tail.filter_hash,
+            &header,
+            &block.tail.filter_bytes,
+        );
+        let mut batch = store.new_batch();
+        batch.put_value(
+            ColumnFamily::IdxMeta,
+            &encode_stale_filter_key(&block.hash),
+            value.into(),
+        );
+        super::state::commit_ordinary(store, writer.generation, &fence, batch)
+    }
+}
+
+fn retain_filter(
+    snapshot: &dyn KvSnapshot,
+    batch: &mut BufferedWriteBatch,
+    generation: u64,
+    height: u32,
+    expected: Option<[u8; 32]>,
+) -> Result<usize, IndexError> {
+    let key = encode_filter_key(generation, height);
+    let value = snapshot
+        .get_bounded(
+            ColumnFamily::Filters,
+            &key,
+            segment::format::FILTER_ROW_LIMIT,
+        )
+        .map_err(bitcoin_rs_storage::StorageError::backend)?
+        .ok_or(IndexError::CorruptTailLog { height })?;
+    let (block_hash, filter_hash, _, gcs) =
+        decode_filter_value(&value).ok_or(IndexError::CorruptTailLog { height })?;
+    if expected.is_some_and(|hash| hash != block_hash)
+        || gcs.is_empty()
+        || bitcoin_rs_consensus::primitives::encode::double_sha256(gcs).to_le_bytes() != filter_hash
+    {
+        return Err(IndexError::CorruptTailLog { height });
+    }
+    let stale = encode_stale_filter_key(&block_hash);
+    let bytes = value.len() + stale.len();
+    batch.put_value(ColumnFamily::IdxMeta, &stale, value.into());
+    Ok(bytes)
+}
+
 impl<S: KvStore> IndexWriter<S> {
+    pub(super) fn retain_disconnected_filters(
+        &self,
+        snapshot: &dyn KvSnapshot,
+        retired: &[SealedGen],
+        fence: &mut super::state::IndexWriteFence,
+        flush_at: usize,
+    ) -> Result<BufferedWriteBatch, IndexError> {
+        let current = fence
+            .watermarks
+            .compact_filters
+            .ok_or(IndexError::NonContiguousPrepared { watermark: None })?;
+        let store = self.indexer.store.as_ref();
+        let mut batch = store.new_batch();
+        let mut pending = 0;
+        for record in retired {
+            let key = segment::sealed_gen_key(IndexCapability::CompactFilters, record.gen_id);
+            if snapshot.get(ColumnFamily::IdxMeta, &key)?.is_none() {
+                continue;
+            }
+            let first = record.coverage.first_height.max(fence.first_disconnected);
+            let last = record.coverage.last_height.min(current.height);
+            for height in first..=last {
+                if pending >= flush_at {
+                    super::state::commit_ordinary(store, self.generation, fence, batch)?;
+                    *fence = fence.committed();
+                    batch = store.new_batch();
+                    pending = 0;
+                }
+                let expected = (height == current.height).then_some(current.hash);
+                pending += retain_filter(snapshot, &mut batch, record.gen_id, height, expected)?;
+            }
+        }
+        Ok(batch)
+    }
+
     pub(super) fn tail_for(
         &mut self,
         current: Option<IndexWatermark>,
@@ -131,7 +242,8 @@ impl<S: KvStore> IndexWriter<S> {
             return Ok(state);
         }
         let snapshot = self.indexer.store.snapshot()?;
-        tail::load(snapshot.as_ref())
+        self.tail_has_filter_head = false;
+        tail::load_without_filter_head(snapshot.as_ref())
     }
 
     pub(super) fn append_forward_tail(
@@ -141,6 +253,13 @@ impl<S: KvStore> IndexWriter<S> {
         batch: &mut BufferedWriteBatch,
     ) -> Result<(), IndexError> {
         let snapshot = self.indexer.store.snapshot()?;
+        if !self.tail_has_filter_head
+            && let Some(first) = blocks.first()
+            && first.height != 0
+            && first.capabilities.contains(IndexCapability::CompactFilters)
+        {
+            state.prev_filter_header = tail::filter_chain_head(snapshot.as_ref())?;
+        }
         for block in blocks {
             tail::append_prepared_tail_block(
                 batch,
@@ -199,6 +318,15 @@ impl<S: KvStore> IndexWriter<S> {
         let first_height = match plan {
             RollbackTail::Unwind { .. } => {
                 let snapshot = self.indexer.store.snapshot()?;
+                if capabilities.contains(IndexCapability::CompactFilters) {
+                    retain_filter(
+                        snapshot.as_ref(),
+                        batch,
+                        0,
+                        current.height,
+                        Some(current.hash),
+                    )?;
+                }
                 let undone = tail::unwind_tail_block(batch, snapshot.as_ref(), current.height)?;
                 drop(snapshot);
                 if !undone {
@@ -239,14 +367,23 @@ impl<S: KvStore> IndexWriter<S> {
 
     pub fn restore_tail_bounds(&mut self) -> Result<(), IndexError> {
         let watermarks = self.prune_orphan_script_live_logs()?;
+        let (mut fence, current) = self.fenced_watermarks()?;
+        if current != watermarks {
+            return Err(IndexError::StaleIndexState);
+        }
+        if self.tail_fence != Some(fence) {
+            self.tail = None;
+        }
         let state = self.tail_for(watermarks.tx_lookup)?;
         if !state.admits(0, 0) {
             let cut = state
                 .cut_before_append(0)
                 .ok_or(IndexError::CorruptTailLog { height: 0 })?;
-            self.seal_through(&state, cut, IndexCapabilities::ALL)?;
+            self.seal_fenced(state, cut, IndexCapabilities::ALL, &mut fence)?;
+        } else {
+            self.tail_fence = Some(fence);
+            self.tail = Some(state);
         }
-        self.tail = None;
         Ok(())
     }
 
@@ -311,21 +448,40 @@ impl<S: KvStore> IndexWriter<S> {
         Ok(watermarks)
     }
 
+    #[cfg(test)]
     pub(super) fn seal_through(
-        &self,
-        state: &TailWriterState,
+        &mut self,
+        state: TailWriterState,
         cut: u32,
         capabilities: IndexCapabilities,
     ) -> Result<(), IndexError> {
-        segment::seal_tail_generation(
-            self.indexer.store.as_ref(),
-            state.next_gen_id,
-            cut,
-            capabilities,
-            self.seal_scratch
-                .as_deref()
-                .ok_or(IndexError::SealScratchUnset)?,
-        )
+        let (mut fence, _) = self.fenced_watermarks()?;
+        self.seal_fenced(state, cut, capabilities, &mut fence)
+    }
+
+    pub(super) fn seal_fenced(
+        &mut self,
+        mut state: TailWriterState,
+        cut: u32,
+        capabilities: IndexCapabilities,
+        fence: &mut super::IndexWriteFence,
+    ) -> Result<(), IndexError> {
+        self.tail = None;
+        if self.seal_scratch.is_none() {
+            return Err(IndexError::SealScratchUnset);
+        }
+        let store = self.indexer.store.as_ref();
+        let snapshot = store.snapshot()?;
+        let mut batch = store.new_batch();
+        segment::stage_warm_seal(snapshot.as_ref(), &mut batch, &mut state, cut, capabilities)?;
+        drop(snapshot);
+        super::state::commit_ordinary(store, self.generation, fence, batch)?;
+        segment::seal_fault(segment::SealFault::AfterCommitted)?;
+        segment::seal_fault(segment::SealFault::AfterPublish)?;
+        *fence = fence.committed();
+        self.tail_fence = Some(*fence);
+        self.tail = Some(state);
+        Ok(())
     }
 }
 
@@ -745,7 +901,7 @@ mod rollback_retire_tests {
         let tip = commit_filter_block(&mut writer, 1, &second_body)?;
 
         let state = writer.tail_for(Some(tip))?;
-        writer.seal_through(&state, tip.height, IndexCapabilities::COMPACT_FILTERS)?;
+        writer.seal_through(state, tip.height, IndexCapabilities::COMPACT_FILTERS)?;
         writer.tail = None;
         assert_eq!(sealed_count(&store, IndexCapability::CompactFilters)?, 1);
         assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 0);
@@ -764,6 +920,50 @@ mod rollback_retire_tests {
             &crate::segment::format::gen_prefix_start(1),
         )?;
         assert_eq!(sealed_filters.len(), 2, "both heights live in generation 1");
+
+        let snapshot = writer.snapshot()?;
+        let sealed_first = snapshot
+            .compact_filter(0, &base.hash)?
+            .ok_or("sealed first filter")?;
+        let sealed_second = snapshot
+            .compact_filter(1, &tip.hash)?
+            .ok_or("sealed second filter")?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            None,
+            "sealed active rows are not stale copies"
+        );
+        drop(snapshot);
+
+        let (mut interrupted, _) = writer.fenced_watermarks()?;
+        let snapshot = store.snapshot()?;
+        let plan = IndexWriter::<MemoryKvStore>::plan_rollback_tail(
+            snapshot.as_ref(),
+            IndexCapabilities::COMPACT_FILTERS,
+            tip,
+        )?;
+        let super::RollbackTail::Retire { retired, .. } = plan else {
+            return Err("sealed generation must retire".into());
+        };
+        drop(writer.retain_disconnected_filters(
+            snapshot.as_ref(),
+            &retired,
+            &mut interrupted,
+            1,
+        )?);
+        drop(snapshot);
+        let view = writer.snapshot()?;
+        assert_eq!(
+            view.compact_filter(1, &tip.hash)?.as_ref(),
+            Some(&sealed_second)
+        );
+        assert_eq!(
+            view.stale_compact_filter(&base.hash)?.as_ref(),
+            Some(&sealed_first)
+        );
+        assert_eq!(view.stale_compact_filter(&tip.hash)?, None);
+        drop(view);
+        assert_eq!(sealed_count(&store, IndexCapability::CompactFilters)?, 1);
 
         let (fence, watermarks) = writer.fenced_watermarks()?;
         assert_eq!(watermarks.compact_filters, Some(tip));
@@ -799,11 +999,284 @@ mod rollback_retire_tests {
             prefix_rows(&store, ColumnFamily::IdxMeta, b"retire/")?.is_empty(),
             "retirement leaves no tombstone behind"
         );
+        let snapshot = writer.snapshot()?;
+        assert_eq!(
+            snapshot.compact_filter(0, &base.hash)?,
+            None,
+            "retired heights answer no active filter"
+        );
+        assert_eq!(snapshot.compact_filter(1, &tip.hash)?, None);
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            Some(sealed_first),
+            "multi-height retirement retains the first disconnected filter"
+        );
+        assert_eq!(
+            snapshot.stale_compact_filter(&tip.hash)?,
+            Some(sealed_second),
+            "multi-height retirement retains the sealed tip filter"
+        );
+        drop(snapshot);
         let desc = generation(&store, IndexCapability::CompactFilters)?.ok_or("descriptor")?;
         assert_eq!(desc.gen_id, 0, "the descriptor names no retired generation");
         assert!(
             desc.tail.tail_lo > desc.tail.tail_hi,
             "the retired tail window is empty"
+        );
+        Ok(())
+    }
+
+    // REO-04, REO-05, IDX-06
+    #[test]
+    fn filter_only_tail_rollback_retains_disconnected_filters()
+    -> Result<(), crate::portable::TestError> {
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        let (first_body, second_body) = filter_chain();
+        let base = commit_filter_block(&mut writer, 0, &first_body)?;
+        let tip = commit_filter_block(&mut writer, 1, &second_body)?;
+
+        let snapshot = writer.snapshot()?;
+        let first_filter = snapshot
+            .compact_filter(0, &base.hash)?
+            .ok_or("first filter")?;
+        let second_filter = snapshot
+            .compact_filter(1, &tip.hash)?
+            .ok_or("second filter")?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            None,
+            "active rows are not stale copies"
+        );
+        drop(snapshot);
+
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::COMPACT_FILTERS,
+            Some(base),
+            &second_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        )?;
+
+        let snapshot = writer.snapshot()?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&tip.hash)?,
+            Some(second_filter.clone()),
+            "the tail unwind retains the disconnected tip filter"
+        );
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            None,
+            "the still-active block has no stale copy yet"
+        );
+        assert_eq!(
+            snapshot.compact_filter(0, &base.hash)?,
+            Some(first_filter.clone())
+        );
+        assert_eq!(snapshot.compact_filter(1, &tip.hash)?, None);
+        drop(snapshot);
+
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::COMPACT_FILTERS,
+            None,
+            &first_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        )?;
+        assert_eq!(writer.watermarks()?.compact_filters, None);
+
+        let snapshot = writer.snapshot()?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            Some(first_filter),
+            "the second unwind retains the genesis-side filter"
+        );
+        assert_eq!(
+            snapshot.stale_compact_filter(&tip.hash)?,
+            Some(second_filter)
+        );
+        assert_eq!(snapshot.compact_filter(0, &base.hash)?, None);
+        drop(snapshot);
+
+        let stale_key = crate::segment::format::encode_stale_filter_key(&base.hash);
+        let mut row = store
+            .get(ColumnFamily::IdxMeta, &stale_key)?
+            .ok_or("missing retained row")?;
+        assert!(row.len() > crate::segment::format::FILTER_HEADER_PREFIX_LEN);
+        for offset in [0, 32, crate::segment::format::FILTER_HEADER_PREFIX_LEN] {
+            row[offset] ^= 1;
+            let mut fault = store.new_batch();
+            fault.put(ColumnFamily::IdxMeta, &stale_key, &row);
+            store.write_durable(fault)?;
+            assert!(writer.snapshot()?.stale_compact_filter(&base.hash).is_err());
+            row[offset] ^= 1;
+        }
+        let mut corrupt = store.new_batch();
+        corrupt.put(ColumnFamily::IdxMeta, &stale_key, &[0_u8; 8]);
+        store.write_durable(corrupt)?;
+        let snapshot = writer.snapshot()?;
+        assert!(
+            snapshot.stale_compact_filter(&base.hash).is_err(),
+            "a malformed stale row is an error, not absence"
+        );
+        drop(snapshot);
+
+        let mut remove = store.new_batch();
+        remove.delete(ColumnFamily::IdxMeta, &stale_key);
+        store.write_durable(remove)?;
+        let snapshot = writer.snapshot()?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            None,
+            "a never-retained block reads as absent"
+        );
+        Ok(())
+    }
+
+    // REO-04, IDX-06, IDX-10
+    #[test]
+    fn corrupt_sealed_filter_refuses_rollback_without_retiring()
+    -> Result<(), crate::portable::TestError> {
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (first_body, second_body) = filter_chain();
+        let base = commit_filter_block(&mut writer, 0, &first_body)?;
+        let tip = commit_filter_block(&mut writer, 1, &second_body)?;
+        let state = writer.tail_for(Some(tip))?;
+        writer.seal_through(state, tip.height, IndexCapabilities::COMPACT_FILTERS)?;
+        writer.tail = None;
+
+        let mut corrupt = store.new_batch();
+        corrupt.put(
+            ColumnFamily::Filters,
+            &crate::segment::format::encode_filter_key(1, 1),
+            &[0_u8; 8],
+        );
+        store.write_durable(corrupt)?;
+
+        let (fence, _) = writer.fenced_watermarks()?;
+        let result = writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::COMPACT_FILTERS,
+            Some(base),
+            &second_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        );
+        assert!(
+            matches!(&result, Err(IndexError::CorruptTailLog { height: 1 })),
+            "a malformed sealed filter refuses the rollback, got {result:?}"
+        );
+        assert_eq!(
+            writer.watermarks()?.compact_filters,
+            Some(tip),
+            "the refused rollback keeps the watermark"
+        );
+        assert_eq!(
+            sealed_count(&store, IndexCapability::CompactFilters)?,
+            1,
+            "the refused rollback keeps the generation published"
+        );
+        assert!(
+            prefix_rows(
+                &store,
+                ColumnFamily::IdxMeta,
+                crate::segment::format::STALE_FILTER_PREFIX,
+            )?
+            .is_empty(),
+            "the refused rollback writes no stale rows"
+        );
+        Ok(())
+    }
+
+    // REO-04, REO-05, IDX-06
+    #[test]
+    fn sealed_retirement_retains_only_disconnected_heights()
+    -> Result<(), crate::portable::TestError> {
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let first = block_with_prev(
+            vec![tx(
+                OutPoint::new(Txid(Hash256::from_le_bytes(&[0xa1; 32])), 0),
+                vec![0x51],
+            )],
+            BlockHash::default(),
+            1,
+        );
+        let first_body = consensus_bytes(&first);
+        let second = block_with_prev(
+            vec![tx(
+                OutPoint::new(Txid(Hash256::from_le_bytes(&[0xb2; 32])), 0),
+                vec![0x52],
+            )],
+            first.block_hash(),
+            2,
+        );
+        let second_body = consensus_bytes(&second);
+        let third = block_with_prev(
+            vec![tx(
+                OutPoint::new(Txid(Hash256::from_le_bytes(&[0xc3; 32])), 0),
+                vec![0x53],
+            )],
+            second.block_hash(),
+            3,
+        );
+        let third_body = consensus_bytes(&third);
+        let base = commit_filter_block(&mut writer, 0, &first_body)?;
+        let mid = commit_filter_block(&mut writer, 1, &second_body)?;
+        let tip = commit_filter_block(&mut writer, 2, &third_body)?;
+        let state = writer.tail_for(Some(tip))?;
+        writer.seal_through(state, tip.height, IndexCapabilities::COMPACT_FILTERS)?;
+        writer.tail = None;
+
+        let snapshot = writer.snapshot()?;
+        let third_filter = snapshot
+            .compact_filter(2, &tip.hash)?
+            .ok_or("sealed third filter")?;
+        drop(snapshot);
+
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence.for_rollback(2),
+            IndexCapabilities::COMPACT_FILTERS,
+            Some(mid),
+            &third_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        )?;
+        assert_eq!(writer.watermarks()?.compact_filters, None);
+
+        let snapshot = writer.snapshot()?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&tip.hash)?,
+            Some(third_filter),
+            "the disconnected sealed tip is retained"
+        );
+        assert_eq!(
+            snapshot.stale_compact_filter(&mid.hash)?,
+            None,
+            "common-prefix heights below the fork are not retained"
+        );
+        assert_eq!(snapshot.stale_compact_filter(&base.hash)?, None);
+        assert_eq!(snapshot.compact_filter(2, &tip.hash)?, None);
+        drop(snapshot);
+        assert_eq!(
+            prefix_rows(
+                &store,
+                ColumnFamily::IdxMeta,
+                crate::segment::format::STALE_FILTER_PREFIX,
+            )?
+            .len(),
+            1,
+            "only the disconnected height enters the stale namespace"
         );
         Ok(())
     }
@@ -839,7 +1312,7 @@ mod rollback_retire_tests {
         let tip = commit_block(&mut writer, 1, &second_body)?;
 
         let state = writer.tail_for(Some(tip))?;
-        writer.seal_through(&state, tip.height, IndexCapabilities::HISTORICAL)?;
+        writer.seal_through(state, tip.height, IndexCapabilities::HISTORICAL)?;
         writer.tail = None;
 
         assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 1);
@@ -929,7 +1402,7 @@ mod rollback_retire_tests {
         let base = commit_block(&mut writer, 0, &first_body)?;
         let tip = commit_block(&mut writer, 1, &second_body)?;
         let state = writer.tail_for(Some(tip))?;
-        writer.seal_through(&state, tip.height, IndexCapabilities::HISTORICAL)?;
+        writer.seal_through(state, tip.height, IndexCapabilities::HISTORICAL)?;
         writer.tail = None;
 
         let joint = crate::segment::sealed_generations(
@@ -1086,7 +1559,7 @@ mod rollback_retire_tests {
         let tip = commit_block(&mut writer, 1, &second_body)?;
 
         let state = writer.tail_for(Some(tip))?;
-        writer.seal_through(&state, tip.height, IndexCapabilities::HISTORICAL)?;
+        writer.seal_through(state, tip.height, IndexCapabilities::HISTORICAL)?;
         writer.tail = None;
 
         assert_eq!(writer.watermarks()?.tx_lookup, Some(tip));
@@ -1269,6 +1742,330 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    // PRJ-05
+    #[test]
+    fn cold_history_skips_filter_probes_even_with_empty_filter_generations()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::tail::FILTER_HEAD_PROBES;
+
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(17);
+        let history = IndexCapabilities::HISTORICAL;
+        for (height, block) in blocks.iter().take(16).enumerate() {
+            let tip =
+                commit_frontier_block(&mut writer, history, u32::try_from(height)?, block, &coins)?;
+            let state = writer.tail_for(Some(tip))?;
+            writer.seal_through(state, tip.height, IndexCapabilities::ALL)?;
+        }
+        drop(writer);
+        assert_eq!(sealed_count(&store, IndexCapability::CompactFilters)?, 16);
+        FILTER_HEAD_PROBES.with(|count| count.set(0));
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+        writer.restore_tail_bounds()?;
+        commit_frontier_block(&mut writer, history, 16, &blocks[16], &coins)?;
+        assert_eq!(writer.watermarks()?.compact_filters, None);
+        assert_eq!(FILTER_HEAD_PROBES.with(core::cell::Cell::get), 0);
+        assert_frontier_queries(&writer, &blocks, blocks.len())?;
+        Ok(())
+    }
+
+    // PRJ-03, PRJ-05
+    #[test]
+    fn enabling_filters_on_a_warm_history_tail_resumes_the_durable_chain()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::tail::FILTER_HEAD_PROBES;
+
+        let (blocks, coins) = frontier_chain(3);
+        for seal in [false, true] {
+            let scratch = tempfile::tempdir()?;
+            let store = Arc::new(MemoryKvStore::new());
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
+            commit_frontier_block(
+                &mut writer,
+                IndexCapabilities::COMPACT_FILTERS,
+                0,
+                &blocks[0],
+                &coins,
+            )?;
+            let first = writer
+                .snapshot()?
+                .compact_filter(0, blocks[0].block_hash().as_bytes())?
+                .ok_or("initial filter")?;
+            drop(writer);
+
+            FILTER_HEAD_PROBES.with(|count| count.set(0));
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+                .with_seal_scratch(scratch.path().to_path_buf());
+            writer.restore_tail_bounds()?;
+            let history = IndexCapabilities::HISTORICAL;
+            let base = commit_frontier_block(&mut writer, history, 0, &blocks[0], &coins)?;
+            if seal {
+                let state = writer.tail_for(Some(base))?;
+                writer.seal_through(state, base.height, history)?;
+                assert_eq!(sealed_count(&store, IndexCapability::CompactFilters)?, 1);
+            }
+            assert_eq!(FILTER_HEAD_PROBES.with(core::cell::Cell::get), 0);
+
+            let both = history.with_compact_filters(true);
+            for (height, block) in blocks.iter().enumerate().skip(1) {
+                commit_frontier_block(&mut writer, both, u32::try_from(height)?, block, &coins)?;
+            }
+            assert!(FILTER_HEAD_PROBES.with(core::cell::Cell::get) <= 1 + usize::from(seal));
+            let snapshot = writer.snapshot()?;
+            let mut previous = first.header;
+            assert_eq!(
+                snapshot.compact_filter(0, blocks[0].block_hash().as_bytes())?,
+                Some(first)
+            );
+            for (height, block) in blocks.iter().enumerate().skip(1) {
+                let filter = snapshot
+                    .compact_filter(u32::try_from(height)?, block.block_hash().as_bytes())?
+                    .ok_or("resumed filter")?;
+                let mut input = [0_u8; 64];
+                input[..32].copy_from_slice(&filter.hash);
+                input[32..].copy_from_slice(&previous);
+                previous = encode::double_sha256(&input).to_le_bytes();
+                assert_eq!(filter.header, previous, "seal={seal}, height={height}");
+            }
+            assert_frontier_queries(&writer, &blocks, blocks.len())?;
+        }
+        Ok(())
+    }
+
+    // PRJ-05, PRJ-06
+    #[test]
+    fn warm_seals_keep_duplicate_txids_and_posting_slots_without_dictionary_scans()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::tail::{self, DICT_SCANS, ScaledBlockBounds};
+
+        let _scaled = ScaledBlockBounds::install(3, 1);
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (mut blocks, coins) = frontier_chain(6);
+        blocks[2].txs = blocks[0].txs.clone();
+        let caps = IndexCapabilities::HISTORICAL.with_compact_filters(true);
+        for (height, block) in blocks.iter().take(3).enumerate() {
+            commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
+        }
+        DICT_SCANS.with(|count| count.set(0));
+        for (height, block) in blocks.iter().enumerate().skip(3) {
+            commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
+            let scans = DICT_SCANS.with(|count| count.replace(0));
+            let disk = tail::load(store.snapshot()?.as_ref())?;
+            DICT_SCANS.with(|count| count.set(0));
+            let warm = writer.tail.as_ref().ok_or("missing warm writer")?;
+            assert_eq!(warm.txid_to_ordinal, disk.txid_to_ordinal);
+            assert_eq!(warm.script_id_map, disk.script_id_map);
+            assert_eq!(warm.script_stats, disk.script_stats);
+            assert_eq!(warm.posting_slots, disk.posting_slots);
+            assert_eq!(warm.next_script_id, disk.next_script_id);
+            assert_eq!(warm.next_ordinal, disk.next_ordinal);
+            assert_eq!(warm.prev_filter_header, disk.prev_filter_header);
+            assert_eq!(warm.next_gen_id, disk.next_gen_id);
+            assert_eq!(warm.sealed, disk.sealed);
+            assert_eq!(scans, 0, "warm cut at height {height}");
+        }
+        assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 2);
+        Ok(())
+    }
+
+    // IDX-10, PRJ-05
+    #[test]
+    fn stale_forward_cannot_seal_a_full_tail() -> Result<(), crate::portable::TestError> {
+        let _scaled = crate::segment::tail::ScaledBlockBounds::install(3, 1);
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(4);
+        let caps = IndexCapabilities::HISTORICAL;
+        for (height, block) in blocks.iter().take(3).enumerate() {
+            commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
+        }
+        let (stale, _) = writer.fenced_watermarks()?;
+        let mut batch = PreparedBatch::new(PreparedBatchLimits {
+            max_rows: usize::MAX,
+            max_bytes: usize::MAX,
+        });
+        let prepared = writer.prepare_block_with_spent_scripts(
+            caps,
+            3,
+            *blocks[3].block_hash().as_bytes(),
+            &consensus_bytes(&blocks[3]),
+            &PriorFrontierCoins {
+                coins: &coins,
+                height: 3,
+            },
+        )?;
+        assert!(batch.try_push(prepared).is_ok());
+        writer.commit_consumer_cursor(stale, b"fresh")?;
+        assert!(matches!(
+            writer.commit_forward_with_cursor(stale, batch, ConsumerCursorUpdate::Keep),
+            Err(IndexError::StaleIndexState)
+        ));
+        assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 0);
+        assert_frontier_queries(&writer, &blocks, 3)?;
+        Ok(())
+    }
+
+    // PRJ-05, PRJ-09, REO-04
+    #[test]
+    fn small_seals_coalesce_without_reordering_history_or_mutating_snapshots()
+    -> Result<(), crate::portable::TestError> {
+        let _scaled = crate::segment::tail::ScaledBlockBounds::install(3, 1);
+        let scratch = tempfile::tempdir()?;
+        let data = tempfile::tempdir()?;
+        let store = Arc::new(RocksDbStore::open(data.path())?);
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(36);
+        let caps = IndexCapabilities::ALL;
+        for (height, block) in blocks.iter().take(33).enumerate() {
+            commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
+        }
+        let reader = IndexWriter::open(Arc::clone(&store), 1)?;
+        let prior = reader.snapshot()?;
+        let filter_hash = blocks[30].block_hash();
+        let old_filter = prior
+            .compact_filter(30, filter_hash.as_bytes())?
+            .ok_or("prior filter")?;
+        for (height, block) in blocks.iter().enumerate().skip(33) {
+            commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
+        }
+        assert_frontier_queries(&writer, &blocks, blocks.len())?;
+        let page = writer.snapshot()?.funding_rows_from(
+            ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT),
+            32,
+            PrefixScanLimit {
+                max_rows: 3,
+                ..FRONTIER_LIMIT
+            },
+        )?;
+        let heights: Vec<_> = page.rows.iter().map(|row| row.row.height()).collect();
+        assert_eq!(heights, [32, 31, 30]);
+        let records = crate::segment::sealed_generations(
+            store.snapshot()?.as_ref(),
+            IndexCapability::TxLookup,
+        )?;
+        assert_eq!(records.len(), 2, "the first sixteen cuts form one segment");
+        assert_eq!(records[0].coverage.first_height, 0);
+        assert_eq!(records[0].coverage.last_height, 31);
+        assert_eq!(records[1].coverage.first_height, 32);
+        assert_eq!(records[1].coverage.last_height, 33);
+        let merged_id = records[0].gen_id;
+        let postings = store
+            .iter_prefix(ColumnFamily::ScriptPost, &merged_id.to_be_bytes())?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            postings.len(),
+            1,
+            "shared script is repacked across all cuts"
+        );
+        let stats = store
+            .get(
+                ColumnFamily::ScriptStats,
+                &crate::segment::format::encode_script_stats_key(merged_id, 0),
+            )?
+            .ok_or("merged stats")?;
+        let stats =
+            crate::segment::format::decode_script_stats_value(&stats).ok_or("decoded stats")?;
+        assert_eq!((stats.funded_count, stats.spent_count), (32, 30));
+        let filter = writer
+            .snapshot()?
+            .compact_filter(30, filter_hash.as_bytes())?
+            .ok_or("merged filter")?;
+        assert_eq!(filter.header, old_filter.header);
+        for height in (33..=35).rev() {
+            let (fence, _) = writer.fenced_watermarks()?;
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+                fence,
+                caps,
+                fixture_mark(&blocks, height)?,
+                &consensus_bytes(&blocks[height]),
+                ConsumerCursorUpdate::Keep,
+                &PriorFrontierCoins {
+                    coins: &coins,
+                    height,
+                },
+            )?;
+        }
+        assert_eq!(writer.watermarks()?.script_live, fixture_mark(&blocks, 33)?);
+        assert_eq!(writer.watermarks()?.tx_lookup, fixture_mark(&blocks, 32)?);
+        assert_frontier_queries(&writer, &blocks, 32)?;
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::HISTORICAL.with_compact_filters(true),
+            fixture_mark(&blocks, 31)?,
+            &consensus_bytes(&blocks[31]),
+            ConsumerCursorUpdate::Keep,
+            &PriorFrontierCoins {
+                coins: &coins,
+                height: 31,
+            },
+        )?;
+        assert_eq!(writer.watermarks()?.tx_lookup, None);
+        assert_eq!(writer.watermarks()?.script_history, None);
+        assert_eq!(writer.watermarks()?.compact_filters, None);
+        assert!(
+            store
+                .iter_prefix(ColumnFamily::TxDir, &merged_id.to_be_bytes())?
+                .next()
+                .is_none()
+        );
+        let old = prior.transaction_rows(&blocks[0].txs[0].txid(), FRONTIER_LIMIT)?;
+        assert_eq!(old.rows.len(), 1);
+        assert!(
+            prior
+                .transaction_rows(&blocks[33].txs[0].txid(), FRONTIER_LIMIT)?
+                .rows
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    // IDX-10, REO-04
+    #[test]
+    fn interrupted_coalescing_retains_old_generations_and_reclaims_staging()
+    -> Result<(), crate::portable::TestError> {
+        use crate::segment::{RetireFault, arm_retire_fault};
+
+        let _scaled = crate::segment::tail::ScaledBlockBounds::install(3, 1);
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (blocks, coins) = frontier_chain(34);
+        let caps = IndexCapabilities::HISTORICAL;
+        for (height, block) in blocks.iter().take(33).enumerate() {
+            commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
+        }
+        arm_retire_fault(Some(RetireFault::AfterClear));
+        let result = commit_frontier_block(&mut writer, caps, 33, &blocks[33], &coins);
+        arm_retire_fault(None);
+        assert!(result.is_err());
+        assert_eq!(sealed_count(&store, IndexCapability::TxLookup)?, 16);
+        assert_eq!(writer.watermark()?, fixture_mark(&blocks, 33)?);
+        let pending = crate::segment::tail::next_gen_id(store.snapshot()?.as_ref())?;
+        for family in [
+            ColumnFamily::TxDir,
+            ColumnFamily::ScriptDict,
+            ColumnFamily::ScriptPost,
+            ColumnFamily::ScriptStats,
+            ColumnFamily::SpendDir,
+        ] {
+            assert!(prefix_rows(&store, family, &pending.to_be_bytes())?.is_empty());
+        }
+        let reopened = IndexWriter::open(store, 2)?;
+        assert_frontier_queries(&reopened, &blocks, 33)?;
+        Ok(())
+    }
+
     fn fixture_mark(
         blocks: &[Block],
         count: usize,
@@ -1376,7 +2173,7 @@ mod rollback_retire_tests {
                 Seal if history > seals.last().copied().unwrap_or(0) => {
                     let mark = writer.watermarks()?.tx_lookup;
                     let tail = writer.tail_for(mark)?;
-                    writer.seal_through(&tail, u32::try_from(history - 1)?, historical)?;
+                    writer.seal_through(tail, u32::try_from(history - 1)?, historical)?;
                     seals.push(history);
                 }
                 Rollback if history > 0 => {
@@ -1574,7 +2371,7 @@ mod rollback_retire_tests {
             commit(&mut writer, historical, base)?;
             let tip = commit(&mut writer, historical, base + 1)?;
             let tail = writer.tail_for(Some(tip))?;
-            writer.seal_through(&tail, tip.height, historical)?;
+            writer.seal_through(tail, tip.height, historical)?;
             assert_durable_split_horizon(&writer, &blocks, Some(base + 1), Some(6))?;
         }
 
@@ -1649,7 +2446,7 @@ mod rollback_retire_tests {
         }
         assert_frontier_queries(&writer, &blocks, 3)?;
         let state = writer.tail_for(Some(marks[2]))?;
-        writer.seal_through(&state, 2, IndexCapabilities::HISTORICAL)?;
+        writer.seal_through(state, 2, IndexCapabilities::HISTORICAL)?;
         writer.tail = None;
         assert_eq!(sealed_count(&store, IndexCapability::ScriptHistory)?, 1);
         for height in (0..3).rev() {
@@ -1795,7 +2592,7 @@ mod rollback_retire_tests {
         let base = base.ok_or("fixture base")?;
         assert_frontier_queries(&writer, &blocks, 2)?;
         let state = writer.tail_for(Some(base))?;
-        writer.seal_through(&state, 1, IndexCapabilities::HISTORICAL)?;
+        writer.seal_through(state, 1, IndexCapabilities::HISTORICAL)?;
         let hashes: Vec<_> = blocks
             .iter()
             .take(2)
@@ -2144,7 +2941,7 @@ mod rollback_retire_tests {
             .map_err(|_| "empty block must fit")?;
         let tip = writer.commit_forward(batch)?;
         let state = writer.tail_for(Some(tip))?;
-        writer.seal_through(&state, 1, IndexCapabilities::HISTORICAL)?;
+        writer.seal_through(state, 1, IndexCapabilities::HISTORICAL)?;
 
         let replay = CommittedBlock {
             height: 0,
@@ -2179,7 +2976,7 @@ mod rollback_retire_tests {
         assert_eq!((state.tail_blocks(), state.at), (2, Some((3, tip.hash))));
         assert_eq!(reopened.watermark()?, Some(tip));
 
-        let plan = tail::plan_prefix_cut(snapshot.as_ref(), 2)?;
+        let plan = tail::plan_prefix_cut(snapshot.as_ref(), 2, None)?;
         assert_eq!(
             (plan.first, plan.cut, plan.cut_hash),
             (2, 2, *blocks[2].block_hash().as_bytes()),

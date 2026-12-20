@@ -29,7 +29,7 @@ low-level trait requirements of `rust-lightning`. Those traits are
 keeping LDK dependencies entirely out of the authoritative `bitcoin-rs` workspace
 dependency graph and default CI.
 
-`tools/ldk` serves strictly as an L1 adapter proof:
+`tools/ldk` is a proof-of-concept adapter:
 - It does not manage Lightning channels, peer sessions, or `ChannelMonitor`
   state.
 - It does not host an LDK Server daemon, gRPC service, or macaroon store.
@@ -73,7 +73,7 @@ None of these provides an embeddable server library capable of driving the LDK
 Server daemon lifecycle in-process.
 
 #### 2. Absence of an accepted serving interface
-The absence of a `[lib]` section is only a surface obstacle. Even if a
+A `[lib]` section alone would not provide a serving interface. Even if a
 library target were declared, the codebase lacks any public serving API.
 
 `NodeService` is private. Defined in [`ldk-server/src/service.rs`](https://github.com/lightningdevkit/ldk-server/blob/c17dc11dde38f88c53457039ddf30c6b90a63ba2/ldk-server/src/service.rs#L115-L139),
@@ -205,8 +205,6 @@ supply chain services:
 | Tip and filter observation | Driven strictly within internal `SpvClient` and `ChainPoller` polling loops. External listeners cannot attach to the node native chain feed. | Closed |
 
 #### 4. Rust type identity and dependency qualification
-In Rust, type identity is nominal and bound to the specific crate instance and source: types
-defined across distinct crate sources, git revisions, or disparate builds cannot be unified.
 
 | Target | Declared `lightning` dependency | Resolved version | Compatibility with `tools/ldk` |
 | :--- | :--- | :--- | :--- |
@@ -265,7 +263,7 @@ When upstream components eventually provide the required extension points,
 native integration must comply with:
 - [`SYNC-03`](contracts/synchronization.md): In-memory adapter calls must be
   bounded, non-blocking, and unable to stall node progress.
-- [`SYNC-05`](contracts/synchronization.md): Adapter queries must honestly
+- [`SYNC-05`](contracts/synchronization.md): Adapter queries must
   reflect consensus and storage state without masking persistent errors.
 - [`EMB-01` through `EMB-04`](contracts/embedding.md): Embedders must interact
   solely through the public `Node` interface, without bypassing module fences

@@ -15,6 +15,7 @@ use bitcoin_rs_index::segment::{
     append_tail_block, meta_gen_key, seal_tail_generation,
 };
 use bitcoin_rs_index::{IndexCapability, IndexWatermark, IndexWriter};
+use bitcoin_rs_storage::checkpoint::current_schema_bytes;
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
@@ -64,7 +65,7 @@ fn parse_rebuild_report(output: &Output) -> TestResult<RebuildIndexReport> {
 fn seeded_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let mut writer = IndexWriter::open(Arc::clone(&store), 1)?;
     let scripthash = bitcoin_rs_index::ScriptHash::from_script_bytes(&[0x51, 0x01]);
@@ -158,14 +159,18 @@ fn rebuild_index_is_idempotent_on_a_reset_datadir() -> TestResult {
 fn rebuild_index_refuses_an_unknown_epoch() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = seeded_datadir(root.path())?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "9\n")?;
-    let output = rebuild(&datadir)?;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("epoch"),
-        "refusal must name the epoch problem: {stderr}"
-    );
+    for epoch in [8, 10] {
+        fs::write(datadir.join("CURRENT_SCHEMA"), format!("{epoch}\n"))?;
+        let output = rebuild(&datadir)?;
+        assert!(!output.status.success(), "accepted epoch {epoch}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("epoch"),
+            "refusal must name the epoch problem: {stderr}"
+        );
+        let store = RocksDbStore::open(datadir.join("txindex"))?;
+        assert_eq!(count_rows(&store, ColumnFamily::ScriptLive)?, 3);
+    }
     Ok(())
 }
 
@@ -174,7 +179,7 @@ fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -205,7 +210,7 @@ fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> 
     let root = tempfile::tempdir()?;
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let output = rebuild(&datadir)?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -222,7 +227,7 @@ fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResul
     let datadir = root.path().join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("chainstate"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let cs_store = RocksDbStore::open(datadir.join("chainstate"))?;
     drop(cs_store);
 
@@ -670,7 +675,7 @@ fn prepare_datadir(root: &Path) -> TestResult<PathBuf> {
     let datadir = root.join("datadir");
     fs::create_dir_all(datadir.join("txindex"))?;
     fs::create_dir_all(datadir.join("blocks"))?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     let store = RocksDbStore::open(datadir.join("txindex"))?;
     drop(store);
     Ok(datadir)
@@ -793,15 +798,17 @@ fn live_reference(blocks: &[FixtureBlock]) -> TestResult<Reference> {
     Ok(Reference { store, _dir: dir })
 }
 
+const GENERATION_FAMILIES: [ColumnFamily; 6] = [
+    ColumnFamily::TxDir,
+    ColumnFamily::ScriptDict,
+    ColumnFamily::ScriptPost,
+    ColumnFamily::SpendDir,
+    ColumnFamily::ScriptStats,
+    ColumnFamily::Filters,
+];
+
 fn assert_generation_matches(converter: &RocksDbStore, reference: &RocksDbStore) {
-    for cf in [
-        ColumnFamily::TxDir,
-        ColumnFamily::ScriptDict,
-        ColumnFamily::ScriptPost,
-        ColumnFamily::SpendDir,
-        ColumnFamily::ScriptStats,
-        ColumnFamily::Filters,
-    ] {
+    for cf in GENERATION_FAMILIES {
         assert_eq!(
             family_digest(converter, cf, BULK_GEN_ID),
             family_digest(reference, cf, BULK_GEN_ID),
@@ -1114,19 +1121,11 @@ fn rebuild_index_matches_the_bulk_generation_for_the_same_chain() -> TestResult 
 }
 
 fn bulk_owned_row_counts(store: &RocksDbStore) -> TestResult<Vec<u64>> {
-    let mut counts = Vec::new();
-    for cf in [
-        ColumnFamily::TxDir,
-        ColumnFamily::ScriptDict,
-        ColumnFamily::ScriptPost,
-        ColumnFamily::SpendDir,
-        ColumnFamily::ScriptStats,
-        ColumnFamily::Filters,
-        ColumnFamily::IdxMeta,
-    ] {
-        counts.push(count_rows(store, cf)?);
-    }
-    Ok(counts)
+    GENERATION_FAMILIES
+        .into_iter()
+        .chain([ColumnFamily::IdxMeta])
+        .map(|cf| count_rows(store, cf))
+        .collect()
 }
 
 // IDX-05, PRJ-05, PRJ-09
@@ -1471,18 +1470,27 @@ fn rebuild_index_replaces_stale_generations_instead_of_overlaying() -> TestResul
     {
         let store = RocksDbStore::open(datadir.join("txindex"))?;
         let mut batch = store.new_batch();
-        batch.put(ColumnFamily::TxDir, &stale_key, b"stale");
+        for cf in GENERATION_FAMILIES {
+            batch.put(cf, &stale_key, b"stale");
+        }
+        batch.put(ColumnFamily::IdxMeta, b"gen/stale", b"stale");
         store.write_durable(batch)?;
     }
 
+    let mut expected = vec![(ColumnFamily::UtxoMeta, 0), (ColumnFamily::IdxMeta, 1)];
+    expected.extend(GENERATION_FAMILIES.map(|cf| (cf, 1)));
     for _ in 0..2 {
         let output = rebuild(&datadir)?;
-        parse_rebuild_report(&output)?;
+        let report = parse_rebuild_report(&output)?;
         let store = RocksDbStore::open(datadir.join("txindex"))?;
-        assert!(
-            store.get(ColumnFamily::TxDir, &stale_key)?.is_none(),
-            "a stale generation row must be removed before the rebuild"
-        );
+        for (cf, rows) in &mut expected {
+            assert_eq!(family_removed(&report, cf.name()), *rows, "{cf:?}");
+            *rows = count_rows(&store, *cf)?;
+        }
+        for cf in GENERATION_FAMILIES {
+            assert!(store.get(cf, &stale_key)?.is_none(), "{cf:?}");
+        }
+        assert!(store.get(ColumnFamily::IdxMeta, b"gen/stale")?.is_none());
         let reference = bulk_reference(&blocks)?;
         assert_generation_matches(&store, &reference.store);
         assert_descriptors(&store, &blocks)?;
@@ -1578,7 +1586,7 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
     drop(store);
     let datadir = root.path().join("datadir");
     fs::create_dir_all(&datadir)?;
-    fs::write(datadir.join("CURRENT_SCHEMA"), "8\n")?;
+    fs::write(datadir.join("CURRENT_SCHEMA"), current_schema_bytes())?;
     symlink(&victim, datadir.join("txindex"))?;
     let output = rebuild(&datadir)?;
     assert!(

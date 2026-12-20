@@ -399,6 +399,39 @@ impl<'tx> PreparedTransaction<'tx> {
         })
     }
 
+    #[cfg(feature = "p2mr-pqsig")]
+    pub(crate) fn estimated_pq_checks(&self, input: usize, flags: VerifyFlags) -> usize {
+        if !self.tx.input_script_sig(input).is_empty() {
+            return 0;
+        }
+        let Some((2, program)) = witness_program(&self.prevouts[input].script_pubkey) else {
+            return 0;
+        };
+        let Ok(program) = <&[u8; 32]>::try_from(program) else {
+            return 0;
+        };
+        let mut tail = (0..self.tx.witness_item_count(input))
+            .rev()
+            .map(|item| self.tx.witness_item(input, item));
+        let mut control = tail.next();
+        if control.and_then(<[u8]>::first) == Some(&taproot::ANNEX_TAG) {
+            control = tail.next();
+        }
+        let (Some(control), Some(script)) = (control, tail.next()) else {
+            return 0;
+        };
+        if !taproot::control_size_is_valid(control.len(), taproot::P2MR_CONTROL_BASE_SIZE)
+            || control[0] != (taproot::TAPROOT_LEAF_TAPSCRIPT | 1)
+        {
+            return 0;
+        }
+        let checks = eval::p2mr_pq_signature_opcodes(script, flags);
+        if checks == 0 || p2mr_tapleaf_if_committed(control, script, program).is_none() {
+            return 0;
+        }
+        checks
+    }
+
     pub fn verify_input(
         &self,
         input_idx: usize,
@@ -442,32 +475,16 @@ fn execute_spend(
         cache,
         sig_cache,
     );
-    match spending {
-        TxView::Owned(tx) => {
-            verify_script(
-                script_sig,
-                script_pubkey,
-                &tx.inputs[input_idx].witness,
-                flags.filled(),
-                &mut checker,
-            )?;
-        }
-        TxView::View(v) => {
-            let count = v.witness_item_count(input_idx);
-            let total_bytes = (0..count).map(|j| v.witness_item(input_idx, j).len()).sum();
-            let mut witness = Witness::with_capacity(count, total_bytes);
-            for j in 0..count {
-                witness.push(v.witness_item(input_idx, j));
-            }
-            verify_script(
-                script_sig,
-                script_pubkey,
-                &witness,
-                flags.filled(),
-                &mut checker,
-            )?;
-        }
-    }
+    verify_script(
+        script_sig,
+        script_pubkey,
+        InputWitness {
+            tx: spending,
+            input: input_idx,
+        },
+        flags.filled(),
+        &mut checker,
+    )?;
     Ok(true)
 }
 
@@ -475,10 +492,34 @@ fn invalid(code: ScriptErrCode) -> ScriptError {
     ScriptError::Invalid { code }
 }
 
+#[derive(Clone, Copy)]
+struct InputWitness<'a> {
+    tx: TxView<'a>,
+    input: usize,
+}
+
+impl<'a> InputWitness<'a> {
+    fn len(self) -> usize {
+        self.tx.witness_item_count(self.input)
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn item(self, index: usize) -> &'a [u8] {
+        self.tx.witness_item(self.input, index)
+    }
+
+    fn iter(self) -> impl DoubleEndedIterator<Item = &'a [u8]> {
+        (0..self.len()).map(move |index| self.item(index))
+    }
+}
+
 fn verify_script<'a>(
     script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     flags: VerifyFlags,
     checker: &mut TxSignatureChecker<'a>,
 ) -> Result<(), ScriptError> {
@@ -542,7 +583,9 @@ fn verify_script<'a>(
         }
         stack = redeem_stack;
         redeem = match stack.pop() {
-            Ok(item) => item_bytes_owned(item),
+            Ok(ScriptItem::Borrowed(bytes)) => Cow::Borrowed(bytes),
+            Ok(ScriptItem::Bytes(bytes)) => Cow::Owned(bytes.into_vec()),
+            Ok(ScriptItem::Num(value)) => Cow::Owned(crate::script::push_int(value)),
             Err(_) => return Err(invalid(ScriptErrCode::InvalidStackOperation)),
         };
         eval::eval_script(
@@ -583,13 +626,13 @@ fn verify_script<'a>(
     Ok(())
 }
 
-fn verify_witness_program<'a>(
-    witness: &'a Witness,
+fn verify_witness_program(
+    witness: InputWitness<'_>,
     version: u8,
     program: &[u8],
     flags: VerifyFlags,
     checker: &TxSignatureChecker<'_>,
-    stack: &mut Stack<'a>,
+    stack: &mut Stack<'_>,
 ) -> Result<(), ScriptError> {
     if version != 0 {
         if flags.contains(VerifyFlags::DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM) {
@@ -603,7 +646,7 @@ fn verify_witness_program<'a>(
     let p2wpkh_code;
     let (witness_script, element_count): (&[u8], usize) = match program.len() {
         32 => {
-            let Some(script) = witness.last() else {
+            let Some(script) = witness.iter().next_back() else {
                 return Err(invalid(ScriptErrCode::WitnessProgramWitnessEmpty));
             };
             if Sha256::digest(script).as_slice() != program {
@@ -664,14 +707,6 @@ fn p2wpkh_script_code(program: &[u8]) -> [u8; 25] {
     script
 }
 
-fn item_bytes_owned(item: ScriptItem<'_>) -> Vec<u8> {
-    match item {
-        ScriptItem::Num(value) => crate::script::push_int(value),
-        ScriptItem::Bytes(bytes) => bytes.into_vec(),
-        ScriptItem::Borrowed(bytes) => bytes.to_vec(),
-    }
-}
-
 fn require_true_top(stack: &Stack<'_>) -> Result<(), ScriptError> {
     let top = stack
         .peek()
@@ -685,7 +720,7 @@ fn require_true_top(stack: &Stack<'_>) -> Result<(), ScriptError> {
 
 // SCR-01
 pub(crate) struct TaprootWitnessView<'a> {
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     stack_len: usize,
     script_index: Option<usize>,
     control_index: Option<usize>,
@@ -693,20 +728,12 @@ pub(crate) struct TaprootWitnessView<'a> {
 }
 
 impl<'a> TaprootWitnessView<'a> {
-    pub(crate) fn from_witness(witness: &'a Witness) -> Self {
+    fn from_witness(witness: InputWitness<'a>) -> Self {
         assert!(!witness.is_empty(), "witness must not be empty");
         let len = witness.len();
-        let (annex_index, annex_present) = if len >= 2 {
-            let last = witness.get(len - 1);
-            if last.is_some_and(|item| !item.is_empty() && item[0] == taproot::ANNEX_TAG) {
-                (Some(len - 1), 1)
-            } else {
-                (None, 0)
-            }
-        } else {
-            (None, 0)
-        };
-        let rest = len - annex_present;
+        let annex_index = (len >= 2 && witness.item(len - 1).first() == Some(&taproot::ANNEX_TAG))
+            .then_some(len - 1);
+        let rest = len - usize::from(annex_index.is_some());
         if rest == 1 {
             Self {
                 witness,
@@ -727,23 +754,20 @@ impl<'a> TaprootWitnessView<'a> {
     }
 
     pub(crate) fn annex(&self) -> Option<&'a [u8]> {
-        self.annex_index.and_then(|idx| self.witness.get(idx))
+        self.annex_index.map(|idx| self.witness.item(idx))
     }
 
     pub(crate) fn script(&self) -> Option<&'a [u8]> {
-        self.script_index.and_then(|idx| self.witness.get(idx))
+        self.script_index.map(|idx| self.witness.item(idx))
     }
 
     pub(crate) fn control(&self) -> Option<&'a [u8]> {
-        self.control_index.and_then(|idx| self.witness.get(idx))
+        self.control_index.map(|idx| self.witness.item(idx))
     }
 
     pub(crate) fn stack_item(&self, index: usize) -> &'a [u8] {
         assert!(index < self.stack_len, "stack_item index out of bounds");
-        match self.witness.get(index) {
-            Some(bytes) => bytes,
-            None => unreachable!("witness item within stack_len"),
-        }
+        self.witness.item(index)
     }
 
     pub(crate) fn stack_len(&self) -> usize {
@@ -757,7 +781,7 @@ impl<'a> TaprootWitnessView<'a> {
 
 fn verify_taproot<'a>(
     program: &[u8],
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     flags: VerifyFlags,
     checker: &mut TxSignatureChecker<'a>,
 ) -> Result<(), ScriptError> {
@@ -801,9 +825,17 @@ fn verify_taproot<'a>(
     verify_taproot_scriptpath(checker, &view, script, leaf_version, &tapleaf, flags, false)
 }
 
+fn p2mr_tapleaf_if_committed(control: &[u8], script: &[u8], program: &[u8; 32]) -> Option<Hash256> {
+    let leaf_version = *control.first()? & taproot::TAPROOT_LEAF_MASK;
+    let tapleaf = crate::primitives::tapleaf_hash(leaf_version, script);
+    let root =
+        taproot::compute_script_tree_root(control, taproot::P2MR_CONTROL_BASE_SIZE, &tapleaf);
+    (*root.as_byte_array() == *program).then_some(tapleaf)
+}
+
 fn verify_p2mr<'a>(
     program: &[u8; 32],
-    witness: &'a Witness,
+    witness: InputWitness<'a>,
     flags: VerifyFlags,
     checker: &mut TxSignatureChecker<'a>,
 ) -> Result<(), ScriptError> {
@@ -824,13 +856,9 @@ fn verify_p2mr<'a>(
     }
 
     let leaf_version = control[0] & taproot::TAPROOT_LEAF_MASK;
-    let tapleaf = crate::primitives::tapleaf_hash(leaf_version, script);
-
-    let root =
-        taproot::compute_script_tree_root(control, taproot::P2MR_CONTROL_BASE_SIZE, &tapleaf);
-    if root.as_byte_array() != program {
+    let Some(tapleaf) = p2mr_tapleaf_if_committed(control, script, program) else {
         return Err(invalid(ScriptErrCode::WitnessProgramMismatch));
-    }
+    };
 
     verify_taproot_scriptpath(
         checker,
@@ -1012,49 +1040,149 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "p2mr-pqsig")]
+    #[test]
+    fn estimated_pq_checks_counts_only_committed_p2mr_leafs() -> Result<(), super::PrevoutError> {
+        use crate::script::taproot;
+
+        use super::PreparedTransaction;
+
+        const FLAGS: VerifyFlags = VerifyFlags::MANDATORY
+            .union(VerifyFlags::P2MR)
+            .union(VerifyFlags::P2MR_PQSIG);
+        let script: &[u8] = &[0xd1];
+        let committed_path = |script: &[u8], siblings: usize| {
+            let tapleaf = crate::primitives::tapleaf_hash(taproot::TAPROOT_LEAF_TAPSCRIPT, script);
+            let mut control = vec![0xab; 1 + siblings * taproot::TAPROOT_CONTROL_NODE_SIZE];
+            control[0] = taproot::TAPROOT_LEAF_TAPSCRIPT | 1;
+            let root = taproot::compute_script_tree_root(
+                &control,
+                taproot::P2MR_CONTROL_BASE_SIZE,
+                &tapleaf,
+            );
+            let mut program = [0; 34];
+            program[..2].copy_from_slice(&[0x52, 32]);
+            program[2..].copy_from_slice(root.as_byte_array());
+            (program, control)
+        };
+
+        let estimate = |script_sig: &[u8], script_pubkey: &[u8], witness_items: &[&[u8]]| {
+            let mut tx = unsigned_spend();
+            let input = &mut tx.inputs[0];
+            input.script_sig = script_sig.to_vec().into();
+            for item in witness_items {
+                input.witness.push(item);
+            }
+            let prevouts = [(
+                input.previous_output,
+                TxOut {
+                    value: Amount::from_sat(50_000),
+                    script_pubkey: script_pubkey.to_vec().into(),
+                },
+            )];
+            PreparedTransaction::new(&tx, &prevouts).map(|tx| tx.estimated_pq_checks(0, FLAGS))
+        };
+
+        for (siblings, expected) in [(0, 1), (1, 1), (128, 1), (129, 0)] {
+            let (program, control) = committed_path(script, siblings);
+            assert_eq!(
+                estimate(&[], &program, &[script, &control])?,
+                expected,
+                "{siblings} siblings"
+            );
+        }
+
+        let (program, control) = committed_path(script, 1);
+        assert_eq!(estimate(&[], &program, &[])?, 0);
+        assert_eq!(estimate(&[], &program, &[script])?, 0);
+        assert_eq!(estimate(&[], &program, &[script, &[]])?, 0);
+        let annex: &[u8] = &[0x50, 0x01];
+        assert_eq!(estimate(&[], &program, &[script, &control, annex])?, 1);
+
+        let mut changed_program = program;
+        changed_program[2] ^= 1;
+        assert_eq!(estimate(&[], &changed_program, &[script, &control])?, 0);
+        assert_eq!(estimate(&[0x51], &program, &[script, &control])?, 0);
+
+        let mut wrong_parity = control.clone();
+        wrong_parity[0] ^= 1;
+        assert_eq!(estimate(&[], &program, &[script, &wrong_parity])?, 0);
+        let mut misaligned_control = control;
+        misaligned_control.push(0x00);
+        assert_eq!(estimate(&[], &program, &[script, &misaligned_control])?, 0);
+
+        let two_checks = [0xd1; 2];
+        let (second_program, second_control) = committed_path(&two_checks, 0);
+        let mut tx = two_input_spend();
+        tx.inputs[1].previous_output = OutPoint::new(Txid::default(), 1);
+        tx.inputs[1].witness.push(&two_checks);
+        tx.inputs[1].witness.push(&second_control);
+        let prevouts = [program, second_program].map(|program| TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: program.to_vec().into(),
+        });
+        let [first, second] = prevouts;
+        let prepared = PreparedTransaction::new(
+            &tx,
+            &[
+                (tx.inputs[0].previous_output, first),
+                (tx.inputs[1].previous_output, second),
+            ],
+        )?;
+        assert_eq!(prepared.estimated_pq_checks(0, FLAGS), 0);
+        assert_eq!(prepared.estimated_pq_checks(1, FLAGS), 2);
+        Ok(())
+    }
+
     #[test]
     fn taproot_witness_view_partitions_key_and_script_paths() {
-        use super::TaprootWitnessView;
-        let mut single = Witness::new();
-        single.push(b"sig");
-        let view_single = TaprootWitnessView::from_witness(&single);
-        assert!(view_single.is_key_path());
-        assert_eq!(view_single.stack_len(), 1);
-        assert_eq!(view_single.stack_item(0), b"sig");
-        assert_eq!(view_single.annex(), None);
+        use super::{InputWitness, TaprootWitnessView};
 
-        let mut key_with_annex = Witness::new();
-        key_with_annex.push(b"sig");
-        key_with_annex.push(&[0x50, 0x01]);
-        let view_kwa = TaprootWitnessView::from_witness(&key_with_annex);
-        assert!(view_kwa.is_key_path());
-        assert_eq!(view_kwa.stack_len(), 1);
-        assert_eq!(view_kwa.stack_item(0), b"sig");
-        assert_eq!(view_kwa.annex(), Some(&[0x50, 0x01][..]));
+        fn view(tx: &Tx) -> TaprootWitnessView<'_> {
+            TaprootWitnessView::from_witness(InputWitness {
+                tx: tx.into(),
+                input: 0,
+            })
+        }
 
-        let mut script_no_stack = Witness::new();
-        script_no_stack.push(b"script");
-        script_no_stack.push(b"control");
-        let view_sns = TaprootWitnessView::from_witness(&script_no_stack);
-        assert!(!view_sns.is_key_path());
-        assert_eq!(view_sns.stack_len(), 0);
-        assert_eq!(view_sns.script(), Some(&b"script"[..]));
-        assert_eq!(view_sns.control(), Some(&b"control"[..]));
-        assert_eq!(view_sns.annex(), None);
+        let mut tx = unsigned_spend();
+        tx.inputs[0].witness.push(b"sig");
+        let single = view(&tx);
+        assert!(single.is_key_path());
+        assert_eq!(single.stack_len(), 1);
+        assert_eq!(single.stack_item(0), b"sig");
+        assert_eq!(single.annex(), None);
 
-        let mut script_full = Witness::new();
-        script_full.push(b"arg0");
-        script_full.push(b"arg1");
-        script_full.push(b"script");
-        script_full.push(b"control");
-        script_full.push(&[0x50, 0xff]);
-        let view_full = TaprootWitnessView::from_witness(&script_full);
-        assert!(!view_full.is_key_path());
-        assert_eq!(view_full.stack_len(), 2);
-        assert_eq!(view_full.stack_item(0), b"arg0");
-        assert_eq!(view_full.stack_item(1), b"arg1");
-        assert_eq!(view_full.script(), Some(&b"script"[..]));
-        assert_eq!(view_full.control(), Some(&b"control"[..]));
-        assert_eq!(view_full.annex(), Some(&[0x50, 0xff][..]));
+        tx.inputs[0].witness.push(&[0x50, 0x01]);
+        let key_with_annex = view(&tx);
+        assert!(key_with_annex.is_key_path());
+        assert_eq!(key_with_annex.stack_len(), 1);
+        assert_eq!(key_with_annex.stack_item(0), b"sig");
+        assert_eq!(key_with_annex.annex(), Some(&[0x50, 0x01][..]));
+
+        tx.inputs[0].witness.clear();
+        tx.inputs[0].witness.push(b"script");
+        tx.inputs[0].witness.push(b"control");
+        let no_stack = view(&tx);
+        assert!(!no_stack.is_key_path());
+        assert_eq!(no_stack.stack_len(), 0);
+        assert_eq!(no_stack.script(), Some(&b"script"[..]));
+        assert_eq!(no_stack.control(), Some(&b"control"[..]));
+        assert_eq!(no_stack.annex(), None);
+
+        tx.inputs[0].witness.clear();
+        tx.inputs[0].witness.push(b"arg0");
+        tx.inputs[0].witness.push(b"arg1");
+        tx.inputs[0].witness.push(b"script");
+        tx.inputs[0].witness.push(b"control");
+        tx.inputs[0].witness.push(&[0x50, 0xff]);
+        let full = view(&tx);
+        assert!(!full.is_key_path());
+        assert_eq!(full.stack_len(), 2);
+        assert_eq!(full.stack_item(0), b"arg0");
+        assert_eq!(full.stack_item(1), b"arg1");
+        assert_eq!(full.script(), Some(&b"script"[..]));
+        assert_eq!(full.control(), Some(&b"control"[..]));
+        assert_eq!(full.annex(), Some(&[0x50, 0xff][..]));
     }
 }

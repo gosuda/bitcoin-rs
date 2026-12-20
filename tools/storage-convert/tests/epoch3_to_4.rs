@@ -8,8 +8,8 @@ use bitcoin_rs_consensus::primitives::{
     Script, Sequence, Tx, TxIn, TxOut, Txid, Witness, hex::hex_encode,
 };
 use bitcoin_rs_storage::checkpoint::{
-    CHECKPOINT_ROOT, COINSTATS_FILE, CURRENT_FILE, CheckpointManifestV1, CurrentV1, HEADERS_FILE,
-    MANIFEST_FILE,
+    CHECKPOINT_ROOT, COINSTATS_FILE, CURRENT_FILE, CURRENT_SCHEMA_VERSION, CheckpointManifestV1,
+    CurrentV1, HEADERS_FILE, MANIFEST_FILE, current_schema_bytes,
 };
 const UTXO_FILE: &str = "utxo-v4.dat";
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
@@ -400,13 +400,12 @@ fn replay_with_checkpoint_at_durable_head() -> TestResult<()> {
     let output = run_converter(&["--from", from_str, "--to", to_str])?;
     let report = parse_report(&output)?;
 
-    if report.source_epoch != 3 || report.target_epoch != 8 {
-        return Err(TestError::Assertion("unexpected report epochs".into()));
-    }
-    let dest_schema = fs::read_to_string(to_path.join("CURRENT_SCHEMA"))?;
-    if dest_schema != "8\n" {
-        return Err(TestError::Assertion("expected 8\n".into()));
-    }
+    assert_eq!(report.source_epoch, 3);
+    assert_eq!(report.target_epoch, CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        fs::read(to_path.join("CURRENT_SCHEMA"))?,
+        current_schema_bytes()
+    );
 
     let dest_store = RocksDbStore::open(to_path.join("chainstate"))?;
     let r1 = dest_store.get(ColumnFamily::Coins, &txid1.to_le_bytes())?;

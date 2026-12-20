@@ -185,42 +185,58 @@ struct TransitionGate {
 #[derive(Default)]
 struct GrantState {
     waiting: [VecDeque<ThreadId>; 3],
-    held: bool,
+    active_readers: usize,
+    writer_active: bool,
     background_due: bool,
     read_due: bool,
 }
 
 impl GrantState {
-    fn grant(&mut self, lane: Lane, waiter: Option<ThreadId>) -> bool {
-        if self.held || self.waiting[lane.index()].front().copied() != waiter {
-            return false;
-        }
-        let wants_turn =
-            |candidate: Lane| candidate == lane || !self.waiting[candidate.index()].is_empty();
-        let foreground = wants_turn(Lane::Foreground);
-        let background = wants_turn(Lane::Background);
-        let reader = wants_turn(Lane::Read);
-        let next = if reader && (self.read_due || !foreground && !background) {
+    fn has_waiter(&self, lane: Lane) -> bool {
+        !self.waiting[lane.index()].is_empty()
+    }
+
+    fn next_lane(&self, request: Lane) -> Lane {
+        let foreground = request == Lane::Foreground || self.has_waiter(Lane::Foreground);
+        let background = request == Lane::Background || self.has_waiter(Lane::Background);
+        if self.read_due || !foreground && !background {
             Lane::Read
         } else if background && (self.background_due || !foreground) {
             Lane::Background
         } else {
             Lane::Foreground
-        };
-        if lane != next {
+        }
+    }
+
+    fn grant(&mut self, lane: Lane, waiter: Option<ThreadId>) -> bool {
+        if self.writer_active
+            || (self.active_readers != 0 && lane != Lane::Read)
+            || self.waiting[lane.index()].front().copied() != waiter
+            || self.next_lane(lane) != lane
+        {
             return false;
         }
         if waiter.is_some() {
             self.waiting[lane.index()].pop_front();
         }
-        self.held = true;
-        match lane {
-            Lane::Foreground => self.background_due = true,
-            Lane::Background => self.background_due = false,
-            Lane::Read => {}
+        if lane == Lane::Read {
+            self.active_readers += 1;
+            self.read_due = false;
+        } else {
+            self.writer_active = true;
+            self.background_due = lane == Lane::Foreground;
         }
-        self.read_due = lane != Lane::Read;
         true
+    }
+
+    fn release(&mut self) -> bool {
+        if self.writer_active {
+            self.writer_active = false;
+            self.read_due = self.has_waiter(Lane::Read);
+        } else {
+            self.active_readers -= 1;
+        }
+        self.active_readers == 0
     }
 }
 
@@ -257,11 +273,20 @@ impl TransitionGate {
             gate.changed.wait_until(&mut state, deadline);
             if Instant::now() >= deadline {
                 state.waiting[lane.index()].retain(|id| *id != waiter);
+                if lane == Lane::Read && !state.has_waiter(Lane::Read) {
+                    state.read_due = false;
+                }
                 gate.changed.notify_all();
                 return None;
             }
         }
+        let wake_next_reader = lane == Lane::Read
+            && state.has_waiter(Lane::Read)
+            && state.next_lane(Lane::Read) == Lane::Read;
         drop(state);
+        if wake_next_reader {
+            gate.changed.notify_all();
+        }
         Some(TransitionGrant { gate })
     }
 }
@@ -272,8 +297,9 @@ struct TransitionGrant<G: Deref<Target = TransitionGate>> {
 
 impl<G: Deref<Target = TransitionGate>> Drop for TransitionGrant<G> {
     fn drop(&mut self) {
-        self.gate.state.lock().held = false;
-        self.gate.changed.notify_all();
+        if self.gate.state.lock().release() {
+            self.gate.changed.notify_all();
+        }
     }
 }
 
@@ -282,6 +308,18 @@ mod tests {
     use super::{GrantState, Lane, TransitionDomain, TransitionGate};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    const WATCHDOG: Duration = Duration::from_secs(3);
+
+    fn wait_for_lane(gate: &TransitionGate, lane: Lane, count: usize) {
+        let mut state = gate.state.lock();
+        gate.changed.wait_while_for(
+            &mut state,
+            |state| state.waiting[lane.index()].len() != count,
+            WATCHDOG,
+        );
+        assert_eq!(state.waiting[lane.index()].len(), count, "{lane:?}");
+    }
 
     // SYNC-03
     #[test]
@@ -328,6 +366,47 @@ mod tests {
         drop(timed);
     }
 
+    // ARCH-07, QRY-02, SYNC-05
+    #[test]
+    fn queued_stable_reads_share_the_gate_and_exclude_writers_until_the_last_drop() {
+        let domain = TransitionDomain::new();
+        let reader = domain.stable_read();
+        let authority = domain.authority();
+        thread::scope(|scope| {
+            let writer = authority.lock_owned();
+            let first = scope.spawn(|| reader.try_lock_for(WATCHDOG));
+            wait_for_lane(&domain.gate, Lane::Read, 1);
+            let second = scope.spawn(|| reader.try_lock_for(WATCHDOG));
+            wait_for_lane(&domain.gate, Lane::Read, 2);
+            drop(writer);
+
+            let Ok(Some(first)) = first.join() else {
+                panic!("the first reader did not acquire the gate");
+            };
+            let Ok(Some(second)) = second.join() else {
+                panic!("the second reader waited for the first to leave");
+            };
+            assert!(reader.try_lock().is_some());
+            assert!(authority.try_lock_for(Duration::ZERO).is_none());
+            drop(first);
+            assert!(authority.try_lock_for(Duration::ZERO).is_none());
+            drop(second);
+            assert!(authority.try_lock_for(Duration::ZERO).is_some());
+        });
+    }
+
+    // ARCH-07, SYNC-03
+    #[test]
+    fn a_timed_out_writer_reopens_the_active_read_group() {
+        let domain = TransitionDomain::new();
+        let reader = domain.stable_read();
+        let authority = domain.authority();
+        let _first = reader.lock();
+        assert!(authority.try_lock_for(Duration::from_millis(1)).is_none());
+        assert!(!authority.contended());
+        assert!(reader.try_lock().is_some());
+    }
+
     // ARCH-07, SYNC-06
     #[test]
     fn an_open_lane_grants_its_oldest_waiter_before_new_arrivals() {
@@ -340,7 +419,7 @@ mod tests {
             assert!(!state.grant(lane, None));
             assert!(!state.grant(lane, Some(second)));
             assert!(state.grant(lane, Some(oldest)));
-            state.held = false;
+            state.release();
             assert!(state.grant(lane, Some(second)));
         }
     }
@@ -350,7 +429,7 @@ mod tests {
     fn expired_waiters_do_not_block_their_successors() {
         for lane in [Lane::Foreground, Lane::Background, Lane::Read] {
             let gate = TransitionGate::default();
-            let held = gate.lock(lane);
+            let held = gate.lock(Lane::Background);
             let deadline = Instant::now() + Duration::from_millis(1);
             assert!(TransitionGate::acquire(&gate, lane, Some(deadline)).is_none());
             drop(held);
@@ -371,52 +450,36 @@ mod tests {
         let domain = TransitionDomain::new();
         let reader = domain.stable_read();
         let authority = domain.authority();
-        let held = reader.lock();
-        let (grants, acquired) = crossbeam_channel::bounded(1);
-        let (release, released) = crossbeam_channel::bounded(1);
         let lanes = [Foreground, Background, Read, Foreground, Background, Read];
-        let actual = std::thread::scope(|scope| {
+        let grants = parking_lot::Mutex::new(Vec::with_capacity(lanes.len()));
+        thread::scope(|scope| {
+            let held = reader.lock();
+            let mut queued = [0; 3];
             for lane in lanes {
                 let grants = &grants;
-                let released = &released;
                 let authority = &authority;
                 let reader = &reader;
-                scope.spawn(move || {
-                    let record = || {
-                        let _ = grants.send(lane);
-                        let _ = released.recv();
-                    };
-                    match lane {
-                        Lane::Read => {
-                            let _guard = reader.lock();
-                            record();
-                        }
-                        Lane::Foreground | Lane::Background => {
-                            let _guard = match lane {
-                                Lane::Foreground => authority.lock_foreground(),
-                                _ => authority.lock(),
-                            };
-                            record();
-                        }
+                scope.spawn(move || match lane {
+                    Lane::Read => {
+                        let _guard = reader.lock();
+                        grants.lock().push(lane);
+                    }
+                    Lane::Foreground | Lane::Background => {
+                        let _guard = match lane {
+                            Lane::Foreground => authority.lock_foreground(),
+                            _ => authority.lock(),
+                        };
+                        grants.lock().push(lane);
                     }
                 });
-            }
-            {
-                let mut waiting = domain.gate.state.lock();
-                domain.gate.changed.wait_while(&mut waiting, |state| {
-                    state.waiting.iter().any(|lane| lane.len() != 2)
-                });
+                queued[lane.index()] += 1;
+                wait_for_lane(&domain.gate, lane, queued[lane.index()]);
+                assert!(reader.try_lock().is_none(), "a reader bypassed a writer");
             }
             drop(held);
-            let mut actual = Vec::with_capacity(lanes.len());
-            for _ in lanes {
-                actual.extend(acquired.recv());
-                let _ = release.send(());
-            }
-            actual
         });
         assert_eq!(
-            actual,
+            grants.into_inner(),
             [Foreground, Read, Background, Read, Foreground, Background]
         );
     }

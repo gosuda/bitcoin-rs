@@ -28,10 +28,10 @@ A version label alone is never custody: a reference MUST carry source and binary
   - `archive = "bitcoin-31.1-x86_64-linux-gnu.tar.gz"` with `archive_sha256 b80d9c3e04da78fb6f0569685673418cf686fadba9042d926d13fb87ff503f9e`
   - `bitcoind_sha256 986e63b3c8770f08d0059820ad3dd085d1ab9e1bea23946c243f858a06888a08`
   - `version_output = "Bitcoin Core daemon version v31.1.0 bitcoind"`
-- Extra `[[reference.release.platforms]]` rows of the same shape (`arm64-apple-darwin`, `win64`) run the same release on other hosts.
+- Extra `[[reference.release.platforms]]` rows of the same shape (`arm64-apple-darwin`, `win64`, `aarch64-linux-gnu`) run the same release on other hosts.
 - Captures keep their own `core_source_commit`, `core_binary_sha256`, version, regtest inputs, and allowed differences.
 - `crates/wire/tests.rs` compares these fields.
-- Changing the reference stales old captures.
+- Changing the reference makes old captures stale.
 - The gate fails and never relabels.
 - The harness hashes the live executable.
 - The parser fingerprints the full tuple using NUL-separated UTF-8 fields with domain `bitcoin-rs/reference-release/v2`.
@@ -67,7 +67,7 @@ A version label alone is never custody: a reference MUST carry source and binary
 - `C150` covers mainnet blocks `0 .. 150,000` (stop hash `0000000000000a3290f20e75860d505ce0e948a1d1d846bec7e39015d242884b`, `muhash 383a0b41ac28ddf6ac91723b41527fa64c0b54451cee5f2c4b3823ef92117116`, first certified Core 31.1 `gettxoutsetinfo` at height 150,000).
 - `Cmodern` covers mainnet blocks `0 .. 709,635` (stop hash `00000000000000000001f9ee4f69cbc75ce61db5178175c2ad021fe1df5bad8f`, `txouts` 75,903,651, `total_amount_sat` 1,887,251,879,232,217, `muhash 71f94b3136225ba9f77ae89b68fdace431470af64bd29dd055e173830f837e5a`, first certified Core 31.1 `gettxoutsetinfo` response at 709,635).
 - A cell MUST NOT close on a guessed or recalled UTXO total.
-- `manifest_sha256` is optional until the archive exists (C150 exported 2026-09-07, Cmodern 2026-09-09).
+- `manifest_sha256` is optional in the parser until an archive exists; the manifest pins `manifest_sha256` for both `C150` (exported 2026-09-07) and `Cmodern` (exported 2026-09-09).
 - `corpus_custody()` reports a missing manifest digest as `Blocked { missing: "manifest_sha256" }`, never an invented digest.
 - Each archive uses the Core-framed format with an export-time manifest digest: `manifest_sha256` is the field the exporter embeds inside the manifest, not the SHA-256 of the manifest file.
 - The repository no longer carries a corpus exporter; archives are staged externally and verified against the pinned digests.

@@ -31,12 +31,8 @@ impl CoinCommitment {
         for item in rows {
             let (key_bytes, value) = item.map_err(UtxoError::Storage)?;
             let key = CoinKey::from_slice(&key_bytes)?;
-            let record = UtxoRecord::from_encoded(value.into_boxed_slice())?;
+            let record = UtxoRecord::from_encoded(&key, value.into_boxed_slice())?;
             let txid = record.txid();
-            let txid_le = txid.to_le_bytes();
-            if key.as_bytes() != &txid_le {
-                return Err(UtxoError::CorruptRecord);
-            }
             let mut outputs: Vec<_> = record.outputs().collect();
             outputs.sort_unstable_by_key(|output| output.vout);
             for output in outputs {
@@ -48,7 +44,7 @@ impl CoinCommitment {
                     height: output.height,
                     coinbase: output.coinbase,
                 });
-                hasher.add(txid_le, output, snapshot_height)?;
+                hasher.add(key.0, output, snapshot_height)?;
             }
         }
         Ok(Self {
@@ -65,6 +61,14 @@ pub const COIN_KEY_LEN: usize = 32;
 const INGEST_BATCH_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 const STATS_CHANGE_KEYS_PER_READ: usize = 4096;
 const STATS_CHANGE_SMALL_ROW_BYTES: usize = 128;
+const DEMAND_READ_LANES: usize = 4;
+const DEMAND_READ_LANE_MIN_KEYS: usize = 256;
+
+#[derive(Clone, Copy)]
+enum EngineRead {
+    CallingThread,
+    PoolLanes,
+}
 
 /// Exclusive upper bound for full-keyspace scans over the `coins` family.
 pub const COIN_KEYSPACE_END: &[u8] = &[0xff_u8; 64];
@@ -186,19 +190,14 @@ fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
 }
 
-fn decode_row(txid: Hash256, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
-    let Some(bytes) = row else {
-        return Ok(None);
-    };
-    let record = UtxoRecord::from_encoded(bytes.to_vec().into_boxed_slice()).map_err(|error| {
-        StorageError::IncompatibleData(format!("coin row is not a valid UTXO record: {error:?}"))
-    })?;
-    if record.txid() != txid {
-        return Err(StorageError::IncompatibleData(
-            "coin row txid does not match its key".to_owned(),
-        ));
-    }
-    Ok(Some(record))
+fn decode_row(key: &CoinKey, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
+    row.map(|bytes| UtxoRecord::from_encoded(key, bytes.as_ref().into()))
+        .transpose()
+        .map_err(|error| {
+            StorageError::IncompatibleData(format!(
+                "coin row is not a valid UTXO record: {error:?}"
+            ))
+        })
 }
 
 fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
@@ -382,7 +381,9 @@ impl CoinStore {
         let mut total = StatsDelta::default();
         for chunk in rows.chunks(STATS_CHANGE_KEYS_PER_READ) {
             let known: Vec<CoinKey> = chunk.iter().filter(|row| !row.2).map(|row| row.0).collect();
-            let mut before = self.read_rows(&known, None)?.into_iter();
+            let mut before = self
+                .read_rows(&known, None, EngineRead::CallingThread)?
+                .into_iter();
             let mut max_row_bytes = 0;
             let images: Vec<(&CoinKey, Option<Bytes>, &Option<Bytes>)> = chunk
                 .iter()
@@ -411,8 +412,8 @@ impl CoinStore {
                     record_stats_change(
                         &mut stats,
                         txid,
-                        decode_row(txid, before.as_ref())?.as_ref(),
-                        decode_row(txid, record.as_ref())?.as_ref(),
+                        decode_row(key, before.as_ref())?.as_ref(),
+                        decode_row(key, record.as_ref())?.as_ref(),
                     );
                     Ok::<_, StorageError>(stats)
                 })
@@ -459,13 +460,35 @@ impl CoinStore {
     }
 
     pub fn multi_get(&self, keys: &[CoinKey]) -> Result<Vec<Option<Bytes>>, StorageError> {
-        self.read_rows(keys, Some(self.dirty.lock()))
+        self.read_rows(keys, Some(self.dirty.lock()), EngineRead::PoolLanes)
+    }
+
+    fn read_engine(
+        &self,
+        keys: &[&[u8]],
+        mode: EngineRead,
+    ) -> Result<Vec<Option<Bytes>>, StorageError> {
+        let lanes = match mode {
+            EngineRead::PoolLanes if keys.len() >= DEMAND_READ_LANE_MIN_KEYS => keys
+                .par_chunks(keys.len().div_ceil(DEMAND_READ_LANES))
+                .map(|lane| self.store.multi_get(ColumnFamily::Coins, lane))
+                .collect::<Vec<_>>(),
+            EngineRead::PoolLanes | EngineRead::CallingThread => {
+                return self.store.multi_get(ColumnFamily::Coins, keys);
+            }
+        };
+        let mut rows = Vec::with_capacity(keys.len());
+        for lane in lanes {
+            rows.extend(lane?);
+        }
+        Ok(rows)
     }
 
     fn read_rows(
         &self,
         keys: &[CoinKey],
         dirty: Option<MutexGuard<'_, DirtyCoins>>,
+        mode: EngineRead,
     ) -> Result<Vec<Option<Bytes>>, StorageError> {
         let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut missed_keys: Vec<&[u8]> = Vec::new();
@@ -495,7 +518,7 @@ impl CoinStore {
         #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
         metrics::counter!("storage.coins.batch_cache_hits").increment(cache_hits);
         if !missed_keys.is_empty() {
-            let resolved = self.store.multi_get(ColumnFamily::Coins, &missed_keys);
+            let resolved = self.read_engine(&missed_keys, mode);
             #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
             measure_read_group(missed_keys.len(), resolved.as_deref().unwrap_or_default());
             let resolved = resolved?;
@@ -901,35 +924,32 @@ mod commitment_tests {
     }
 
     #[test]
-    fn commitment_validates_key_record_integrity_and_length() {
+    fn commitment_uses_the_whole_key_and_rejects_malformed_rows() {
         let txid = Hash256::from_le_bytes(&[5_u8; 32]);
-        let valid_record = UtxoRecord::from_owned_outputs(txid, &[output(0)]).expect("record");
-        let valid_key = txid.to_le_bytes().to_vec();
-        let valid_val = valid_record.bytes().to_vec();
+        let record = UtxoRecord::from_owned_outputs(txid, &[output(0)]).expect("record");
+        let original = engine_with(&record).commitment(10, None).expect("original");
+        let mut other_key = txid.to_le_bytes();
+        other_key[31] ^= 1;
+        let moved = CoinCommitment::from_rows(
+            [Ok((other_key.to_vec(), record.bytes().to_vec()))],
+            10,
+            None,
+        )
+        .expect("same outputs under a different txid");
+        assert_ne!(original.hash_serialized, moved.hash_serialized);
+        assert_ne!(original.stats.muhash, moved.stats.muhash);
 
-        let control_rows = vec![Ok((valid_key.clone(), valid_val.clone()))];
-        assert!(CoinCommitment::from_rows(control_rows, 10, None).is_ok());
-
-        let mut miskeyed = valid_key.clone();
-        miskeyed[0] ^= 0xff;
-        let miskeyed_rows = vec![Ok((miskeyed, valid_val.clone()))];
-        assert!(matches!(
-            CoinCommitment::from_rows(miskeyed_rows, 10, None),
-            Err(UtxoError::CorruptRecord)
-        ));
-
-        let short_key = vec![5_u8; 31];
-        let invalid_len_rows = vec![Ok((short_key, valid_val.clone()))];
-        assert!(matches!(
-            CoinCommitment::from_rows(invalid_len_rows, 10, None),
-            Err(UtxoError::Storage(StorageError::InvalidOperation(_)))
-        ));
+        for len in [31, 33] {
+            let rows = [Ok((vec![5_u8; len], record.bytes().to_vec()))];
+            assert!(matches!(
+                CoinCommitment::from_rows(rows, 10, None),
+                Err(UtxoError::Storage(StorageError::InvalidOperation(_)))
+            ));
+        }
 
         let store = Arc::new(MemoryKvStore::new());
-        let mut bad_key = txid.to_le_bytes().to_vec();
-        bad_key[0] ^= 0xaa;
         store
-            .put(ColumnFamily::Coins, &bad_key, &valid_val)
+            .put(ColumnFamily::Coins, &txid.to_le_bytes(), &[0xff; 3])
             .expect("put");
         let coin_store = CoinStore::open(store, 1 << 20);
         assert!(matches!(
@@ -951,22 +971,32 @@ mod stats_change_tests {
     use std::path::Path;
     use std::thread::ThreadId;
 
+    struct CoinRead {
+        thread: ThreadId,
+        pool_worker: bool,
+        keys: usize,
+    }
+
     struct ReadThreads {
         inner: MemoryKvStore,
-        coin_reads: Mutex<Vec<ThreadId>>,
+        coin_reads: Mutex<Vec<CoinRead>>,
     }
 
     impl ReadThreads {
-        fn note(&self, cf: ColumnFamily) {
+        fn note(&self, cf: ColumnFamily, keys: usize) {
             if cf == ColumnFamily::Coins {
-                self.coin_reads.lock().push(std::thread::current().id());
+                self.coin_reads.lock().push(CoinRead {
+                    thread: std::thread::current().id(),
+                    pool_worker: rayon::current_thread_index().is_some(),
+                    keys,
+                });
             }
         }
     }
 
     impl KvStore for ReadThreads {
         fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-            self.note(cf);
+            self.note(cf, 1);
             self.inner.get(cf, key)
         }
 
@@ -1018,7 +1048,7 @@ mod stats_change_tests {
             cf: ColumnFamily,
             keys: &[&[u8]],
         ) -> Result<Vec<Option<Bytes>>, StorageError> {
-            self.note(cf);
+            self.note(cf, keys.len());
             self.inner.multi_get(cf, keys)
         }
 
@@ -1053,11 +1083,20 @@ mod stats_change_tests {
         }
     }
 
-    fn row(seed: u8, amount: u64) -> (CoinKey, Bytes) {
-        let txid = Hash256::from_le_bytes(&[seed; 32]);
+    fn row(seed: u16, amount: u64) -> (CoinKey, Bytes) {
+        let [low, high] = seed.to_le_bytes();
+        let mut txid_bytes = [0x5a; 32];
+        txid_bytes[..2].copy_from_slice(&[low, high]);
+        let txid = Hash256::from_le_bytes(&txid_bytes);
         let record = UtxoRecord::from_owned_outputs(
             txid,
-            &[OwnedUtxoOut::new(0, amount, vec![0x51, seed], false, 9)],
+            &[OwnedUtxoOut::new(
+                0,
+                amount,
+                vec![0x51, low, high],
+                false,
+                9,
+            )],
         )
         .expect("record");
         (
@@ -1066,32 +1105,89 @@ mod stats_change_tests {
         )
     }
 
-    // BUD-04
-    #[test]
-    fn committed_reads_of_the_stats_change_run_on_the_calling_thread() {
+    fn store_with(seeds: std::ops::RangeInclusive<u16>) -> Arc<ReadThreads> {
         let store = Arc::new(ReadThreads {
             inner: MemoryKvStore::new(),
             coin_reads: Mutex::new(Vec::new()),
         });
-        let committed: Vec<(CoinKey, Bytes)> = (1..=64).map(|seed| row(seed, 1_000)).collect();
-        for (key, bytes) in &committed {
+        for seed in seeds {
+            let (key, bytes) = row(seed, 1_000);
             store
-                .put(ColumnFamily::Coins, key.as_bytes(), bytes)
+                .put(ColumnFamily::Coins, key.as_bytes(), &bytes)
                 .expect("engine row");
         }
+        store
+    }
+
+    fn owned(rows: &[Option<Bytes>]) -> Vec<Option<Vec<u8>>> {
+        rows.iter()
+            .map(|row| row.as_deref().map(<[u8]>::to_vec))
+            .collect()
+    }
+
+    // BUD-04
+    #[test]
+    fn demand_reads_of_256_or_more_missing_keys_run_in_four_ordered_pool_lanes() {
+        let store = store_with(1..=300);
+        let engine: Arc<dyn KvStore> = Arc::<ReadThreads>::clone(&store);
+        let keys: Vec<CoinKey> = (1..=300)
+            .flat_map(|seed| [row(seed, 1_000).0, row(seed + 1_000, 1_000).0])
+            .collect();
+        let expected: Vec<Option<Vec<u8>>> = keys
+            .iter()
+            .map(|key| {
+                store
+                    .inner
+                    .get(ColumnFamily::Coins, key.as_bytes())
+                    .expect("reference read")
+            })
+            .collect();
+
+        let rows = CoinStore::open(Arc::clone(&engine), 1 << 20)
+            .multi_get(&keys)
+            .expect("lane read");
+        assert_eq!(owned(&rows), expected);
+        let mut lanes: Vec<(bool, usize)> = store
+            .coin_reads
+            .lock()
+            .iter()
+            .map(|read| (read.pool_worker, read.keys))
+            .collect();
+        lanes.sort_unstable();
+        assert_eq!(lanes, vec![(true, 150); 4]);
+
+        store.coin_reads.lock().clear();
+        let rows = CoinStore::open(engine, 1 << 20)
+            .multi_get(&keys[..255])
+            .expect("caller read");
+        assert_eq!(owned(&rows), &expected[..255]);
+        let reads: Vec<(ThreadId, bool, usize)> = store
+            .coin_reads
+            .lock()
+            .iter()
+            .map(|read| (read.thread, read.pool_worker, read.keys))
+            .collect();
+        assert_eq!(reads, vec![(std::thread::current().id(), false, 255)]);
+    }
+
+    // BUD-04
+    #[test]
+    fn committed_reads_of_the_stats_change_run_on_the_calling_thread() {
+        let store = store_with(1..=600);
         let engine: Arc<dyn KvStore> = Arc::<ReadThreads>::clone(&store);
         let coins = CoinStore::open(engine, 1 << 20);
         let delta = WindowDelta {
-            records: committed
-                .iter()
-                .take(32)
-                .map(|(key, _)| (*key, Some(row(key.0[0], 2_000).1)))
+            records: (1..=300)
+                .map(|seed| {
+                    let (key, bytes) = row(seed, 2_000);
+                    (key, Some(bytes))
+                })
                 .collect(),
         };
         let caller = std::thread::current().id();
         let all_on_caller = || {
             let reads = store.coin_reads.lock();
-            !reads.is_empty() && reads.iter().all(|thread| *thread == caller)
+            !reads.is_empty() && reads.iter().all(|read| read.thread == caller)
         };
         coins.stats_change(&delta).expect("batch change");
         assert!(
@@ -1099,10 +1195,10 @@ mod stats_change_tests {
             "every committed read of a batch change runs on the calling thread"
         );
         store.coin_reads.lock().clear();
-        let (fresh_key, fresh_row) = row(200, 5);
+        let (fresh_key, fresh_row) = row(1_000, 5);
         coins.stage(fresh_key, Some(fresh_row), PriorCoin::Absent);
-        for (key, _) in committed.iter().skip(32) {
-            coins.stage(*key, None, PriorCoin::Present);
+        for seed in 301..=600 {
+            coins.stage(row(seed, 1_000).0, None, PriorCoin::Present);
         }
         coins.dirty_stats_change().expect("epoch change");
         assert!(

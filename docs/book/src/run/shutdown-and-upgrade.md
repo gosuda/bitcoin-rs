@@ -4,7 +4,7 @@ Stop the node with `SIGTERM`, `SIGINT`, or the RPC `stop` method. A clean stop d
 
 ## What a signal does
 
-The signal thread listens for `SIGTERM` and `SIGINT` and triggers the node's shutdown latch. Teardown then, in order:
+The signal thread listens for `SIGTERM` and `SIGINT` and triggers the node's shutdown latch. Shutdown first signals the chainstate and P2P service. It drains commit producers and pruning before stopping the derived indexes. The following list groups shutdown work by responsibility, not execution order:
 
 1. drains the derived index workers,
 2. requests chainstate and P2P shutdown,
@@ -19,11 +19,11 @@ The clean path ends with:
 ```
 {"message":"published clean chainstate checkpoint","generation":1}
 {"message":"saved fee-estimator history","path":"$DATA/fee-estimator-history.dat","bytes":57965}
-{"message":"prepared mempool snapshot","transactions":0,"bytes":84,"elapsed_ms":"0"}
+{"message":"prepared mempool snapshot transactions=0 bytes=84 elapsed_ms=0"}
 {"message":"bitcoin-rs node exited cleanly"}
 ```
 
-If any teardown step reports an error, the node skips the mempool snapshot and exits nonzero. The checkpoint publication runs only for a clean shutdown; the log says `clean checkpoint publication skipped: the node did not shut down cleanly` otherwise.
+If any teardown step reports an error, the node skips the mempool snapshot and exits nonzero. The node publishes a clean checkpoint only on clean shutdown outside recovery, with no earlier error. If it skips publication, the log gives the reason.
 
 The signal handling source is [`crates/node/src/signal.rs`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/node/src/signal.rs), and the teardown sequence is in [`crates/node/src/lifecycle.rs`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/node/src/lifecycle.rs).
 

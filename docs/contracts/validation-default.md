@@ -84,11 +84,11 @@
 
 #### Admission signature cache
 
-- `PreparedAdmission::verify_scripts` constructs a local `SignatureCache`.
-- Native verification shares this cache across the standard pass and the next-block script pass.
+- `PreparedAdmission::verify_scripts` and native block verification use `SignatureCache::shared()`.
+- The standard pass, the next-block script pass, and block workers share one cache per process.
 - The standard pass uses `STANDARD` together with the next-block script flags.
 - The next-block script pass runs only for the native engine and only when the caller gives a `ScriptExecutionCache`.
-- This cache reuses positive ECDSA and Schnorr signature results for one transaction across both passes.
+- The cache can reuse a successful ECDSA or Schnorr check across transactions and flag sets.
 - The cache does not store post-quantum signature results.
 - Under the `bip360-p2mr-v0.13.0-pqsig` rule profile, admission thus verifies each post-quantum signature again when the second pass runs.
 - A standard transaction has a weight of at most 400,000.
@@ -100,11 +100,12 @@
 - `PreparedTransaction::verify_input` accepts an optional `&SignatureCache` argument.
 - The prepared transaction does not store the cache reference.
 - The prepared transaction remains `Sync` and shareable across parallel block input checks.
-- Block verification and uncached callers pass `None`.
-- The cache MUST enforce a hard capacity limit of 64 entries.
-- This limit is an independent resource bound, not a configuration setting or policy rule.
-- At capacity, existing entries remain valid and continue to hit.
-- The cache refuses new distinct entries at capacity and never evicts entries.
+- Callers that pass `None` do not read or update a signature cache.
+- The shared table MUST use at most 32 MiB, including its locks and replacement state.
+- Each bucket holds four complete keys. A new key replaces the oldest key in a full bucket.
+- Each lookup and insertion is atomic within one bucket. The verifier releases the lock before it checks a signature.
+- Concurrent misses can repeat a check. Replacement MUST NOT change the verdict.
+- `SignatureCache::new()` creates an isolated cache. It keeps up to 64 entries and refuses new keys at capacity.
 - The trust boundary is strictly positive-only.
 - The cache stores only keys for successful ECDSA and Schnorr signature verifications.
 - Verification failures MUST never be stored.
@@ -113,15 +114,8 @@
 - Every check still executes script evaluation steps and `NULLFAIL` requirements.
 - Keys use unambiguous 32-byte digests with domain tags, algorithm prefixes, length-prefixed bytes, and sighash messages.
 - `ValidationEngine::Kernel` ignores the signature cache and verifies scripts independently.
-- The cache is serial admission-local state wrapped in a `RefCell`.
-- The cache exists only for the duration of `PreparedAdmission::verify_scripts`.
-- The runtime drops the cache immediately when admission verification completes.
 - Entries MUST never persist into mempool storage, blocks, or chain state.
-- `ScriptExecutionCache` remains the sole owner of admission-to-block reuse.
-- `ScriptExecutionCache` is a long-lived, thread-safe cache shared between the mempool gateway and block connect.
-- It stores whole transaction execution outcomes keyed by witness transaction id and verify flags.
-- In contrast, `SignatureCache` is temporary and single-threaded.
-- It reuses individual signature operations only between the two admission passes of a single transaction.
+- `ScriptExecutionCache` stores whole transaction results separately. A signature hit does not establish script success.
 
 ### `VAL-03`: Default binary stays kernel-free
 

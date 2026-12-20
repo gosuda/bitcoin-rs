@@ -37,11 +37,6 @@ finish() {
   fi
 }
 
-# CI test lanes install cargo-nextest via `bash scripts/ci-setup.sh apt nextest`: its pooled scheduler runs test binaries
-# concurrently instead of serially, which removes the long tail of
-# process-harness binaries on the 4-vCPU runners. There are no doctests in
-# the tree, so the two runners execute the same tests. Environments without
-# nextest (local, pre-commit) fall back to `cargo test --no-fail-fast`.
 cargo_test() {
   if command -v cargo-nextest >/dev/null 2>&1; then
     cargo nextest run --locked --no-fail-fast "$@"
@@ -58,6 +53,17 @@ clippy_lane_services() {
       --exclude bitcoin-rs-consensus --exclude bitcoin-rs-chain \
       --exclude bitcoin-rs-e2e --exclude bitcoin-rs-p2p \
       -- -D warnings
+  profile "clippy: bitcoin-rs-chain (native)" \
+    cargo clippy --locked -p bitcoin-rs-chain \
+      --all-targets -- -D warnings
+  profile "clippy: bitcoin-rs-node (zmq,silent-payments,p2mr-pqsig; opt-in benches: ci-ibd check)" \
+    cargo clippy --locked -p bitcoin-rs-node \
+      --no-default-features --features zmq,silent-payments,p2mr-pqsig --all-targets -- -D warnings
+  # All-target builds unify test-seam features through dev-dependencies. Check
+  # the operator build separately so test-only capabilities cannot hide here.
+  profile "check: bitcoin-rs (production silent-payments)" \
+    cargo check --locked -p bitcoin-rs \
+      --no-default-features --features silent-payments
 }
 
 clippy_lane_node_runtime() {
@@ -73,17 +79,6 @@ clippy_lane_node_runtime() {
   profile "clippy: bitcoin-rs-consensus (p2mr-pqsig)" \
     cargo clippy --locked -p bitcoin-rs-consensus \
       --no-default-features --features p2mr-pqsig --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-chain (native)" \
-    cargo clippy --locked -p bitcoin-rs-chain \
-      --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-node (zmq,silent-payments,p2mr-pqsig; opt-in benches: ci-ibd check)" \
-    cargo clippy --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq,silent-payments,p2mr-pqsig --all-targets -- -D warnings
-  # All-target builds unify test-seam features through dev-dependencies. Check
-  # the operator build separately so test-only capabilities cannot hide here.
-  profile "check: bitcoin-rs (production silent-payments)" \
-    cargo check --locked -p bitcoin-rs \
-      --no-default-features --features silent-payments
 }
 
 clippy_profiles() {
@@ -107,17 +102,16 @@ clippy_profiles() {
 }
 
 test_crates_silent_payments() {
-  profile "test: bitcoin-rs-wire (silent-payments adapter)" \
-    cargo_test -p bitcoin-rs-wire --features silent-payments --lib handlers::silent_payments
   profile "test: bitcoin-rs (silent-payments process)" \
     cargo_test -p bitcoin-rs --no-default-features --features silent-payments --test suite silent_payments::
   profile "test: bitcoin-rs (certified inputs process)" \
     cargo_test -p bitcoin-rs --no-default-features --features silent-payments --test suite block_inputs::
-  profile "test: bitcoin-rs-index (silent-payments codec)" \
-    cargo_test -p bitcoin-rs-index --features silent-payments --test suite silent_payments::
+  profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
+    cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
+      --bin bitcoin-rs bip360
 }
 
-test_crates_storage() {
+test_crates_storage_engine() {
   profile "test: bitcoin-rs-storage-convert" \
     cargo_test -p bitcoin-rs-storage-convert
   profile "test: bitcoin-rs-storage-convert (surrealkv, mdbx)" \
@@ -128,6 +122,9 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-storage --features surrealkv,mdbx --test mdbx_bounded_read_allocation
   profile "test: bitcoin-rs-storage utxo_query_lifetime" \
     cargo_test -p bitcoin-rs-storage --test utxo_query_lifetime
+}
+
+test_crates_index() {
   profile "test: bitcoin-rs-index (namespace recovery)" \
     cargo_test -p bitcoin-rs-index --features surrealkv,mdbx --lib runtime::startup::tests::namespace_reset::
   profile "test: bitcoin-rs-index (populated namespace recreation)" \
@@ -140,6 +137,8 @@ test_crates_storage() {
     cargo_test -p bitcoin-rs-index --test parse_once
   profile "test: bitcoin-rs-index (bulk script allocation)" \
     cargo test --locked -p bitcoin-rs-index --test bulk_script_allocation
+  profile "test: bitcoin-rs-index (silent-payments codec)" \
+    cargo_test -p bitcoin-rs-index --features silent-payments --test suite silent_payments::
 }
 
 test_crates_consensus_chain() {
@@ -152,6 +151,15 @@ test_crates_consensus_chain() {
     cargo_test -p bitcoin-rs-consensus
   profile "test: bitcoin-rs-consensus (p2mr-pqsig)" \
     cargo_test -p bitcoin-rs-consensus --features p2mr-pqsig -- p2mr script::pq
+  profile "test: bitcoin-rs-consensus (p2mr-pqsig, scalar Falcon)" \
+    cargo_test -p bitcoin-rs-consensus --no-default-features \
+      --features p2mr-pqsig,fn-dsa-vrfy/no_avx2 -- \
+      a_falcon_signed_leaf_spend_passes_and_a_changed_signature_or_key_version_fails \
+      one_changed_key_message_or_signature_bit_fails_each_valid_signature
+  profile "test: P2MR benchmark acceptance and rejection" \
+    env PQ_BENCH_PROCESS_RSS=1 RAYON_NUM_THREADS=4 \
+    cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
+      --bench pq_block_validation --profile test -- rounds=1 max-inputs=2 max-checks=4
   # The offline CLI uses the checked-in Core snapshot, not a running daemon.
   profile "test: bitcoin-rs-snapshot" \
     cargo_test -p bitcoin-rs-snapshot
@@ -161,7 +169,7 @@ test_crates_consensus_chain() {
     cargo_test -p bitcoin-rs-p2p
 }
 
-test_crates_node_wire() {
+test_crates_node() {
   profile "test: bitcoin-rs-node (zmq)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features zmq
@@ -171,16 +179,17 @@ test_crates_node_wire() {
   profile "test: bitcoin-rs-node (pool-sv2)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features pool-sv2
-  profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
-    cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
-      --bin bitcoin-rs bip360
-  # Isolated so node's default zmq feature cannot unify this package on.
+}
+
+test_crates_wire() {
   profile "test: bitcoin-rs-wire (no default features)" \
     cargo_test -p bitcoin-rs-wire --no-default-features
   profile "test: bitcoin-rs-wire (pool, pool-sv2)" \
     cargo_test -p bitcoin-rs-wire --features pool,pool-sv2
   profile "test: bitcoin-rs-divergence-monitor (unit)" \
     cargo_test -p bitcoin-rs-divergence-monitor --bin divergence-monitor
+  profile "test: bitcoin-rs-wire (silent-payments adapter)" \
+    cargo_test -p bitcoin-rs-wire --features silent-payments --lib handlers::silent_payments
 }
 
 test_crates_profiles() {
@@ -188,22 +197,20 @@ test_crates_profiles() {
   case "$lane" in
     all)
       test_crates_silent_payments
-      test_crates_storage
+      test_crates_storage_engine
+      test_crates_index
       test_crates_consensus_chain
-      test_crates_node_wire
+      test_crates_node
+      test_crates_wire
       ;;
-    silent-payments)
-      test_crates_silent_payments
-      ;;
-    storage)
-      test_crates_storage
-      ;;
-    consensus-chain)
-      test_crates_consensus_chain
-      ;;
-    node-wire)
-      test_crates_node_wire
-      ;;
+    silent-payments) test_crates_silent_payments ;;
+    storage) test_crates_storage_engine; test_crates_index ;;
+    storage-engine) test_crates_storage_engine ;;
+    index) test_crates_index ;;
+    consensus-chain) test_crates_consensus_chain ;;
+    node-wire) test_crates_node; test_crates_wire ;;
+    node) test_crates_node ;;
+    wire) test_crates_wire ;;
     *)
       echo "unknown test-crates lane: $lane" >&2
       exit 2
@@ -211,10 +218,20 @@ test_crates_profiles() {
   esac
 }
 
+test_with_consumers() (
+  local scratch
+  if [[ "${TMPDIR:-/tmp}" != /* ]]; then
+    export TMPDIR="$PWD/$TMPDIR"
+  fi
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  BITCOIN_RS_G17_TARGET="$scratch/target" cargo_test "$@"
+)
+
 test_binary_profiles() {
   # Requires the pinned Core fixture. Formal checks have their own workflow.
   profile "test: bitcoin-rs binary" \
-    cargo_test -p bitcoin-rs
+    test_with_consumers -p bitcoin-rs
   profile "test: bitcoin-rs (bip360-p2mr-pqsig Core differential, p2mr-pqsig)" \
     cargo_test -p bitcoin-rs --features p2mr-pqsig --test suite bip360_p2mr::
 }
@@ -224,7 +241,7 @@ test_workspace_profiles() {
   # so this profile runs its default-feature (zmq) test binaries,
   # including the process-harness suite that launches the pinned bitcoind.
   profile "test: workspace (kernel-free)" \
-    cargo_test --workspace \
+    test_with_consumers --workspace \
       --exclude bitcoin-rs-consensus --exclude bitcoin-rs-chain \
       --exclude bitcoin-rs-p2p \
       --exclude bitcoin-rs-node --exclude bitcoin-rs-wire \
@@ -534,8 +551,6 @@ case "$1" in
     ;;
 
   book)
-    # CI installs the pinned binary (.github/workflows/main.yml); the
-    # build lands in target/book per docs/book/book.toml.
     if ! command -v mdbook >/dev/null 2>&1; then
       echo "mdbook is missing; install it with: cargo install mdbook --locked --version 0.5.4" >&2
       exit 1

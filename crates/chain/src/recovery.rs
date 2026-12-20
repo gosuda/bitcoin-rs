@@ -281,7 +281,7 @@ fn height_bytes(key: &[u8], start: usize) -> Option<u32> {
 /// replay deletes. When the restored base differs
 /// from the durable head, the listener is reseeded from the coin statistics row
 /// of the head, or from a full scan of the committed coin set at the head when
-/// recovery does not accept the row (RCV-19), before boot recovery publishes a
+/// recovery does not accept the row (RCV-22), before boot recovery publishes a
 /// checkpoint or the next commit advances it.
 pub fn settle_restored_coin_stats(
     chainstate: &crate::Chainstate,
@@ -315,17 +315,12 @@ fn engine_coin_stats(
         bitcoin_rs_storage::utxo::stats::CoinStatsAccumulator::with_parallel_muhash(tip.height);
     for item in engine.iter_prefix(bitcoin_rs_storage::ColumnFamily::Coins, &[])? {
         let (key, value) = item?;
-        let key: [u8; 32] = key.as_slice().try_into().map_err(|_| {
-            RecoveryError::Storage(bitcoin_rs_storage::StorageError::InvalidOperation(
-                "coin key is not a 32-byte txid",
-            ))
-        })?;
-        let txid = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&key);
-        let record =
-            bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(value.into_boxed_slice())?;
-        if record.txid() != txid {
-            return Err(bitcoin_rs_storage::utxo::UtxoError::CorruptRecord.into());
-        }
+        let key = bitcoin_rs_storage::CoinKey::from_slice(&key)?;
+        let record = bitcoin_rs_storage::utxo::record::UtxoRecord::from_encoded(
+            &key,
+            value.into_boxed_slice(),
+        )?;
+        let txid = record.txid();
         for out in record.outputs() {
             accumulator.observe_coin(bitcoin_rs_storage::utxo::SnapshotCoin {
                 txid,
@@ -959,17 +954,68 @@ mod tests {
         Ok(())
     }
 
+    // RCV-22
+    #[test]
+    fn restored_stats_bind_identical_coin_values_to_each_engine_key() -> TestResult {
+        use bitcoin_rs_consensus::primitives::{Amount, Hash256, OutPoint, Script, TxOut, Txid};
+        use bitcoin_rs_storage::utxo::record::{OwnedUtxoOut, UtxoRecord};
+        use bitcoin_rs_storage::utxo::stats::CoinStats;
+
+        let store = Arc::new(MemoryKvStore::new());
+        let chain = handles_with_store(
+            Network::Regtest,
+            Arc::new(UtxoSet::new()),
+            Arc::clone(&store),
+        );
+        crate::test_fixtures::seed_genesis(&chain)?;
+        crate::test_fixtures::commit_genesis_head(&chain)?;
+        let record = UtxoRecord::from_owned_outputs(
+            Hash256::from_le_bytes(&[0; 32]),
+            &[OwnedUtxoOut::new(3, 42, vec![0x51], false, 0)],
+        )?;
+        let txout = TxOut {
+            value: Amount::from_sat(42),
+            script_pubkey: Script::from_bytes(vec![0x51]),
+        };
+        let mut expected = CoinStats::new();
+        let mut batch = store.new_batch();
+        for index in [1, 2] {
+            let key = coin_key(index);
+            batch.put(Coins, &key, record.bytes());
+            let txid = Txid(Hash256::from_le_bytes(key.as_slice().try_into()?));
+            expected.insert_utxo(&OutPoint::new(txid, 3), &txout, 0, false);
+        }
+        store.write_durable(batch)?;
+        super::settle_restored_coin_stats(&chain, None)?;
+        let restored = chain.coin_stats.snapshot();
+        assert_eq!(restored.utxo_count, 2);
+        assert_eq!(
+            restored.muhash.finalize_hash(),
+            expected.muhash.finalize_hash()
+        );
+
+        put_rows(&*store, Coins, &Rows::from([(coin_key(3), vec![4])]))?;
+        assert!(matches!(
+            super::settle_restored_coin_stats(&chain, None),
+            Err(super::RecoveryError::Utxo(_))
+        ));
+        assert_eq!(chain.coin_stats.snapshot(), restored);
+        Ok(())
+    }
+
     #[test]
     fn a_malformed_image_coin_key_fails_the_install_even_when_the_engine_holds_it() -> TestResult {
-        let target = Arc::new(MemoryKvStore::new());
-        let image = MemoryKvStore::new();
-        let short_key = Rows::from([(vec![0x11; 31], vec![3])]);
-        put_rows(&*target, Coins, &short_key)?;
-        put_rows(&image, Coins, &short_key)?;
-        assert!(matches!(
-            install(&target, image),
-            Err(TestError::Storage(StorageError::InvalidOperation(_)))
-        ));
+        for width in [31, 33] {
+            let target = Arc::new(MemoryKvStore::new());
+            let image = MemoryKvStore::new();
+            let malformed = Rows::from([(vec![0x11; width], vec![4])]);
+            put_rows(&*target, Coins, &malformed)?;
+            put_rows(&image, Coins, &malformed)?;
+            assert!(matches!(
+                install(&target, image),
+                Err(TestError::Storage(StorageError::InvalidOperation(_)))
+            ));
+        }
         Ok(())
     }
 

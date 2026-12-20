@@ -493,8 +493,6 @@ mod bip30_rollback {
         }
     }
 
-    /// The chainstate view while the later block is disconnected: the coin that
-    /// the duplicate overwrote comes back at its original height and value.
     struct RestoredCoin;
 
     impl SpentCoins for RestoredCoin {
@@ -1320,6 +1318,28 @@ mod compact_filters {
             ),
             Err(IndexError::MissingSpentScripts)
         ));
+        let child_hash = child.block_hash().to_byte_array();
+        let child_filter = writer
+            .snapshot()?
+            .compact_filter(1, &child_hash)?
+            .ok_or("missing child filter")?;
+        store.fail_next_fenced_write.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+                fence,
+                IndexCapabilities::COMPACT_FILTERS,
+                mark,
+                &serialize(&child),
+                ConsumerCursorUpdate::Keep,
+                &NoSpends,
+            ),
+            Err(IndexError::Storage(_))
+        ));
+        assert_eq!(writer.snapshot()?.stale_compact_filter(&child_hash)?, None);
+        assert_eq!(
+            writer.snapshot()?.compact_filter(1, &child_hash)?,
+            Some(child_filter.clone())
+        );
         writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
             fence,
             IndexCapabilities::COMPACT_FILTERS,
@@ -1328,12 +1348,7 @@ mod compact_filters {
             ConsumerCursorUpdate::Keep,
             &NoSpends,
         )?;
-        assert!(
-            writer
-                .snapshot()?
-                .compact_filter(1, &child.block_hash().to_byte_array())?
-                .is_none()
-        );
+        assert!(writer.snapshot()?.compact_filter(1, &child_hash)?.is_none());
         assert_eq!(
             writer.snapshot()?.compact_filter(0, &hash)?,
             Some(original.clone())
@@ -1345,6 +1360,16 @@ mod compact_filters {
             reopened.snapshot()?.compact_filter(0, &hash)?,
             Some(original)
         );
+        assert_eq!(
+            reopened.snapshot()?.stale_compact_filter(&child_hash)?,
+            Some(child_filter)
+        );
+        reopened.reset_capabilities(IndexCapabilities::COMPACT_FILTERS)?;
+        assert_eq!(
+            reopened.snapshot()?.stale_compact_filter(&child_hash)?,
+            None
+        );
+        assert_eq!(reopened.watermarks()?.tx_lookup, mark);
         Ok(())
     }
 
@@ -2235,6 +2260,51 @@ mod generation_parity {
             assert!(
                 scan.rows.is_empty(),
                 "{cf:?} still has rows after reset_offline"
+            );
+        }
+        Ok(())
+    }
+
+    // IDX-05
+    #[test]
+    fn rocksdb_offline_reset_keeps_the_format_marker_and_rows_together() -> Result<(), TestError> {
+        use bitcoin_rs_index::{
+            INDEX_FORMAT_VERSION_KEY, INDEX_FORMAT_VERSION_VALUE, reset_offline,
+        };
+        use bitcoin_rs_storage::PersistFault::{FailApply, FailSync};
+
+        let dir = tempdir()?;
+        let store = RocksDbStore::open(dir.path())?;
+        let owned = [ColumnFamily::TxConfirmed, ColumnFamily::Filters];
+        let meta = ColumnFamily::UtxoMeta;
+        let old_format = 10_u32.to_le_bytes();
+        let mut batch = store.new_batch();
+        for cf in owned {
+            batch.put(cf, b"k", b"old");
+            batch.put(cf, b"key", b"old");
+        }
+        batch.put(meta, INDEX_FORMAT_VERSION_KEY, &old_format);
+        batch.put(ColumnFamily::Coins, b"k", b"other");
+        store.write_durable(batch)?;
+
+        for (fault, format, value) in [
+            (FailApply, old_format, Some(b"old".as_slice())),
+            (FailSync, INDEX_FORMAT_VERSION_VALUE, None),
+        ] {
+            store.arm_persist_fault(fault);
+            assert!(matches!(
+                reset_offline(&store),
+                Err(IndexError::Storage(StorageError::Io(_)))
+            ));
+            for cf in owned {
+                assert_eq!(store.get(cf, b"k")?.as_deref(), value, "{cf:?}");
+                assert_eq!(store.get(cf, b"key")?.as_deref(), value, "{cf:?}");
+            }
+            let stamp = store.get(meta, INDEX_FORMAT_VERSION_KEY)?;
+            assert_eq!(stamp.as_deref(), Some(format.as_slice()));
+            assert_eq!(
+                store.get(ColumnFamily::Coins, b"k")?.as_deref(),
+                Some(b"other".as_slice())
             );
         }
         Ok(())
@@ -6429,6 +6499,7 @@ mod live_handoff {
             storage_backend: StorageBackend::RocksDb,
             epoch: 1,
             enabled: IndexCapabilities::TX_LOOKUP,
+            silent_payments: None,
             rollback_rebuild_cutover: u32::MAX,
             canonical_data_root: data_dir.to_path_buf(),
             open_store: Arc::new(move |dir| {
@@ -7847,6 +7918,7 @@ mod portable_bundle {
                 storage_backend: StorageBackend::RocksDb,
                 epoch,
                 enabled: IndexCapabilities::TX_LOOKUP,
+                silent_payments: None,
                 rollback_rebuild_cutover: u32::MAX,
                 canonical_data_root: data_dir.to_path_buf(),
                 open_store: Arc::new(move |dir| {
@@ -10573,8 +10645,6 @@ mod script_live {
     }
 
     impl FixtureCoin {
-        /// A coin the fixture chain paid to `script` at `height`; the canonical
-        /// value of fixture coinbase outputs is 50 sat.
         fn paying(script: &ScriptBuf, height: u32) -> Self {
             Self {
                 script: script.to_bytes(),
@@ -12924,10 +12994,6 @@ mod tail_group_rollback {
         coinbase_txids: Vec<[u8; 32]>,
     }
 
-    /// Each block is a coinbase plus, from height 1, a spend of the previous
-    /// coinbase's output. The committed facts mirror what the writer derives from
-    /// each body: the coinbase's null prevout, and the spent coin resolved from
-    /// `Coins`.
     fn build_chain() -> Result<Chain, TestError> {
         let mut chain = Chain {
             bodies: Vec::new(),

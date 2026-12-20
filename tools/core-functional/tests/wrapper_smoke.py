@@ -292,6 +292,32 @@ check("conf-only uacomment carried into derived conf",
       "uacomment=fromconf" in (datadir / "bitcoin-rs-derived.conf").read_text())
 check("conf-only uacomment not a CLI flag", not any("uacomment" in a for a in argv), argv)
 
+print("case 14: relay, transport and filter switches override defaults and conf exactly once")
+for index, (args, expected) in enumerate([
+    (["-blocksonly", "-v2transport=0", "-blockfilterindex"], ("true", "false", "true")),
+    (["-blocksonly=0", "-v2transport=0", "-v2transport=1", "-blockfilterindex=0"],
+     ("false", "true", "false")),
+    (["-blocksonly=yes", "-noblocksonly", "-nov2transport", "-noblockfilterindex=0"],
+     ("false", "false", "true")),
+    (["-noblocksonly=0", "-v2transport=on", "-blockfilterindex=off"], ("true", "true", "false")),
+]):
+    datadir = fresh_datadir(f"switches{index}")
+    argv = run_wrapper(datadir, [f"-datadir={datadir}", *args],
+                       FRAMEWORK_CONF + "blocksonly=1\nnov2transport=1\nblockfilterindex=1\n")
+    derived = (datadir / "bitcoin-rs-derived.conf").read_text()
+    for key, value in zip(("blocksonly", "v2transport", "blockfilterindex"), expected):
+        flags = [arg for arg in argv if arg.startswith(f"--{key}=")]
+        check(f"{args}: one --{key}={value}", flags == [f"--{key}={value}"], argv)
+        check(f"{key} suppressed in conf", key not in derived, derived)
+    check("no supported switch dropped", not any(d["token"] in args for d in drops(datadir)))
+
+print("case 15: conf can select blocks-only mode without a CLI override")
+datadir = fresh_datadir("blocksconf")
+argv = run_wrapper(datadir, [f"-datadir={datadir}"], FRAMEWORK_CONF + "blocksonly=1\n")
+derived = (datadir / "bitcoin-rs-derived.conf").read_text()
+check("conf-only blocksonly reaches the node", "blocksonly=1" in derived.splitlines(), derived)
+check("no implicit blocksonly CLI override", not any("blocksonly" in arg for arg in argv), argv)
+
 print()
 if failures:
     print("FAILURES:", failures)

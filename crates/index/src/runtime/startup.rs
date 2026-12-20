@@ -18,7 +18,7 @@ use super::namespace::NAMESPACE_REGISTRY;
 use super::namespace::NamespaceRegistry;
 use crate::PreparedBatchLimits;
 use crate::portable::{BundleHost, BundleOutcome, IndexBundleError, Withheld};
-use crate::writer::TxIndexWriter;
+use crate::writer::ReconcileWriter;
 use crate::{IndexError, IndexWriter};
 use arc_swap::ArcSwap;
 use bitcoin_rs_chain::chain::{BlockTreeReader, TipReader};
@@ -207,7 +207,6 @@ pub(super) fn open_and_run(
         .enabled
         .contains(crate::IndexCapability::ScriptLive)
     {
-        // Rows without a published watermark are not a base for ordinary replay.
         open.writer
             .reset_unpublished_script_live()
             .map_err(DerivedIndexWorkerError::Index)?;
@@ -237,27 +236,27 @@ pub(super) fn open_and_run(
 }
 
 fn publish_serving_query_engine(open: &OpenDerivedIndex, setup: &WorkerSetup<'_>) {
-    let query_engine = Arc::new(
-        DerivedIndexQueryEngine::new(
-            Arc::clone(setup.runtime),
-            Arc::clone(&open.reader),
-            setup.block_tree.clone(),
-            setup.applied_tip.clone(),
-            setup.body_source.clone(),
-            QueryEngineLive {
-                enabled: setup.spec.enabled,
-                generation: std::sync::Arc::new(setup.generation.clone()),
-                #[cfg(any(test, feature = "test-seam"))]
-                chain_transition: None,
-            },
-        )
-        .with_scripthash_limit(setup.spec.scripthash_limit)
-        .with_query_charge(setup.spec.query_charge.clone()),
-    );
+    let query_engine = DerivedIndexQueryEngine::new(
+        Arc::clone(setup.runtime),
+        Arc::clone(&open.reader),
+        setup.block_tree.clone(),
+        setup.applied_tip.clone(),
+        setup.body_source.clone(),
+        QueryEngineLive {
+            enabled: setup.spec.enabled,
+            generation: std::sync::Arc::new(setup.generation.clone()),
+            #[cfg(any(test, feature = "test-seam"))]
+            chain_transition: None,
+        },
+    )
+    .with_scripthash_limit(setup.spec.scripthash_limit)
+    .with_query_charge(setup.spec.query_charge.clone());
+    #[cfg(feature = "silent-payments")]
+    let query_engine = query_engine.with_silent_payments(setup.spec.silent_payments);
     publish_lifecycle(
         setup.lifecycle,
         setup.generation,
-        DerivedIndexLifecycle::Serving(query_engine),
+        DerivedIndexLifecycle::Serving(Arc::new(query_engine)),
     );
 }
 
@@ -349,6 +348,8 @@ fn build_worker(
         history,
         batch_limits: open.batch_limits,
         enabled: setup.spec.enabled,
+        #[cfg(feature = "silent-payments")]
+        silent_payments: setup.spec.silent_payments,
         rollback_rebuild_cutover: setup.spec.rollback_rebuild_cutover,
         shutdown: setup.cancel.clone(),
         wake_rx: wake_rx.clone(),
@@ -559,7 +560,7 @@ where
     writer
         .restore_tail_bounds()
         .map_err(DerivedIndexWorkerError::Index)?;
-    let writer: Arc<dyn TxIndexWriter> = Arc::new(parking_lot::RwLock::new(writer));
+    let writer: Arc<dyn ReconcileWriter> = Arc::new(parking_lot::RwLock::new(writer));
     let reader: Arc<dyn crate::IndexReader> = Arc::new(crate::Indexer::new(store));
     Ok(OpenDerivedIndex {
         writer,
@@ -760,6 +761,14 @@ mod tests {
     mod namespace_reset {
         use super::*;
 
+        fn open_rocks_index(path: &Path) -> Result<OpenDerivedIndex, DerivedIndexWorkerError> {
+            let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
+                path,
+                8 * 1024 * 1024,
+            )?);
+            open_derived_index_store_on_worker(store, crate::runtime::DEFAULT_BATCH_LIMITS, 1)
+        }
+
         // IDX-05
         #[test]
         fn missing_reset_intent_after_fresh_open_is_refused() -> Result<(), DerivedIndexWorkerError>
@@ -774,15 +783,7 @@ mod tests {
                 &path,
                 || false,
                 |path| {
-                    let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                        path,
-                        8 * 1024 * 1024,
-                    )?);
-                    let opened = open_derived_index_store_on_worker(
-                        store,
-                        crate::runtime::DEFAULT_BATCH_LIMITS,
-                        1,
-                    )?;
+                    let opened = open_rocks_index(path)?;
                     std::fs::remove_file(&marker)?;
                     Ok(opened)
                 },
@@ -835,22 +836,7 @@ mod tests {
             let path = root.path().join("txindex");
             std::os::unix::fs::symlink(target.path(), &path)?;
             std::fs::write(target.path().join("keep"), b"compatible linked index")?;
-            let mut spec = recovery_open_spec(root.path());
-            spec.open_store = Arc::new(|path| {
-                let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                    path,
-                    8 * 1024 * 1024,
-                )?);
-                open_derived_index_store_on_worker(store, crate::runtime::DEFAULT_BATCH_LIMITS, 1)
-            });
-            let opened = open_derived_index_with_timeout(
-                &spec,
-                &path,
-                Duration::from_secs(5),
-                &LatchWriter::new().reader(),
-                || false,
-                spec.epoch,
-            )?;
+            let opened = rebuild::open(root.path(), "txindex", &path, || false, open_rocks_index)?;
             drop(opened);
             assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
             assert_eq!(
@@ -877,23 +863,20 @@ mod tests {
                 }
                 let marker = dir.path().join(".txindex.reset");
                 std::fs::write(&marker, b"bitcoin-rs-derived-index-reset-v1\n")?;
-                let mut spec = recovery_open_spec(dir.path());
                 if phase == 2 {
-                    spec.open_store = Arc::new(|path| {
-                        assert!(!path.join("partly-deleted-engine").exists());
-                        Err(DerivedIndexWorkerError::Storage(
-                            bitcoin_rs_storage::StorageError::InvalidOperation(
-                                "fresh engine open fault",
-                            ),
-                        ))
-                    });
-                    let failed = open_derived_index_with_timeout(
-                        &spec,
+                    let failed = rebuild::open(
+                        dir.path(),
+                        "txindex",
                         &path,
-                        Duration::from_secs(5),
-                        &LatchWriter::new().reader(),
                         || false,
-                        spec.epoch,
+                        |path| {
+                            assert!(!path.join("partly-deleted-engine").exists());
+                            Err(DerivedIndexWorkerError::Storage(
+                                bitcoin_rs_storage::StorageError::InvalidOperation(
+                                    "fresh engine open fault",
+                                ),
+                            ))
+                        },
                     );
                     assert!(matches!(failed, Err(DerivedIndexWorkerError::Storage(_))));
                     assert!(
@@ -901,25 +884,15 @@ mod tests {
                         "failed recreation must retain the reset intent"
                     );
                 }
-                spec.open_store = Arc::new(move |path| {
-                    assert!(!path.join("partly-deleted-engine").exists());
-                    let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                        path,
-                        8 * 1024 * 1024,
-                    )?);
-                    open_derived_index_store_on_worker(
-                        store,
-                        crate::runtime::DEFAULT_BATCH_LIMITS,
-                        1,
-                    )
-                });
-                let result = open_derived_index_with_timeout(
-                    &spec,
+                let result = rebuild::open(
+                    dir.path(),
+                    "txindex",
                     &path,
-                    Duration::from_secs(5),
-                    &LatchWriter::new().reader(),
                     || false,
-                    spec.epoch,
+                    |path| {
+                        assert!(!path.join("partly-deleted-engine").exists());
+                        open_rocks_index(path)
+                    },
                 );
                 assert!(
                     result.is_ok(),
@@ -1182,26 +1155,8 @@ mod tests {
                     store.write_durable(batch)?;
                 }
                 std::fs::write(path.join("keep"), b"unrecognized reset")?;
-                let mut spec = recovery_open_spec(dir.path());
-                spec.open_store = Arc::new(|path| {
-                    let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
-                        path,
-                        8 * 1024 * 1024,
-                    )?);
-                    open_derived_index_store_on_worker(
-                        store,
-                        crate::runtime::DEFAULT_BATCH_LIMITS,
-                        1,
-                    )
-                });
-                let result = open_derived_index_with_timeout(
-                    &spec,
-                    &path,
-                    Duration::from_secs(5),
-                    &LatchWriter::new().reader(),
-                    || false,
-                    spec.epoch,
-                );
+                let result =
+                    rebuild::open(dir.path(), "txindex", &path, || false, open_rocks_index);
                 assert!(matches!(
                     result,
                     Err(DerivedIndexWorkerError::Index(
@@ -1786,6 +1741,7 @@ mod tests {
             storage_backend: bitcoin_rs_storage::StorageBackend::RocksDb,
             epoch: 1,
             enabled: crate::IndexCapabilities::default(),
+            silent_payments: None,
             rollback_rebuild_cutover: 0,
             canonical_data_root: dir.to_path_buf(),
             open_store: Arc::new(|_| Err(DerivedIndexWorkerError::Stopped)),

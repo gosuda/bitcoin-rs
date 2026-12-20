@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str::FromStr as _;
+use std::sync::LazyLock;
 
 use miniscript::DefiniteDescriptorKey;
 use miniscript::Descriptor as MiniscriptDescriptor;
@@ -9,6 +10,7 @@ use miniscript::descriptor::{DescriptorPublicKey, DescriptorSecretKey, KeyMap};
 use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value, json};
 
 use bitcoin_rs_consensus::primitives::Network;
+use bitcoin_rs_mempool::FeeEstimator;
 use corepc_types::v31;
 
 use bitcoin::hex::DisplayHex as _;
@@ -16,18 +18,11 @@ use bitcoin::hex::DisplayHex as _;
 use crate::context::Context;
 use crate::convert::{self, sat_to_btc, typed_to_sonic, typed_to_sonic_omitting_nulls};
 use crate::error::RpcError;
-use crate::handlers::{
-    ensure_at_most_params, params_array, required_i64, required_str, required_u64,
-};
+use crate::handlers::{ensure_at_most_params, params_array, required_i64, required_str};
 
-const ESTIMATE_SMART_FEE_MAX_TARGET_I64: i64 = 1008;
-const ESTIMATE_SMART_FEE_TARGET_ERROR: &str = "Invalid conf_target, must be between 1 and 1008";
+const ESTIMATE_FEE_TARGET_ERROR: &str = "Invalid conf_target, must be between 1 and 1008";
 const ESTIMATE_SMART_FEE_MODE_ERROR: &str =
     "Invalid estimate_mode parameter, must be UNSET, ECONOMICAL or CONSERVATIVE";
-
-fn conf_target_blocks(conf_target: u64) -> u32 {
-    u32::try_from(conf_target).unwrap_or(u32::MAX)
-}
 
 pub(crate) fn decodescript(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     let array = params_array(params)?;
@@ -49,6 +44,53 @@ pub(crate) fn decodescript(ctx: &Arc<Context>, params: &Value) -> Result<Value, 
         script.as_bytes(),
         ctx.chain.chain_network,
     ))
+}
+
+pub(crate) fn help(_ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    static COMMANDS: LazyLock<String> = LazyLock::new(|| {
+        let mut names: Vec<_> = super::live_registry().collect();
+        names.sort_unstable();
+        names.join("\n")
+    });
+
+    let command = match params_array(params)?.as_slice() {
+        [] => "",
+        [value] if value.is_null() => "",
+        [value] => value
+            .as_str()
+            .ok_or_else(|| super::wrong_type(1, "command", value, "string"))?,
+        _ => return Err(RpcError::Misc("help ( \"command\" )".to_owned())),
+    };
+    if command.is_empty() {
+        return Ok(Value::from_static_str(&COMMANDS));
+    }
+    Ok(Value::from(sonic_rs::FastStr::from(command_help(command))))
+}
+
+fn command_help(command: &str) -> String {
+    let Some(row) = crate::registry::REGISTRY
+        .iter()
+        .find(|row| row.handler.is_some() && row.entry.name == command)
+    else {
+        return format!("help: unknown command: {command}");
+    };
+    let mut text = format!(
+        "{command}\nCompatibility: {} (since bitcoin-rs {})",
+        row.entry.status.label(),
+        row.entry.since
+    );
+    if let Some(names) = row.arg_names {
+        text.push_str("\nNamed arguments:");
+        for name in names {
+            text.push(' ');
+            text.push_str(name);
+        }
+    }
+    if !row.entry.notes.is_empty() {
+        text.push('\n');
+        text.push_str(row.entry.notes);
+    }
+    text
 }
 
 pub(crate) fn uptime(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
@@ -149,102 +191,133 @@ pub(crate) fn getzmqnotifications(ctx: &Arc<Context>, params: &Value) -> Result<
     typed_to_sonic(&notifications)
 }
 
-pub(crate) fn estimatesmartfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+fn fee_estimate_params(params: &Value) -> Result<(u32, Option<&Value>), RpcError> {
     ensure_at_most_params(params, 2)?;
-    let conf_target = required_i64(params, 0, "conf_target is required")?;
-    if !(1_i64..=ESTIMATE_SMART_FEE_MAX_TARGET_I64).contains(&conf_target) {
-        return Err(RpcError::InvalidParameter(
-            ESTIMATE_SMART_FEE_TARGET_ERROR.to_owned(),
-        ));
-    }
-    parse_estimate_mode(params)?;
-    let conf_target = u64::try_from(conf_target)
-        .map_err(|_| RpcError::InvalidParameter(ESTIMATE_SMART_FEE_TARGET_ERROR.to_owned()))?;
-    let blocks = conf_target_blocks(conf_target);
-    let pool = ctx.mempool.gateway.read();
-    match pool.estimate_fee_rate(blocks) {
-        Some(rate) => typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
-            fee_rate: Some(sat_to_btc(rate.as_sat_per_kvb())),
-            errors: None,
-            blocks,
-        }),
-        None => typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
-            fee_rate: None,
-            errors: Some(alloc::vec![
-                "Insufficient data or no feerate found".to_owned()
-            ]),
-            blocks,
-        }),
-    }
+    let target = required_i64(params, 0, "conf_target is required")?;
+    let blocks = u32::try_from(target)
+        .ok()
+        .filter(|blocks| (1..=FeeEstimator::MAX_TARGET).contains(blocks))
+        .ok_or_else(|| RpcError::InvalidParameter(ESTIMATE_FEE_TARGET_ERROR.to_owned()))?;
+    Ok((blocks, params.get(1).filter(|value| !value.is_null())))
 }
 
-fn parse_estimate_mode(params: &Value) -> Result<(), RpcError> {
-    let Some(array) = params.as_array() else {
-        return Ok(());
+pub(crate) fn estimatesmartfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    let (blocks, mode) = fee_estimate_params(params)?;
+    let conservative = conservative_estimate_mode(mode)?;
+    let rate = ctx
+        .mempool
+        .gateway
+        .read()
+        .estimate_smart_fee(blocks, conservative);
+    typed_to_sonic_omitting_nulls(&v31::EstimateSmartFee {
+        fee_rate: rate.map(|rate| sat_to_btc(rate.as_sat_per_kvb())),
+        errors: rate
+            .is_none()
+            .then(|| alloc::vec!["Insufficient data or no feerate found".to_owned()]),
+        blocks,
+    })
+}
+
+fn conservative_estimate_mode(value: Option<&Value>) -> Result<bool, RpcError> {
+    let Some(value) = value else {
+        return Ok(false);
     };
-    let Some(value) = array.get(1) else {
-        return Ok(());
-    };
-    if value.is_null() {
-        return Ok(());
-    }
     let Some(mode) = value.as_str() else {
         return Err(RpcError::InvalidType(
             "parameter must be a string".to_owned(),
         ));
     };
-    if is_core_fee_estimate_mode(mode) {
-        return Ok(());
+    if mode.eq_ignore_ascii_case("conservative") {
+        return Ok(true);
+    }
+    if mode.eq_ignore_ascii_case("unset") || mode.eq_ignore_ascii_case("economical") {
+        return Ok(false);
     }
     Err(RpcError::InvalidParameter(
         ESTIMATE_SMART_FEE_MODE_ERROR.to_owned(),
     ))
 }
 
-fn is_core_fee_estimate_mode(mode: &str) -> bool {
-    mode.eq_ignore_ascii_case("unset")
-        || mode.eq_ignore_ascii_case("economical")
-        || mode.eq_ignore_ascii_case("conservative")
-}
-
 pub(crate) fn estimaterawfee(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
-    ensure_at_most_params(params, 2)?;
-    let conf_target = required_u64(params, 0, "conf_target is required")?;
-    ensure_raw_fee_threshold(params)?;
-    let pool = ctx.mempool.gateway.read();
-    let Some(rate) = pool.estimate_fee_rate(conf_target_blocks(conf_target)) else {
-        return Ok(json!({}));
+    let (blocks, threshold) = fee_estimate_params(params)?;
+    let threshold = match threshold {
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| RpcError::InvalidType("threshold must be a number".to_owned()))?,
+        None => 0.95,
     };
-    let feerate = crate::tx_render::btc_amount_json(rate.as_sat_per_kvb());
-    let mut short = sonic_rs::Object::new();
-    short.insert("feerate", feerate.clone());
-    let mut medium = sonic_rs::Object::new();
-    medium.insert("feerate", feerate.clone());
-    let mut long = sonic_rs::Object::new();
-    long.insert("feerate", feerate);
-    let mut object = sonic_rs::Object::new();
-    object.insert("short", Value::from(short));
-    object.insert("medium", Value::from(medium));
-    object.insert("long", Value::from(long));
-    Ok(Value::from(object))
+    if !(0.0..=1.0).contains(&threshold) {
+        return Err(RpcError::InvalidParameter("Invalid threshold".to_owned()));
+    }
+
+    let rates = ctx
+        .mempool
+        .gateway
+        .read()
+        .estimate_raw_fee(blocks, threshold);
+    let mut result = sonic_rs::Object::new();
+    for ((name, _, decay, scale), rate) in FeeEstimator::HORIZONS.into_iter().zip(rates) {
+        if let Some(rate) = rate {
+            result.insert(
+                name,
+                json!({
+                    "feerate": crate::tx_render::btc_amount_json(rate.as_sat_per_kvb()),
+                    "decay": decay,
+                    "scale": scale,
+                }),
+            );
+        }
+    }
+    Ok(result.into_value())
 }
 
-fn ensure_raw_fee_threshold(params: &Value) -> Result<(), RpcError> {
-    let Some(value) = params_array(params)?
-        .get(1)
-        .filter(|value| !value.is_null())
-    else {
-        return Ok(());
-    };
-    let Some(threshold) = value.as_f64() else {
-        return Err(RpcError::InvalidType(
-            "threshold must be a number".to_owned(),
+pub(crate) fn verifymessage(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
+    if params_array(params)?.len() != 3 {
+        return Err(RpcError::Misc(
+            "verifymessage \"address\" \"signature\" \"message\"".to_owned(),
         ));
-    };
-    if (0.0..=1.0).contains(&threshold) {
-        return Ok(());
     }
-    Err(RpcError::InvalidParameter("Invalid threshold".to_owned()))
+    let address = required_str(params, 0, "address")?;
+    let signature = required_str(params, 1, "signature")?;
+    let message = required_str(params, 2, "message")?;
+
+    let network = convert::bitcoin_network(ctx.chain.chain_network);
+    let trimmed = address.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let destination = bitcoin::Address::from_str(trimmed)
+        .and_then(|address| address.require_network(network))
+        .map_err(|_| RpcError::InvalidAddressOrKey("Invalid address".to_owned()))?;
+    if trimmed.len() != address.len() && destination.witness_program().is_some() {
+        return Err(RpcError::InvalidAddressOrKey("Invalid address".to_owned()));
+    }
+    let key_hash = destination
+        .pubkey_hash()
+        .ok_or_else(|| RpcError::InvalidType("Address does not refer to key".to_owned()))?;
+    let verified = verify_compact_message(key_hash, signature, message)?;
+    typed_to_sonic(&v31::VerifyMessage(verified))
+}
+
+fn verify_compact_message(
+    key_hash: bitcoin::PubkeyHash,
+    signature: &str,
+    message: &str,
+) -> Result<bool, RpcError> {
+    use bitcoin::secp256k1::{Secp256k1, VerifyOnly};
+    use bitcoin::sign_message::{MessageSignature, signed_msg_hash};
+
+    static SECP: LazyLock<Secp256k1<VerifyOnly>> = LazyLock::new(Secp256k1::verification_only);
+
+    if signature.is_empty() {
+        return Ok(false);
+    }
+    let mut bytes = crate::base64::decode(signature)
+        .map_err(|()| RpcError::InvalidType("Malformed base64 encoding".to_owned()))?;
+    let Ok(compact) = <&mut [u8; 65]>::try_from(bytes.as_mut_slice()) else {
+        return Ok(false);
+    };
+    compact[0] = 27 + (compact[0].wrapping_sub(27) & 7);
+    Ok(MessageSignature::from_slice(compact)
+        .and_then(|sig| sig.recover_pubkey(&SECP, signed_msg_hash(message)))
+        .is_ok_and(|key| key.pubkey_hash() == key_hash))
 }
 
 pub(crate) fn validateaddress(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
@@ -462,24 +535,32 @@ pub(crate) enum ScanDescriptor {
     },
 }
 
+pub(super) fn descriptor_script_count(
+    descriptor: &MiniscriptDescriptor<DescriptorPublicKey>,
+    (begin, end): (u32, u32),
+) -> Option<usize> {
+    let mut paths = None;
+    let complete = descriptor.for_each_key(|key| {
+        let DescriptorPublicKey::MultiXPub(key) = key else {
+            return true;
+        };
+        let width = key.derivation_paths.paths().len();
+        width >= *paths.get_or_insert(width)
+    });
+    complete.then(|| {
+        paths
+            .unwrap_or(1)
+            .saturating_mul(usize::try_from(end - begin + 1).unwrap_or(usize::MAX))
+    })
+}
+
 impl ScanDescriptor {
     pub(crate) fn script_count(&self) -> usize {
         match self {
             Self::Fixed(_) => 1,
             Self::Keys {
-                descriptor,
-                range: (begin, end),
-                ..
-            } => {
-                let mut paths = 1;
-                descriptor.for_each_key(|key| {
-                    if let DescriptorPublicKey::MultiXPub(key) = key {
-                        paths = key.derivation_paths.paths().len();
-                    }
-                    true
-                });
-                paths.saturating_mul(usize::try_from(end - begin + 1).unwrap_or(usize::MAX))
-            }
+                descriptor, range, ..
+            } => descriptor_script_count(descriptor, *range).unwrap_or(usize::MAX),
         }
     }
 
@@ -1498,16 +1579,35 @@ mod tests {
 
     // API-26
     #[test]
-    fn estimatesmartfee_rejects_conf_target_outside_core_range() {
+    fn fee_estimates_reject_conf_target_outside_core_range() {
         let ctx = Arc::new(Context::new());
-        for target in [-1_i64, 0, 1009] {
-            let error = match estimatesmartfee(&ctx, &json!([target])) {
-                Err(e) => e,
-                Ok(_) => panic!("conf_target {target} outside 1..=1008 must fail"),
-            };
-            assert!(matches!(error, RpcError::InvalidParameter(_)));
-            assert_eq!(error.code(), RpcError::CORE_INVALID_PARAMETER);
-            assert_eq!(error.to_string(), ESTIMATE_SMART_FEE_TARGET_ERROR);
+        for method in [estimatesmartfee, estimaterawfee] {
+            for target in [-1_i64, 0, 1009, i64::MAX] {
+                let error = match method(&ctx, &json!([target])) {
+                    Err(e) => e,
+                    Ok(_) => panic!("conf_target {target} outside 1..=1008 must fail"),
+                };
+                assert!(matches!(error, RpcError::InvalidParameter(_)));
+                assert_eq!(error.code(), RpcError::CORE_INVALID_PARAMETER);
+                assert_eq!(error.to_string(), ESTIMATE_FEE_TARGET_ERROR);
+            }
+        }
+    }
+
+    #[test]
+    fn estimaterawfee_rejects_non_numeric_and_out_of_range_thresholds() {
+        let ctx = Arc::new(Context::new());
+        for threshold in [json!("0.95"), json!(true)] {
+            assert!(matches!(
+                estimaterawfee(&ctx, &json!([2, threshold])),
+                Err(RpcError::InvalidType(_))
+            ));
+        }
+        for threshold in [-0.01, 1.01] {
+            assert!(matches!(
+                estimaterawfee(&ctx, &json!([2, threshold])),
+                Err(RpcError::InvalidParameter(_))
+            ));
         }
     }
 
@@ -1752,6 +1852,170 @@ mod tests {
             Some("tcp://127.0.0.1:28332")
         );
         assert_eq!(arr[0].get("hwm").and_then(JsonValueTrait::as_u64), Some(7));
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod rpc_util_tests {
+    use super::*;
+    use crate::Handler;
+
+    const ADDRESS: &str = "mpLQjfK79b7CCV4VMJWEWAj5Mpx8Up5zxB";
+    const SIGNATURE: &str =
+        "INbVnW4e6PeRmsv2Qgu8NuopvrVjkcxob+sX8OcZG0SALhWybUjzMLPdAsXI46YZGb0KQTRii+wWIQzRpG/U+S0=";
+    const MESSAGE: &str = "This is just a test message";
+
+    fn regtest() -> Handler {
+        let mut ctx = Context::new();
+        ctx.chain.chain_network = Network::Regtest;
+        Handler::new(Arc::new(ctx))
+    }
+
+    // API-01, API-02
+    #[test]
+    fn help_lists_only_shipped_rpc_methods_and_describes_named_arguments() {
+        let handler = regtest();
+        let mut shipped: Vec<_> =
+            crate::manifest::entries_of_kind(crate::manifest::SurfaceKind::Rpc)
+                .filter(|entry| entry.shipped())
+                .map(|entry| entry.name)
+                .collect();
+        shipped.sort_unstable();
+        for params in [
+            json!(null),
+            json!([]),
+            json!([null]),
+            json!({"command": ""}),
+        ] {
+            let listing = handler.dispatch("help", &params).expect("list RPCs");
+            let methods = listing
+                .as_str()
+                .expect("text")
+                .lines()
+                .filter_map(|line| line.split_whitespace().next());
+            assert!(methods.eq(shipped.iter().copied()));
+        }
+        let detail = handler
+            .dispatch("help", &json!({"command": "verifymessage"}))
+            .expect("method help");
+        let detail = detail.as_str().expect("text");
+        for name in ["verifymessage", "address", "signature", "message"] {
+            assert!(detail.split_whitespace().any(|word| word == name));
+        }
+        for method in ["signmessagewithprivkey", "no_such_command", "hashtx"] {
+            let unknown = handler.dispatch("help", &json!([method])).expect("unknown");
+            let text = unknown.as_str().expect("unknown command is a text result");
+            assert!(text.ends_with(method) && !text.starts_with(method));
+        }
+    }
+
+    // API-02
+    #[test]
+    fn core_rpc_signmessagewithprivkey_vector_binds_address_and_message() {
+        let handler = regtest();
+        let verify = |params| handler.dispatch("verifymessage", &params).expect("boolean");
+        assert_eq!(
+            verify(json!({"message": MESSAGE, "signature": SIGNATURE, "address": ADDRESS})),
+            json!(true)
+        );
+        let padded_address = format!("\t{ADDRESS}\n");
+        assert_eq!(
+            verify(json!([padded_address, SIGNATURE, MESSAGE])),
+            json!(true)
+        );
+        let alias = SIGNATURE.replacen('I', "A", 1);
+        assert_eq!(verify(json!([ADDRESS, alias, MESSAGE])), json!(true));
+        for params in [
+            json!([ADDRESS, SIGNATURE, "This is just a test message."]),
+            json!(["mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn", SIGNATURE, MESSAGE]),
+            json!([ADDRESS, "", MESSAGE]),
+            json!([ADDRESS, "AA==", MESSAGE]),
+            json!([ADDRESS, crate::base64::encode(&[0; 65]), MESSAGE]),
+        ] {
+            assert_eq!(verify(params), json!(false));
+        }
+    }
+
+    // API-02
+    #[test]
+    fn bitcoinjs_message_vectors_do_not_cross_verify_key_encodings() {
+        let handler = Handler::new(Arc::new(Context::new()));
+        let vectors = [
+            (
+                "16UwLL9Risc3QfPqBUvKofHmBQ7wMtjvM",
+                "G8JawPtQOrybrSP1WHQnQPr67B9S3qrxBrl1mlzoTJOSHEpmnF7D3+t+LX0Xei9J20B5AIdPbeL3AaTBZ4N3bY0=",
+            ),
+            (
+                "1PMycacnJaSqwwJqjawXBErnLsZ7RkXUAs",
+                "H8JawPtQOrybrSP1WHQnQPr67B9S3qrxBrl1mlzoTJOSHEpmnF7D3+t+LX0Xei9J20B5AIdPbeL3AaTBZ4N3bY0=",
+            ),
+        ];
+        for (address, _) in vectors {
+            for (signer, signature) in vectors {
+                let params = json!([address, signature, "vires is numeris"]);
+                let result = handler.dispatch("verifymessage", &params).expect("boolean");
+                assert_eq!(result.as_bool(), Some(address == signer));
+            }
+        }
+    }
+
+    // API-02
+    #[test]
+    fn verifymessage_rejects_invalid_destinations_before_malformed_base64() {
+        let handler = regtest();
+        for (address, signature, code) in [
+            ("invalid", "!", -5),
+            ("1BoatSLRHtKNngkdXEeobR76b53LETtpyT", SIGNATURE, -5),
+            ("2N2JD6wb56AfK4tfmM6PwdVmoYk2dCKf4Br", SIGNATURE, -3),
+            (
+                "bcrt1qjqmxmkpmxt80xz4y3746zgt0q3u3ferr34acd5",
+                SIGNATURE,
+                -3,
+            ),
+            (
+                " bcrt1qjqmxmkpmxt80xz4y3746zgt0q3u3ferr34acd5",
+                SIGNATURE,
+                -5,
+            ),
+            (ADDRESS, "invalid_sig", -3),
+            (ADDRESS, "Zh==", -3),
+        ] {
+            let error = handler
+                .dispatch("verifymessage", &json!([address, signature, MESSAGE]))
+                .expect_err("invalid input");
+            assert_eq!(error.code(), code, "{address} {signature}");
+        }
+    }
+
+    // API-02
+    #[test]
+    fn help_and_verifymessage_check_binding_and_arity_before_values() {
+        let handler = regtest();
+        for (method, params, code) in [
+            ("help", json!([false]), -3),
+            ("help", json!([false, null]), -1),
+            ("help", json!({"method": "stop"}), -8),
+            ("verifymessage", json!([]), -1),
+            ("verifymessage", json!([ADDRESS, SIGNATURE]), -1),
+            ("verifymessage", json!([null, null, null, null]), -1),
+            ("verifymessage", json!(["invalid", null, MESSAGE]), -3),
+            (
+                "verifymessage",
+                json!({"address": ADDRESS, "message": MESSAGE}),
+                -3,
+            ),
+            (
+                "verifymessage",
+                json!({"args": [ADDRESS], "address": ADDRESS}),
+                -8,
+            ),
+        ] {
+            let error = handler
+                .dispatch(method, &params)
+                .expect_err("bad arguments");
+            assert_eq!(error.code(), code, "{method} {params}");
+        }
     }
 }
 

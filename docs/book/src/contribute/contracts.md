@@ -22,7 +22,7 @@ fn generate_without_submit_does_not_advance_the_tip() {
 }
 ```
 
-The checker classifies the item that follows. A `#[test]`, an attribute whose path ends in `::test`, or a `proptest!` block is a test artifact. `#[kani::proof]` is a Kani artifact. An item in a file ending in `_model.rs` is a model artifact. A Lean or TLA+ file supplies its own kind. Any other Rust item is an owner artifact.
+The checker treats any tagged Rust item in a file ending in `_model.rs` as a model, even if it is a test. Elsewhere, `#[kani::proof]` marks a Kani artifact. A `#[test]`, an attribute path ending in `::test`, or a `proptest!` block marks a test. Other Rust items are owners. Lean and TLA+ each have their own artifact kind.
 
 Owner artifacts appear in the index but do not count as proof artifacts. A clause with only an owner tag remains a gap.
 
@@ -36,7 +36,7 @@ The index and the contract list in `docs/contracts/README.md` are generated. Do 
 cargo run --locked -p contract-index -- --check
 ```
 
-The check verifies that both generated files are current, that every tag resolves, and that Markdown links in the checked documents resolve. A stale file prints the path and the regeneration command. `./scripts/ci-pr.sh contracts` runs the same check as a CI profile.
+The check verifies both generated files, clause tags, and relative Markdown paths. It also checks backticked file paths and `path::symbol` citations under `crates`, `bin`, `e2e`, `fuzz`, and `tools`. A stale file prints the path and the regeneration command. `./scripts/ci-pr.sh contracts` runs the same check as a CI profile.
 
 The [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md) records the current clause, proof artifact, and gap counts. The numbers come from the tree, not from a target. Quote them with the index link, or not at all.
 

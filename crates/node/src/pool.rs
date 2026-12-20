@@ -3,12 +3,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "pool-sv2")]
+use bitcoin_rs_consensus::primitives::hex::hex_nibble;
 use bitcoin_rs_storage::KvStore;
 use bitcoin_rs_wire::mining::pool::ledger as pool_ledger;
 use bitcoin_rs_wire::mining::pool::stratum::sv1::{
-    ConnectionLimiter, DifficultyPolicy, Server, ServerConfig, ServerDeps,
+    AccountResolver, AuthDenied, ConnectionLimiter, DifficultyPolicy, Password, Server,
+    ServerConfig, ServerDeps,
 };
-use bitcoin_rs_wire::mining::pool::{ExtranonceLayout, JobBookConfig, PoolCore, RefreshError};
+#[cfg(feature = "pool-sv2")]
+use bitcoin_rs_wire::mining::pool::stratum::sv2::AuthorityKeypair;
+use bitcoin_rs_wire::mining::pool::{
+    ExtranonceLayout, JobBookConfig, PoolCore, RefreshError, WorkerIdentity,
+};
 use bitcoin_rs_wire::mining::{CoinbaseBudget, MiningControl, MiningControlError};
 
 use crate::run::RunError;
@@ -20,11 +27,11 @@ pub mod ledger;
 mod sv2;
 pub(crate) struct PoolService {
     config: crate::config::PoolConfig,
-    host: Arc<ledger::LedgerHost>,
+    accounting: Option<Arc<PoolAccounting>>,
     core: Arc<PoolCore>,
     #[cfg(feature = "pool-sv2")]
     control: Arc<dyn MiningControl>,
-    chain: Arc<ledger::NodeChainView>,
+    generation: Arc<crate::mining::MiningGenerationSignal>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
     abandoned: Arc<AtomicBool>,
@@ -32,6 +39,32 @@ pub(crate) struct PoolService {
     v1: Option<Server>,
     #[cfg(feature = "pool-sv2")]
     v2: Option<sv2::Sv2Service>,
+}
+
+struct PoolAccounting {
+    host: Arc<ledger::LedgerHost>,
+    chain: ledger::NodeChainView,
+}
+
+struct SoloWorkers;
+
+impl AccountResolver for SoloWorkers {
+    fn resolve(&self, login: &str, _password: &Password) -> Result<WorkerIdentity, AuthDenied> {
+        let (account, worker) = login.split_once('.').unwrap_or((login, "default"));
+        for label in [account, worker] {
+            if label.is_empty()
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                return Err(AuthDenied);
+            }
+        }
+        Ok(WorkerIdentity {
+            account: account.to_owned(),
+            worker: worker.to_owned(),
+        })
+    }
 }
 
 struct LedgerComposer {
@@ -89,14 +122,20 @@ fn composed_core_config(max_connections: u32) -> Result<ComposedCore, RunError> 
     })
 }
 
-impl PoolService {
-    pub(crate) fn prepare(
+fn attach_worker(
+    generation: &crate::mining::MiningGenerationSignal,
+    cancel: &bitcoin_rs_consensus::latch::LatchReader,
+) -> bitcoin_rs_consensus::latch::HookGuard {
+    let current = Arc::new(std::thread::current());
+    generation.attach_pool_worker(&current);
+    cancel.on_cancel(move || current.unpark())
+}
+
+impl PoolAccounting {
+    fn open(
         state: &crate::state::NodeState,
-        control: &Arc<dyn MiningControl>,
-    ) -> Result<Option<Self>, RunError> {
-        let Some(config) = state.config().pool.as_ref() else {
-            return Ok(None);
-        };
+        config: &crate::config::PoolConfig,
+    ) -> Result<Self, RunError> {
         std::fs::create_dir_all(&config.datadir)
             .map_err(|source| RunError::PoolDataDirCreate { source })?;
         let guard = crate::state::lock_pool_directory(&config.datadir)?;
@@ -117,26 +156,47 @@ impl PoolService {
                 max_outputs: usize::try_from(config.max_payout_outputs)?,
             },
         ));
-        let composed = composed_core_config(config.max_connections)?;
-        let core = Arc::new(
-            PoolCore::new(composed.book, Arc::clone(control), host.clone())?
-                .with_ledger_retry(1, Duration::ZERO)
-                .with_outbox(composed.outbox_items, composed.outbox_bytes),
-        );
-        let chain = Arc::new(ledger::NodeChainView::new(
+        let chain = ledger::NodeChainView::new(
             state.chainstate(),
             state.stable_read(),
             state.mempool_reader(),
             state.derived_index_query(),
             state.script_index_query(),
-        )?);
+        )?;
+        Ok(Self { host, chain })
+    }
+}
+
+impl PoolService {
+    pub(crate) fn prepare(
+        state: &crate::state::NodeState,
+        control: &Arc<dyn MiningControl>,
+    ) -> Result<Option<Self>, RunError> {
+        let Some(config) = state.config().pool.as_ref() else {
+            return Ok(None);
+        };
+        let composed = composed_core_config(config.max_connections)?;
+        let (core, accounting) = if config.solo {
+            let core = PoolCore::solo(
+                composed.book,
+                Arc::clone(control),
+                config.reward_script.clone(),
+            )?;
+            (core, None)
+        } else {
+            let accounting = Arc::new(PoolAccounting::open(state, config)?);
+            let core = PoolCore::new(composed.book, Arc::clone(control), accounting.host.clone())?
+                .with_ledger_retry(1, Duration::ZERO)
+                .with_outbox(composed.outbox_items, composed.outbox_bytes);
+            (core, Some(accounting))
+        };
         Ok(Some(Self {
             config: config.clone(),
-            host,
-            core,
+            accounting,
+            core: Arc::new(core),
             #[cfg(feature = "pool-sv2")]
             control: Arc::clone(control),
-            chain,
+            generation: state.mining_generation_signal(),
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
             abandoned: Arc::new(AtomicBool::new(false)),
@@ -148,8 +208,18 @@ impl PoolService {
     }
 
     pub(crate) fn handles(&self) -> bitcoin_rs_wire::context::PoolHandles {
+        let Some(accounting) = &self.accounting else {
+            return bitcoin_rs_wire::context::PoolHandles::default();
+        };
         bitcoin_rs_wire::context::PoolHandles {
-            operator: Some(self.host.clone()),
+            operator: Some(accounting.host.clone()),
+        }
+    }
+
+    fn accounts(&self) -> Arc<dyn AccountResolver> {
+        match &self.accounting {
+            Some(accounting) => accounting.host.clone(),
+            None => Arc::new(SoloWorkers),
         }
     }
 
@@ -186,7 +256,7 @@ impl PoolService {
         )?);
         if let Some(bind) = self.config.v1_bind {
             let text = &self.config.share_difficulty;
-            let difficulty_debug = match DifficultyPolicy::new(text, text, text) {
+            let difficulty_debug = match DifficultyPolicy::adaptive(text) {
                 Ok(policy) => policy,
                 Err(error) => {
                     return Err(RunError::PoolDifficulty {
@@ -199,7 +269,7 @@ impl PoolService {
             config.max_connections_per_ip = usize::try_from(self.config.max_connections_per_ip)?;
             let server_deps = ServerDeps {
                 pool: Arc::clone(&self.core),
-                accounts: self.host.clone(),
+                accounts: self.accounts(),
                 observer: None,
             };
             self.v1 = Some(match self.v1_listener.take() {
@@ -213,11 +283,13 @@ impl PoolService {
             });
         }
         #[cfg(feature = "pool-sv2")]
-        if self.config.sv2_bind.is_some() {
+        if let Some(accounting) = &self.accounting
+            && self.config.sv2_bind.is_some()
+        {
             self.v2 = Some(sv2::start(
                 &self.config,
                 Arc::clone(&self.core),
-                Arc::clone(&self.host),
+                Arc::clone(&accounting.host),
                 Arc::clone(&self.control),
                 self.cancel.reader(),
                 Arc::clone(&limiter),
@@ -225,15 +297,14 @@ impl PoolService {
         }
         let abandoned = Arc::clone(&self.abandoned);
         let core = Arc::clone(&self.core);
-        let host = Arc::clone(&self.host);
-        let chain = Arc::clone(&self.chain);
+        let accounting = self.accounting.clone();
+        let generation = Arc::clone(&self.generation);
         let cancel = self.cancel.reader();
         self.worker = Some(
             std::thread::Builder::new()
                 .name("pool-reconcile".into())
                 .spawn(move || {
-                    let current = std::thread::current();
-                    let _guard = cancel.on_cancel(move || current.unpark());
+                    let _guard = attach_worker(&generation, &cancel);
                     while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
                         match core.refresh(None, Vec::new()) {
                             Ok(_) => {
@@ -251,7 +322,9 @@ impl PoolService {
                                 log::warn!("pool template refresh unavailable: {error}");
                             }
                         }
-                        if let Err(error) = host.reconcile(&chain, &|| abandoned.load(Ordering::Acquire)) {
+                        if let Some(accounting) = &accounting
+                            && let Err(error) = accounting.host.reconcile(&accounting.chain, &|| abandoned.load(Ordering::Acquire))
+                        {
                             tracing::error!(%error, "pool chain reconciliation failed");
                         }
                         if abandoned.load(Ordering::Acquire) {
@@ -260,9 +333,9 @@ impl PoolService {
                         core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
                         std::thread::park_timeout(Duration::from_millis(250));
                     }
-                    if !abandoned.load(Ordering::Acquire) {
+                    if let Some(accounting) = &accounting && !abandoned.load(Ordering::Acquire) {
                         core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
-                        while !abandoned.load(Ordering::Acquire) && matches!(host.drain_one_block_record(), Ok(true)) {}
+                        while !abandoned.load(Ordering::Acquire) && matches!(accounting.host.drain_one_block_record(), Ok(true)) {}
                     }
                 })?,
         );
@@ -362,14 +435,16 @@ impl PoolService {
                 failure = Some(RunError::PoolShutdownDeadlineExceeded);
             }
         }
-        if !self.abandoned.load(Ordering::Acquire) {
+        if let Some(accounting) = &self.accounting
+            && !self.abandoned.load(Ordering::Acquire)
+        {
             if Instant::now() < deadline {
                 self.core.drain_outbox_until(&|| {
                     self.abandoned.load(Ordering::Acquire) || Instant::now() >= deadline
                 });
             }
             while Instant::now() < deadline {
-                match self.host.drain_one_block_record() {
+                match accounting.host.drain_one_block_record() {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(error) => {
@@ -378,7 +453,7 @@ impl PoolService {
                     }
                 }
             }
-            if self.host.pending_block_records() != 0 {
+            if accounting.host.pending_block_records() != 0 {
                 failure = Some(RunError::PoolUnrecordedFoundBlocks);
             }
             if self.core.pending_ledger_writes() != 0 {
@@ -1110,6 +1185,7 @@ mod tests {
         config.storage.backend = bitcoin_rs_storage::StorageBackend::RocksDb;
         config.mining.payout_script = vec![0x51];
         config.pool = Some(crate::config::PoolConfig {
+            solo: false,
             datadir: pool_datadir.to_path_buf(),
             v1_bind: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
             sv2_bind: None,
@@ -1458,6 +1534,41 @@ mod tests {
     }
 
     #[test]
+    fn solo_preparation_needs_no_account_registration_or_ledger_directory() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let pool_datadir = directory.path().join("pool");
+        let mut config = enabled_pool_config(directory.path().join("node"), &pool_datadir, 48121)?;
+        let pool = config
+            .pool
+            .as_mut()
+            .ok_or(TestError::Missing("pool config"))?;
+        pool.solo = true;
+        pool.window_work = 0;
+        pool.reward_script = vec![0, 20];
+        pool.reward_script.extend_from_slice(&[0x42; 20]);
+        config.mining.payout_script.clone_from(&pool.reward_script);
+        let state = crate::state::NodeState::open(config, None)?;
+        let control: Arc<dyn bitcoin_rs_wire::mining::MiningControl> =
+            Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        let service = super::PoolService::prepare(&state, &control)?
+            .ok_or(TestError::Missing("solo service"))?;
+        assert!(service.handles().operator.is_none());
+        let accounts = service.accounts();
+        let password = Password::new("x");
+        let worker = accounts
+            .resolve("unregistered.rig", &password)
+            .unwrap_or_else(|_| panic!("solo worker refused"));
+        assert_eq!(worker.account, "unregistered");
+        assert_eq!(worker.worker, "rig");
+        for malformed in ["", ".rig", "miner.", "miner.extra.rig"] {
+            assert!(accounts.resolve(malformed, &password).is_err());
+        }
+        drop(service);
+        assert!(!pool_datadir.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn pool_prepare_holds_directory_lock_for_service_lifetime() -> TestResult {
         let directory = tempfile::tempdir()?;
         let pool_datadir = directory.path().join("pool");
@@ -1474,6 +1585,50 @@ mod tests {
         );
         drop(service);
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
+        Ok(())
+    }
+
+    // POOL-09, API-11
+    #[test]
+    fn generation_publications_wake_the_pool_worker_without_a_timer() -> TestResult {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir()?;
+        let (state, mut service) = prepared_service(directory.path(), 1)?;
+        let generation = state.mining_generation_signal();
+        let (ready, attached) = mpsc::sync_channel(1);
+        let (woke, refresh) = mpsc::sync_channel(1);
+        let signal = Arc::clone(&service.generation);
+        let cancel = service.cancel_reader();
+        service.worker = Some(std::thread::Builder::new().spawn(move || {
+            let _guard = super::attach_worker(&signal, &cancel);
+            let _ = ready.send(());
+            while !cancel.is_triggered() {
+                std::thread::park();
+                let _ = woke.try_send(());
+            }
+        })?);
+        let deadline = Duration::from_secs(5);
+        attached
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("worker did not attach"))?;
+        generation.publish_generation();
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost generation wake"))?;
+        generation.publish_generation_from(11);
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost membership wake"))?;
+        generation.publish_block_generation(
+            Hash256::from_le_bytes(&[1; 32]),
+            &bitcoin_rs_mempool::MutationResult::empty(),
+        );
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost tip wake"))?;
+        service.shutdown(std::time::Instant::now() + deadline)?;
         Ok(())
     }
 
@@ -1543,9 +1698,15 @@ mod tests {
             ntime: found.share.header.time,
             work: 1,
         };
-        service.host.ledger_store().record_share(&conflict)?;
-        let permit = service
-            .host
+        let host = Arc::clone(
+            &service
+                .accounting
+                .as_ref()
+                .ok_or(TestError::Missing("pooled accounting"))?
+                .host,
+        );
+        host.ledger_store().record_share(&conflict)?;
+        let permit = host
             .try_reserve_block_slot()
             .ok_or(TestError::Missing("a free block record slot"))?;
         let (outcome, charge) = permit.record_or_enqueue(
@@ -1558,9 +1719,8 @@ mod tests {
             "a block that conflicts with a recorded share must wait in the queue"
         );
         assert!(charge.is_none(), "a rejected submission keeps no waiter");
-        let host = Arc::clone(&service.host);
         assert_eq!(host.pending_block_records(), 1);
-        let worker_host = Arc::clone(&service.host);
+        let worker_host = Arc::clone(&host);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (exited_tx, exited_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();

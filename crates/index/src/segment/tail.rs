@@ -30,6 +30,9 @@ struct BlockBounds {
 thread_local! {
     static SCALED_BLOCK_BOUNDS: core::cell::Cell<Option<BlockBounds>> =
         const { core::cell::Cell::new(None) };
+    pub(crate) static DICT_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static FILTER_HEAD_PROBES: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
 }
 
 fn block_bounds() -> BlockBounds {
@@ -757,10 +760,7 @@ fn append_filter(
     prepared: &PreparedTail,
     state: &mut TailWriterState,
 ) {
-    let mut hdr_in = [0u8; 64];
-    hdr_in[..32].copy_from_slice(&prepared.filter_hash);
-    hdr_in[32..].copy_from_slice(&state.prev_filter_header);
-    let header = bitcoin_rs_consensus::primitives::encode::double_sha256(&hdr_in).to_le_bytes();
+    let header = format::filter_header(&prepared.filter_hash, &state.prev_filter_header);
     state.prev_filter_header = header;
 
     let key = format::encode_filter_key(0, block.height);
@@ -878,15 +878,54 @@ pub fn unwind_tail_block(
 
 fn read_stats(snapshot: &dyn KvSnapshot, script_id: u32) -> Result<ScriptStats, IndexError> {
     let key = format::encode_script_stats_key(0, script_id);
-    Ok(snapshot
-        .get(ColumnFamily::ScriptStats, &key)?
-        .as_deref()
+    Ok(decode_stats(
+        snapshot.get(ColumnFamily::ScriptStats, &key)?.as_deref(),
+    ))
+}
+
+fn decode_stats(value: Option<&[u8]>) -> ScriptStats {
+    value
         .and_then(format::decode_script_stats_value)
-        .unwrap_or_default())
+        .unwrap_or_default()
+}
+
+const MIN_CUT_BATCH: usize = 3;
+const CUT_READ_BATCH: usize = 2048;
+
+fn read_cut_rows(
+    snapshot: &dyn KvSnapshot,
+    height: u32,
+    rows: &mut [(Family, Vec<u8>, Vec<u8>)],
+) -> Result<(), IndexError> {
+    for window in rows.chunks_mut(CUT_READ_BATCH) {
+        let mut refs = window.iter_mut().collect::<Vec<_>>();
+        refs.sort_unstable_by(|a, b| a.0.code().cmp(&b.0.code()).then_with(|| a.1.cmp(&b.1)));
+        for group in refs.chunk_by_mut(|a, b| a.0 == b.0) {
+            let cf = group[0].0.column_family();
+            if group.len() < MIN_CUT_BATCH || group.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+                for row in group {
+                    row.2 = snapshot
+                        .get(cf, &row.1)?
+                        .ok_or(IndexError::CorruptTailLog { height })?;
+                }
+                continue;
+            }
+            let keys = group.iter().map(|row| row.1.as_slice()).collect::<Vec<_>>();
+            let values = snapshot.get_many_sorted(cf, &keys)?;
+            if values.len() != group.len() {
+                return Err(IndexError::CorruptTailLog { height });
+            }
+            for (row, value) in group.iter_mut().zip(values) {
+                row.2 = value.ok_or(IndexError::CorruptTailLog { height })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stable-prefix cut of the tail (PRJ-05): the rows, stats, and logs of every
 /// tail height at or below `cut`, planned from the undo logs.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct PrefixCut {
     pub(crate) first: u32,
     pub(crate) cut: u32,
@@ -897,30 +936,47 @@ pub(crate) struct PrefixCut {
     pub(crate) prefix_stats: hashbrown::HashMap<u32, ScriptStats>,
     pub(crate) dict_deletes: Vec<[u8; 32]>,
     pub(crate) gen0_stats: Vec<(u32, Option<ScriptStats>)>,
-    pub(crate) log_keys: Vec<Vec<u8>>,
     pub(crate) tail_first: Option<u32>,
     pub(crate) tail_at: Option<(u32, [u8; 32])>,
 }
 
-/// Plans the cut of every tail height at or below `cut` (PRJ-05). The planner
-/// reads only the logs and generation-0 rows, so a re-run after a crash
-/// before the cut batch lands plans the same cut.
-pub(crate) fn plan_prefix_cut(
+fn read_cut_logs(
     snapshot: &dyn KvSnapshot,
     cut: u32,
-) -> Result<PrefixCut, IndexError> {
-    let mut logs: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut tip_height = None;
+    state: Option<&TailWriterState>,
+    logs: &mut Vec<(u32, Vec<u8>)>,
+) -> Result<Option<u32>, IndexError> {
+    if let Some(state) = state {
+        for block in state.window.iter().take_while(|block| block.height <= cut) {
+            let height = block.height;
+            let value = snapshot
+                .get(ColumnFamily::IdxMeta, &log_key(height))?
+                .ok_or(IndexError::CorruptTailLog { height })?;
+            logs.push((height, value));
+        }
+        return Ok(state.window.back().map(|block| block.height));
+    }
+    let mut tip = None;
     for item in snapshot.iter_prefix(ColumnFamily::IdxMeta, LOG_PREFIX)? {
         let (key, value) = item?;
         let Some(height) = log_height(&key) else {
             continue;
         };
-        tip_height = Some(height);
+        tip = Some(height);
         if height <= cut {
             logs.push((height, value));
         }
     }
+    Ok(tip)
+}
+
+pub(crate) fn plan_prefix_cut(
+    snapshot: &dyn KvSnapshot,
+    cut: u32,
+    state: Option<&TailWriterState>,
+) -> Result<PrefixCut, IndexError> {
+    let mut logs = Vec::new();
+    let tip_height = read_cut_logs(snapshot, cut, state, &mut logs)?;
     let first = logs
         .first()
         .map(|(height, _)| *height)
@@ -945,6 +1001,7 @@ pub(crate) fn plan_prefix_cut(
         }
         let ops = parse_log(value.get(LOG_HEADER_LEN..).unwrap_or(&[]))
             .ok_or(IndexError::CorruptTailLog { height: *height })?;
+        let start = rows.len();
         for op in ops {
             match op {
                 LogOp::Hash { hash } => {
@@ -954,10 +1011,7 @@ pub(crate) fn plan_prefix_cut(
                     if family == Family::ScriptDict {
                         continue;
                     }
-                    let row = snapshot
-                        .get(family.column_family(), &key)?
-                        .ok_or(IndexError::CorruptTailLog { height: *height })?;
-                    rows.push((family, key, row));
+                    rows.push((family, key, Vec::new()));
                 }
                 LogOp::Stats {
                     script_id,
@@ -966,6 +1020,7 @@ pub(crate) fn plan_prefix_cut(
                 } => apply_delta(prefix_stats.entry(script_id).or_default(), funding, sats),
             }
         }
+        read_cut_rows(snapshot, *height, &mut rows[start..])?;
     }
     let cut_hash = log_hashes
         .get(&cut)
@@ -973,7 +1028,16 @@ pub(crate) fn plan_prefix_cut(
         .ok_or(IndexError::CorruptTailLog { height: cut })?;
 
     let mut script_hashes: hashbrown::HashMap<u32, [u8; 32]> = hashbrown::HashMap::new();
-    if !prefix_stats.is_empty() {
+    if let Some(state) = state.filter(|_| !prefix_stats.is_empty()) {
+        script_hashes.extend(
+            state
+                .script_id_map
+                .iter()
+                .filter_map(|(&hash, &id)| prefix_stats.contains_key(&id).then_some((id, hash))),
+        );
+    } else if !prefix_stats.is_empty() {
+        #[cfg(test)]
+        DICT_SCANS.with(|count| count.set(count.get() + 1));
         for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &0u64.to_be_bytes())? {
             let (key, value) = item?;
             if let (Some((_, hash)), Some(id)) = (
@@ -987,20 +1051,43 @@ pub(crate) fn plan_prefix_cut(
         }
     }
 
-    let mut gen0_stats = Vec::new();
+    let mut gen0_stats = Vec::with_capacity(prefix_stats.len());
     let mut dict_deletes = Vec::new();
-    for (&script_id, delta) in &prefix_stats {
-        let remaining = minus(read_stats(snapshot, script_id)?, *delta)
+    let mut record = |script_id: u32, value: Option<Vec<u8>>| -> Result<(), IndexError> {
+        let remaining = minus(decode_stats(value.as_deref()), prefix_stats[&script_id])
             .ok_or(IndexError::CorruptTailLog { height: cut })?;
         let hash = *script_hashes
             .get(&script_id)
             .ok_or(IndexError::CorruptTailLog { height: cut })?;
         if is_zero(&remaining) {
-            gen0_stats.push((script_id, None));
             dict_deletes.push(hash);
+            gen0_stats.push((script_id, None));
         } else {
             gen0_stats.push((script_id, Some(remaining)));
         }
+        Ok(())
+    };
+    let mut ids = prefix_stats.keys().copied();
+    let mut group = Vec::new();
+    while ids.len() >= MIN_CUT_BATCH {
+        group.extend(ids.by_ref().take(CUT_READ_BATCH));
+        group.sort_unstable();
+        let encoded = group
+            .iter()
+            .map(|&id| format::encode_script_stats_key(0, id))
+            .collect::<Vec<_>>();
+        let keys = encoded.iter().map(|key| key.as_slice()).collect::<Vec<_>>();
+        let values = snapshot.get_many_sorted(ColumnFamily::ScriptStats, &keys)?;
+        if values.len() != group.len() {
+            return Err(IndexError::CorruptTailLog { height: cut });
+        }
+        for (id, value) in group.drain(..).zip(values) {
+            record(id, value)?;
+        }
+    }
+    for id in ids {
+        let key = format::encode_script_stats_key(0, id);
+        record(id, snapshot.get(ColumnFamily::ScriptStats, &key)?)?;
     }
 
     let tip = tip_height.ok_or(IndexError::CorruptTailLog { height: cut })?;
@@ -1010,8 +1097,6 @@ pub(crate) fn plan_prefix_cut(
     } else {
         Some((tip, log_hash_for(snapshot, tip)?))
     };
-    let log_keys = logs.iter().map(|(height, _)| log_key(*height)).collect();
-
     Ok(PrefixCut {
         first,
         cut,
@@ -1022,7 +1107,6 @@ pub(crate) fn plan_prefix_cut(
         prefix_stats,
         dict_deletes,
         gen0_stats,
-        log_keys,
         tail_first,
         tail_at,
     })
@@ -1031,6 +1115,19 @@ pub(crate) fn plan_prefix_cut(
 /// Removes the cut rows, deltas, dictionary entries, and logs from generation
 /// zero, in the caller's batch.
 pub(crate) fn cut_generation_zero(batch: &mut BufferedWriteBatch, plan: &PrefixCut) {
+    let mut end = log_key(plan.cut);
+    end.push(0);
+    batch.delete_range(ColumnFamily::IdxMeta, &log_key(plan.first), &end);
+    if plan.tail_first.is_none() {
+        for family in super::SEALED_FAMILIES {
+            batch.delete_range(
+                family,
+                &format::gen_prefix_start(0),
+                &format::gen_prefix_end(0),
+            );
+        }
+        return;
+    }
     for (family, key, _) in &plan.rows {
         batch.delete(family.column_family(), key);
     }
@@ -1051,8 +1148,109 @@ pub(crate) fn cut_generation_zero(batch: &mut BufferedWriteBatch, plan: &PrefixC
             None => batch.delete(ColumnFamily::ScriptStats, &key),
         }
     }
-    for key in &plan.log_keys {
-        batch.delete(ColumnFamily::IdxMeta, key);
+}
+
+pub(super) fn republish_retained(
+    snapshot: &dyn KvSnapshot,
+    state: &TailWriterState,
+    batch: &mut BufferedWriteBatch,
+) -> Result<(), IndexError> {
+    if state.window.is_empty() {
+        return Ok(());
+    }
+    for family in super::SEALED_FAMILIES {
+        batch.delete_range(
+            family,
+            &format::gen_prefix_start(0),
+            &format::gen_prefix_end(0),
+        );
+    }
+    for block in &state.window {
+        let height = block.height;
+        let log = snapshot
+            .get(ColumnFamily::IdxMeta, &log_key(height))?
+            .ok_or(IndexError::CorruptTailLog { height })?;
+        let ops = log
+            .get(LOG_HEADER_LEN..)
+            .and_then(parse_log)
+            .ok_or(IndexError::CorruptTailLog { height })?;
+        for op in ops {
+            let LogOp::Row { family, key } = op else {
+                continue;
+            };
+            if family == Family::ScriptDict {
+                continue;
+            }
+            let cf = family.column_family();
+            let value = snapshot
+                .get(cf, &key)?
+                .ok_or(IndexError::CorruptTailLog { height })?;
+            batch.put_value(cf, &key, value.into());
+        }
+    }
+    for (hash, &id) in &state.script_id_map {
+        batch.put(
+            ColumnFamily::ScriptDict,
+            &format::encode_script_dict_key(0, hash),
+            &format::encode_script_dict_value(id),
+        );
+        if let Some(stats) = state.script_stats.get(&id) {
+            batch.put(
+                ColumnFamily::ScriptStats,
+                &format::encode_script_stats_key(0, id),
+                &format::encode_script_stats_value(stats),
+            );
+        }
+    }
+    Ok(())
+}
+
+impl TailWriterState {
+    pub(super) fn apply_cut(&mut self, plan: &PrefixCut, sealed: SealedGen) {
+        self.at = plan.tail_at;
+        self.sealed.push(sealed);
+        self.next_gen_id = sealed.gen_id.saturating_add(1);
+        if plan.tail_first.is_none() {
+            self.window.clear();
+            self.txid_to_ordinal.clear();
+            self.script_id_map.clear();
+            self.script_stats.clear();
+            self.posting_slots.clear();
+            self.next_script_id = 0;
+            return;
+        }
+        while self
+            .window
+            .front()
+            .is_some_and(|block| block.height <= plan.cut)
+        {
+            self.window.pop_front();
+        }
+        for (family, key, value) in &plan.rows {
+            if *family == Family::TxDir
+                && let Some(ordinal) = format::decode_tx_ordinal_key(key)
+                && let Some(row) = format::decode_tx_ordinal_value(value)
+                && self.txid_to_ordinal.get(&row.txid) == Some(&ordinal)
+            {
+                self.txid_to_ordinal.remove(&row.txid);
+            }
+        }
+        for hash in &plan.dict_deletes {
+            self.script_id_map.remove(hash);
+        }
+        for &(id, remaining) in &plan.gen0_stats {
+            if let Some(stats) = remaining {
+                self.script_stats.insert(id, stats);
+            } else {
+                self.script_stats.remove(&id);
+                self.posting_slots.remove(&id);
+            }
+        }
+        self.next_script_id = self
+            .script_id_map
+            .values()
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
     }
 }
 
@@ -1062,13 +1260,31 @@ const TAIL_SEALED: [IndexCapability; 3] = [
     IndexCapability::CompactFilters,
 ];
 
+fn newest_sealed_for(
+    snapshot: &dyn KvSnapshot,
+    capability: IndexCapability,
+) -> Result<Option<SealedGen>, IndexError> {
+    let prefix = super::sealed_gen_prefix(capability);
+    let Some((key, value)) = snapshot.last_prefix(ColumnFamily::IdxMeta, &prefix)? else {
+        return Ok(None);
+    };
+    let record = key
+        .get(prefix.len()..)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .and_then(|id| super::decode_sealed_gen(u64::from_be_bytes(id), &value));
+    match record {
+        Some(_) => Ok(record),
+        None => Ok(sealed_generations(snapshot, capability)?.pop()),
+    }
+}
+
 fn newest_tail_sealed(snapshot: &dyn KvSnapshot) -> Result<Option<SealedGen>, IndexError> {
     let mut newest: Option<SealedGen> = None;
     for capability in TAIL_SEALED {
-        if let Some(sealed) = sealed_generations(snapshot, capability)?.last() {
-            if newest.is_none_or(|current| sealed.gen_id > current.gen_id) {
-                newest = Some(*sealed);
-            }
+        if let Some(sealed) = newest_sealed_for(snapshot, capability)?
+            && newest.is_none_or(|current| sealed.gen_id > current.gen_id)
+        {
+            newest = Some(sealed);
         }
     }
     Ok(newest)
@@ -1111,8 +1327,31 @@ pub(crate) fn validate_latest_log(snapshot: &dyn KvSnapshot) -> Result<(), Index
 /// Rebuilds the tail state from generation-0 rows, the undo logs, and the
 /// sealed descriptors.
 pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
-    let sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
+    let mut state = load_without_filter_head(snapshot)?;
+    state.prev_filter_header = filter_chain_head(snapshot)?;
+    Ok(state)
+}
+
+pub(crate) fn load_without_filter_head(
+    snapshot: &dyn KvSnapshot,
+) -> Result<TailWriterState, IndexError> {
+    let mut sealed = sealed_generations(snapshot, IndexCapability::TxLookup)?;
+    let mut history = sealed_generations(snapshot, IndexCapability::ScriptHistory)?;
+    let next_ordinal = sealed
+        .iter()
+        .chain(&history)
+        .map(|record| record.next_ordinal)
+        .max()
+        .unwrap_or(0);
+    if sealed.is_empty() {
+        sealed = std::mem::take(&mut history);
+        if sealed.is_empty() {
+            sealed = sealed_generations(snapshot, IndexCapability::CompactFilters)?;
+        }
+    }
+    drop(history);
     let mut state = TailWriterState {
+        next_ordinal,
         next_gen_id: next_gen_id(snapshot)?,
         sealed,
         ..TailWriterState::default()
@@ -1156,6 +1395,8 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
         )
         .map_err(StorageError::backend)?;
     let gen0 = 0u64.to_be_bytes();
+    #[cfg(test)]
+    DICT_SCANS.with(|count| count.set(count.get() + 1));
     for item in snapshot.iter_prefix(ColumnFamily::ScriptDict, &gen0)? {
         let (key, value) = item?;
         if let (Some((_, hash)), Some(id)) = (
@@ -1194,13 +1435,6 @@ pub fn load(snapshot: &dyn KvSnapshot) -> Result<TailWriterState, IndexError> {
             }
         }
     }
-    for generation in &state.sealed {
-        state.next_ordinal = state.next_ordinal.max(generation.next_ordinal);
-    }
-    for generation in sealed_generations(snapshot, IndexCapability::ScriptHistory)? {
-        state.next_ordinal = state.next_ordinal.max(generation.next_ordinal);
-    }
-    state.prev_filter_header = filter_chain_head(snapshot)?;
     Ok(state)
 }
 
@@ -1244,33 +1478,45 @@ fn log_hash_for(snapshot: &dyn KvSnapshot, height: u32) -> Result<[u8; 32], Inde
     Err(IndexError::CorruptTailLog { height })
 }
 
-fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], IndexError> {
-    let gen_zero = format::encode_filter_key(0, 0);
-    let mut head = None;
-    for item in snapshot.iter_prefix(ColumnFamily::Filters, &gen_zero[..8])? {
-        let (_, value) = item?;
-        if let Some((_, _, header, _)) = format::decode_filter_value(&value) {
-            head = Some(header);
+pub(crate) fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], IndexError> {
+    let header = |gen_id: u64| -> Result<Option<[u8; 32]>, IndexError> {
+        #[cfg(test)]
+        FILTER_HEAD_PROBES.with(|count| count.set(count.get() + 1));
+        let prefix = gen_id.to_be_bytes();
+        let Some((_, value)) = snapshot.last_prefix(ColumnFamily::Filters, &prefix)? else {
+            return Ok(None);
+        };
+        let mut head = format::decode_filter_value(&value).map(|(_, _, header, _)| header);
+        if head.is_none() {
+            for item in snapshot.iter_prefix(ColumnFamily::Filters, &prefix)? {
+                let (_, value) = item?;
+                if let Some((_, _, header, _)) = format::decode_filter_value(&value) {
+                    head = Some(header);
+                }
+            }
+        }
+        Ok(head)
+    };
+    if let Some(head) = header(0)? {
+        return Ok(head);
+    }
+    let capability = IndexCapability::CompactFilters;
+    let Some(newest) = newest_sealed_for(snapshot, capability)? else {
+        return Ok([0; 32]);
+    };
+    if let Some(head) = header(newest.gen_id)? {
+        return Ok(head);
+    }
+    for record in sealed_generations(snapshot, capability)?
+        .into_iter()
+        .rev()
+        .skip(1)
+    {
+        if let Some(head) = header(record.gen_id)? {
+            return Ok(head);
         }
     }
-    if let Some(header) = head {
-        return Ok(header);
-    }
-    let mut sealed: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
-    for capability in TAIL_SEALED {
-        for record in sealed_generations(snapshot, capability)? {
-            sealed.insert(record.gen_id, record.coverage.last_height);
-        }
-    }
-    for (gen_id, height) in sealed.iter().rev() {
-        let key = format::encode_filter_key(*gen_id, *height);
-        if let Some(value) = snapshot.get(ColumnFamily::Filters, &key)? {
-            return Ok(
-                format::decode_filter_value(&value).map_or([0u8; 32], |(_, _, header, _)| header)
-            );
-        }
-    }
-    Ok([0u8; 32])
+    Ok([0; 32])
 }
 
 /// Writes the `gen/<cap>` descriptor of every capability in `capabilities`
@@ -1306,5 +1552,214 @@ pub fn put_generation_descriptors(
             &super::meta_gen_key(capability),
             &super::IndexGeneration::encode_meta_value(&desc),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColumnFamily, Coverage, Family, IndexCapabilities, format, load, plan_prefix_cut};
+    use crate::segment::publish_sealed;
+    use bitcoin_rs_storage::{
+        KvIter, KvSnapshot, KvStore, MemoryKvStore, PrefixScan, PrefixScanLimit, StorageError,
+    };
+
+    // PRJ-05
+    #[test]
+    fn tail_load_prefers_the_last_decodable_filter_over_sealed_history()
+    -> Result<(), crate::portable::TestError> {
+        let store = MemoryKvStore::new();
+        publish_sealed(
+            &store,
+            1,
+            Coverage::new(0, 1, [10; 32]),
+            0,
+            IndexCapabilities::COMPACT_FILTERS,
+        )?;
+        let mut batch = store.new_batch();
+        for (gen_id, height, header) in [(1, 0, [1; 32]), (0, 2, [2; 32]), (0, 3, [3; 32])] {
+            batch.put(
+                ColumnFamily::Filters,
+                &format::encode_filter_key(gen_id, height),
+                &format::encode_filter_value(&[10; 32], &[20; 32], &header, &[0]),
+            );
+        }
+        batch.put(
+            ColumnFamily::Filters,
+            &format::encode_filter_key(1, 1),
+            &[0; format::FILTER_HEADER_PREFIX_LEN - 1],
+        );
+        store.write_durable(batch)?;
+
+        for (height, expected) in [(4, [3; 32]), (3, [2; 32]), (2, [1; 32])] {
+            let mut batch = store.new_batch();
+            batch.put(
+                ColumnFamily::Filters,
+                &format::encode_filter_key(0, height),
+                &[0; format::FILTER_HEADER_PREFIX_LEN - 1],
+            );
+            store.write_durable(batch)?;
+            let state = load(store.snapshot()?.as_ref())?;
+            assert_eq!(state.prev_filter_header, expected);
+        }
+        Ok(())
+    }
+
+    // PRJ-05, PRJ-08
+    #[test]
+    fn prefix_cut_batches_rows_in_log_order_and_keeps_later_stats()
+    -> Result<(), crate::portable::TestError> {
+        use super::super::tests::{commit_from_facts, dense_block};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Reads<'a> {
+            inner: &'a dyn KvSnapshot,
+            singles: AtomicUsize,
+            batches: AtomicUsize,
+            truncate: Option<ColumnFamily>,
+        }
+        impl KvSnapshot for Reads<'_> {
+            fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                self.singles.fetch_add(1, Ordering::Relaxed);
+                self.inner.get(cf, key)
+            }
+
+            fn get_many_sorted(
+                &self,
+                cf: ColumnFamily,
+                keys: &[&[u8]],
+            ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
+                assert!(
+                    (3..=2048).contains(&keys.len()),
+                    "{cf:?} batch length {}",
+                    keys.len()
+                );
+                assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+                self.batches.fetch_add(1, Ordering::Relaxed);
+                let mut values = self.inner.get_many_sorted(cf, keys)?;
+                if self.truncate == Some(cf) {
+                    values.pop();
+                }
+                Ok(values)
+            }
+
+            fn iter_prefix<'a>(
+                &'a self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+            ) -> Result<KvIter<'a>, StorageError> {
+                self.inner.iter_prefix(cf, prefix)
+            }
+
+            fn scan_prefix_from_bounded(
+                &self,
+                cf: ColumnFamily,
+                prefix: &[u8],
+                start: &[u8],
+                limit: PrefixScanLimit,
+            ) -> Result<PrefixScan, StorageError> {
+                self.inner
+                    .scan_prefix_from_bounded(cf, prefix, start, limit)
+            }
+        }
+
+        let caps = crate::IndexCapabilities::TX_AND_SCRIPTS;
+        for count in [1, 2, 3, 2049, 2050] {
+            let store = Arc::new(MemoryKvStore::new());
+            let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+            commit_from_facts(&mut writer, caps, &dense_block(0, [0; 32], count))?;
+            let snapshot = store.snapshot()?;
+            let reads = Reads {
+                inner: snapshot.as_ref(),
+                singles: AtomicUsize::new(0),
+                batches: AtomicUsize::new(0),
+                truncate: None,
+            };
+            let plan = plan_prefix_cut(&reads, 0, None)?;
+            assert_eq!(plan.gen0_stats.len(), usize::try_from(count)?);
+            assert!(plan.gen0_stats.iter().all(|(_, stats)| stats.is_none()));
+            assert_eq!(plan.dict_deletes.len(), plan.gen0_stats.len());
+        }
+
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+        let mut first = dense_block(0, [0; 32], 4104);
+        for output in &mut first.txs[0].outputs {
+            output.value = u64::from(output.vout) + 1;
+        }
+        let mut later = dense_block(2, [0; 32], 1).txs.remove(0);
+        later.offset = 1;
+        later.outputs[0].script = first.txs[0].outputs[0].script.clone();
+        first.txs.push(later);
+        let mut second = dense_block(1, first.hash, 1);
+        second.txs[0].outputs[0].script = first.txs[0].outputs[2050].script.clone();
+        commit_from_facts(&mut writer, caps, &first)?;
+        commit_from_facts(&mut writer, caps, &second)?;
+        let snapshot = store.snapshot()?;
+        let mut reads = Reads {
+            inner: snapshot.as_ref(),
+            singles: AtomicUsize::new(0),
+            batches: AtomicUsize::new(0),
+            truncate: None,
+        };
+        let plan = plan_prefix_cut(&reads, 0, None)?;
+        assert!(reads.singles.load(Ordering::Relaxed) < 10);
+        assert!((1..=12).contains(&reads.batches.load(Ordering::Relaxed)));
+        assert_eq!(plan.tail_at, Some((1, second.hash)));
+        assert_eq!(plan.rows.len(), 4109);
+        assert_eq!(plan.gen0_stats.len(), 4104);
+        assert_eq!(plan.dict_deletes.len(), 4103);
+        for (i, (family, key, _)) in plan.rows[2..4106].iter().enumerate() {
+            assert_eq!(*family, Family::ScriptPost);
+            assert_eq!(
+                *key,
+                format::encode_script_post_key(0, u32::try_from(i)?, 0)
+            );
+        }
+        let (family, key, value) = &plan.rows[4108];
+        assert_eq!(*family, Family::ScriptPost);
+        assert_eq!(*key, format::encode_script_post_key(0, 0, 1));
+        assert_eq!(
+            *value,
+            format::encode_posting_items(&[format::PostingItem {
+                delta_ordinal: 1,
+                flags: format::POSTING_FLAG_FUNDING
+            }])
+        );
+        for (id, remaining) in plan.gen0_stats {
+            let delta = plan.prefix_stats[&id];
+            assert_eq!(
+                (delta.funded_count, delta.funded_sats),
+                if id == 0 {
+                    (2, 2)
+                } else {
+                    (1, u64::from(id) + 1)
+                }
+            );
+            let expected = (id == 2050).then_some(format::ScriptStats {
+                funded_count: 1,
+                funded_sats: 1,
+                ..format::ScriptStats::default()
+            });
+            assert_eq!(remaining, expected);
+        }
+        for cf in [ColumnFamily::ScriptPost, ColumnFamily::ScriptStats] {
+            reads.truncate = Some(cf);
+            assert!(matches!(
+                plan_prefix_cut(&reads, 0, None),
+                Err(crate::IndexError::CorruptTailLog { height: 0 })
+            ));
+        }
+        let mut batch = store.new_batch();
+        batch.delete(
+            ColumnFamily::ScriptPost,
+            &format::encode_script_post_key(0, 2050, 0),
+        );
+        store.write(batch)?;
+        assert!(matches!(
+            plan_prefix_cut(store.snapshot()?.as_ref(), 1, None),
+            Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
+        Ok(())
     }
 }
