@@ -97,6 +97,24 @@ fn unbound_source_and_artifact_identities_are_rejected() {
 
 // REF-02
 #[test]
+fn linux_arm64_keeps_the_x86_64_capture_identity() {
+    let release = reference_set().expect("complete reference set").release;
+    let arm = release
+        .artifact_for("aarch64-linux-gnu")
+        .expect("Linux ARM64 artifact");
+    let capture = release
+        .artifact_for("x86_64-linux-gnu")
+        .expect("Linux x86_64 artifact");
+    assert_eq!(
+        arm.archive,
+        format!("bitcoin-{}-aarch64-linux-gnu.tar.gz", release.core_version)
+    );
+    assert_ne!(arm.bitcoind_sha256, capture.bitcoind_sha256);
+    assert_eq!(release.capture_bitcoind_sha256(), capture.bitcoind_sha256);
+}
+
+// REF-02
+#[test]
 fn platform_artifacts_join_custody_and_reject_duplicate_targets() {
     let edit_platform_target = |target: &str| {
         edit_reference(Some("release"), |table| {

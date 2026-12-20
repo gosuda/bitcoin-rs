@@ -218,10 +218,20 @@ test_crates_profiles() {
   esac
 }
 
+test_with_consumers() (
+  local scratch
+  if [[ "${TMPDIR:-/tmp}" != /* ]]; then
+    export TMPDIR="$PWD/$TMPDIR"
+  fi
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  BITCOIN_RS_G17_TARGET="$scratch/target" cargo_test "$@"
+)
+
 test_binary_profiles() {
   # Requires the pinned Core fixture. Formal checks have their own workflow.
   profile "test: bitcoin-rs binary" \
-    cargo_test -p bitcoin-rs
+    test_with_consumers -p bitcoin-rs
   profile "test: bitcoin-rs (bip360-p2mr-pqsig Core differential, p2mr-pqsig)" \
     cargo_test -p bitcoin-rs --features p2mr-pqsig --test suite bip360_p2mr::
 }
@@ -231,7 +241,7 @@ test_workspace_profiles() {
   # so this profile runs its default-feature (zmq) test binaries,
   # including the process-harness suite that launches the pinned bitcoind.
   profile "test: workspace (kernel-free)" \
-    cargo_test --workspace \
+    test_with_consumers --workspace \
       --exclude bitcoin-rs-consensus --exclude bitcoin-rs-chain \
       --exclude bitcoin-rs-p2p \
       --exclude bitcoin-rs-node --exclude bitcoin-rs-wire \

@@ -108,7 +108,7 @@ A clean shutdown publishes a chainstate checkpoint, saves fee-estimator history,
 ```
 {"timestamp":"...","level":"INFO","fields":{"message":"published clean chainstate checkpoint","generation":1},"target":"bitcoin_rs_node::lifecycle"}
 {"timestamp":"...","level":"INFO","fields":{"message":"saved fee-estimator history","path":"$DATA/fee-estimator-history.dat","bytes":57965},"target":"bitcoin_rs_mempool::fee_history"}
-{"timestamp":"...","level":"INFO","fields":{"message":"prepared mempool snapshot","transactions":0,"bytes":84,"elapsed_ms":"0"},"target":"bitcoin_rs_mempool::snapshot"}
+{"timestamp":"...","level":"INFO","fields":{"message":"prepared mempool snapshot transactions=0 bytes=84 elapsed_ms=0"},"target":"bitcoin_rs_mempool::snapshot"}
 {"timestamp":"...","level":"INFO","fields":{"message":"bitcoin-rs node exited cleanly"},"target":"bitcoin_rs_node::lifecycle"}
 ```
 

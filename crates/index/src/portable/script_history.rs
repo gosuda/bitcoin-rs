@@ -5,14 +5,15 @@ use super::artifact::{
 use super::export::create_new_file;
 use super::manifest::BundleFamily;
 use super::{IndexBundleError, io_error};
-use crate::segment::{RecordPage, SegmentSnapshot};
-use crate::{IndexCapability, IndexError, IndexWatermark, IndexWriter, TxIndexSnapshot};
+use crate::segment::SegmentSnapshot;
+use crate::{IndexCapability, IndexWatermark, IndexWriter, TxIndexSnapshot};
 use bitcoin_rs_consensus::primitives::Network;
-use bitcoin_rs_storage::{KvStore, PrefixScanLimit, StorageError};
+use bitcoin_rs_storage::{KvStore, PrefixScanLimit};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 
-const PAGE_LIMIT: PrefixScanLimit = PrefixScanLimit {
+const SPEND_READ_BUDGET: PrefixScanLimit = PrefixScanLimit {
     max_rows: 1_024,
     max_bytes: 1 << 20,
 };
@@ -92,66 +93,25 @@ pub(crate) fn write_records(
     out: &mut impl Write,
 ) -> Result<Totals, IndexBundleError> {
     let mut totals = Totals::default();
-    stream_family(cut, ScriptFamily::Funding, out, &mut totals, |after| {
-        snapshot.funding_record_page(after, PAGE_LIMIT)
-    })?;
-    stream_family(cut, ScriptFamily::Spending, out, &mut totals, |after| {
-        snapshot.spending_record_page(after, PAGE_LIMIT)
+    let mut emit =
+        |family, key: &[u8], value: Vec<u8>| -> Result<ControlFlow<()>, IndexBundleError> {
+            check_script_entries(family, key, &value, cut.base.height, cut.floor).map_err(
+                |reason| IndexBundleError::SourceRow {
+                    height: record_height(family, key).unwrap_or(0),
+                    reason,
+                },
+            )?;
+            let written = write_script_record(out, family, key, &value)
+                .map_err(|error| io_error(cut.path, error))?;
+            totals.records += 1;
+            totals.payload_bytes += written;
+            Ok(ControlFlow::Continue(()))
+        };
+    snapshot.visit_funding_records(None, |key, value| emit(ScriptFamily::Funding, key, value))?;
+    snapshot.visit_spending_records(None, SPEND_READ_BUDGET, |key, value| {
+        emit(ScriptFamily::Spending, key, value)
     })?;
     Ok(totals)
-}
-
-fn stream_family(
-    cut: Cut<'_>,
-    family: ScriptFamily,
-    out: &mut impl Write,
-    totals: &mut Totals,
-    mut page: impl FnMut(Option<&[u8]>) -> Result<RecordPage, IndexError>,
-) -> Result<(), IndexBundleError> {
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let current = page(cursor.as_deref())?;
-        let Some(last) = write_page(cut, family, out, totals, current.rows)? else {
-            if current.complete {
-                return Ok(());
-            }
-            return Err(empty_page());
-        };
-        if current.complete {
-            return Ok(());
-        }
-        cursor = Some(last);
-    }
-}
-
-fn write_page(
-    cut: Cut<'_>,
-    family: ScriptFamily,
-    out: &mut impl Write,
-    totals: &mut Totals,
-    rows: Vec<(Vec<u8>, Vec<u8>)>,
-) -> Result<Option<Vec<u8>>, IndexBundleError> {
-    let mut last = None;
-    for (key, value) in rows {
-        check_script_entries(family, &key, &value, cut.base.height, cut.floor).map_err(
-            |reason| IndexBundleError::SourceRow {
-                height: record_height(family, &key).unwrap_or(0),
-                reason,
-            },
-        )?;
-        let written = write_script_record(out, family, &key, &value)
-            .map_err(|error| io_error(cut.path, error))?;
-        totals.records += 1;
-        totals.payload_bytes += written;
-        last = Some(key);
-    }
-    Ok(last)
-}
-
-fn empty_page() -> IndexBundleError {
-    IndexBundleError::Index(IndexError::from(StorageError::InvalidOperation(
-        "script history page ended without rows before the family did",
-    )))
 }
 
 #[cfg(test)]
@@ -443,6 +403,52 @@ mod tests {
         let from_bulk = export(&bulk, base)?;
         assert!(!from_bulk.is_empty(), "the bulk export carries records");
         assert_eq!(from_live, from_bulk);
+        Ok(())
+    }
+
+    #[test]
+    fn export_defers_dictionary_errors_until_their_prefix() -> TestResult {
+        let blocks = synthetic_blocks(BLOCKS);
+        let (_dir, store) = bulk_store(&blocks)?;
+        let rows = store
+            .iter_prefix(ColumnFamily::ScriptDict, &1_u64.to_be_bytes())?
+            .take(2)
+            .collect::<Result<Rows, _>>()?;
+        assert_eq!(rows.len(), 2);
+        let first = &rows[0].0;
+        let second = &rows[1].0;
+        assert_ne!(first[8..16], second[8..16]);
+        let cut = Cut {
+            base: base_of(&blocks),
+            floor: 0,
+            path: Path::new("export"),
+        };
+        let invalid: [&[u8]; 2] = [&[0], &[0; 5]];
+        for value in invalid {
+            store.put(ColumnFamily::ScriptDict, second, value)?;
+            let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+            let mut full = &mut [][..];
+            assert!(matches!(
+                write_records(&snapshot, cut, &mut full),
+                Err(IndexBundleError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WriteZero
+            ));
+            assert!(matches!(
+                write_records(&snapshot, cut, &mut std::io::sink()),
+                Err(IndexBundleError::Index(_))
+            ));
+        }
+        let mut collision = first.clone();
+        collision[16..].fill(u8::MAX);
+        assert_ne!(&collision, first);
+        for value in invalid {
+            store.put(ColumnFamily::ScriptDict, &collision, value)?;
+            let snapshot = SegmentSnapshot::open(store.snapshot()?)?;
+            let mut full = &mut [][..];
+            assert!(matches!(
+                write_records(&snapshot, cut, &mut full),
+                Err(IndexBundleError::Index(_))
+            ));
+        }
         Ok(())
     }
 
