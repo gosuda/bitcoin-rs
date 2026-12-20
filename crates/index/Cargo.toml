@@ -37,6 +37,7 @@ bitcoin.workspace = true
 bitcoin_hashes.workspace = true
 secp256k1 = { workspace = true, optional = true }
 hashbrown.workspace = true
+smallvec.workspace = true
 zerocopy.workspace = true
 serde.workspace = true
 sonic-rs.workspace = true
