@@ -111,16 +111,15 @@ Set `AENEAS_LEAN_PATH` to the absolute library search path from the backend's `l
 Without this variable, the default build skips only strict replay.
 To require strict replay, run `env -C docs/lean lake build extractedProofs`.
 This target MUST fail if the path is absent or the backend cannot load.
-`scripts/check_extracted_lean.sh` compiles the three domain modules, three generated modules and eight bridges in an empty directory with warnings as errors.
+`scripts/check_extracted_lean.sh` compiles the three domain modules, three generated modules and seven bridges in an empty directory with warnings as errors.
 It replays each module with `leanchecker`.
 
-- `Bridges.Rate.rate_cmp` compares the extracted result with `Mempool.FeeDiagram.rateCmp` for positive weights and representable cross products. `Bridges.Rate.transitive` derives those bounds from the signed weight and fee checks in `fee_diagram.rs`. The external conversion from `u32` to `i128` must preserve the numeric value.
+- For positive weights and signed cross products that fit in `i128`, `Bridges.Rate.rate_cmp` proves that the extracted result agrees with `Mempool.FeeDiagram.rateCmp`. For valid inputs, `Bridges.Rate.compare_valid` and `Bridges.Rate.transitive` derive the product bounds from the weight and fee checks in `FeeWeight::checked_add`. The external conversion from `u32` to `i128` must preserve the numeric value.
 - `Bridges.Encoding.encode_into_spec` covers every `u64` value and every initial nine-byte buffer. It checks the length and the selected bytes, not the unused suffix.
 - `Bridges.Decoding.decode_spec` checks all input slices, including truncated and noncanonical encodings. It compares a value and its consumed length or a rejection, not error text. It assumes that the external `split_first` operation returns the exact head and tail or reports an empty slice. `Bridges.Decoding.roundtrip` checks that the generated decoder reads back the value and the byte count from the generated encoder.
 - `Bridges.Decompress.roundtrip` covers all amounts from zero through `MAX_MONEY`. `Utxo.Compress.decimal_form` supplies the canonical form for each positive amount. `Bridges.Compress.compress_amount_reject` checks rejection above the limit. Both proofs derive the compression limit from the external `Amount.MAX_MONEY` and `Amount.to_sat` operations. The decoder assumes successful conversion and indexing for exponents below ten. It needs successful `Option` branches only through the money limit and `then_some` only for positive, in-range amounts. The round trip does not specify the decoder for out-of-range codes.
 - `Bridges/Varint.lean` proves that `encode_into` writes the canonical bytes, returns the correct length and preserves the rest of the buffer. The domain decoder recovers the input from the written prefix.
 - `Bridges/CompressAmount.lean` assumes that the external money limit converts to `maxMoney` satoshis. It proves rejection above that limit and a canonical code that decodes to the input for every amount within the limit.
-- `Bridges/FeeDiagram.lean` assumes that the external conversion from `u32` to `i128` preserves the value. For positive weights and the bounds in `FeeWeight::checked_add`, it proves agreement with `rateCmp` and transitivity.
 
 The proofs cover the extracted definitions. They assume that Charon and Aeneas preserve Rust semantics.
 A bridge MUST state its input bounds and any required laws for external operations. The bridge MUST NOT assume the extracted algorithm's result.
@@ -182,7 +181,7 @@ This table shows the status of each Kani harness and each property that moved to
 | CompactSize | Canonical bytes, consumed length, and rejection | Lean model and extracted functions checked under the split law above | `docs/lean/Primitives/Varint.lean::decode_encode`, `docs/lean/Bridges/Encoding.lean::encode_into_spec`, `docs/lean/Bridges/Decoding.lean::decode_spec`, `roundtrip` |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |
 | mempool chunk_index | `chunk_key_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/ChunkIndex.lean::chunkKey_strict_total_order` |
-| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s); extracted proofs under the external-operation laws above | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`, `docs/lean/Bridges/Rate.lean::transitive`, `docs/lean/Bridges/FeeDiagram.lean::extracted_rate_cmp`, `extracted_rate_cmp_trans` |
+| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s); extracted proofs under the external-operation laws above | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`, `docs/lean/Bridges/Rate.lean::rate_cmp`, `compare_valid`, `transitive` |
 | utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s); extracted proofs under the external-operation laws above | `docs/lean/Utxo/Compress.lean::dec_enc`, `decimal_form`, `docs/lean/Bridges/Decompress.lean::roundtrip`, `docs/lean/Bridges/Compress.lean::compress_amount_reject`, `docs/lean/Bridges/CompressAmount.lean::extracted_compress_amount` |
 | storage lease | `refusal_line_never_passes_a_mandatory_floor` | Moved to Lean (>1800 s) | `docs/lean/Storage/Lease.lean::refusal_line_never_passes_floor` |
 | storage schema epoch 3 | retired lifecycle (`RCV-09`) | Independent Lean model compiled | `docs/lean/Storage/Schema.lean::invariant_step` |

@@ -45,6 +45,7 @@ private theorem product {a b : FeeWeight} {w : I128} (size : fits a b)
   rw [← hw]
   exact I128.mul_spec (by rw [hw]; exact size.1) (by rw [hw]; exact size.2)
 
+-- POL-05
 theorem rate_cmp (a b : FeeWeight) (ha : 0 < a.weight.val) (hb : 0 < b.weight.val)
     (size : fits a b ∧ fits b a)
     (widen : Widen) :
@@ -63,10 +64,12 @@ theorem rate_cmp (a b : FeeWeight) (ha : 0 < a.weight.val) (hb : 0 < b.weight.va
   rw [hl, hr]
   exact model_order (model a ha) (model b hb)
 
-private theorem compare_valid {a b : FeeWeight} (ha : Valid a) (hb : Valid b) (widen : Widen) :
+-- POL-05
+theorem compare_valid {a b : FeeWeight} (ha : Valid a) (hb : Valid b) (widen : Widen) :
     spec (a.rate_cmp b) (fun order => order = rateCmp (model a ha.positive) (model b hb.positive)) :=
   rate_cmp a b ha.positive hb.positive ⟨ha.fits hb, hb.fits ha⟩ widen
 
+-- POL-05
 theorem transitive {a b c : FeeWeight} (ha : Valid a) (hb : Valid b) (hc : Valid c)
     (widen : Widen) :
     spec (a.rate_cmp b) fun ab =>

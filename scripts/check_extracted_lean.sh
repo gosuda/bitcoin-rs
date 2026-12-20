@@ -19,7 +19,7 @@ modules=(
   Extracted.consensus.BitcoinRsConsensus
   Extracted.mempool.BitcoinRsMempool
   Extracted.storage.BitcoinRsStorage
-  Bridges.Varint Bridges.CompressAmount Bridges.FeeDiagram
+  Bridges.Varint Bridges.CompressAmount
   Bridges.Rate Bridges.Encoding Bridges.Decoding Bridges.Compress Bridges.Decompress
 )
 for module in "${modules[@]}"; do

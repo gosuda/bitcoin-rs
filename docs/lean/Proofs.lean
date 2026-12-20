@@ -23,4 +23,4 @@ import NodeBudget.Safety
 import MempoolSettlement.Safety
 import Bridges.Varint
 import Bridges.CompressAmount
-import Bridges.FeeDiagram
+import Bridges.Rate
