@@ -38,7 +38,18 @@ The checker engine is configured per module in the `checker` column below (`tlc`
 
 When a module runs under `tlc`:
 
-Concurrent lanes share the available CPU count capped by `--jobs` if specified; each TLC process gets the integer quotient of this budget divided by concurrent lanes, at least one.
+The model scheduler uses the available CPU count as its CPU budget.
+If specified, `--jobs` limits this budget.
+The proofs stage passes the `PROOFS_JOBS` value or its default to `--jobs`.
+Each TLC module is one job that produces both safety and temporal results.
+Each configured Apalache property is one job per module.
+By default, the number of concurrent model jobs cannot exceed the smaller of the CPU budget and the selected job count.
+If set, `PROOFS_MODEL_LANES` further limits concurrent model jobs without reducing the CPU budget or omitting any selected job.
+Each TLC process gets the CPU budget divided by the resulting concurrency limit, rounded down to a whole number of workers.
+`PROOFS_MODEL_LANES` MUST contain only ASCII decimal digits and have a value from 1 through 9223372036854775807.
+Leading zeroes are permitted.
+For an empty or invalid value, `scripts/check_models.py` prints usage and exits with status 2 before tool lookup or model job launch.
+If at least 24 CPUs are available, `PROOFS_JOBS=24 PROOFS_MODEL_LANES=1 ./scripts/ci-pr.sh proofs` runs one model job at a time with 24 workers per TLC process.
 
 ```text
 java -Xmx4096m -cp <apalache.jar> tlc2.TLC -workers <workers> -fp 1 -metadir <out>/states -noGenerateSpecTE -teSpecOutDir <out>/te -config <generated_cfg> docs/models/<Owner>/<Machine>.tla
