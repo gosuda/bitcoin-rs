@@ -278,6 +278,7 @@ dependencies = [
  "rayon",
  "serde",
  "sha2",
+ "smallvec",
  "sonic-rs",
  "tempfile",
  "thiserror",
