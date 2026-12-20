@@ -925,6 +925,7 @@ fn read_cut_rows(
 
 /// Stable-prefix cut of the tail (PRJ-05): the rows, stats, and logs of every
 /// tail height at or below `cut`, planned from the undo logs.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct PrefixCut {
     pub(crate) first: u32,
     pub(crate) cut: u32,
