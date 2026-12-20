@@ -15,7 +15,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 | Subcommand | What it runs |
 | :--- | :--- |
 | `fmt` | `cargo fmt --all -- --check` |
-| `clippy [lane]` | Kernel-free clippy profiles (`all`, `services`, `node-runtime`) with a production cargo check in node-runtime |
+| `clippy [lane]` | Kernel-free clippy profiles (`all`, `services`, `node-runtime`) with a production cargo check of the `bitcoin-rs` binary in `services` |
 | `test-crates [lane]` | Library test lanes (`all`, `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, `wire`); local groups `storage` and `node-wire` run the storage and index pair or the node and wire pair |
 | `test-binary` | Node binary test lane |
 | `test-workspace` | Workspace test lane |
@@ -29,7 +29,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 
 `all` deliberately omits `proofs`. CI runners carry no Kani, Lean, or Aeneas toolchain. Run `proofs` yourself when you change a module with a `proofs.rs` file, a `*_model.rs` model, or a Lean file.
 
-The Clippy checks split into lanes: `services` and `node-runtime`. Run both by default or select one by name. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features, checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. A clippy run over only the workspace misses those per-crate feature sets.
+The Clippy checks split into lanes: `services` and `node-runtime`. Run both by default or select one by name. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled, then checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, and checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features. Keeping the syn host-feature graphs in separate jobs avoids building RocksDB twice in one job. A clippy run over only the workspace misses those per-crate feature sets.
 
 CI passes the individual `test-crates` selectors `storage-engine`, `index`, `node`, and `wire` alongside `silent-payments` and `consensus-chain`; locally, `storage` still combines the `storage-engine` and `index` profiles, and `node-wire` still combines the `node` and `wire` profiles. The test lanes use `cargo nextest` when it is installed and fall back to `cargo test --no-fail-fast` without it. The two runners are not identical in coverage: `cargo nextest` does not run doctests, while the `cargo test` fallback in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
 

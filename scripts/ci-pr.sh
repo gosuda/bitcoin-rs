@@ -53,6 +53,17 @@ clippy_lane_services() {
       --exclude bitcoin-rs-consensus --exclude bitcoin-rs-chain \
       --exclude bitcoin-rs-e2e --exclude bitcoin-rs-p2p \
       -- -D warnings
+  profile "clippy: bitcoin-rs-chain (native)" \
+    cargo clippy --locked -p bitcoin-rs-chain \
+      --all-targets -- -D warnings
+  profile "clippy: bitcoin-rs-node (zmq,silent-payments,p2mr-pqsig; opt-in benches: ci-ibd check)" \
+    cargo clippy --locked -p bitcoin-rs-node \
+      --no-default-features --features zmq,silent-payments,p2mr-pqsig --all-targets -- -D warnings
+  # All-target builds unify test-seam features through dev-dependencies. Check
+  # the operator build separately so test-only capabilities cannot hide here.
+  profile "check: bitcoin-rs (production silent-payments)" \
+    cargo check --locked -p bitcoin-rs \
+      --no-default-features --features silent-payments
 }
 
 clippy_lane_node_runtime() {
@@ -68,17 +79,6 @@ clippy_lane_node_runtime() {
   profile "clippy: bitcoin-rs-consensus (p2mr-pqsig)" \
     cargo clippy --locked -p bitcoin-rs-consensus \
       --no-default-features --features p2mr-pqsig --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-chain (native)" \
-    cargo clippy --locked -p bitcoin-rs-chain \
-      --all-targets -- -D warnings
-  profile "clippy: bitcoin-rs-node (zmq,silent-payments,p2mr-pqsig; opt-in benches: ci-ibd check)" \
-    cargo clippy --locked -p bitcoin-rs-node \
-      --no-default-features --features zmq,silent-payments,p2mr-pqsig --all-targets -- -D warnings
-  # All-target builds unify test-seam features through dev-dependencies. Check
-  # the operator build separately so test-only capabilities cannot hide here.
-  profile "check: bitcoin-rs (production silent-payments)" \
-    cargo check --locked -p bitcoin-rs \
-      --no-default-features --features silent-payments
 }
 
 clippy_profiles() {
@@ -102,14 +102,13 @@ clippy_profiles() {
 }
 
 test_crates_silent_payments() {
-  profile "test: bitcoin-rs-wire (silent-payments adapter)" \
-    cargo_test -p bitcoin-rs-wire --features silent-payments --lib handlers::silent_payments
   profile "test: bitcoin-rs (silent-payments process)" \
     cargo_test -p bitcoin-rs --no-default-features --features silent-payments --test suite silent_payments::
   profile "test: bitcoin-rs (certified inputs process)" \
     cargo_test -p bitcoin-rs --no-default-features --features silent-payments --test suite block_inputs::
-  profile "test: bitcoin-rs-index (silent-payments codec)" \
-    cargo_test -p bitcoin-rs-index --features silent-payments --test suite silent_payments::
+  profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
+    cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
+      --bin bitcoin-rs bip360
 }
 
 test_crates_storage_engine() {
@@ -138,6 +137,8 @@ test_crates_index() {
     cargo_test -p bitcoin-rs-index --test parse_once
   profile "test: bitcoin-rs-index (bulk script allocation)" \
     cargo test --locked -p bitcoin-rs-index --test bulk_script_allocation
+  profile "test: bitcoin-rs-index (silent-payments codec)" \
+    cargo_test -p bitcoin-rs-index --features silent-payments --test suite silent_payments::
 }
 
 test_crates_consensus_chain() {
@@ -178,9 +179,6 @@ test_crates_node() {
   profile "test: bitcoin-rs-node (pool-sv2)" \
     cargo_test -p bitcoin-rs-node \
       --no-default-features --features pool-sv2
-  profile "test: bitcoin-rs (p2mr-pqsig configuration)" \
-    cargo_test -p bitcoin-rs --no-default-features --features zmq,p2mr-pqsig \
-      --bin bitcoin-rs bip360
 }
 
 test_crates_wire() {
@@ -190,6 +188,8 @@ test_crates_wire() {
     cargo_test -p bitcoin-rs-wire --features pool,pool-sv2
   profile "test: bitcoin-rs-divergence-monitor (unit)" \
     cargo_test -p bitcoin-rs-divergence-monitor --bin divergence-monitor
+  profile "test: bitcoin-rs-wire (silent-payments adapter)" \
+    cargo_test -p bitcoin-rs-wire --features silent-payments --lib handlers::silent_payments
 }
 
 test_crates_profiles() {
