@@ -969,7 +969,7 @@ mod tests {
         );
     }
 
-    fn dense_block(
+    pub(super) fn dense_block(
         height: u32,
         previous_hash: [u8; 32],
         outputs: u32,
@@ -1065,7 +1065,7 @@ mod tests {
         let snapshot = store.snapshot().expect("snapshot");
         crate::segment::tail::load(snapshot.as_ref()).expect("tail state")
     }
-    fn commit_from_facts<S: bitcoin_rs_storage::KvStore>(
+    pub(super) fn commit_from_facts<S: bitcoin_rs_storage::KvStore>(
         writer: &mut crate::IndexWriter<S>,
         capabilities: crate::IndexCapabilities,
         block: &bitcoin_rs_storage::CommittedBlock,
