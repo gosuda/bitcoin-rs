@@ -136,24 +136,14 @@ theorem decompress_amount_spec (laws : PrimitiveLaws) (c : U64)
     apply spec_mono (within_limit laws v (by rw [vv, form]; exact Nat.mul_pos (by omega) (Nat.pow_pos (by decide))) (vv.symm ▸ h))
     exact fun o ho => ⟨v, ho, vv⟩
 
-private theorem compress_spec (laws : PrimitiveLaws) (a : U64) (bound : a.val ≤ maxMoney) :
-    spec (compress_amount a) fun r => ∃ c : U64, r = .Ok c ∧ dec c.val = a.val := by
-  by_cases zero : a.val = 0
-  · have h : a = 0#u64 := UScalar.eq_of_val_eq zero
-    subst a
-    apply spec_mono (Compress.compress_amount_zero laws.money)
-    rintro _ rfl
-    exact ⟨0#u64, rfl, rfl⟩
-  obtain ⟨n, e, hn, he, hc, ha⟩ := decimal_form a.val 9 (Nat.pos_of_ne_zero zero)
-  apply spec_mono (Compress.compress_amount_canonical laws.money a n e ⟨hn, he, hc, ha, bound⟩)
-  rintro _ ⟨c, rfl, hcode⟩
-  exact ⟨c, rfl, by rw [hcode, dec_enc n e hn he hc, ← ha]⟩
-
 theorem roundtrip (laws : PrimitiveLaws) (a : U64) (bound : a.val ≤ maxMoney) :
     spec (compress_amount a) fun r => ∃ c : U64, r = .Ok c ∧
       spec (decompress_amount c) fun o => o = some a := by
-  apply spec_mono (compress_spec laws a bound)
-  rintro _ ⟨c, rfl, hc⟩
+  apply spec_mono (Compress.compress_amount_spec a (Compress.limit_spec laws.money))
+  intro r h
+  rw [ite_eq_right (Nat.not_lt_of_ge bound)] at h
+  obtain ⟨c, rfl, encoded⟩ := h
+  have hc := encoded.1
   refine ⟨c, rfl, ?_⟩
   apply spec_mono (decompress_amount_spec laws c (hc.symm ▸ bound))
   rintro _ ⟨v, rfl, hv⟩

@@ -17,19 +17,21 @@ theorem limit_spec (money : MoneyLimit) :
   simp only [ha, hv, bind_ok, spec_ok]
   exact h
 
-theorem compress_amount_reject (money : MoneyLimit)
+theorem compress_amount_reject
+    (limit : spec MAX_COMPRESSIBLE_AMOUNT (fun m => m.val = maxMoney))
     (a : U64) (h : maxMoney < a.val) :
     spec (compress_amount a) (fun r => r = .Err (.AmountOutOfRange a)) := by
   unfold compress_amount
-  apply spec_bind (limit_spec money)
+  apply spec_bind limit
   intro i hi
   rw [ite_eq_left (show a > i from (UScalar.lt_equiv i a).mpr (hi.symm ▸ h))]
   exact (spec_ok _).mpr rfl
 
-theorem compress_amount_zero (money : MoneyLimit) :
+theorem compress_amount_zero
+    (limit : spec MAX_COMPRESSIBLE_AMOUNT (fun m => m.val = maxMoney)) :
     spec (compress_amount 0#u64) (fun r => r = .Ok 0#u64) := by
   unfold compress_amount
-  apply spec_bind (limit_spec money)
+  apply spec_bind limit
   intro i _
   have hle : ¬ 0#u64 > i := fun h => Nat.not_lt_zero _ ((UScalar.lt_equiv _ _).mp h)
   rw [ite_eq_right hle, ite_eq_left rfl]
@@ -153,8 +155,9 @@ structure Canonical (a : U64) (n e : Nat) : Prop where
   value : a.val = n * 10 ^ e
   bound : a.val ≤ maxMoney
 
-theorem compress_amount_canonical (money : MoneyLimit) (a : U64) (n e : Nat)
-    (form : Canonical a n e) :
+theorem compress_amount_canonical
+    (limit : spec MAX_COMPRESSIBLE_AMOUNT (fun m => m.val = maxMoney))
+    (a : U64) (n e : Nat) (form : Canonical a n e) :
     spec (compress_amount a) (fun r => ∃ c : U64, r = .Ok c ∧ c.val = enc n e) := by
   obtain ⟨hn, he, hc, ha, bound⟩ := form
   have hp : 0 < 10 ^ e := Nat.pow_pos (by decide)
@@ -165,7 +168,7 @@ theorem compress_amount_canonical (money : MoneyLimit) (a : U64) (n e : Nat)
     rw [ha]
     exact Nat.ne_of_gt (Nat.mul_pos hn hp)
   unfold compress_amount
-  apply spec_bind (limit_spec money)
+  apply spec_bind limit
   intro i hi
   have hle : ¬ a > i := fun h => Nat.not_lt_of_ge bound (hi ▸ (UScalar.lt_equiv i a).mp h)
   rw [ite_eq_right hle, ite_eq_right positive]
@@ -183,5 +186,33 @@ theorem compress_amount_canonical (money : MoneyLimit) (a : U64) (n e : Nat)
     have last : ¬ e < 9 := fun lt => h ((UScalar.lt_equiv _ _).mpr (hj.symm ▸ lt))
     rw [enc, ite_eq_right last, ← hm]
     exact finish m 9#u64 (by rw [hm]; exact ⟨hn, hnmax⟩) (by decide)
+
+def Encodes (a c : Nat) : Prop :=
+  dec c = a ∧ ((a = 0 ∧ c = 0) ∨
+    ∃ n e, 0 < n ∧ e ≤ 9 ∧ (e < 9 → n % 10 ≠ 0) ∧ n * 10 ^ e = a ∧ c = enc n e)
+
+-- PRJ-11
+theorem compress_amount_spec (a : U64)
+    (limit : spec MAX_COMPRESSIBLE_AMOUNT (fun m => m.val = maxMoney)) :
+    spec (compress_amount a) (fun r =>
+      if maxMoney < a.val then r = .Err (.AmountOutOfRange a)
+      else ∃ c : U64, r = .Ok c ∧ Encodes a.val c.val) := by
+  by_cases tooLarge : maxMoney < a.val
+  · apply spec_mono (compress_amount_reject limit a tooLarge)
+    intro r hr
+    simpa only [ite_eq_left tooLarge] using hr
+  simp only [ite_eq_right tooLarge]
+  by_cases zero : a.val = 0
+  · have h : a = 0#u64 := UScalar.eq_of_val_eq zero
+    subst a
+    apply spec_mono (compress_amount_zero limit)
+    rintro _ rfl
+    exact ⟨0#u64, rfl, rfl, Or.inl ⟨rfl, rfl⟩⟩
+  obtain ⟨n, e, hn, he, hc, ha⟩ := decimal_form a.val 9 (Nat.pos_of_ne_zero zero)
+  apply spec_mono (compress_amount_canonical limit a n e
+    ⟨hn, he, hc, ha, Nat.le_of_not_lt tooLarge⟩)
+  rintro _ ⟨c, rfl, hcode⟩
+  exact ⟨c, rfl, by rw [hcode, dec_enc n e hn he hc, ← ha],
+    Or.inr ⟨n, e, hn, he, hc, ha.symm, hcode⟩⟩
 
 end Bridges.Compress

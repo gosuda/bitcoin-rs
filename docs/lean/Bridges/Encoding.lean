@@ -1,113 +1,105 @@
 import Extracted.consensus.BitcoinRsConsensus
 import Primitives.Varint
 
-open Aeneas Aeneas.Std Aeneas.Std.WP Result
+open Aeneas Aeneas.Std
+open bitcoin_rs_consensus.primitives.varint (encode_into)
 open Primitives.Varint
 
 namespace Bridges.Encoding
 
-private theorem bytes_eq (n w : Nat) (x : BitVec w) (hw : w = 8 * n) :
-    x.toLEBytes.map (fun b => UInt8.ofNat b.toNat) = leBytes n x.toNat := by
-  induction n generalizing w with
-  | zero =>
-    subst w
-    simp [BitVec.toLEBytes, leBytes]
-  | succ n ih =>
-    have hw' : w = 8 * n + 8 := hw
-    have hdiv : x.toNat / 2 ^ 8 < 2 ^ (w - 8) := by
-      rw [Nat.div_lt_iff_lt_mul (by decide), ← Nat.pow_add, Nat.sub_add_cancel (by omega)]
-      exact x.isLt
-    rw [BitVec.toLEBytes, ite_eq_left (by omega), List.map_cons, leBytes,
-      ih _ _ (by omega), BitVec.toNat_setWidth, BitVec.toNat_setWidth,
-      BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.mod_eq_of_lt hdiv]
+private theorem leBytes_eq (k w : Nat) (x : BitVec w) (h : w = 8 * k) :
+    x.toLEBytes.map (fun b => UInt8.ofNat b.toNat) = leBytes k x.toNat := by
+  induction k generalizing w with
+  | zero => simp [h, BitVec.toLEBytes, leBytes]
+  | succ k ih =>
+    have hw : 0 < w := by omega
+    rw [BitVec.toLEBytes, ite_eq_left hw, List.map_cons, ih _ _ (by omega)]
+    simp only [leBytes, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    rw [Nat.mod_eq_of_lt (show x.toNat / 2 ^ 8 < 2 ^ (w - 8) by
+      rw [Nat.div_lt_iff_lt_mul (by decide), ← pow_add, Nat.sub_add_cancel (by omega : 8 ≤ w)]
+      exact x.isLt)]
     rfl
+
+abbrev Buffer := Aeneas.Std.Array U8 9#usize
 
 def byte (b : Std.U8) := UInt8.ofNat b.val
 
-private theorem payload_eq (v : Std.U64) :
-    (core.num.U64.to_le_bytes v).val.map byte = leBytes 8 v.val := by
-  rw [core.num.U64.to_le_bytes, Std.Array.from_val, List.map_map]
-  exact bytes_eq 8 64 v.bv rfl
+def asBytes (b : Buffer) : Bytes := b.val.map (fun v => UInt8.ofNat v.val)
 
-def selected (out : Std.Array Std.U8 9#usize) (n : Nat) : List UInt8 :=
+def selected (out : Buffer) (n : Nat) : List UInt8 :=
   (out.val.map byte).take n
 
-private theorem readByte (v : Std.U64) (i : Std.Usize) (hi : i.val < 8) :
-    spec ((core.num.U64.to_le_bytes v).index_usize i)
-      (fun x => byte x = (leBytes 8 v.val)[i.val]!) := by
-  have h : i.val < (core.num.U64.to_le_bytes v).val.length := by
-    rw [Std.Array.property]
-    exact hi
-  apply spec_mono (Std.Array.index_usize_spec _ _ h)
-  intro x hx
-  rw [hx, ← payload_eq, List.getElem!_eq_getElem?_getD, List.getElem?_map,
-    List.getElem?_eq_getElem h]
-  rfl
+private theorem byte_at (x : U64) (v : Aeneas.Std.Array U8 8#usize)
+    (hv : v.val = List.map (@UScalar.mk .U8) x.bv.toLEBytes)
+    (i : Nat) (hi : i < v.val.length) :
+    UInt8.ofNat (v.val[i]).val = (leBytes 8 x.val)[i]'(by
+      rw [Aeneas.Std.Array.length_eq] at hi
+      rw [leBytes_length]
+      exact hi) := by
+  have h : v.val.map (fun b => UInt8.ofNat b.val) = leBytes 8 x.val := by
+    rw [hv, List.map_map]
+    exact leBytes_eq 8 _ x.bv rfl
+  simp only [← h, List.getElem_map]
 
-private theorem writeByte (out : Std.Array Std.U8 9#usize) (j : Std.Usize)
-    (x : Std.U8) (hj : j.val < 9) :
-    spec (out.update j x) (fun buf =>
-      selected buf (j.val + 1) = selected out j.val ++ [byte x]) := by
-  apply spec_mono (Std.Array.update_spec _ _ _ (by rw [Std.Array.length, Std.Array.property]; exact hj))
-  intro buf hbuf
-  rw [hbuf, selected, selected, Std.Array.set, Std.Array.from_val, List.map_set,
-    List.take_succ_eq_append_getElem (by
-      rw [List.length_set, List.length_map, Std.Array.property]
-      exact hj), List.getElem_set_self, List.take_set,
-    List.set_eq_of_length_le (by rw [List.length_take]; exact Nat.min_le_left _ _)]
+private theorem unpack (xs : List UInt8) (h : xs.length = 9) :
+    ∃ a b c d e f g i j, xs = [a,b,c,d,e,f,g,i,j] := by
+  simp only [List.length_eq_succ_iff, List.length_eq_zero_iff] at h
+  rcases h with ⟨a, _, rfl, b, _, rfl, c, _, rfl, d, _, rfl, e, _, rfl,
+    f, _, rfl, g, _, rfl, i, _, rfl, j, _, rfl, rfl⟩
+  exact ⟨_, _, _, _, _, _, _, _, _, rfl⟩
 
-private theorem copyByte {α : Type} {v : Std.U64} {out : Std.Array Std.U8 9#usize}
-    {i j : Std.Usize} {k : Std.Array Std.U8 9#usize → Result α} {p : α → Prop}
-    {written : List UInt8} (hi : i.val < 8) (hj : j.val < 9)
-    (hprefix : selected out j.val = written)
-    (next : ∀ buf, selected buf (j.val + 1) =
-        written ++ [(leBytes 8 v.val)[i.val]!] → spec (k buf) p) :
-    spec (Std.bind ((core.num.U64.to_le_bytes v).index_usize i)
-      (fun x => Std.bind (out.update j x) k)) p := by
-  apply spec_bind (readByte v i hi)
-  intro x hx
-  apply spec_bind (writeByte out j x hj)
-  intro buf hb
-  exact next buf (by rw [hb, hx, hprefix])
+-- P2P-01
+theorem encode_into_spec (value : U64) (out : Buffer) :
+    encode_into value out ⦃ p =>
+      p.1.val = (encode value.val).length ∧
+      asBytes p.2 = encode value.val ++ (asBytes out).drop p.1.val ⦄ := by
+  obtain ⟨a,b,c,d,e,f,g,i,j,ho⟩ := unpack (asBytes out) (by simp [asBytes])
+  unfold asBytes at ho
+  unfold encode_into
+  step
+  split <;> rename_i h
+  · step*
+    change value.val ≤ 252 at h
+    subst_vars
+    simp [asBytes, encode, h, Aeneas.Std.Array.set_val_eq, byte_at value payload payload_post,
+      leBytes, Nat.mod_eq_of_lt (show value.val < 256 by omega), ho]
+  change ¬ value.val ≤ 252 at h
+  split <;> rename_i h'
+  · step*
+    change value.val ≤ 65535 at h'
+    subst_vars
+    simp [asBytes, encode, h, h', Aeneas.Std.Array.set_val_eq, byte_at value payload payload_post,
+      leBytes, ho]
+  change ¬ value.val ≤ 65535 at h'
+  split <;> rename_i h''
+  · step*
+    change value.val ≤ 4294967295 at h''
+    subst_vars
+    simp [asBytes, encode, h, h', h'', Aeneas.Std.Array.set_val_eq, byte_at value payload payload_post,
+      leBytes, ho]
+  · step*
+    change ¬ value.val ≤ 4294967295 at h''
+    subst_vars
+    simp [asBytes, encode, h, h', h'', Aeneas.Std.Array.set_val_eq, byte_at value payload payload_post,
+      leBytes, ho]
 
-theorem encode_into_spec (v : Std.U64) (out : Std.Array Std.U8 9#usize) :
-    spec (bitcoin_rs_consensus.primitives.varint.encode_into v out) (fun result =>
+open Aeneas.Std.WP Result
+
+-- P2P-01
+theorem encoded_prefix (v : U64) (out : Buffer) :
+    spec (encode_into v out) (fun result =>
       result.1.val = (encode v.val).length ∧ selected result.2 result.1.val = encode v.val) := by
-  unfold bitcoin_rs_consensus.primitives.varint.encode_into encode
-  unfold Std.lift
-  apply spec_bind (Pₘ := fun x => x = core.num.U64.to_le_bytes v) ((spec_ok _).mpr rfl)
-  rintro _ rfl
-  by_cases h1 : v ≤ 252#u64
-  · have hv : v.val ≤ 252 := h1
-    rw [ite_eq_left h1, ite_eq_left hv]
-    refine copyByte (by decide) (by decide) rfl ?_
-    intro buf hb
-    rw [spec_ok]
-    refine ⟨rfl, ?_⟩
-    erw [hb]
-    change [UInt8.ofNat (v.val % 256)] = [UInt8.ofNat v.val]
-    rw [Nat.mod_eq_of_lt (by omega)]
-  rw [ite_eq_right h1, ite_eq_right (show ¬v.val ≤ 252 from h1)]
-  by_cases h2 : v ≤ 65535#u64
-  case' pos => rw [ite_eq_left h2, ite_eq_left (show v.val ≤ 65535 from h2)]
-  case' neg =>
-    rw [ite_eq_right h2, ite_eq_right (show ¬v.val ≤ 65535 from h2)]
-    by_cases h3 : v ≤ 4294967295#u64
-    case' pos => rw [ite_eq_left h3, ite_eq_left (show v.val ≤ 4294967295 from h3)]
-    case' neg => rw [ite_eq_right h3, ite_eq_right (show ¬v.val ≤ 4294967295 from h3)]
-  all_goals
-    refine spec_bind (writeByte _ _ _ (by decide)) ?_
-    intro _ hprefix
-    repeat
-      refine copyByte (by decide) (by decide) hprefix ?_
-      intro _ hprefix
-    rw [spec_ok]
-    exact ⟨rfl, hprefix⟩
+  apply WP.spec_mono (encode_into_spec v out)
+  rintro result ⟨hlen, hbytes⟩
+  refine ⟨hlen, ?_⟩
+  change (asBytes result.2).take result.1.val = encode v.val
+  rw [hbytes, hlen, List.take_left]
 
+-- P2P-01
 theorem selected_bytes_decode (v : Std.U64) (out : Std.Array Std.U8 9#usize) :
-    spec (bitcoin_rs_consensus.primitives.varint.encode_into v out) fun result =>
+    spec (encode_into v out) fun result =>
       decode (selected result.2 result.1.val) = some (v.val, result.1.val) := by
-  apply spec_mono (encode_into_spec v out)
+  apply WP.spec_mono (encoded_prefix v out)
   rintro result ⟨hlen, hbytes⟩
   rw [hbytes, hlen]
   exact decode_encode v.val v.hmax
