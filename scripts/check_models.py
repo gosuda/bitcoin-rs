@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import tomllib
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -679,14 +680,15 @@ def run_single_job(env: RunEnv, job: Job) -> list[tuple[str, str, dict[str, int 
 def execute_jobs(
     root: Path,
     toolchain: Toolchain,
-    jobs: list[Job],
+    jobs: Sequence[Job],
     timeout: int,
     out_dir: Path,
     requested_jobs: int | None,
+    model_lanes: int | None = None,
 ) -> dict[tuple[str, str], dict[str, int | str | None]]:
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     budget = min(cpus, requested_jobs or cpus)
-    max_workers = max(1, min(budget, len(jobs)))
+    max_workers = max(1, min(budget, len(jobs), model_lanes or budget))
     env = RunEnv(root, toolchain, timeout, out_dir, budget // max_workers)
     results: dict[tuple[str, str], dict[str, int | str | None]] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -777,7 +779,8 @@ def main() -> int:
                         help=f"first step bound (default: the module K floor or {START_BOUND}, "
                              "whichever is larger)")
     parser.add_argument("--jobs", "-j", type=int, default=None,
-                        help="maximum concurrent lanes (default: min(cpu_count, lanes))")
+                        help="CPU budget (default: available CPUs); PROOFS_MODEL_LANES optionally "
+                             "limits concurrent model jobs without reducing the CPU budget")
     parser.add_argument("--module", action="append", default=None,
                         help="run only these Owner/Machine modules (repeatable)")
     parser.add_argument("--out-dir", default="target/apalache",
@@ -790,6 +793,15 @@ def main() -> int:
         parser.error("--k-start must be positive")
     if args.jobs is not None and args.jobs <= 0:
         parser.error("--jobs must be positive")
+    model_lanes: int | None = None
+    raw_lanes = os.environ.get("PROOFS_MODEL_LANES")
+    if raw_lanes is not None:
+        digits = raw_lanes.lstrip("0")
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", digits):
+            parser.error("PROOFS_MODEL_LANES must be a positive ASCII decimal integer")
+        model_lanes = int(digits)
+        if model_lanes > 9223372036854775807:
+            parser.error("PROOFS_MODEL_LANES must not exceed 9223372036854775807")
     selected_modules: list[str] = args.module if args.module is not None else []
     try:
         inventory = modules(ROOT)
@@ -810,7 +822,9 @@ def main() -> int:
             print(f"Tool and {len(inventory)} model identities checked; properties NOT evaluated.")
             return 0
         jobs = build_jobs(inventory, args.k_start)
-        results = execute_jobs(ROOT, toolchain, jobs, args.timeout, ROOT / args.out_dir, args.jobs)
+        results = execute_jobs(
+            ROOT, toolchain, jobs, args.timeout, ROOT / args.out_dir, args.jobs, model_lanes
+        )
         summary = build_summary(inventory, results)
         write_summary_report(ROOT / args.out_dir, summary)
         codes: list[int] = []

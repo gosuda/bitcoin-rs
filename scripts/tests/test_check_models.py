@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -644,6 +645,97 @@ class ModelEvidenceTests(unittest.TestCase):
                     identity = json.loads((run_dir / "identity.json").read_text(encoding="utf-8"))
                     argv = identity["argv"]
                     self.assertEqual(int(argv[argv.index("-workers") + 1]), expected)
+
+    def test_model_lane_cap_preserves_cpu_budget_and_all_solver_receipts(self) -> None:
+        contract = self.root / check_models.FORMAL_CONTRACT
+        rows = contract.read_text(encoding="utf-8")
+        contract.write_text(rows.replace("| apalache |", "| tlc |", 1), encoding="utf-8")
+        record_argv = (
+            'import json\n'
+            'with open("argv.json", "x", encoding="utf-8") as log:\n'
+            '    json.dump(sys.argv, log)\n'
+        )
+        self.write_tool(record_argv + 'print("The outcome is: NoError\\nEXITCODE: OK")')
+        java = self.write_tlc_tool(
+            record_argv
+            + 'print("Model checking completed. No error has been found.\\n'
+            'Checking 1 temporal properties for the complete state graph with 2 states.\\n'
+            '2 states generated, 2 distinct states found, 0 states left on queue.")'
+        )
+        cases = (
+            ("tlc", 7, None, 3),
+            ("tlc", 7, "1", 7),
+            ("tlc", 12, "0001", 8),
+            ("tlc", 7, "9223372036854775807", 3),
+            ("configured", 7, "4", 2),
+            ("configured", 7, "2", 3),
+        )
+        for checker, jobs, cap, workers in cases:
+            out = self.root / f"runs-{checker}-{cap}"
+            env = {"APALACHE_HOME": str(self.home), "JAVA": str(java)}
+            if cap is not None:
+                env["PROOFS_MODEL_LANES"] = cap
+            argv = [
+                "check_models.py", "--checker", checker, "--jobs", str(jobs),
+                "--timeout", "37", "--out-dir", str(out),
+            ]
+            with (
+                self.subTest(checker=checker, jobs=jobs, cap=cap),
+                patch.object(check_models, "ROOT", self.root),
+                patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(check_models.main(), 0)
+                summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(set(summary), {"PeerLeases/Session", "ChainAdmission/Commit"})
+                runs: list[Path] = []
+                for name, lanes in summary.items():
+                    self.assertEqual(set(lanes), {"safety", "temporal"})
+                    for lane in lanes.values():
+                        self.assertEqual((lane["native_rc"], lane["evidence_rc"]), (0, 0))
+                    if checker == "configured" and name == "ChainAdmission/Commit":
+                        for kind, prop in (("safety", "--inv=TypeOK,Safety"),
+                                           ("temporal", "--temporal=ConditionalProgress")):
+                            run = Path(lanes[kind]["run"])
+                            runs.append(run)
+                            args = json.loads((run / "argv.json").read_text(encoding="utf-8"))
+                            self.assertIn(prop, args)
+                        continue
+                    self.assertEqual(lanes["safety"]["run"], lanes["temporal"]["run"])
+                    run = Path(lanes["safety"]["run"])
+                    runs.append(run)
+                    identity = json.loads((run / "identity.json").read_text(encoding="utf-8"))
+                    args = json.loads((run / "argv.json").read_text(encoding="utf-8"))
+                    self.assertEqual(args, identity["argv"])
+                    self.assertEqual(args[-1], str(self.root / "docs/models" / f"{name}.tla"))
+                    self.assertEqual(args[args.index("-workers") + 1], str(workers))
+                    self.assertEqual(identity["timeout_seconds"], 37)
+                self.assertCountEqual(runs, (path.parent for path in out.rglob("argv.json")))
+
+    def test_invalid_model_lane_cap_fails_before_tool_launch(self) -> None:
+        marker = self.root / "tool-started"
+        self.executable.write_text(
+            f"#!{sys.executable}\nfrom pathlib import Path\n"
+            f"Path({str(marker)!r}).touch()\nprint('0.62.4')\n",
+            encoding="utf-8",
+        )
+        with (
+            patch.object(check_models, "ROOT", self.root),
+            patch.object(sys, "argv", ["check_models.py", "--check-only"]),
+            patch.dict(os.environ, {"APALACHE_HOME": str(self.home)}),
+        ):
+            for cap in ("", "0", "000", "-1", "+1", " 1", "1 ", "1\n", "1_0", "a", "１",
+                        "9223372036854775808", "9" * 5000):
+                with self.subTest(cap=cap), patch.object(sys, "stderr", io.StringIO()):
+                    os.environ["PROOFS_MODEL_LANES"] = cap
+                    with self.assertRaises(SystemExit) as error:
+                        check_models.main()
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertFalse(marker.exists())
+            os.environ["PROOFS_MODEL_LANES"] = "0" * 5000 + "1"
+            self.assertEqual(check_models.main(), 0)
+            self.assertTrue(marker.is_file())
 
     def test_tlc_malformed_output_fails_closed(self) -> None:
         cases = (

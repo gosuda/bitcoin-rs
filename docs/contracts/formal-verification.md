@@ -17,7 +17,7 @@ This file owns the formal toolchain pins, the run rules, and the per-module chec
 | Kani | [0.68.0](https://github.com/model-checking/kani/releases/tag/kani-0.68.0), stable, released 2026-09-16. Checked 2026-12-14. No previous pin or floor. Use the latest stable release because no LTS track was identified. [Support end](https://endoflife.date/api/v1/products/kani/) unconfirmed (404). The [repository](https://github.com/model-checking/kani) is active and distributes Linux binaries. [Published advisories](https://github.com/model-checking/kani/security/advisories) listed none for 0.68.0. Follow the [release instructions](https://github.com/model-checking/kani/blob/kani-0.68.0/README.md) with `cargo install --locked kani-verifier --version '=0.68.0'`, then `cargo kani setup`. |
 | Aeneas | nightly `2026.10.30-de16f3c`, asset `aeneas-linux-x86_64.tar.gz`, SHA256 `0963dc77cab890de16b213b903091721961afca6303b9b0ea05ff8d76013f624` |
 | Charon | 0.1.301 at commit `373d84044d80f6eb44285c2c349bae1453f5b6ca` (the Aeneas revision's `charon-pin`) |
-| Aeneas Lean library | `backends/lean/lean-toolchain` of the Aeneas revision: `leanprover/lean4:v4.35.0` |
+| Aeneas Lean library | `backends/lean` at `de16f3cf877976e966906dc890f63dcb418884fa` for `leanprover/lean4:v4.35.0` |
 
 The Java row owns the runtime release and build number. The manual workflow reads this row through `scripts/resolve_reference_identity.py java .`. Formal provisioning reads the selected runtime's `java.runtime.version` property and removes only an exact trailing `-LTS` label. The remaining value MUST match the Java row exactly. Other suffixes and different build numbers fail validation.
 
@@ -38,7 +38,18 @@ The checker engine is configured per module in the `checker` column below (`tlc`
 
 When a module runs under `tlc`:
 
-Concurrent lanes share the available CPU count capped by `--jobs` if specified; each TLC process gets the integer quotient of this budget divided by concurrent lanes, at least one.
+The model scheduler uses the available CPU count as its CPU budget.
+If specified, `--jobs` limits this budget.
+The proofs stage passes the `PROOFS_JOBS` value or its default to `--jobs`.
+Each TLC module is one job that produces both safety and temporal results.
+Each configured Apalache property is one job per module.
+By default, the number of concurrent model jobs cannot exceed the smaller of the CPU budget and the selected job count.
+If set, `PROOFS_MODEL_LANES` further limits concurrent model jobs without reducing the CPU budget or omitting any selected job.
+Each TLC process gets the CPU budget divided by the resulting concurrency limit, rounded down to a whole number of workers.
+`PROOFS_MODEL_LANES` MUST contain only ASCII decimal digits and have a value from 1 through 9223372036854775807.
+Leading zeroes are permitted.
+For an empty or invalid value, `scripts/check_models.py` prints usage and exits with status 2 before tool lookup or model job launch.
+If at least 24 CPUs are available, `PROOFS_JOBS=24 PROOFS_MODEL_LANES=1 ./scripts/ci-pr.sh proofs` runs one model job at a time with 24 workers per TLC process.
 
 ```text
 java -Xmx4096m -cp <apalache.jar> tlc2.TLC -workers <workers> -fp 1 -metadir <out>/states -noGenerateSpecTE -teSpecOutDir <out>/te -config <generated_cfg> docs/models/<Owner>/<Machine>.tla
@@ -91,18 +102,27 @@ General rules:
 - The model-checker run belongs to the operator-invoked `model-check-manual` workflow and to the `proofs` stage.
 - Normal Cargo suites do not run the external checker.
 
-`env -C docs/lean lake build` checks the independent models. If `AENEAS_LEAN_PATH` is set, the default build also checks the recorded extractions and their bridges. Without that variable, Lake reports the narrower scope.
-For the extraction gate, build the Lean backend from the recorded Aeneas revision with its own `lake-manifest.json` and matching Lean toolchain.
+`env -C docs/lean lake build` checks the independent models, `Extracted/`, and `Bridges/`.
+Lake pins the Aeneas Lean library to the revision in the table above.
+The first build needs network access if the pinned dependencies are missing.
+
+To include strict replay in the default build, build the pinned Aeneas Lean backend with its own `lake-manifest.json` and the matching Lean toolchain.
 Set `AENEAS_LEAN_PATH` to the absolute library search path from the backend's `lake env printenv LEAN_PATH`.
-Run `env -C docs/lean lake build extractedProofs`. This target MUST fail if the path is absent or the backend cannot load.
-`scripts/check_extracted_lean.sh` compiles the three domain modules, three generated modules and their bridges in an empty directory with warnings as errors. It replays each module with `leanchecker`.
+Without this variable, the default build skips only strict replay.
+To require strict replay, run `env -C docs/lean lake build extractedProofs`.
+This target MUST fail if the path is absent or the backend cannot load.
+`scripts/check_extracted_lean.sh` compiles the three domain modules, three generated modules and five bridges in an empty directory with warnings as errors.
+It replays each module with `leanchecker`.
+
+- For positive weights and signed cross products that fit in `i128`, `Bridges.Rate.rate_cmp` proves that the extracted result agrees with `Mempool.FeeDiagram.rateCmp`. For valid inputs, `Bridges.Rate.compare_valid` and `Bridges.Rate.transitive` derive the product bounds from the weight and fee checks in `FeeWeight::checked_add`. The external conversion from `u32` to `i128` must preserve the numeric value.
+- `Bridges.Encoding.encode_into_spec` covers every `u64` value and every initial nine-byte buffer. The encoder returns the correct length, writes the canonical bytes and preserves every original byte after the written prefix. `encoded_prefix` derives the length and the prefix from this result. `selected_bytes_decode` uses that prefix to prove that the model decoder recovers the input and the byte count.
+- `Bridges.Decoding.decode_spec` checks all input slices, including truncated and noncanonical encodings. It compares a value and its consumed length or a rejection, not error text. For the extracted decoder, `split_first` must return the exact head and tail or report an empty slice. Under this law, `Bridges.Decoding.roundtrip` proves that the extracted decoder recovers the value and byte count from the extracted encoder's output.
+- `Bridges.Compress.compress_amount_spec` assumes that `MAX_COMPRESSIBLE_AMOUNT` returns the value `maxMoney` in satoshis. The compressor maps zero to zero. For each positive amount within the limit, the proof gives canonical factors `n` and `e` with `n * 10 ^ e` equal to the amount. The factor `n` is positive and the exponent `e` is at most nine. If `e` is less than nine, `n` is not divisible by ten. The compressor returns `enc n e`. For every amount within the limit, the model decoder recovers the input. For an amount `a` above the limit, the compressor returns `Err (AmountOutOfRange a)`.
+- `Bridges.Decompress.roundtrip` uses `compress_amount_spec` and `decompress_amount_spec` to prove that the extracted decoder recovers every amount from zero through `MAX_MONEY`. `Bridges.Compress.limit_spec` derives the limit from the laws for `Amount.MAX_MONEY` and `Amount.to_sat`. The decoder also requires the other laws in `Bridges.Decompress.PrimitiveLaws`. For exponents below ten, conversion and index selection must succeed. The decoder requires successful `Option` branches for amounts up to the limit and `then_some` only for positive amounts within the limit. The round trip does not specify the decoder for out-of-range codes.
+
+The proofs cover the extracted definitions. They assume that Charon and Aeneas preserve Rust semantics.
 A bridge MUST state its input bounds and any required laws for external operations. The bridge MUST NOT assume the extracted algorithm's result.
 An external operation declared but not defined by the extraction remains a trust assumption. The proofs do not verify the compiler or the linked Rust executable.
-
-- `Bridges.Rate.rate_cmp` compares the extracted result with `Mempool.FeeDiagram.rateCmp` for positive weights and representable cross products. `Bridges.Rate.transitive` derives those bounds from the signed weight and fee checks in `fee_diagram.rs`. The external conversion from `u32` to `i128` must preserve the numeric value.
-- `Bridges.Encoding.encode_into_spec` covers every `u64` value and every initial nine-byte buffer. It checks the length and the selected bytes, not the unused suffix.
-- `Bridges.Decoding.decode_spec` checks all input slices, including truncated and noncanonical encodings. It compares a value and its consumed length or a rejection, not error text. It assumes that the external `split_first` operation returns the exact head and tail or reports an empty slice. `Bridges.Decoding.roundtrip` checks that the generated decoder reads back the value and the byte count from the generated encoder.
-- `Bridges.Decompress.roundtrip` covers all amounts from zero through `MAX_MONEY`. `Utxo.Compress.decimal_form` supplies the canonical form for each positive amount. `Bridges.Compress.compress_amount_reject` checks rejection above the limit. Both proofs derive the compression limit from the external `Amount.MAX_MONEY` and `Amount.to_sat` operations. The decoder assumes successful conversion and indexing for exponents below ten. It needs successful `Option` branches only through the money limit and `then_some` only for positive, in-range amounts. The round trip does not specify the decoder for out-of-range codes.
 
 `NodeBudget.Safety` proves safety for any finite action list from a safe state and exact restoration of the previous accounting after an admitted staged execution.
 `Storage.EpochCommit` projects each transition onto one coin key. The idle and pending phases distinguish an open epoch with no pending blocks from one with pending blocks.
@@ -157,11 +177,11 @@ This table shows the status of each Kani harness and each property that moved to
 | --- | --- | --- | --- |
 | primitives | 4 harnesses | Verified (under 1 s each) | None |
 | primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani covers script lengths 0 through 253. It compares the length and an arbitrary byte of each input stream with the BIP341 format. It checks the tag and substitutes a fixed digest for SHA-256. The wallet vectors in `tapleaf_hash_matches_bip341_wallet_vectors` check actual digests. | None |
-| CompactSize | Canonical bytes, consumed length, and rejection | Lean model and extracted functions checked under the split law above | `docs/lean/Primitives/Varint.lean::decode_encode`, `docs/lean/Bridges/Encoding.lean::encode_into_spec`, `docs/lean/Bridges/Decoding.lean::decode_spec`, `roundtrip` |
+| CompactSize | Canonical bytes, consumed length, preservation of the unwritten suffix, and rejection | Only the extracted decoder requires the split law | `docs/lean/Primitives/Varint.lean::decode_encode`, `docs/lean/Bridges/Encoding.lean::encode_into_spec`, `encoded_prefix`, `selected_bytes_decode`, `docs/lean/Bridges/Decoding.lean::decode_spec`, `roundtrip` |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |
 | mempool chunk_index | `chunk_key_cmp_is_transitive` | Moved to Lean (>1800 s) | `docs/lean/Mempool/ChunkIndex.lean::chunkKey_strict_total_order` |
-| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s); extracted proof under the widening law above | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`, `docs/lean/Bridges/Rate.lean::transitive` |
-| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s); extracted proofs under the external laws above | `docs/lean/Utxo/Compress.lean::dec_enc`, `decimal_form`, `docs/lean/Bridges/Decompress.lean::roundtrip`, `docs/lean/Bridges/Compress.lean::compress_amount_reject` |
+| mempool fee_diagram | `fee_weight_rate_cmp_is_transitive` | Moved to Lean (>1800 s); extracted proofs under the external-operation laws above | `docs/lean/Mempool/FeeDiagram.lean::rateCmp_total_preorder`, `docs/lean/Bridges/Rate.lean::rate_cmp`, `compare_valid`, `transitive` |
+| utxo compress | `compressed_amounts_round_trip_inside_the_money_supply` | Moved to Lean (>1800 s). The extracted proofs use the external-operation laws above. | `docs/lean/Utxo/Compress.lean::dec_enc`, `decimal_form`, `docs/lean/Bridges/Compress.lean::compress_amount_spec`, `docs/lean/Bridges/Decompress.lean::roundtrip`, `decompress_amount_spec` |
 | storage lease | `refusal_line_never_passes_a_mandatory_floor` | Moved to Lean (>1800 s) | `docs/lean/Storage/Lease.lean::refusal_line_never_passes_floor` |
 | storage schema epoch 3 | retired lifecycle (`RCV-09`) | Independent Lean model compiled | `docs/lean/Storage/Schema.lean::invariant_step` |
 | storage schema epoch 4 | retired lifecycle (`RCV-09`, `RCV-10`) | Independent Lean model compiled | `docs/lean/Storage/SchemaEpoch4.lean::invariant_step` |
