@@ -41,11 +41,6 @@ pub(crate) fn analyzepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, 
     let mut psbt = psbt_param(params, 1)?;
     super::check_input_budget(&psbt)?;
     let fee = match fee(&psbt) {
-        Ok(Some(amount)) if amount < 0 => {
-            return Ok(
-                json!({"next":"creator", "error":"PSBT is not valid. Outputs exceed inputs"}),
-            );
-        }
         Ok(value) => value,
         Err(error) => return Ok(json!({"next":"creator", "error":error.to_string()})),
     };
@@ -368,7 +363,7 @@ mod tests {
 
     // API-02
     #[test]
-    fn outputs_exceeding_known_inputs_require_creator_but_decode_signed_fee() {
+    fn outputs_exceeding_known_inputs_keep_a_signed_fee_in_analysis_and_decode() {
         let mut psbt = Psbt::from_unsigned_tx(Transaction {
             version: transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
@@ -397,9 +392,11 @@ mod tests {
         let decoded = super::super::decode::decodepsbt(&ctx, &params).expect("decode");
         assert_eq!(decoded["fee"].as_f64(), Some(-0.00000001));
         let analysis = analyzepsbt(&ctx, &params).expect("analysis");
-        assert_eq!(analysis["next"].as_str(), Some("creator"));
-        assert!(analysis["error"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(analysis.get("fee").is_none());
-        assert!(analysis.get("estimated_feerate").is_none());
+        assert_eq!(analysis["next"].as_str(), Some("signer"));
+        assert_eq!(analysis["inputs"][0]["next"].as_str(), Some("signer"));
+        assert!(analysis.get("error").is_none());
+        assert_eq!(analysis["fee"].as_f64(), Some(-0.00000001));
+        assert_eq!(analysis["estimated_vsize"].as_u64(), Some(88));
+        assert_eq!(analysis["estimated_feerate"].as_f64(), Some(-0.00000012));
     }
 }

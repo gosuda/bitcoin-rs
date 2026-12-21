@@ -283,7 +283,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_mempool_fails_before_block_replay() -> std::io::Result<()> {
+    fn missing_mempool_fails_before_block_replay() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let blocks = dir.path().join("blocks.hex");
         fs::write(&blocks, b"not-a-block\n")?;

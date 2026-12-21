@@ -35,10 +35,10 @@ target/debug/exposure-census --network regtest --height 200 \
 
 Build the census as above. Pipe one line of local regtest RPC authentication
 (`user:password`) to the observer on standard input. Do not put it in arguments.
-For example, with RPC on port 18443 and the line supplied on stdin:
+Replace the placeholder credentials in this example:
 
 ```sh
-python3 tools/exposure-census/observe_regtest.py \
+printf '%s\n' 'user:password' | python3 tools/exposure-census/observe_regtest.py \
   --rpc-port 18443 --binary target/debug/exposure-census \
   --dormant-blocks 144 --burst-outputs 3
 ```

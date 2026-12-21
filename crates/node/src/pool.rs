@@ -1620,18 +1620,25 @@ mod tests {
         let membership = Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
         let wake: Arc<dyn bitcoin_rs_wire::mining::MempoolSequenceWake> = membership.clone();
         generation.attach_sequence_wake(&wake);
-        let burst_end = std::time::Instant::now() + Duration::from_millis(100);
         generation.publish_generation_from(11);
         refresh
             .recv_timeout(deadline)
             .map_err(|_| TestError::Timeout("lost membership wake"))?;
+        generation.set_membership_wake_age_for_test(Duration::ZERO);
         generation.publish_generation_from(12);
         generation.publish_generation_from(13);
-        assert_eq!(*membership.published_from.lock(), [11, 12, 13]);
         assert_eq!(
-            refresh.recv_timeout(burst_end.saturating_duration_since(std::time::Instant::now())),
+            refresh.recv_timeout(Duration::from_millis(500)),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
+        generation.set_membership_wake_age_for_test(
+            bitcoin_rs_wire::mining::MiningGenerationSignal::POOL_REFRESH_INTERVAL,
+        );
+        generation.publish_generation_from(14);
+        refresh
+            .recv_timeout(deadline)
+            .map_err(|_| TestError::Timeout("lost membership retry wake"))?;
+        assert_eq!(*membership.published_from.lock(), [11, 12, 13, 14]);
         generation.publish_block_generation(
             Hash256::from_le_bytes(&[1; 32]),
             &bitcoin_rs_mempool::MutationResult::empty(),

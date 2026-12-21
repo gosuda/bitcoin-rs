@@ -7765,42 +7765,13 @@ mod recovery_tests {
     #[test]
     fn cancelling_a_filter_read_leaves_other_readers_and_the_worker_live() {
         use crate::CompactFilterQuery;
-        use std::sync::atomic::AtomicUsize;
-
-        struct FilterReads {
-            index: crate::Indexer<RocksDbStore>,
-            snapshots: AtomicUsize,
-        }
-
-        impl IndexReader for FilterReads {
-            fn snapshot(&self) -> Result<Box<dyn TxIndexSnapshot + '_>, IndexError> {
-                let snapshot = self.index.snapshot()?;
-                self.snapshots.fetch_add(1, Ordering::Relaxed);
-                Ok(snapshot)
-            }
-        }
 
         let f = ForkFixture::new(2);
         f.persist_undo();
         let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
         h.set_tip(&f.tip(f.a[0]));
         h.settle(&mut None);
-        let reads = Arc::new(FilterReads {
-            index: crate::Indexer::new(Arc::clone(&h.store)),
-            snapshots: AtomicUsize::new(0),
-        });
-        let engine = DerivedIndexQueryEngine::new(
-            Arc::clone(&h.runtime),
-            reads.clone(),
-            BlockTreeReader::new(Arc::clone(&f.tree)),
-            TipReader::new(Arc::clone(&h.applied_tip)),
-            None,
-            QueryEngineLive {
-                enabled: IndexCapabilities::COMPACT_FILTERS,
-                generation: Arc::new(Generation::new(1)),
-                chain_transition: None,
-            },
-        );
+        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
         let cancel = LatchWriter::new();
         let tip = f.tip(f.a[1]);
         h.set_tip(&tip);
@@ -7819,8 +7790,12 @@ mod recovery_tests {
                     &LatchReader::fixture_never(),
                 )
             });
-            wait_until("both readers rechecked coverage after subscribing", || {
-                reads.snapshots.load(Ordering::Relaxed) >= 4
+            wait_until("both readers subscribed", || {
+                h.runtime
+                    .filter_publication
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|publication| publication.reader_count_for_test() >= 2)
                     || pending.is_finished()
                     || other.is_finished()
             });

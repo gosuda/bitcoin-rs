@@ -314,8 +314,9 @@ block weight limit sets the number of checks. The draft weights do not.
 
 Each block holds one spending transaction with `<key> CHECKSIGVERIFY` checks
 in P2MR leaves. The table gives the weight of that transaction. Each signature
-is valid. The time is for `verify_block_input_scripts` only, without a script
-cache. It does not include parsing, Merkle checks, coin access, or commit.
+is valid. The time is for `verify_block_input_scripts_with_signature_cache`
+with `None` passed as the signature cache. It does not include parsing,
+Merkle checks, coin access, or commit.
 
 The peak memory is the peak resident set size (RSS) of a separate process.
 That process reads and decodes the block and its prevouts, starts the rayon
@@ -382,8 +383,9 @@ cargo bench --locked -p bitcoin-rs-consensus \
   --bench pq_block_validation --profile release -- rounds=7 max-inputs=31 schnorr
 ```
 
-The benchmark times the same call to `verify_block_input_scripts` for
-valid signatures and for a changed first or last signature. The timer
+The benchmark times the same uncached call to
+`verify_block_input_scripts_with_signature_cache` for valid signatures and
+for a changed first or last signature. The timer
 excludes block parsing and the comparison of the error with the expected
 input and error code. The parent process tests rejections. The child
 process measures valid signatures and reports its peak RSS.
@@ -493,7 +495,8 @@ sample precedes the cache trials. Neither timing measures chain commitment.
 
 For each changed signature, the benchmark reports two medians from the
 same uncached runs. The scripts-only timer covers
-`verify_block_input_scripts` on both success and rejection. The longer
+`verify_block_input_scripts_with_signature_cache` on both success and
+rejection. The longer
 interval also includes serialization, parsing, and setup of the block
 view. Neither interval includes signing or the error comparison. The
 position names identify the changed signature. They do not count the
@@ -510,7 +513,8 @@ optimized `test` profile.
 Each timing shows the median of five run medians and their range in
 microseconds. Each run used five uncached validations per case. The
 valid case ran in a separate child. The rejection cases ran in the
-parent. All columns time only `verify_block_input_scripts`, including
+parent. All columns time only the uncached
+`verify_block_input_scripts_with_signature_cache` boundary, including
 failure selection. They exclude serialization, parsing and `BlockView`
 setup. The separate rejection interval labelled `including parsing`
 includes those costs. No column isolates the cost of one opcode.

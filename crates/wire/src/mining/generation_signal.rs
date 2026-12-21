@@ -51,6 +51,15 @@ impl MiningGenerationSignal {
         };
     }
 
+    #[cfg(all(feature = "pool", any(test, feature = "test-seam")))]
+    pub fn set_membership_wake_age_for_test(&self, age: std::time::Duration) {
+        self.pool_worker.lock().last_membership_wake = Some(
+            std::time::Instant::now()
+                .checked_sub(age)
+                .unwrap_or_else(std::time::Instant::now),
+        );
+    }
+
     #[cfg(feature = "pool")]
     fn wake_pool(&self) {
         let worker = self.pool_worker.lock().thread.upgrade();
