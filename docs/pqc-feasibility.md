@@ -370,12 +370,15 @@ validation then fails at that input with `PQ_SIG` (post-quantum rows) or
 Run these commands from the repository root:
 
 ```sh
-cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
+cargo bench --locked -p bitcoin-rs-consensus \
+  --features p2mr-pqsig,fn-dsa-vrfy/no_avx2 \
   --bench pq_block_validation --profile release -- rounds=7
 RAYON_NUM_THREADS=1 cargo bench --locked -p bitcoin-rs-consensus \
-  --features p2mr-pqsig --bench pq_block_validation --profile release \
+  --features p2mr-pqsig,fn-dsa-vrfy/no_avx2 \
+  --bench pq_block_validation --profile release \
   -- rounds=7 schnorr
-cargo bench --locked -p bitcoin-rs-consensus --features p2mr-pqsig \
+cargo bench --locked -p bitcoin-rs-consensus \
+  --features p2mr-pqsig,fn-dsa-vrfy/no_avx2 \
   --bench pq_block_validation --profile release -- rounds=7 max-inputs=31 schnorr
 ```
 

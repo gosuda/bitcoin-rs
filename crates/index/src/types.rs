@@ -198,6 +198,8 @@ pub enum TweakIndexError {
         expected: crate::IndexWatermark,
         actual: Option<crate::IndexWatermark>,
     },
+    #[error("silent payment query budget exhausted")]
+    BudgetExhausted,
     #[error("missing or invalid silent payment row at height {height}")]
     Corrupt { height: u32 },
 }

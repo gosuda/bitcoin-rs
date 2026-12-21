@@ -73,7 +73,11 @@ impl SignatureCache {
     fn contains(&self, key: &Key) -> bool {
         match &self.0 {
             Storage::Local(keys) => keys.lock().contains(key),
-            Storage::Shared => shared_bucket(key).lock().contains(key),
+            Storage::Shared => {
+                #[cfg(test)]
+                tests::SHARED_LOOKUPS.set(tests::SHARED_LOOKUPS.get() + 1);
+                shared_bucket(key).lock().contains(key)
+            }
         }
     }
 
@@ -142,6 +146,10 @@ fn cache_key(tag: &[u8], message: &[u8; 32], sig: &[u8], pubkey: &[u8]) -> Key {
 #[cfg(test)]
 mod tests {
     use super::SignatureCache;
+
+    thread_local! {
+        pub(super) static SHARED_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn message(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -236,10 +244,16 @@ mod tests {
     // SCR-06, VAL-02
     #[test]
     fn native_block_success_reaches_other_workers_but_not_isolated_caches() {
-        use crate::kernel::{PreparedTx, verify_prepared_input};
+        use crate::block_view::{BlockFacts, BlockView};
+        use crate::kernel::BlockScriptSource;
         use crate::primitives::{Amount, LockTime, SighashCache, Tx, TxIn, TxOut};
         use crate::script::{
             PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags, opcode, push_data,
+        };
+        use crate::verify_tx::{
+            BlockScriptCache, ScriptStageTimings, prepare_block_script_checks,
+            verify_block_input_scripts, verify_block_input_scripts_with_signature_cache,
+            verify_prepared_units,
         };
         use secp256k1::{Message, PublicKey, SecretKey, ecdsa};
 
@@ -253,7 +267,7 @@ mod tests {
             version: 2,
             lock_time: LockTime::from_consensus(748_163),
             inputs: vec![TxIn::default()],
-            outputs: Vec::new(),
+            outputs: vec![TxOut::default()],
         };
         let digest = SighashCache::new(&tx)
             .legacy_signature_hash(0, &code, u32::from(UNDEFINED_HASHTYPE))
@@ -273,13 +287,53 @@ mod tests {
                 .unwrap_or_else(|error| panic!("fixture prevout: {error}"))
         };
         let key = SignatureCache::ecdsa_key(digest.as_byte_array(), &sig, &pubkey);
-        assert_eq!(
-            prepare().verify_input(0, VerifyFlags::MANDATORY, None),
-            Ok(true)
-        );
+        let block_view = || {
+            let txs = core::slice::from_ref(&tx);
+            let mut view = BlockView::from_facts(txs, BlockFacts::from_txids(txs, vec![tx.txid()]));
+            view.set_resolved(vec![vec![Some(rows[0].1.clone())]]);
+            view
+        };
+        let benchmark = || {
+            verify_block_input_scripts_with_signature_cache(
+                &mut block_view(),
+                748_164,
+                0,
+                VerifyFlags::MANDATORY,
+                &mut ScriptStageTimings::default(),
+                &BlockScriptSource::Native,
+                BlockScriptCache::Uncached,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("benchmark spend: {error}"));
+        };
+        benchmark();
         assert!(!SignatureCache::shared().contains(&key));
-        verify_prepared_input(&PreparedTx::Native(prepare()), 0, VerifyFlags::MANDATORY)
-            .unwrap_or_else(|error| panic!("native block spend: {error}"));
+        verify_block_input_scripts(
+            &mut block_view(),
+            748_164,
+            0,
+            VerifyFlags::MANDATORY,
+            &mut ScriptStageTimings::default(),
+            &BlockScriptSource::Native,
+            BlockScriptCache::Uncached,
+        )
+        .unwrap_or_else(|error| panic!("native block spend: {error}"));
+        assert!(SignatureCache::shared().contains(&key));
+        let lookups = SHARED_LOOKUPS.get();
+        benchmark();
+        assert_eq!(SHARED_LOOKUPS.get(), lookups);
+        let unit = prepare_block_script_checks(
+            &mut block_view(),
+            748_164,
+            0,
+            VerifyFlags::MANDATORY,
+            &BlockScriptSource::Native,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("prepare native block spend: {error}"));
+        verify_prepared_units(&[unit])
+            .unwrap_or_else(|failure| panic!("native block spend: {}", failure.error));
+        assert!(SHARED_LOOKUPS.get() > lookups);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let shared = SignatureCache::shared();

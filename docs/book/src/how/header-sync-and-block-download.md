@@ -54,7 +54,7 @@ The threshold goes up when the block tree keeps many side-branch headers. When 2
 | Constant | Value | Meaning |
 |---|---|---|
 | `PENDING_BUDGET` | 256 blocks | maximum requests in flight |
-| `RECEIVED_BLOCK_BUDGET` | 1,024 blocks | pending requests and staged bodies combined |
+| `RECEIVED_BLOCK_BUDGET` | 4,096 blocks | pending requests and staged bodies combined |
 | `PENDING_BLOCK_BYTE_ESTIMATE` | 2 MiB | size used to set the 512 MiB wire budget |
 | `RECEIVED_BLOCK_TIMEOUT` | 1 minute | a staged block older than this is dropped |
 | `MAX_BLOCKS_IN_TRANSIT_PER_PEER` | 16 | minimum stripe size for the default per-peer limit |

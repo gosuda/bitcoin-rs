@@ -127,6 +127,7 @@ jobs:
           [ "$ready" = "1" ]
           [ "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true" ]
           probed=0
+          deadline=$((SECONDS + 120))
           while [ "$SECONDS" -lt "$deadline" ]; do
             if timeout 5 bash -c '</dev/tcp/127.0.0.1/18442' 2>/dev/null; then probed=1; break; fi
             sleep 2
@@ -140,7 +141,7 @@ jobs:
     name: deploy${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
     if: *full-validation
     runs-on: depot-ubuntu-24.04-8
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 120 }}
+    timeout-minutes: 120
     steps:
       - *checkout-changes
       - name: Compose and Helm deployment checks

@@ -22,5 +22,7 @@ import ServingView.Safety
 import NodeBudget.Safety
 import MempoolSettlement.Safety
 import Bridges.Encoding
+import Bridges.Decoding
 import Bridges.Compress
+import Bridges.Decompress
 import Bridges.Rate

@@ -17,7 +17,8 @@
 #    ADDRESS_OP_TRUE mode, whose fixed bech32m P2TR address get_address()
 #    already exposes. Other modes fall through to the upstream implementation
 #    and fail loudly on the missing RPC - honest failure beats a silent wrong
-#    mine.
+#    mine. Set BITCOIN_RS_NO_WALLET_GENERATE_SHIM=1 to disable it and
+#    reproduce the raw missing-RPC failure.
 #
 # 2. test_framework.authproxy.AuthServiceProxy.__call__: framework-plumbing
 #    RPCs the node does not implement are no-op'd CLIENT-side. Today this is
@@ -68,6 +69,8 @@ import warnings
 
 
 def _patch_wallet(wallet):
+    if os.environ.get("BITCOIN_RS_NO_WALLET_GENERATE_SHIM"):
+        return
     if getattr(wallet, "__bitcoin_rs_patched__", False):
         return
     original_generate = wallet.MiniWallet.generate

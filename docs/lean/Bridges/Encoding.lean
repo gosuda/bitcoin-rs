@@ -102,6 +102,6 @@ theorem selected_bytes_decode (v : Std.U64) (out : Std.Array Std.U8 9#usize) :
   apply WP.spec_mono (encoded_prefix v out)
   rintro result ⟨hlen, hbytes⟩
   rw [hbytes, hlen]
-  exact decode_encode v.val v.hmax
+  exact decode_encode v.val v.bv.isLt
 
 end Bridges.Encoding

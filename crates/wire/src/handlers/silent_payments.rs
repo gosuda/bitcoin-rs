@@ -120,6 +120,7 @@ fn select_block(
 fn read_error(error: TweakIndexError) -> RpcError {
     match error {
         TweakIndexError::NotReady { .. } => unavailable("index not at the applied tip; retry"),
+        TweakIndexError::BudgetExhausted => unavailable("query budget exhausted; retry"),
         error => {
             log::warn!("silent payment index read failed: {error}");
             RpcError::Internal("Unable to read silent payment index".to_owned())
@@ -310,6 +311,28 @@ mod tests {
                 .ok_or("must refuse")?;
             assert_eq!(error.code(), -1);
         }
+        Ok(())
+    }
+
+    // API-02
+    #[test]
+    fn query_budget_refusal_is_retryable_and_distinct_from_tip_lag() -> Result {
+        let (mut ctx, _) = fixture()?;
+        ctx.tweak_index = Some(Arc::new(Query(|_, _, _| {
+            Err(TweakIndexError::BudgetExhausted)
+        })));
+        let error = getblocktweaks(&Arc::new(ctx), &json!([0]))
+            .err()
+            .ok_or("exhausted budget")?;
+        let lag = read_error(TweakIndexError::NotReady {
+            expected: IndexWatermark {
+                height: 0,
+                hash: [0; 32],
+            },
+            actual: None,
+        });
+        assert_eq!(error.code(), -1);
+        assert_ne!(error.to_string(), lag.to_string());
         Ok(())
     }
 

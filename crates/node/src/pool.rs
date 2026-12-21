@@ -331,7 +331,7 @@ impl PoolService {
                             break;
                         }
                         core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
-                        std::thread::park_timeout(Duration::from_millis(250));
+                        std::thread::park_timeout(crate::mining::MiningGenerationSignal::POOL_REFRESH_INTERVAL);
                     }
                     if let Some(accounting) = &accounting && !abandoned.load(Ordering::Acquire) {
                         core.drain_outbox_until(&|| abandoned.load(Ordering::Acquire));
@@ -1617,10 +1617,21 @@ mod tests {
         refresh
             .recv_timeout(deadline)
             .map_err(|_| TestError::Timeout("lost generation wake"))?;
+        let membership = Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+        let wake: Arc<dyn bitcoin_rs_wire::mining::MempoolSequenceWake> = membership.clone();
+        generation.attach_sequence_wake(&wake);
+        let burst_end = std::time::Instant::now() + Duration::from_millis(100);
         generation.publish_generation_from(11);
         refresh
             .recv_timeout(deadline)
             .map_err(|_| TestError::Timeout("lost membership wake"))?;
+        generation.publish_generation_from(12);
+        generation.publish_generation_from(13);
+        assert_eq!(*membership.published_from.lock(), [11, 12, 13]);
+        assert_eq!(
+            refresh.recv_timeout(burst_end.saturating_duration_since(std::time::Instant::now())),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         generation.publish_block_generation(
             Hash256::from_le_bytes(&[1; 32]),
             &bitcoin_rs_mempool::MutationResult::empty(),

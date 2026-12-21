@@ -240,8 +240,9 @@ pub(crate) fn finish_package(
         facts.package_error = Some(error.into());
         return facts;
     }
-    if matches!(mode, crate::gateway::AdmissionMode::PackageRpcSubmit(_))
-        && aggregate_error == Some(AcceptanceRejectReason::MinRelayFeeNotMet)
+    if aggregate_error == Some(AcceptanceRejectReason::PackageCluster)
+        || (matches!(mode, crate::gateway::AdmissionMode::PackageRpcSubmit(_))
+            && aggregate_error == Some(AcceptanceRejectReason::MinRelayFeeNotMet))
     {
         facts.package_error = aggregate_error;
         return facts;
@@ -796,6 +797,47 @@ mod tests {
         ));
         assert_eq!(gateway.read().len(), 0);
         assert_eq!(gateway.read().sequence_number(), 0);
+    }
+
+    // POL-03, POL-05
+    #[test]
+    fn package_cluster_limit_precedes_missing_ephemeral_spends() -> TestResult {
+        let gateway = gateway();
+        let parent = spend(&[coin(808)], &[100_000, 0], false);
+        let child = spend(&[OutPoint::new(parent.txid(), 0)], &[98_000], true);
+        let chain = Coins(vec![(
+            coin(808),
+            TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: Script::from_bytes(p2sh_true_script()),
+            },
+        )]);
+        for (limit, reason) in [
+            (2, AcceptanceRejectReason::MissingEphemeralSpends),
+            (1, AcceptanceRejectReason::PackageCluster),
+        ] {
+            gateway.pool.write().limits.cluster_count = limit;
+            assert_eq!(
+                gateway.submit_local_package(
+                    vec![parent.clone(), child.clone()],
+                    crate::LocalOrigin::Rpc,
+                    None,
+                    0,
+                    &chain,
+                ),
+                Err(SubmitError::Policy(reason))
+            );
+            assert_eq!(gateway.read().sequence_number(), 0);
+        }
+        gateway.pool.write().limits.min_relay_fee_sat_per_kvb = 1_000;
+        let result =
+            gateway.submit_rpc_package(&[parent, child], None, unix_time_secs(), &chain)?;
+        assert_eq!(
+            result.package_error,
+            Some(AcceptanceRejectReason::PackageCluster)
+        );
+        assert_eq!(gateway.read().sequence_number(), 0);
+        Ok(())
     }
 
     #[test]

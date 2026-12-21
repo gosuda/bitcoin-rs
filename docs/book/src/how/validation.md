@@ -35,7 +35,7 @@ The five layers map to crate directories:
 
 Every build compiles this function, including `kernel` builds where `validation.engine = "native"` still reaches it (`VAL-02`). The native interpreter needs no C++ toolchain or extra feature.
 
-`crates/consensus/src/verify_tx.rs` routes verification through `verify_input_script_native(prepared, input_index, flags, signature_cache)`. The caller can omit the signature cache. Native block verification passes `SignatureCache::shared()`. The sighash cache belongs to the prepared transaction.
+`crates/consensus/src/verify_tx.rs` routes verification through `verify_input_script_native(prepared, input_index, flags, signature_cache)`. The caller can omit the signature cache. Production native block verification passes `SignatureCache::shared()`; a measurement harness can call `verify_block_input_scripts_with_signature_cache` to opt out explicitly. The sighash cache belongs to the prepared transaction.
 
 ## Native versus kernel
 

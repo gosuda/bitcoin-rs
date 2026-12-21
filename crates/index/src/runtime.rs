@@ -7765,12 +7765,42 @@ mod recovery_tests {
     #[test]
     fn cancelling_a_filter_read_leaves_other_readers_and_the_worker_live() {
         use crate::CompactFilterQuery;
+        use std::sync::atomic::AtomicUsize;
+
+        struct FilterReads {
+            index: crate::Indexer<RocksDbStore>,
+            snapshots: AtomicUsize,
+        }
+
+        impl IndexReader for FilterReads {
+            fn snapshot(&self) -> Result<Box<dyn TxIndexSnapshot + '_>, IndexError> {
+                let snapshot = self.index.snapshot()?;
+                self.snapshots.fetch_add(1, Ordering::Relaxed);
+                Ok(snapshot)
+            }
+        }
+
         let f = ForkFixture::new(2);
         f.persist_undo();
         let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
         h.set_tip(&f.tip(f.a[0]));
         h.settle(&mut None);
-        let engine = h.query_engine(&f, IndexCapabilities::COMPACT_FILTERS);
+        let reads = Arc::new(FilterReads {
+            index: crate::Indexer::new(Arc::clone(&h.store)),
+            snapshots: AtomicUsize::new(0),
+        });
+        let engine = DerivedIndexQueryEngine::new(
+            Arc::clone(&h.runtime),
+            reads.clone(),
+            BlockTreeReader::new(Arc::clone(&f.tree)),
+            TipReader::new(Arc::clone(&h.applied_tip)),
+            None,
+            QueryEngineLive {
+                enabled: IndexCapabilities::COMPACT_FILTERS,
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        );
         let cancel = LatchWriter::new();
         let tip = f.tip(f.a[1]);
         h.set_tip(&tip);
@@ -7782,18 +7812,33 @@ mod recovery_tests {
                     &cancel.reader(),
                 )
             });
-            wait_until("reader subscribed", || {
-                h.runtime.filter_publication.lock().is_some() || pending.is_finished()
+            let other = scope.spawn(|| {
+                engine.block_filter_until(
+                    tip.hash,
+                    Instant::now() + Duration::from_secs(3),
+                    &LatchReader::fixture_never(),
+                )
             });
+            wait_until("both readers rechecked coverage after subscribing", || {
+                reads.snapshots.load(Ordering::Relaxed) >= 4
+                    || pending.is_finished()
+                    || other.is_finished()
+            });
+            assert!(!pending.is_finished() && !other.is_finished());
             cancel.trigger();
             assert_eq!(
                 pending.join().expect("cancelled read"),
                 Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped))
             );
+            assert!(!h.runtime.should_stop());
+            assert!(!other.is_finished());
+            h.settle(&mut None);
+            let published = engine
+                .block_filter(tip.hash)
+                .expect("published filter")
+                .expect("tip");
+            assert_eq!(other.join().expect("other reader"), Ok(Some(published)));
         });
-        assert!(!h.runtime.should_stop());
-        h.settle(&mut None);
-        assert!(matches!(engine.block_filter(tip.hash), Ok(Some(_))));
     }
 
     // IDX-03, QRY-03
@@ -11015,7 +11060,7 @@ mod recovery_tests {
         charge.charge(capacity).expect("occupy query budget");
         assert!(matches!(
             query.block_tweaks(first, tip, active),
-            Err(crate::TweakIndexError::NotReady { .. })
+            Err(crate::TweakIndexError::BudgetExhausted)
         ));
         charge.release(capacity);
         let row = query.block_tweaks(first, tip, active).expect("indexed row");
