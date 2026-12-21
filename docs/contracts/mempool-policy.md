@@ -42,6 +42,7 @@ The deviation notes in that registry carry the rationale.
 - `submit_rpc_package` accepts a singleton or one child after its independent direct parents.
 - Like pinned Core `AcceptPackage`, it first admits individually eligible members.
 - If the child and at least one parent qualify for reconsideration, it retries them together.
+- The qualifying reconsideration reasons are low relay fee, missing inputs, missing ephemeral spends, package cluster refusal, mempool conflict, and full pool.
 - An independently accepted parent survives child refusal.
 - Each successful attempt contributes only its own new members to [fee estimation](#fee-estimation-and-history).
 - Chain reads, script execution, and fee-diagram solving run outside write locks.
@@ -68,7 +69,8 @@ The deviation notes in that registry carry the rationale.
 - It does so without rounding the quote or applying `GetFee`'s one-satoshi minimum.
 - An absent cap or RPC maxfeerate=0 disables the guard.
 - After TRUC checks, RPC aggregate minimum-fee failure precedes cluster and ephemeral-spend checks.
-- Other planner errors and native submission retain their existing precedence.
+- Cluster-limit failure then precedes an ephemeral-spend failure in native and RPC submission.
+- Other planner errors retain their existing precedence.
 - A verified plan carries prepared insertion and ordered removals.
 - The writer rechecks its stamp before any mutation.
 - Capacity refusal, stale preparation, or a rejected replacement changes no pool membership.

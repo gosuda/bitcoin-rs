@@ -416,7 +416,7 @@ The handlers in `crates/wire/src/handlers/` parse the parameters and format the 
 - `submitpackage` accepts one transaction or one child after up to 24 independent parents (`POL-05`).
 - The child must spend at least one output from each parent. The parents must not spend one another's outputs.
 - An empty array or more than 25 transactions returns `-8`. Invalid topology returns `-25` before admission.
-- The gateway first admits individually eligible transactions. If the child fails, the gateway keeps the parents it admitted individually. It retries fee-dependent members as one atomic package.
+- The gateway first admits individually eligible transactions. If the child fails, the gateway keeps the parents it admitted individually. It retries qualifying members as one atomic package (`POL-02`).
 - `replaced-transactions` lists the transaction IDs that the gateway replaced, including an eligible TRUC sibling. If no replacement occurred, the array is empty.
 - Named and positional `package`, `maxfeerate`, and `maxburnamount` feed the same owner; burn guards run before mutation.
 - Esplora `POST /tx` exists on both `/api` and `/esplora` with `AdmissionOrigin::Esplora` and a fixed 10,000,000 sat/kvB request ceiling.
