@@ -33,14 +33,15 @@ target/debug/exposure-census --network regtest --height 200 \
 
 ## Observe a local regtest node
 
-Build the census as above. Pipe one line of local regtest RPC authentication
-(`user:password`) to the observer on standard input. Do not put it in arguments.
-For example, with RPC on port 18443 and the line supplied on stdin:
+Build the census as above. Supply one line of local regtest RPC authentication
+(`user:password`) to the observer on standard input. Do not put it in arguments
+or in a shell command, where history can retain it. Store the line in an
+owner-only file outside the repository and replace the path in this example:
 
 ```sh
 python3 tools/exposure-census/observe_regtest.py \
   --rpc-port 18443 --binary target/debug/exposure-census \
-  --dormant-blocks 144 --burst-outputs 3
+  --dormant-blocks 144 --burst-outputs 3 < /path/to/regtest-rpc-auth
 ```
 
 Each successful run writes a Prometheus text exposition with nine gauge

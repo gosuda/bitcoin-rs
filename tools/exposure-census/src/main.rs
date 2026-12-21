@@ -124,6 +124,11 @@ fn replay_archive(
     } else {
         Box::new(BufReader::new(census::open_input(path)?))
     };
+    let mempool = args
+        .mempool
+        .as_deref()
+        .map(dormant::read_mempool)
+        .transpose()?;
     let mut dormant = args.dormant_blocks.map(Dormant::new);
     census::replay(
         source,
@@ -134,8 +139,8 @@ fn replay_archive(
             dormant: dormant.as_mut(),
         },
     )?;
-    if let (Some(report), Some(path)) = (&mut dormant, &args.mempool) {
-        report.observe_mempool(path, coins, anchor.height)?;
+    if let (Some(report), Some(pool)) = (&mut dormant, mempool) {
+        report.observe_mempool(pool, coins, anchor.height)?;
     }
     let hash = hash_serialized_3_snapshot(&*coins.scan_snapshot()?, Some(anchor.height))?;
     if args.utxo_hash.is_some_and(|expected| expected != hash) {
@@ -265,5 +270,57 @@ fn main() -> ExitCode {
             eprintln!("exposure-census: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use bitcoin_rs_storage::{KvStore, MemoryKvStore};
+
+    use super::*;
+
+    #[test]
+    fn missing_mempool_fails_before_block_replay() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocks = dir.path().join("blocks.hex");
+        fs::write(&blocks, b"not-a-block\n")?;
+        let mempool = dir.path().join("missing-mempool.hex");
+        let args = Args {
+            network: Network::Regtest,
+            height: 0,
+            block_hash: BlockHash::default(),
+            blocks: Some(blocks),
+            dormant_blocks: Some(NonZeroU32::MIN),
+            mempool: Some(mempool.clone()),
+            snapshot: None,
+            snapshot_format: Format::NativeV4,
+            utxo_hash: None,
+            scratch_dir: None,
+            legacy_tables: None,
+        };
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        let coins = CoinStore::open(Arc::clone(&store), 1024);
+        let mut writer = MatchWriter::new(&*store);
+        let error = match replay_archive(
+            &args,
+            Anchor {
+                network: Network::Regtest,
+                height: 0,
+                hash: BlockHash::default(),
+            },
+            &coins,
+            &mut writer,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("missing mempool must fail before replay"),
+        };
+        assert!(
+            matches!(error, Error::Open { ref path, .. } if *path == mempool),
+            "{error:?}"
+        );
+        Ok(())
     }
 }

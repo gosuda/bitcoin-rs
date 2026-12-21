@@ -42,12 +42,11 @@ impl Dormant {
 
     pub(crate) fn observe_mempool(
         &mut self,
-        path: &Path,
+        Mempool(pool): Mempool,
         coins: &CoinStore,
         anchor: u32,
     ) -> Result<(), Error> {
         let height = anchor.checked_add(1).ok_or(Error::Overflow)?;
-        let pool = read_mempool(path)?;
         let mut confirmed = Vec::new();
         for tx in pool.values() {
             confirmed.clear();
@@ -160,7 +159,9 @@ impl Pending {
     }
 }
 
-fn read_mempool(path: &Path) -> Result<HashMap<Txid, Pending>, Error> {
+pub(crate) struct Mempool(HashMap<Txid, Pending>);
+
+pub(crate) fn read_mempool(path: &Path) -> Result<Mempool, Error> {
     let mut reader = BufReader::new(open_input(path)?).take(MAX_TEXT_BYTES + 1);
     let mut line = String::new();
     let mut pool = HashMap::new();
@@ -172,7 +173,7 @@ fn read_mempool(path: &Path) -> Result<HashMap<Txid, Pending>, Error> {
             .take(MAX_LINE_BYTES + 1)
             .read_line(&mut line)?;
         if read == 0 {
-            return Ok(pool);
+            return Ok(Mempool(pool));
         }
         if reader.limit() == 0 || pool.len() == MAX_TRANSACTIONS {
             return Err(Error::Input("mempool export exceeds limit".into()));

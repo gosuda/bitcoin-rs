@@ -10,7 +10,10 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - Both paths MUST stop through `NodeServices::teardown` with `TeardownMode` (`StartupAbort` vs `CleanShutdown`).
   - Teardown requests shutdown and wakes the event loop.
   - The node shutdown latch is a child of the chainstate latch, so a chainstate recovery closure stops the node instead of only its P2P, index, and mining users.
-  - Teardown joins the event loop and all configured RPC/HTTP listeners.
+  - Teardown drains the commit producers, including the event loop. It then stops the automatic prune worker.
+  - Teardown MUST start the bounded join of the derived-index worker only after all commit producers and the prune worker stop.
+  - If a producer or the prune worker times out, teardown MUST skip the index join and the clean checkpoint.
+  - Teardown then joins all configured RPC/HTTP listeners.
   - Teardown wakes idle RPC connection readers and joins their threads under a bounded drain.
   - Teardown stops metrics.
   - Teardown joins P2P core, ingress, and relay workers.
@@ -18,7 +21,6 @@ The typed in-process surface provides `Node::start`, gateway broadcast, and cons
   - A clean checkpoint publishes only after every prior stage succeeded.
   - The first failure is remembered while later stages still run.
   - Repeated entry is inert.
-  - The derived-index worker stops first under a bounded join.
   - A shutdown request or cancellation arriving before or during store open keeps worker ownership of the helper thread; the worker joins the helper to completion, drops any acquired store handle, and stops without abandonment or namespace poison. Teardown preserves ordinary backend error or panic reporting without turning non-abandoned failures into fatal poison.
   - The checkpoint publishes and chainstate closes only after the index released its stores.
   - An abandoned join from an expired host teardown deadline or an un-canceled startup open timeout records a teardown error and marks the namespace poisoned.

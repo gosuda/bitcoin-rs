@@ -267,6 +267,7 @@ impl MempoolGateway {
                         AcceptanceRejectReason::MinRelayFeeNotMet
                             | AcceptanceRejectReason::MissingInputs
                             | AcceptanceRejectReason::MissingEphemeralSpends
+                            | AcceptanceRejectReason::PackageCluster
                             | AcceptanceRejectReason::MempoolConflict
                             | AcceptanceRejectReason::Mempool(crate::MempoolError::Full)
                     )
@@ -1076,6 +1077,63 @@ mod tests {
         let accepted = gateway.submit_rpc_package(&[parent, child], None, now, &chain)?;
         assert_eq!(accepted.package_error, None);
         assert_eq!(gateway.read().len(), 2);
+        Ok(())
+    }
+
+    // POL-03, POL-05
+    #[test]
+    fn rpc_package_reconsiders_a_cluster_refusal_that_the_child_relieves() -> TestResult {
+        let gateway = gateway(0, None);
+        gateway.pool.write().limits.cluster_count = 3;
+        let chain = funded(&[1]);
+        let now = unix_time_secs();
+        let root = spend_coins(&[coin(1)], &[50_000, 49_000]);
+        let branch_parent = spend_outputs(&[OutPoint::new(root.txid(), 0)], &[49_000]);
+        let branch_child = spend_outputs(&[OutPoint::new(branch_parent.txid(), 0)], &[48_000]);
+        for tx in [&root, &branch_parent, &branch_child] {
+            gateway.insert_entry(
+                AdmissionOrigin::Rpc,
+                crate::MempoolEntry::new(
+                    Arc::new(tx.clone()),
+                    u32::try_from(tx.vsize())?,
+                    1_000,
+                    now,
+                    0,
+                    0,
+                ),
+            )?;
+        }
+        let parent = spend_outputs(&[OutPoint::new(root.txid(), 1)], &[49_000, 0]);
+        let child = spend_outputs(
+            &[
+                OutPoint::new(parent.txid(), 1),
+                OutPoint::new(root.txid(), 0),
+            ],
+            &[45_000],
+        );
+
+        let result =
+            gateway.submit_rpc_package(&[parent.clone(), child.clone()], None, now, &chain)?;
+
+        assert_eq!(result.package_error, None);
+        assert!(
+            result
+                .tx_results
+                .iter()
+                .all(|row| matches!(row, PackageTxResult::Accepted { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            result.replaced_transactions,
+            vec![branch_parent.txid(), branch_child.txid()]
+        );
+        let pool = gateway.read();
+        assert!(pool.contains_txid(&root.txid()));
+        assert!(pool.contains_txid(&parent.txid()));
+        assert!(pool.contains_txid(&child.txid()));
+        assert!(!pool.contains_txid(&branch_parent.txid()));
+        assert!(!pool.contains_txid(&branch_child.txid()));
+        assert_eq!(pool.len(), 3);
         Ok(())
     }
 

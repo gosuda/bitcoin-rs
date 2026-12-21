@@ -316,14 +316,12 @@ pub(crate) fn verify_prepared_input(
     prepared: &PreparedTx<'_>,
     input_index: usize,
     flags: VerifyFlags,
+    signature_cache: Option<&crate::script::SignatureCache>,
 ) -> Result<(), ConsensusError> {
     match prepared {
-        PreparedTx::Native(state) => crate::verify_tx::verify_input_script_native(
-            state,
-            input_index,
-            flags,
-            Some(crate::script::SignatureCache::shared()),
-        ),
+        PreparedTx::Native(state) => {
+            crate::verify_tx::verify_input_script_native(state, input_index, flags, signature_cache)
+        }
         #[cfg(feature = "kernel")]
         PreparedTx::Kernel {
             state,

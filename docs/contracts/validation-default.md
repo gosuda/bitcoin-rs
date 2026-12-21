@@ -84,7 +84,11 @@
 
 #### Admission signature cache
 
-- `PreparedAdmission::verify_scripts` and native block verification use `SignatureCache::shared()`.
+- `PreparedAdmission::verify_scripts` and production native block
+  verification use `SignatureCache::shared()`.
+- The production `verify_block_input_scripts` entry point supplies that
+  shared cache. A measurement harness may use
+  `verify_block_input_scripts_with_signature_cache` to opt out explicitly.
 - The standard pass, the next-block script pass, and block workers share one cache per process.
 - The standard pass uses `STANDARD` together with the next-block script flags.
 - The next-block script pass runs only for the native engine and only when the caller gives a `ScriptExecutionCache`.

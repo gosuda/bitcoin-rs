@@ -47,13 +47,14 @@ The P2P listener logs its configured address, not the bound one. A run with `--p
 
 ## Shutdown
 
-`Node::shutdown(self)` consumes the node and runs the ordered sequence exactly once; repeated entry is inert (`EMB-07`). The list below describes the `EMB-01` contract. The implementation differs on step 1: it signals shutdown and drains commit producers and pruning before stopping the index. It still requires the index to release its stores before checkpoint publication.
+`Node::shutdown(self)` consumes the node and runs the ordered sequence exactly once; repeated entry is inert (`EMB-07`). `EMB-01` defines the shutdown order.
 
-1. The derived-index worker stops first under a bounded join. If it cannot stop, the teardown records `JoinDeadlineExceeded`, poisons the namespace, and never publishes a checkpoint while detached index I/O could still write.
-2. The chainstate shutdown latch triggers. The node latch is a child of the chainstate latch (`crates/node/src/state/open.rs`), so a chainstate failure reaches every node worker.
-3. The event loop, RPC listeners, P2P core, ingress, and relay workers, bootstrap and checkpoint workers, and metrics stop and join.
-4. A clean checkpoint publishes only if every prior stage succeeded. The first failure is remembered while later stages still run.
-5. Fee-estimator history is saved, and the mempool snapshot is saved when `persist_mempool` is on and the teardown is clean.
+1. The node signals shutdown to node and chainstate workers and requests P2P shutdown.
+2. The node drains commit producers, including the event loop, then stops the automatic prune worker. If either stage times out, the node skips the index join and the clean checkpoint.
+3. Once those workers stop, the node joins the derived-index worker within the remaining drain deadline. A timeout records `JoinDeadlineExceeded` and poisons the namespace.
+4. The node joins the remaining services, including RPC listeners, metrics, P2P workers, and bootstrap, checkpoint, and signal workers.
+5. The node publishes a clean checkpoint only after the index releases its stores and every prior stage succeeds. The first failure is remembered while later stages still run.
+6. Once commit producers stop, fee-estimator history is saved, and the mempool snapshot is saved when `persist_mempool` is on and the teardown is clean.
 
 The shutdown forwarder waits for the injected receiver or a stop signal from teardown. It can exit even when the caller keeps its sender open (`EMB-09`). A timed-out index worker can still hold a store handle. The node reports an error and refuses to publish a clean checkpoint.
 

@@ -7765,6 +7765,7 @@ mod recovery_tests {
     #[test]
     fn cancelling_a_filter_read_leaves_other_readers_and_the_worker_live() {
         use crate::CompactFilterQuery;
+
         let f = ForkFixture::new(2);
         f.persist_undo();
         let h = Harness::with_enabled(&f, u32::MAX, IndexCapabilities::COMPACT_FILTERS);
@@ -7782,18 +7783,37 @@ mod recovery_tests {
                     &cancel.reader(),
                 )
             });
-            wait_until("reader subscribed", || {
-                h.runtime.filter_publication.lock().is_some() || pending.is_finished()
+            let other = scope.spawn(|| {
+                engine.block_filter_until(
+                    tip.hash,
+                    Instant::now() + Duration::from_secs(3),
+                    &LatchReader::fixture_never(),
+                )
             });
+            wait_until("both readers subscribed", || {
+                h.runtime
+                    .filter_publication
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|publication| publication.reader_count_for_test() >= 2)
+                    || pending.is_finished()
+                    || other.is_finished()
+            });
+            assert!(!pending.is_finished() && !other.is_finished());
             cancel.trigger();
             assert_eq!(
                 pending.join().expect("cancelled read"),
                 Err(TxQueryError::Unavailable(TxUnavailableCause::WorkerStopped))
             );
+            assert!(!h.runtime.should_stop());
+            assert!(!other.is_finished());
+            h.settle(&mut None);
+            let published = engine
+                .block_filter(tip.hash)
+                .expect("published filter")
+                .expect("tip");
+            assert_eq!(other.join().expect("other reader"), Ok(Some(published)));
         });
-        assert!(!h.runtime.should_stop());
-        h.settle(&mut None);
-        assert!(matches!(engine.block_filter(tip.hash), Ok(Some(_))));
     }
 
     // IDX-03, QRY-03
@@ -11015,7 +11035,7 @@ mod recovery_tests {
         charge.charge(capacity).expect("occupy query budget");
         assert!(matches!(
             query.block_tweaks(first, tip, active),
-            Err(crate::TweakIndexError::NotReady { .. })
+            Err(crate::TweakIndexError::BudgetExhausted)
         ));
         charge.release(capacity);
         let row = query.block_tweaks(first, tip, active).expect("indexed row");
