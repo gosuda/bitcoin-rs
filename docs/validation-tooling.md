@@ -31,16 +31,17 @@ operation. Use the existing process harness for restart cases.
    operation reached it. Use a watchdog to terminate a stuck test.
 3. While the operation waits, check the state that another caller can observe.
    If the contract requires independent progress, check it before release.
-4. Release the barrier. For a restart case, reopen the same directory twice.
-   Compare the results with the expected committed prefix from the clean run.
-   Check the block hash at each height where the branches differ.
+4. Release the barrier or inject the planned fault at that boundary. For a
+   crash test, inspect a copy of the store before node startup can replay
+   blocks. Restart the original directory twice. Compare each observation
+   with the prefix allowed at that point. Check hashes where branches differ.
 
 | Boundary | Check while the operation waits | Check after recovery |
 | --- | --- | --- |
-| [Durable write and publication](contracts/recovery.md) | Record the last published head separately from the last successful durable write. | Apply the crash matrix in RCV-04. Compare the recovered head, coins and undo with the same prefix. Record a process kill and a simulated power loss as separate cases. |
-| [Pruning and retained history](contracts/architecture.md) | Hold a lease across the proposed prune line. Read the first protected block. | Read the protected block again before releasing the lease. Check the executed frontier and the remaining file references under ARCH-08. |
+| [Durable write and publication](contracts/recovery.md) | Record the last published head separately from the last successful durable write. | Run process death and simulated power loss separately under RCV-04. Before replay and after each restart, check that the durable head, engine coins and referenced undo belong to the prefix allowed for that fault. |
+| [Pruning and retained history](contracts/architecture.md) | Set a lease floor below an otherwise eligible prune height. Check that the first leased row survives pruning. | Release the lease and prune again. Under ARCH-08, check that newly eligible rows retire atomically with the executed frontier. A row at the remaining floor must still be readable. |
 | [Download and handover](contracts/synchronization.md) | Expire one request. Track an unrelated request and a staged successor that the node still needs. | Check the new owner or terminal outcome under SYNC-04. Verify that the node kept the unrelated work and reached the expected hash. |
-| [Index rebuild and queries](contracts/indexing.md) | Compare the requested block identity with the watermark for that capability. Check the documented response for unavailable coverage. | Compare the recovered rows with a fresh build on the winning branch. Check both height and hash under [SYNC-05](contracts/synchronization.md). |
+| [Index rebuild and queries](contracts/indexing.md) | For current-tip reads, match each required watermark to the captured tip by height and hash. For IDX-12 prefix reads, verify ancestry on the captured chain and restrict results to the returned floor and anchor. | Check the documented response for unavailable coverage. Compare the same covered range with a fresh build on the winning branch under [SYNC-05](contracts/synchronization.md). |
 | [Shutdown and admission](contracts/embedding.md) | Distinguish a pending admission from an observer that runs after commit. | If teardown abandons the producer, check that no admission commits after shutdown returns and no clean checkpoint appears. Verify that the last store releases the directory lock. |
 | [Pool accounting and replies](contracts/pool.md) | Delay a ledger write in a disposable PPLNS pool. Track pending records and the reply separately. | Check the durable record before the protocol reply under POOL-05. Retry the same record and check that the ledger counts it once. |
 
