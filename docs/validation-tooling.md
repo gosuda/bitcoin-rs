@@ -17,6 +17,39 @@ Per [ecosystem-compatibility](contracts/ecosystem-compatibility.md) (`ECO-02`, `
 | [USDT observability](#10-usdt--bpftrace-observability-validation) | ABI tested; live bpftrace runs recorded |
 | [Core functional suite](#11-core-functional-suite-against-the-node-binary) | Measured baseline: 8 pass / 5 skip / 33 fail of 46 selected |
 | [Divergence monitor](#12-out-of-process-divergence-monitor-against-live-core) | Implemented / tested |
+
+## Check recovery across subsystems
+
+Use this procedure to plan a regression test that crosses an ownership boundary.
+Select the row for the change. Extend the test that owns the first affected
+operation. Use the existing process harness for restart cases.
+
+1. Use a disposable data directory. Record the revision, feature set, backend
+   and initial block hash. Use the owning contract to define the expected result.
+   Run the same input without the fault for comparison.
+2. Stop one operation at a named boundary. Use a barrier to prove that the
+   operation reached it. Use a watchdog to terminate a stuck test.
+3. While the operation waits, check the state that another caller can observe.
+   If the contract requires independent progress, check it before release.
+4. Release the barrier or inject the planned fault at that boundary. For a
+   crash test, inspect a copy of the store before node startup can replay
+   blocks. Restart the original directory twice. Compare each observation
+   with the prefix allowed at that point. Check hashes where branches differ.
+
+| Boundary | Check while the operation waits | Check after recovery |
+| --- | --- | --- |
+| [Durable write and publication](contracts/recovery.md) | Record the last published head separately from the last successful durable write. | Run process death and simulated power loss separately under RCV-04. Before replay and after each restart, check that the durable head, engine coins and referenced undo belong to the prefix allowed for that fault. |
+| [Pruning and retained history](contracts/architecture.md) | Set a lease floor below an otherwise eligible prune height. Check that the first leased row survives pruning. | Release the lease and prune again. Under ARCH-08, check that newly eligible rows retire atomically with the executed frontier. A row at the remaining floor must still be readable. |
+| [Download and handover](contracts/synchronization.md) | Expire one request. Track an unrelated request and a staged successor that the node still needs. | Check the new owner or terminal outcome under SYNC-04. Verify that the node kept the unrelated work and reached the expected hash. |
+| [Index rebuild and queries](contracts/indexing.md) | For current-tip reads, match each required watermark to the captured tip by height and hash. For IDX-12 prefix reads, verify ancestry on the captured chain and restrict results to the returned floor and anchor. | Check the documented response for unavailable coverage. Compare the same covered range with a fresh build on the winning branch under [SYNC-05](contracts/synchronization.md). |
+| [Shutdown and admission](contracts/embedding.md) | Distinguish a pending admission from an observer that runs after commit. | If teardown abandons the producer, check that no admission commits after shutdown returns and no clean checkpoint appears. Verify that the last store releases the directory lock. |
+| [Pool accounting and replies](contracts/pool.md) | Delay a ledger write in a disposable PPLNS pool. Track pending records and the reply separately. | Check the durable record before the protocol reply under POOL-05. Retry the same record and check that the ledger counts it once. |
+
+Record the first failed assertion, the last completed operation and the control
+result. A run that did not reach the barrier cannot establish the outcome.
+Use the [test evidence guide](contracts/test-evidence.md) to place the test.
+Keep the run record outside the source tree.
+
 ## 1. Live Bitcoin Core P2P and chain-identity differential
 Tier: externally verified. Contract: [core-differential](contracts/core-differential.md) (`CORE-01`, `CORE-02`, `CORE-03`, `CORE-05`, `CORE-06`). Owners: `scripts/install-bitcoind.sh` (`scripts/install-bitcoind.ps1` on Windows), `scripts/run-p2p-core-interop.sh`, `crates/p2p/tests.rs`. Fixtures: BIP324 vectors `testdata/wire/data/bip324/README.md`; AddrMan/ASMap `testdata/wire/support/README.md`, `testdata/wire/data/asmap-core-v31.1.README.md`, `testdata/wire/data/asmap-linked-ipv4-core-v31.1.README.md`; no historical-schema migration fixtures; pre-release AddrMan freeze: [p2p-compatibility](policies/p2p-compatibility.md) section 7. Verifies pinned Core 31.1 (SHA-256 in `crates/wire/core-compat.toml`) regtest handshake, IBD, BIP152 A-C, and tip agreement (`getblockcount`, `getbestblockhash`, `getblockchaininfo.{chain,blocks}`). Also verifies direct `inv`/`headers`/`cmpctblock` wire comparison across a reorg and bidirectional BIP324 v2 (main node stays v1) with Core ping replies. Compact-block relay counts are diagnostic per `ECO-09`.
 ```sh
