@@ -137,3 +137,37 @@ Tier: in-tree live-reference test (unmodified pinned Core is the witness), not e
 cargo test --locked -p bitcoin-rs-divergence-monitor --bin divergence-monitor
 cargo build --locked -p bitcoin-rs && BITCOIN_RS_REFERENCE_BITCOIND="$(scripts/install-bitcoind.sh --print-path)" cargo test --locked -p bitcoin-rs-divergence-monitor --test suite
 ```
+
+### Decide what a test run establishes
+
+Use a new directory for each attempt. Keep the command, revision, input
+identity and terminal status together. For [Core comparisons](contracts/core-differential.md),
+record the reference identity and client changes. A synthetic case checks
+the runner only. A live comparison needs the selected program and its result.
+
+The following controls help distinguish missing evidence from a measured
+failure. Keep each control separate from the reported reference run.
+
+#### Reference tests and artifacts
+
+| Test condition | Observation and control |
+| --- | --- |
+| Run a passing case. Fail cache creation before a second attempt under the same parent. Start two attempts on the same clock tick. | Identify each attempt by its own path. Compare the original report before and after the failure. Reject any result inherited from an earlier attempt. |
+| Omit the extraction stamp. Then omit each required identity field in turn. | Check the source tag and commit before qualifying a result. Keep a valid reference as the control. |
+| Pass one test name twice, with and without its suffix. Use one worker and then two. | Count distinct cases. Check log and temporary paths. Repeat with two different names. |
+| Run a required case that passes, fails or skips. Then omit it from the selection. | Compare the required set with the executed set. An all-skipped run supplies no passing comparison even when the shell returns success. |
+| Start a new process for each client adapter. Disable only that adapter. | Check wallet generation, RPC handling and shutdown waiting separately. Record each switch and the behavior it changed. |
+| Run the verifier on a capture. Select a passing test, a failing test and zero tests in separate runs. | Keep the capture result and verifier result separate. Check the positive case count. Retain the scoped logs without the node data directory. |
+| Run the check and measurement modes separately. Omit a required measurement artifact and then change the workload. | Use the [IBD comparison rules](contracts/ibd-performance.md). Check artifact completeness and input identity before comparing throughput. |
+| Build with and without the configured replay dependency. | Record whether the [strict replay target](lean/lakefile.lean) ran and its exit status. Keep compilation and replay results separate. |
+| Give archive replay a malformed block file and a missing mempool file. Repeat with an existing malformed mempool file. | Identify the input named by the first error. Correct only the mempool input and check that the block error is now visible. |
+
+#### Service continuity
+
+| Test condition | Observation and control |
+| --- | --- |
+| Report a healthy container after an unexpected restart. Repeat while the container is still starting. | Check the container identity and restart count at each phase. Compare with a clean start and an intentional stop and start. |
+| Create a non-genesis block and a known output. Restart, replace the pod and restore a stopped-volume archive in separate trials. | Check the block hash and the output in each trial. Use an empty volume as a negative control. Leave the stopped source unchanged. |
+| Let the service start on the last permitted poll. Repeat with a connection that stays refused. | Record the start and end of each phase. Check that the connection probe gets its own budget. Check the enclosing job limit in the [workflow](../.github/workflows/ci.yml). |
+| Hold a node guard while a monitor request reaches its deadline. Keep the monitor running. | Check the unresolved result and count state changes. Release the guard and check the final record. Repeat without delay. |
+| Restart the same receiver identity. Run a backend-only control after the same interval. | Confirm header and block delivery. Vary one sender property at a time. Report each [overlay backend](p2p-overlay-interop.md) separately. |
