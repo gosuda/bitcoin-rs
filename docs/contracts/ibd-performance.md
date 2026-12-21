@@ -77,7 +77,14 @@ Existing authoritative owners remain unchanged:
 
 ## Evidence and checks
 
-- `scripts/ci-ibd.sh check` runs the evidence tests, the campaign tests, and Clippy for the opt-in benchmark targets. The pull-request filters in `.github/workflows/ibd-performance.yml` cover the workflow itself, benchmark code, documentation and scripts, crate and node binary sources, workspace manifest, lockfile, Rust toolchain pin, and setup script. It also supports manual dispatch.
+- `scripts/ci-ibd.sh check` runs the evidence tests, the campaign tests, and Clippy for the opt-in benchmark targets. The workflow also supports manual dispatch.
+- The workflow runs `check` when a pull request changes any of these paths:
+  - `.github/workflows/ibd-performance.yml`
+  - `bin/bitcoin-rs/**` or `crates/**`
+  - `Cargo.toml`, `Cargo.lock`, or `rust-toolchain.toml`
+  - `scripts/ci-setup.sh` or `scripts/ci-ibd.sh`
+  - `docs/benchmarks/**` or `docs/contracts/ibd-performance.md`
+  - `tools/benchmark-campaign/**` or `tools/benchmark-support/**`
 - `scripts/ci-ibd.sh smoke` runs deterministic local, scheduler, and window attribution workloads. This stage is available on manual dispatch.
 - `scripts/ci-ibd.sh measure` records release-profile evidence on disk-backed storage. This stage is available on manual dispatch. Review of a material IBD performance claim MUST use matched evidence.
 - The product CI gate runs the contract index check. The IBD performance workflow owns benchmark execution and evidence artifacts independently of that gate.

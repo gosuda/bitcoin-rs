@@ -126,11 +126,11 @@ impl<S: KvStore> crate::writer::ReconcileWriter for parking_lot::RwLock<IndexWri
         use crate::IndexReader;
         let writer = self.read();
         let snapshot = writer.snapshot()?;
-        if let Some(filter) = snapshot.stale_compact_filter(&block.hash)? {
+        if let Some(filter) = snapshot.compact_filter(block.height, &block.hash)? {
             return Ok(Some(filter.header));
         }
         Ok(snapshot
-            .compact_filter(block.height, &block.hash)?
+            .stale_compact_filter(&block.hash)?
             .map(|row| row.header))
     }
 
@@ -1092,7 +1092,7 @@ mod rollback_retire_tests {
         let snapshot = writer.snapshot()?;
         assert_eq!(
             snapshot.stale_compact_filter(&base.hash)?,
-            Some(first_filter),
+            Some(first_filter.clone()),
             "the second unwind retains the genesis-side filter"
         );
         assert_eq!(
@@ -1102,11 +1102,28 @@ mod rollback_retire_tests {
         assert_eq!(snapshot.compact_filter(0, &base.hash)?, None);
         drop(snapshot);
 
+        use crate::writer::ReconcileWriter;
+        let writer = parking_lot::RwLock::new(writer);
+        assert_eq!(writer.filter_header_for(base)?, Some(first_filter.header));
+        commit_filter_block(&mut writer.write(), 0, &first_body)?;
         let stale_key = crate::segment::format::encode_stale_filter_key(&base.hash);
         let mut row = store
             .get(ColumnFamily::IdxMeta, &stale_key)?
             .ok_or("missing retained row")?;
         assert!(row.len() > crate::segment::format::FILTER_HEADER_PREFIX_LEN);
+        let mut stale_header = first_filter.header;
+        stale_header[0] ^= 1;
+        let stale_row = crate::segment::format::encode_filter_value(
+            &base.hash,
+            &first_filter.hash,
+            &stale_header,
+            &first_filter.filter,
+        );
+        let mut stale = store.new_batch();
+        stale.put(ColumnFamily::IdxMeta, &stale_key, &stale_row);
+        store.write_durable(stale)?;
+        assert_eq!(writer.filter_header_for(base)?, Some(first_filter.header));
+        let writer = writer.into_inner();
         for offset in [0, 32, crate::segment::format::FILTER_HEADER_PREFIX_LEN] {
             row[offset] ^= 1;
             let mut fault = store.new_batch();

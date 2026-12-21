@@ -54,14 +54,14 @@ The threshold goes up when the block tree keeps many side-branch headers. When 2
 | Constant | Value | Meaning |
 |---|---|---|
 | `PENDING_BUDGET` | 256 blocks | maximum requests in flight |
-| `RECEIVED_BLOCK_BUDGET` | 1,024 blocks | pending requests and staged bodies combined |
+| `RECEIVED_BLOCK_BUDGET` | 4,096 blocks | pending requests and staged bodies combined |
 | `PENDING_BLOCK_BYTE_ESTIMATE` | 2 MiB | size used to set the 512 MiB wire budget |
 | `RECEIVED_BLOCK_TIMEOUT` | 1 minute | a staged block older than this is dropped |
 | `MAX_BLOCKS_IN_TRANSIT_PER_PEER` | 16 | minimum stripe size for the default per-peer limit |
 | `MIN_PEERS_FOR_FANOUT` | 2 | peers needed before requests fan out |
 | `FAST_BLOCKS_IN_TRANSIT_PER_PEER` | 8, fanout at 2 | `--fast-sync` profile |
 
-When one peer owes the next block, others can keep delivering small blocks. With 1,023 bodies staged and the next block pending, the window is full. The pending request keeps its slot. Large bodies can fill the window sooner: the scheduler counts staged wire bytes and estimates the size of pending blocks from recent deliveries. The stager separately limits wire bytes plus decoded memory. The node caps both budgets at its image ingress allowance.
+When one peer owes the next block, others can keep delivering small blocks. With 4,095 bodies staged and the next block pending, the window is full. The pending request keeps its slot. Large bodies can fill the window sooner: the scheduler counts staged wire bytes and estimates the size of pending blocks from recent deliveries. The stager separately limits wire bytes plus decoded memory. The node caps both budgets at its image ingress allowance.
 
 One staged descendant can start stall detection after the scheduler measures the interval between deliveries. Before that measurement, staging must also reach half the in-flight limit (128 blocks) or half the retained-byte limit. A competing branch cannot start the timer. The stall timeout adapts to observed delivery speed. If it expires, the scheduler puts the stalling peer on cooldown and can request its blocks from other peers. The separate owner timeout scales with the number of active downloaders up to the greater of 20 minutes and one target block interval.
 

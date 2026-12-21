@@ -241,21 +241,31 @@ mod tests {
     use std::{
         future::Future,
         task::{Context, Poll, Waker},
+        time::{Duration, Instant},
     };
 
-    fn run<F: Future>(future: F) -> F::Output {
+    #[track_caller]
+    fn run<F: Future>(operation: &str, future: F) -> F::Output {
+        const TIMEOUT: Duration = Duration::from_secs(30);
         struct Caller(std::thread::Thread);
         impl std::task::Wake for Caller {
             fn wake(self: std::sync::Arc<Self>) {
                 self.0.unpark();
             }
         }
+        let deadline = Instant::now() + TIMEOUT;
         let mut future = std::pin::pin!(future);
         let waker = Waker::from(std::sync::Arc::new(Caller(std::thread::current())));
         loop {
             match future.as_mut().poll(&mut Context::from_waker(&waker)) {
                 Poll::Ready(value) => return value,
-                Poll::Pending => std::thread::park(),
+                Poll::Pending => {
+                    std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                    assert!(
+                        Instant::now() < deadline,
+                        "{operation} timed out after {TIMEOUT:?}"
+                    );
+                }
             }
         }
     }
@@ -292,10 +302,10 @@ mod tests {
     #[test]
     fn settled_poll_replays_gaps_disconnects_and_pinned_targets() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
-        let node = run(Node::start(
-            config(dir.path()),
-            crate::RuntimeInputs::default(),
-        ))?;
+        let node = run(
+            "Node::start",
+            Node::start(config(dir.path()), crate::RuntimeInputs::default()),
+        )?;
         let genesis = node.snapshot().tip_hash.into();
         let mut sub = node.subscribe_chain()?;
         assert!(node.poll_chain(&mut sub)?.is_none());
@@ -348,11 +358,11 @@ mod tests {
                 .is_err()
         );
         let snapshot = node.snapshot();
-        run(node.shutdown())?;
-        let reopened = run(Node::start(
-            config(dir.path()),
-            crate::RuntimeInputs::default(),
-        ))?;
+        run("Node::shutdown", node.shutdown())?;
+        let reopened = run(
+            "Node::start",
+            Node::start(config(dir.path()), crate::RuntimeInputs::default()),
+        )?;
         let mut resumed = Node::resume_chain(snapshot);
         assert!(
             reopened
@@ -360,7 +370,7 @@ mod tests {
                 .is_some_and(|update| update.gap)
         );
         assert!(reopened.replay_chain(genesis, &target, 1).is_err());
-        run(reopened.shutdown())?;
+        run("Node::shutdown", reopened.shutdown())?;
         Ok(())
     }
 
@@ -368,10 +378,10 @@ mod tests {
     #[test]
     fn unsettled_or_failed_chain_fences_never_publish_a_stable_hint() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
-        let node = run(Node::start(
-            config(dir.path()),
-            crate::RuntimeInputs::default(),
-        ))?;
+        let node = run(
+            "Node::start",
+            Node::start(config(dir.path()), crate::RuntimeInputs::default()),
+        )?;
         let mut sub = node.subscribe_chain()?;
         let before = sub.cursor();
         let chain = node.state.chainstate();

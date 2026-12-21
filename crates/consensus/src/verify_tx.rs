@@ -346,6 +346,31 @@ pub fn verify_block_input_scripts<'tx, 'checks>(
 where
     'tx: 'checks,
 {
+    verify_block_input_scripts_with_signature_cache(
+        view,
+        height,
+        locktime_cutoff,
+        flags,
+        timings,
+        script_source,
+        script_cache,
+        Some(crate::script::SignatureCache::shared()),
+    )
+}
+
+pub fn verify_block_input_scripts_with_signature_cache<'tx, 'checks>(
+    view: &mut BlockView<'tx>,
+    height: u32,
+    locktime_cutoff: u32,
+    flags: VerifyFlags,
+    timings: &mut ScriptStageTimings,
+    script_source: &'checks BlockScriptSource,
+    script_cache: BlockScriptCache<'_>,
+    signature_cache: Option<&crate::script::SignatureCache>,
+) -> Result<(), ConsensusError>
+where
+    'tx: 'checks,
+{
     let prepare_started = Instant::now();
     let unit = match script_cache {
         BlockScriptCache::Consume(cache) => prepare_block_script_checks(
@@ -376,7 +401,7 @@ where
 
     let unit_slice = core::slice::from_ref(&unit);
     let parallel_started = Instant::now();
-    let results = run_prepared_checks(unit_slice);
+    let results = run_prepared_checks(unit_slice, signature_cache);
     timings.parallel_seconds = parallel_started.elapsed().as_secs_f64();
     first_unit_failure(unit_slice, &results).map_err(|failure| failure.error)
 }
@@ -534,8 +559,13 @@ where
     })
 }
 
-fn run_prepared_checks(units: &[BlockScriptChecks<'_>]) -> Vec<Result<(), ConsensusError>> {
-    let run = |(unit_index, check): &(usize, &InputCheck)| check_input(&units[*unit_index], check);
+fn run_prepared_checks(
+    units: &[BlockScriptChecks<'_>],
+    signature_cache: Option<&crate::script::SignatureCache>,
+) -> Vec<Result<(), ConsensusError>> {
+    let run = |(unit_index, check): &(usize, &InputCheck)| {
+        check_input(&units[*unit_index], check, signature_cache)
+    };
     let flat: Vec<(usize, &InputCheck)> = units
         .iter()
         .enumerate()
@@ -635,7 +665,7 @@ fn first_unit_failure(
 }
 
 pub fn verify_prepared_units(units: &[BlockScriptChecks<'_>]) -> Result<(), BatchScriptFailure> {
-    let results = run_prepared_checks(units);
+    let results = run_prepared_checks(units, Some(crate::script::SignatureCache::shared()));
     first_unit_failure(units, &results)
 }
 
@@ -785,12 +815,21 @@ fn prepare_block_input_checks<'b>(
     (prepared, checks)
 }
 
-fn check_input(unit: &BlockScriptChecks<'_>, check: &InputCheck) -> Result<(), ConsensusError> {
+fn check_input(
+    unit: &BlockScriptChecks<'_>,
+    check: &InputCheck,
+    signature_cache: Option<&crate::script::SignatureCache>,
+) -> Result<(), ConsensusError> {
     let prep = &unit.prepared[check.prepared_index];
     let script_state = prep.script_state.as_ref().ok_or_else(|| {
         ConsensusError::Kernel("clean non-coinbase tx lost prepared script state".to_owned())
     })?;
-    crate::kernel::verify_prepared_input(script_state, check.input_index, unit.flags)
+    crate::kernel::verify_prepared_input(
+        script_state,
+        check.input_index,
+        unit.flags,
+        signature_cache,
+    )
 }
 
 #[cfg(test)]

@@ -1004,7 +1004,7 @@ impl DerivedIndexQuery for DerivedIndexQueryEngine {
             self.query_charge.as_ref(),
             u64::try_from(crate::types::TWEAK_DECODE_BYTES).unwrap_or(u64::MAX),
         )
-        .ok_or_else(not_ready)?;
+        .ok_or(crate::TweakIndexError::BudgetExhausted)?;
         let result = self.reader.block_tweaks(expected, tip, taproot_active)?;
         if !ready() || self.runtime.revision() != revision {
             return Err(not_ready());

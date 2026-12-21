@@ -151,6 +151,12 @@ impl LatchWriter {
     pub fn hook_count(&self) -> usize {
         self.shared.hook_count()
     }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    #[must_use]
+    pub fn reader_count_for_test(&self) -> usize {
+        Arc::strong_count(&self.shared).saturating_sub(1)
+    }
 }
 
 /// Cancellation token reader representing the observation side of a one-way latch.

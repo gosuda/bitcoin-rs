@@ -54,7 +54,8 @@ its block, and subsequent spends.
 | --- | --- |
 | Unknown hash | `-5` |
 | Stale/header-only hash or height above the applied tip | `-8` |
-| Index not caught up, row for a different block hash, missing applied tip, incomplete ancestry, or query budget exhausted | `-1` (unavailable) |
+| Index not caught up, row for a different block hash, missing applied tip, or incomplete ancestry | `-1` (unavailable) |
+| Query budget exhausted | `-1` (`query budget exhausted; retry`) |
 | Chain transition in progress, recovery, or tip change during the request | `-1` (unavailable) |
 | Missing row within indexed coverage, corrupt row, inconsistent Taproot activation in a row, or storage read failure | `-32603` (internal details withheld) |
 | Runtime disabled / feature absent / initial block download | `-32603` / `-32601` / `-10` |

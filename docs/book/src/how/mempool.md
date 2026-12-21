@@ -42,7 +42,7 @@ Admission returns a typed outcome. `AlreadyKnown` is an empty result, `AlreadyCo
 
 ## Packages
 
-`Node::broadcast_package` submits an atomic package and accepts the members in any order. RPC `submitpackage` requires the child last, after its independent direct parents. It tries each transaction alone and keeps individual successes even if the child fails. The RPC retries the child and at least one parent together only if every rejection qualifies. Eligible reasons are a low relay fee, missing inputs, missing ephemeral spends, a mempool conflict, or a full pool.
+`Node::broadcast_package` submits an atomic package and accepts the members in any order. RPC `submitpackage` requires the child last, after its independent direct parents. It tries each transaction alone and keeps individual successes even if the child fails. The RPC retries the child and at least one parent together only if every rejection qualifies. Eligible reasons are a low relay fee, missing inputs, missing ephemeral spends, a package cluster refusal, a mempool conflict, or a full pool.
 
 Limits are 25 transactions and 404,000 weight units per package, with 400,000 as the per-transaction weight cap. Package rows are checked against resident wtxids so a witness change cannot slip through.
 

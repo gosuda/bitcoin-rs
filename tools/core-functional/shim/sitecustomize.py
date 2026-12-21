@@ -68,6 +68,8 @@ import warnings
 
 
 def _patch_wallet(wallet):
+    if os.environ.get("BITCOIN_RS_NO_WALLET_GENERATE_SHIM"):
+        return
     if getattr(wallet, "__bitcoin_rs_patched__", False):
         return
     original_generate = wallet.MiniWallet.generate

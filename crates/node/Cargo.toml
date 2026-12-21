@@ -36,8 +36,8 @@ kernel = ["bitcoin-rs-chain/kernel"]
 p2mr-pqsig = ["bitcoin-rs-consensus/p2mr-pqsig"]
 zmq = ["bitcoin-rs-wire/zmq"]
 silent-payments = ["bitcoin-rs-wire/silent-payments"]
-pool = ["bitcoin-rs-wire/pool", "dep:mio"]
-pool-sv2 = ["pool", "bitcoin-rs-wire/pool-sv2", "dep:windows-sys", "dep:zeroize"]
+pool = ["bitcoin-rs-wire/pool"]
+pool-sv2 = ["pool", "bitcoin-rs-wire/pool-sv2", "dep:mio", "dep:windows-sys", "dep:zeroize"]
 surrealkv = [
     "bitcoin-rs-storage/surrealkv",
     "bitcoin-rs-chain/surrealkv",

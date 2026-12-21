@@ -353,3 +353,50 @@ fn predict_input(input: &Input, vout: u32, role: Role) -> Option<InputWeightPred
         None
     }
 }
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use bitcoin::{Amount, ScriptBuf, Transaction, TxIn, absolute, transaction};
+    use sonic_rs::JsonValueTrait as _;
+
+    // API-02
+    #[test]
+    fn outputs_exceeding_known_inputs_keep_a_signed_fee_in_analysis_and_decode() {
+        let mut psbt = Psbt::from_unsigned_tx(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(10),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        })
+        .expect("unsigned transaction");
+        let key: bitcoin::secp256k1::PublicKey =
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                .parse()
+                .expect("generator");
+        psbt.inputs[0]
+            .bip32_derivation
+            .insert(key, Default::default());
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(9),
+            script_pubkey: ScriptBuf::new_p2wpkh(
+                &PublicKey::new(key).wpubkey_hash().expect("compressed"),
+            ),
+        });
+        let ctx = Arc::new(Context::new());
+        let params = json!([super::super::encode(&psbt)]);
+        let decoded = super::super::decode::decodepsbt(&ctx, &params).expect("decode");
+        assert_eq!(decoded["fee"].as_f64(), Some(-0.00000001));
+        let analysis = analyzepsbt(&ctx, &params).expect("analysis");
+        assert_eq!(analysis["next"].as_str(), Some("signer"));
+        assert_eq!(analysis["inputs"][0]["next"].as_str(), Some("signer"));
+        assert!(analysis.get("error").is_none());
+        assert_eq!(analysis["fee"].as_f64(), Some(-0.00000001));
+        assert_eq!(analysis["estimated_vsize"].as_u64(), Some(88));
+        assert_eq!(analysis["estimated_feerate"].as_f64(), Some(-0.00000012));
+    }
+}

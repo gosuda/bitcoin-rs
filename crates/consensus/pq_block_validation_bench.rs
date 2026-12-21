@@ -20,10 +20,11 @@ use bitcoin_rs_consensus::script::{
     Instruction, ScriptErrCode, ScriptError, VerifyFlags, instructions, opcode, push_data,
     witness_program,
 };
-use bitcoin_rs_consensus::verify_tx::BlockScriptCache;
+use bitcoin_rs_consensus::verify_tx::{
+    BlockScriptCache, verify_block_input_scripts_with_signature_cache,
+};
 use bitcoin_rs_consensus::{
     BlockView, ConsensusError, ScriptExecutionCache, ScriptStageTimings, ValidationEngine,
-    verify_block_input_scripts,
 };
 use falcon_signing::Falcon512;
 use pq_signing::{LeafSignature, SigningError, p2mr_leaf_sighash};
@@ -425,7 +426,16 @@ fn verify_block(
     view.set_resolved(vec![prevouts.iter().cloned().map(Some).collect()]);
     let mut timings = ScriptStageTimings::default();
     let started = Instant::now();
-    let result = verify_block_input_scripts(&mut view, 0, 0, FLAGS, &mut timings, &source, cache);
+    let result = verify_block_input_scripts_with_signature_cache(
+        &mut view,
+        0,
+        0,
+        FLAGS,
+        &mut timings,
+        &source,
+        cache,
+        None,
+    );
     let elapsed = started.elapsed();
     Ok(ScriptRun { result, elapsed })
 }
