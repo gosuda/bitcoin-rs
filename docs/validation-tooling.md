@@ -105,8 +105,13 @@ cargo test --locked -p bitcoin-rs-e2e --test suite reorg::
 
 ### Compare a recovered store with a clean replay
 
-Status: proposed test designs. None of the cases below is implemented or run;
-the `Implemented / tested` status of lane 8 does not cover them.
+Status: proposed test designs except where a row names existing coverage.
+Rows without such coverage are not implemented or run; the `Implemented / tested`
+status of lane 8 does not cover them. Two rows are already implemented:
+`crates/index/src/runtime.rs::tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs`
+covers query-capacity exhaustion, release and retry, and
+`crates/index/src/runtime.rs::cancelling_a_filter_read_leaves_other_readers_and_the_worker_live`
+covers cancellation of one of two filter readers.
 
 Use the [recovery procedure](#check-recovery-across-subsystems) on a copy of a
 disposable store. Keep a second copy for a clean replay. Record the branch hash,
@@ -150,8 +155,8 @@ the fault. A read can succeed before a write reaches stable storage.
 | Pause one capability during replay. Commit another block. | Read the affected and unaffected capabilities. Distinguish unavailable coverage from an empty result. Resume to the exact block hash and compare with a fresh build. |
 | Switch branches during export. Try to restore on both branches. | Check the identity of any completed bundle. Test a compatible receiver, a receiver with an off-chain base and one with a missing body. |
 | Enable the build feature first. Enable the optional tweak index in a separate run. | Compare disabled mode, partial restart coverage and a missing body with the capability settings in the [index guide](../crates/index/README.md#features). |
-| Exhaust query capacity at a matching tip. Release it and retry. | Compare the RPC error with a branch mismatch. Check that the retry returns the indexed row and releases its capacity. |
-| Wait for two filter subscriptions to become active. Cancel one reader. | Publish the requested block. Check cancellation of the first reader and delivery to the second. |
+| Exhaust query capacity at a matching tip. Release it and retry. Implemented: `tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs`. | Compare the RPC error with a branch mismatch. Check that the retry returns the indexed row and releases its capacity. |
+| Wait for two filter subscriptions to become active. Cancel one reader. Implemented: `cancelling_a_filter_read_leaves_other_readers_and_the_worker_live`. | Publish the requested block. Check cancellation of the first reader and delivery to the second. |
 | Retain a disconnected filter header. Add a sibling at the same height. | Request each block by full identity. Compare the active result, the retained result and the case where both copies have the same hash. |
 
 ## 9. External ecosystem compatibility matrix
