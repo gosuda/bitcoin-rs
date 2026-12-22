@@ -234,6 +234,8 @@ Owners:
 - A foreign format, an unversioned populated index, or a full reset claim MUST preserve the target rows and MUST NOT publish a reset intent through the link.
 - Backend open can run normal engine recovery and can change engine files.
 - The public worker-store open helpers MUST report `FullResetRequired` for a valid interrupted full reset claim. They do not own namespace removal. `IndexWriter::open` retains its in-store reset recovery.
+- Offline `rebuild-index` MUST acquire the data directory lock before it checks reset intent or opens a backend. It MUST retain the lock until the rebuild or refusal ends.
+- Proof: `tools/storage-convert/tests/rebuild_index.rs::rebuild_index_refuses_a_locked_data_dir_before_opening_backends` holds the lock, proves the existing rows and scratch state stay unchanged, and repeats the rebuild after release as the positive control.
 - Offline `rebuild-index` MUST refuse a pending startup reset intent before it opens a backend. The node owns completion of that reset.
 - Proof: `tools/storage-convert/src/rebuild.rs::pending_startup_reset_refuses_offline_rebuild_without_mutation`.
 - Offline `rebuild-index` MUST check the transaction Merkle commitment of each canonical block before it decodes positional undo for that block. If a commitment check fails during preflight, the tool MUST keep the existing index.
