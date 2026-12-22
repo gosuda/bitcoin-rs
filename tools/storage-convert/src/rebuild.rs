@@ -158,6 +158,7 @@ pub(crate) fn run_rebuild_index(
             datadir.display()
         )));
     }
+    let _lock = bitcoin_rs_storage::data_dir_lock::DataDirLock::acquire(datadir)?;
     read_datadir_epoch(datadir)?;
     let reset_intent = datadir.join(".txindex.reset");
     match std::fs::symlink_metadata(&reset_intent) {
