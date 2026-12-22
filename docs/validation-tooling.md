@@ -17,6 +17,7 @@ Per [ecosystem-compatibility](contracts/ecosystem-compatibility.md) (`ECO-02`, `
 | [USDT observability](#10-usdt--bpftrace-observability-validation) | ABI tested; live bpftrace runs recorded |
 | [Core functional suite](#11-core-functional-suite-against-the-node-binary) | Measured baseline: 8 pass / 5 skip / 33 fail of 46 selected |
 | [Divergence monitor](#12-out-of-process-divergence-monitor-against-live-core) | Implemented / tested |
+| [Local synchronization lifecycle](#13-local-synchronization-lifecycle-evidence) | Proposed local evidence |
 
 ## Check recovery across subsystems
 
@@ -58,50 +59,6 @@ scripts/run-p2p-core-interop.sh --bitcoind-command "$(scripts/install-bitcoind.s
 P2P_CORE_INTEROP_EVIDENCE=target/core-differential/evidence.json cargo test --locked -p bitcoin-rs-p2p --test suite core_interop_live:: -- --ignored
 ```
 Artifacts: CI retains `target/core-differential/*.log`, `evidence.json` in `core-differential-<run_attempt>` for 7 days.
-
-### Compare node progress with and without an interruption
-
-Use disposable regtest nodes. Keep the blocks, peer capabilities and starting
-hash fixed across the two runs. Use a barrier to confirm each pause. For a
-timeout, record the last completed operation and its owner. These proposed
-tests supplement the [synchronization evidence map](contracts/synchronization.md).
-A simulated peer or clock supplies local test evidence only.
-
-#### Startup, readiness and shutdown
-
-| Test condition | Observation and control |
-| --- | --- |
-| Bind two required listeners. Fail poll registration for the second. | Check the startup result. Reuse both addresses and reopen the data directory. Compare the checkpoint with the initial state. Serve a request on each listener in the control. |
-| After one successful RPC, inject a terminal listener error. Repeat with an interrupted accept. | Check the daemon outcome without a stop request. Check the reported cause and checkpoint. Serve a second request after the interrupted accept. |
-| Hold a required transaction index one tip behind. Catch up and then replace the tip at the same height. | After each sampler update, compare embedded readiness, the HTTP response and the gauge. Repeat with only the optional filter index behind. |
-| In a child process, fail signal thread creation after registration. | Check the error and the remaining registrations. Retry in the same child and deliver one signal. Run the case on each supported platform. |
-| Hold the admission lock and request shutdown. Confirm that the worker attempted to take that lock. | Check the latch before and after release. Use a control without contention to verify that the test can detect a missing wait. |
-| Drop the startup future before reply delivery. Separately drop a shutdown future before polling and after dispatch. | Check directory ownership and the number of checkpoint publications. Release a blocked publication after the caller leaves. |
-| Occupy the final bind address after genesis. Repeat with and without a saved fee history. | Compare the prior file or its absence after rollback. Free the address and verify that a clean run saves history with mempool persistence disabled. |
-| Park a producer and a core worker on separate gates. | Compare their absolute join deadlines. Record total elapsed time, the first failure and the checkpoint. Release both gates and verify that both workers exit. |
-| Wait for metrics accept to block. Trigger only the parent shutdown latch. | Check the worker before the explicit join. Repeat during backoff. In a live control, perform a scrape. |
-| Start with an event loop error. Then fail a metrics worker and close admission for recovery. | Compare the returned cause with the shutdown record. Check that secondary failures remain visible and the clean checkpoint did not advance. |
-
-#### Peer ownership, branch changes and observations
-
-| Test condition | Observation and control |
-| --- | --- |
-| Complete the ready exchange at equal heights. Fill the send queue and announce one known hash and one new hash. | Drain, free capacity and drain again without a new announcement. Count header requests. Repeat with known hashes only and with a replacement session. |
-| Make the test peer fail its first header or block write. Repeat with a deadline that already expired. | Check for the original write error before a tip timeout. Count writes past the deadline. In the control, check that a staged block is applied once. |
-| Stage a successor and pause a healthy owner. Expire a different owner in one run. | Compare the healthy request, retained bytes and repeated downloads. Resume and compare the committed hash and peer eligibility. |
-| Change the selected branch after an on-demand request. Deliver the old response and a missing-block reply in both orders. | Check the reservation for the new hash and the number of applications. Repeat on the original branch. |
-| Disable networking while another node advances. Reconnect without mining. | Compare the old and new hashes. Add a block to test continued progress. Keep networking off in a separate control. |
-| Split and rejoin the pinned reference network with filters enabled and disabled. | Stop mining at rejoin. Compare the winning hash on both nodes. Check the exact filter or the documented unavailable result. Keep the stage that timed out. |
-| Fail a dependent operation after the block commits. Repeat with a failure before commit. | Check admission in the first child. After restart, identify the parent of the next block. Count applications of the original block. |
-| Refuse the first epoch close during a branch switch. Permit the retry without another announcement. | Check the durable prefix before retry. Compare the final hash and remaining reservations with a successful first close. |
-| Fail subtree invalidation after a rejected block. Retry from a clean copy with storage available. | Distinguish an operational failure from a block verdict. Check the record for the block and its descendants. Compare the durable head. |
-| Connect three blocks above a durable genesis in an open epoch. Trigger a stall report. | Compare the connected height with the durable height before and after epoch close. |
-| Remove the only owner of a pending request. Run one scheduler pass without deliveries. | Compare pending count and bytes with the live reservations. Repeat with a second owner. Check the peak separately. |
-| Offer a peer that can serve headers but cannot supply the next body during initial download. | Record the reason for the idle request. Add a full peer. Compare the result with a local queue that has no capacity. |
-| During a reorg, allow exactly two eligible transactions by size. Reduce the budget by one byte. | Compare the truncation report, pool use and final chain. Exclude coinbase and transactions on the new branch. |
-| Replay fixed deliveries with a test clock. Delay local apply and peer delivery separately. | Compare scheduling order, repeated bytes, request depth and final hash. Keep the wire and memory budgets fixed. |
-| Delay the first body and stage small successors. Sample below, at and above the model horizon. | Continue to the configured production limit. Release the first body and drain. Repeat with larger bodies to exercise the byte limit. |
-| Leave one pending request and enough small staged bodies to fill the combined count budget. | Keep byte capacity available. Follow the [worked example](book/src/how/header-sync-and-block-download.md). Check that the pending request keeps its slot. |
 
 ## 2. Live Core block and transaction acceptance differential
 Tier: in-tree live-reference differential (in-repo `ProcessNode` drives both public RPCs; unmodified pinned Core is the behavioral oracle), not external-consumer verification. Contract: [core-differential](contracts/core-differential.md) (`CORE-04`). Owners: `e2e/tests/acceptance.rs`, `e2e::differential`, `ProcessNode`. Verifies identical accept/reject on regtest for coinbase-only blocks, bad merkle roots, multiple coinbases, short scriptSig, and excessive values. Also covers BIP34 height mismatches, MTP boundaries, mature/immature spends, duplicate inputs, overspends, and relative locktimes (`submitblock`, `testmempoolaccept`). Broader fuzzing/rule coverage is not implemented.
@@ -182,3 +139,48 @@ Tier: in-tree live-reference test (unmodified pinned Core is the witness), not e
 cargo test --locked -p bitcoin-rs-divergence-monitor --bin divergence-monitor
 cargo build --locked -p bitcoin-rs && BITCOIN_RS_REFERENCE_BITCOIND="$(scripts/install-bitcoind.sh --print-path)" cargo test --locked -p bitcoin-rs-divergence-monitor --test suite
 ```
+
+## 13. Local synchronization lifecycle evidence
+Tier: proposed in-tree local evidence; no externally verified evidence. Contract: [synchronization](contracts/synchronization.md). Owners: no implemented runner; each case stays a proposal for the synchronization test owner.
+
+Use disposable regtest nodes. Keep the blocks, peer capabilities and starting
+hash fixed across the two runs. Use a barrier to confirm each pause. For a
+timeout, record the last completed operation and its owner. These proposed
+tests supplement the [synchronization evidence map](contracts/synchronization.md).
+A simulated peer or clock supplies local test evidence only.
+
+### Startup, readiness and shutdown
+
+| Test condition | Observation and control |
+| --- | --- |
+| Bind two required listeners. Fail poll registration for the second. | Check the startup result. Reuse both addresses and reopen the data directory. Compare the checkpoint with the initial state. Serve a request on each listener in the control. |
+| After one successful RPC, inject a terminal listener error. Repeat with an interrupted accept. | Check the daemon outcome without a stop request. Check the reported cause and checkpoint. Serve a second request after the interrupted accept. |
+| Hold a required transaction index one tip behind. Catch up and then replace the tip at the same height. | After each sampler update, compare embedded readiness, the HTTP response and the gauge. Repeat with only the optional filter index behind. |
+| In a child process, fail signal thread creation after registration. | Check the error and the remaining registrations. Retry in the same child and deliver one signal. Run the case on each supported platform. |
+| Hold the admission lock and request shutdown. Confirm that the worker attempted to take that lock. | Check the latch before and after release. Use a control without contention to verify that the test can detect a missing wait. |
+| Drop the startup future before reply delivery. Separately drop a shutdown future before polling and after dispatch. | Check directory ownership and the number of checkpoint publications. Release a blocked publication after the caller leaves. |
+| Occupy the final bind address after genesis. Repeat with and without a saved fee history. | Compare the prior file or its absence after rollback. Free the address and verify that a clean run saves history with mempool persistence disabled. |
+| Park a producer and a core worker on separate gates. | Compare their absolute join deadlines. Record total elapsed time, the first failure and the checkpoint. Release both gates and verify that both workers exit. |
+| Wait for metrics accept to block. Trigger only the parent shutdown latch. | Check the worker before the explicit join. Repeat during backoff. In a live control, perform a scrape. |
+| Start with an event loop error. Then fail a metrics worker and close admission for recovery. | Compare the returned cause with the shutdown record. Check that secondary failures remain visible and the clean checkpoint did not advance. |
+
+### Peer ownership, branch changes and observations
+
+| Test condition | Observation and control |
+| --- | --- |
+| Complete the ready exchange at equal heights. Exhaust the shared outbound byte budget while keeping the peer session and its local send queue below their limits, then announce one known hash and one new hash. | Drain and check that the session stays live. Free shared capacity and drain again without a new announcement. Count header requests. Repeat with known hashes only and with a replacement session. |
+| Make the test peer fail its first header or block write. Repeat with a deadline that already expired. | Check for the original write error before a tip timeout. Count writes past the deadline. In the control, check that a staged block is applied once. |
+| Stage a successor and pause a healthy owner. Expire a different owner in one run. | Compare the healthy request, retained bytes and repeated downloads. Resume and compare the committed hash and peer eligibility. |
+| Change the selected branch after an on-demand request. Deliver the old response and a missing-block reply in both orders. | Check the reservation for the new hash and the number of applications. Repeat on the original branch. |
+| Disable networking while another node advances. Reconnect without mining. | Compare the old and new hashes. Add a block to test continued progress. Keep networking off in a separate control. |
+| Split and rejoin the pinned reference network with filters enabled and disabled. | Stop mining at rejoin. Compare the winning hash on both nodes. Check the exact filter or the documented unavailable result. Keep the stage that timed out. |
+| Fail a dependent operation after the block commits. Repeat with a failure before commit. | Check admission in the first child. After restart, identify the parent of the next block. Count applications of the original block. |
+| Refuse the first epoch close during a branch switch. Permit the retry without another announcement. | Check the durable prefix before retry. Compare the final hash and remaining reservations with a successful first close. |
+| Fail subtree invalidation after a rejected block. Retry from a clean copy with storage available. | Distinguish an operational failure from a block verdict. Check the root block rejection category, verify that descendants are invalidated without rejection entries, and compare the durable head. |
+| Connect three blocks above a durable genesis in an open epoch. Trigger a stall report. | Compare the connected height with the durable height before and after epoch close. |
+| Remove the only owner of a pending request. Run one scheduler pass without deliveries. | Compare pending count and bytes with the live reservations. Repeat with a second owner. Check the peak separately. |
+| Offer a peer that can serve headers but cannot supply the next body during initial download. | Record the reason for the idle request. Add a full peer. Compare the result with a local queue that has no capacity. |
+| During a reorg, allow exactly two eligible transactions by size. Reduce the budget by one byte. | Compare the truncation report, pool use and final chain. Exclude coinbase and transactions on the new branch. |
+| Replay fixed deliveries with a test clock. Delay local apply and peer delivery separately. | Compare scheduling order, repeated bytes, request depth and final hash. Keep the wire and memory budgets fixed. |
+| Delay the first body and stage small successors. Sample below, at and above the model horizon. | Continue to the configured production limit. Release the first body and drain. Repeat with larger bodies to exercise the byte limit. |
+| Leave one pending request and enough small staged bodies to fill the combined count budget. | Keep byte capacity available. Follow the [worked example](book/src/how/header-sync-and-block-download.md). Check that the pending request keeps its slot. |
