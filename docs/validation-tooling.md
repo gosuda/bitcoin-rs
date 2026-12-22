@@ -105,11 +105,13 @@ cargo test --locked -p bitcoin-rs-e2e --test suite reorg::
 
 ### Compare a recovered store with a clean replay
 
+Status: proposed test designs. None of the cases below is implemented or run;
+the `Implemented / tested` status of lane 8 does not cover them.
+
 Use the [recovery procedure](#check-recovery-across-subsystems) on a copy of a
 disposable store. Keep a second copy for a clean replay. Record the branch hash,
 the committed prefix and the [index coverage](contracts/indexing.md) for each
-copy. Select one case at a time. These are test designs. Use the applicable
-contract to judge the result.
+copy. Select one case at a time. Use the applicable contract to judge the result.
 
 For a storage error, also record which writes the caller could read before
 the fault. A read can succeed before a write reaches stable storage.
@@ -124,7 +126,7 @@ the fault. A read can succeed before a write reaches stable storage.
 | Fail marker retirement after a disconnect checkpoint. Start a recovery waiter during the digest. | Check the error, the retained marker and completion of the waiter. Reopen at the same head. Compare the marker with a successful retirement. |
 | Fail directory sync after a quarantine rename. Repeat for removal. | Retry the set and check the first record. Retry the clear with the file absent. Check quarantine before and after the successful sync. |
 | Delay checkpoint capture and digest in separate runs on the same database. | Measure the time that apply waits. Compare ordinary publication with marker recovery. Report the median and variance for each case. |
-| Have another process hold the node directory lock without opening a database. | Try a rebuild. Compare the store and scratch files with their initial contents. Release the lock and repeat. |
+| Have another process hold the node directory lock without opening a database. The rebuild path must acquire `DataDirLock` before checking reset intent or opening a backend. | Expect refusal before backend open. Compare the store and scratch files with their initial contents to prove no mutation. Release the lock and repeat the rebuild as the positive control. |
 | Give startup, rebuild and export the same noncanonical spelling of the current schema. | Compare the decisions and check for writes on refusal. Use the exact current marker as a positive control. Keep historical migration separate. |
 | Place an unrelated file in an existing scratch directory. Interrupt staging and then repeat with a cleanup error. | Check the unrelated file after both runs. Identify any remaining temporary files. Check that cleanup did not repeat a completed reset. |
 | Stop a rebuild before reset, after ingestion and before publication in separate runs. | Check the old generation before reset and the advertised coverage after reset. Complete a new rebuild. Compare rows and watermarks with replay. Check the original chainstate. |
