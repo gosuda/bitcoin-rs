@@ -39,8 +39,10 @@ job set.
 [CI](.github/workflows/ci.yml) runs on GitHub Actions with Depot runners.
 It checks pull requests from forks and this repository against any base,
 including stacked branches. A base change starts a new check. A title or
-description change alone does not cancel or replace it. The PR jobs in
-this workflow have a limit of 10 minutes each, excluding queue time.
+description change alone does not cancel or replace it. The timeout depends on the job.
+Use the `timeout-minutes` setting for that job in the linked workflow.
+The deployment job and the final CI gate have separate limits. Queue time
+is excluded.
 
 Run the Rust profiles locally with [`scripts/ci-pr.sh`](scripts/ci-pr.sh):
 

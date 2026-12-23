@@ -47,10 +47,12 @@ opening and legacy-format rebuild decisions live in `runtime/startup.rs`.
 Public paths and on-disk encodings do not depend on this layout.
 
 ## Features
-- `silent-payments`: experimental, stateless BIP352 v0 public tweak codec over
-  complete prevout scripts or a certified `BlockSpends`. No startup scan,
-  durable rows, wallet keys or network endpoints. See the
-  [feasibility note](../../docs/silent-payments.md).
+- `silent-payments` builds support for the experimental BIP352 public
+  tweak index. The runtime option is off by default. With
+  `--silent-payments`, the index worker saves rows and tracks coverage
+  with a separate watermark. See the [index contract](../../docs/contracts/indexing.md)
+  for reset behavior and the [setup guide](../../docs/silent-payments.md)
+  for retained history and startup requirements.
 - `surrealkv`: forwards the optional SurrealKV backend feature to `bitcoin-rs-storage`
 - `mdbx`: forwards the optional libmdbx backend feature to `bitcoin-rs-storage`
 - `test-seam`: exposes in-workspace test composition; production dependencies never enable it
