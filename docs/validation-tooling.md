@@ -104,6 +104,63 @@ cargo test --locked -p bitcoin-rs-chain --lib recovery_marker_order_tests && car
 cargo test --locked -p bitcoin-rs-storage --test suite durable_head_store::
 cargo test --locked -p bitcoin-rs-e2e --test suite reorg::
 ```
+
+### Compare a recovered store with a clean replay
+
+Status: proposed test designs except where a row names existing coverage.
+Rows without such coverage are not implemented or run; the `Implemented / tested`
+status of lane 8 does not cover them. Two rows are already implemented:
+`crates/index/src/runtime.rs::tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs`
+covers query-capacity exhaustion, release and retry, and
+`crates/index/src/runtime.rs::cancelling_a_filter_read_leaves_other_readers_and_the_worker_live`
+covers cancellation of one of two filter readers.
+
+Use the [recovery procedure](#check-recovery-across-subsystems) on a copy of a
+disposable store. Keep a second copy for a clean replay. Record the branch hash,
+the committed prefix and the [index coverage](contracts/indexing.md) for each
+copy. Select one case at a time. Use the applicable contract to judge the result.
+
+For a storage error, also record which writes the caller could read before
+the fault. A read can succeed before a write reaches stable storage.
+
+#### Files, checkpoints and offline tools
+
+| Test condition | Observation and control |
+| --- | --- |
+| Prune a rotated file. Let the batch become visible and fail its sync. | Run automatic reclamation. Simulate loss of the unsynced batch. Read every surviving locator. Repeat with a confirmed prune and check that the eligible file is gone. |
+| Use a file with blocks at heights 9 and 10. Set its recorded maximum to 9 and hold a lease at 10. | Read block 10 after the pass and after restart. Correct the maximum. Release the lease and advance the prune line before the control run. |
+| Create a checkpoint with a log to remove. Fail the sync of the image directory after removal. | Read `CURRENT` before restart. Compare the previous generation with the failed run. Reopen the new image only in the successful control. |
+| Fail marker retirement after a disconnect checkpoint. Start a recovery waiter during the digest. | Check the error, the retained marker and completion of the waiter. Reopen at the same head. Compare the marker with a successful retirement. |
+| Fail directory sync after a quarantine rename. Repeat for removal. | Retry the set and check the first record. Retry the clear with the file absent. Check quarantine before and after the successful sync. |
+| Delay checkpoint capture and digest in separate runs on the same database. | Measure the time that apply waits. Compare ordinary publication with marker recovery. Report the median and variance for each case. |
+| Have another process hold the node directory lock without opening a database. The rebuild path must acquire `DataDirLock` before checking reset intent or opening a backend. | Expect refusal before backend open. Compare the store and scratch files with their initial contents to prove no mutation. Release the lock and repeat the rebuild as the positive control. |
+| Give startup, rebuild and export the same noncanonical spelling of the current schema. | Compare the decisions and check for writes on refusal. Use the exact current marker as a positive control. Keep historical migration separate. |
+| Place an unrelated file in an existing scratch directory. Interrupt staging and then repeat with a cleanup error. | Check the unrelated file after both runs. Identify any remaining temporary files. Check that cleanup did not repeat a completed reset. |
+| Stop a rebuild before reset, after ingestion and before publication in separate runs. | Check the old generation before reset and the advertised coverage after reset. Complete a new rebuild. Compare rows and watermarks with replay. Check the original chainstate. |
+| Replay one archive with different file boundaries. Repeat with two damaged chunks. | Measure peak live input bytes. Compare coins and undo with replay. Check that the diagnostic identifies both chunks before any destination is published. |
+| Import a trusted snapshot and a validated chain at the same anchor. | Compare chain and index provenance separately. Repeat after chain validation and after an explicit index rebuild. |
+| Open a compatible store from a writer that predates the statistics row. Restore from below the head. | Compare the first totals with an independent scan. Extend one block and reopen. Check row identity against a current-writer control. |
+
+#### Index publication and queries
+
+| Test condition | Observation and control |
+| --- | --- |
+| Put an incomplete posting between valid rows. Try both seal paths. | Check the decode result, tail, descriptors and watermarks. Repair the row. Compare the complete history with a bulk build. |
+| Reopen with no markers, staging alone and a matching pair. Then shorten one marker or change one identity field. | Check the valid states twice. On refusal, compare the stored bytes with the state before recovery. |
+| Read a complete generation record through listing and query. Then truncate the key or value. | Compare the two decisions and the metadata after each read. Include a value with a complete coverage prefix and a missing suffix. |
+| Leave one ordinal available. Supply one new transaction, then two, in separate live and bulk runs. | Check publication and the reverse mapping. Repeat with a known transaction that needs no new ordinal. |
+| Stop a seal after ingestion. Prove that candidate rows exist before reopening. | Check that the old tail remains readable. Compare a new seal with a bulk build. Use a stop after commit to check retention of the new generation. |
+| Fail a coalescing write once before it persists and once after it persists. | Reopen twice. Check the complete source set or its replacement according to the stored commit. Compare history, spends and filters with replay. |
+| Page across repeated heights and posting chunks with a nonzero ordinal base. | Compare each page with the same slice of a full listing. Disable reverse seek and measure the probes. Inject a distinct I/O error and check its propagation. |
+| Use two adjacent oversized ordinals. Repeat at the row limit and one event above it. | Check chunk key order, event order and flags. Count distinct ordinals in each row that exceeds the limit. |
+| Stop a child before the durable batch and again in a separate run after the batch but before index publication. | Check the engine state before replay. Compare the recovered chain, history and filters with the allowed prefix. Repeat the read after a second restart. |
+| Pause one capability during replay. Commit another block. | Read the affected and unaffected capabilities. Distinguish unavailable coverage from an empty result. Resume to the exact block hash and compare with a fresh build. |
+| Switch branches during export. Try to restore on both branches. | Check the identity of any completed bundle. Test a compatible receiver, a receiver with an off-chain base and one with a missing body. |
+| Enable the build feature first. Enable the optional tweak index in a separate run. | Compare disabled mode, partial restart coverage and a missing body with the capability settings in the [index guide](../crates/index/README.md#features). |
+| Exhaust query capacity at a matching tip. Release it and retry. Implemented: `tweak_queries_require_opt_in_and_the_current_applied_branch_without_rereading_inputs`. | Compare the RPC error with a branch mismatch. Check that the retry returns the indexed row and releases its capacity. |
+| Wait for two filter subscriptions to become active. Cancel one reader. Implemented: `cancelling_a_filter_read_leaves_other_readers_and_the_worker_live`. | Publish the requested block. Check cancellation of the first reader and delivery to the second. |
+| Retain a disconnected filter header. Add a sibling at the same height. | Request each block by full identity. Compare the active result, the retained result and the case where both copies have the same hash. |
+
 ## 9. External ecosystem compatibility matrix
 Tier: strategic compatibility tracking. Contract/matrix: [ecosystem-compatibility](contracts/ecosystem-compatibility.md) (`ECO-08`), [api/ecosystem-compat.toml](api/ecosystem-compat.toml). Status: externally verified for P2P v1, BIP152, BIP157/158 (runner [tools/compact-filter-interop/README.md](../tools/compact-filter-interop/README.md)), and BIP324 v2. Partially compatible: peer lifecycle/address management, with deviations in P2P policy. Implemented: JSON-RPC, REST, ZMQ, Esplora API (Compose example [tools/btc-mempool-explorer/README.md](../tools/btc-mempool-explorer/README.md)), GetBlockTemplate, block submission, and USDT tracepoints. Experimental: [BIP352 Silent Payments](silent-payments.md), the regtest-only Stratum V2 adapter (no production qualification; [tools/stratum-sv2/README.md](../tools/stratum-sv2/README.md)), and the standalone LDK L1 adapter ([tools/ldk/README.md](../tools/ldk/README.md)). Intentionally unsupported: Core IPC adapters.
 
@@ -139,6 +196,40 @@ Tier: in-tree live-reference test (unmodified pinned Core is the witness), not e
 cargo test --locked -p bitcoin-rs-divergence-monitor --bin divergence-monitor
 cargo build --locked -p bitcoin-rs && BITCOIN_RS_REFERENCE_BITCOIND="$(scripts/install-bitcoind.sh --print-path)" cargo test --locked -p bitcoin-rs-divergence-monitor --test suite
 ```
+
+### Decide what a test run establishes
+
+Use a new directory for each attempt. Keep the command, revision, input
+identity and terminal status together. For [Core comparisons](contracts/core-differential.md),
+record the reference identity and client changes. A synthetic case checks
+the runner only. A live comparison needs the selected program and its result.
+
+The following controls help distinguish missing evidence from a measured
+failure. Keep each control separate from the reported reference run.
+
+#### Reference tests and artifacts
+
+| Test condition | Observation and control |
+| --- | --- |
+| Run a passing case. Fail cache creation before a second attempt under the same parent. Start two attempts on the same clock tick. | Identify each attempt by its own path. Compare the original report before and after the failure. Reject any result inherited from an earlier attempt. |
+| Omit the extraction stamp. Then omit each required identity field in turn. | Check the source tag and commit before qualifying a result. Keep a valid reference as the control. |
+| Pass one test name twice, with and without its suffix. Use one worker and then two. | Count distinct cases. Check log and temporary paths. Repeat with two different names. |
+| Run a required case that passes, fails or skips. Then omit it from the selection. | Compare the required set with the executed set. An all-skipped run supplies no passing comparison even when the shell returns success. |
+| Start a new process for each client adapter. Disable only that adapter. | Check wallet generation, RPC handling and shutdown waiting separately. Record each switch and the behavior it changed. |
+| Run the verifier on a capture. Select a passing test, a failing test and zero tests in separate runs. | Keep the capture result and verifier result separate. Check the positive case count. Retain the scoped logs without the node data directory. |
+| Run the check and measurement modes separately. Omit a required measurement artifact and then change the workload. | Use the [IBD comparison rules](contracts/ibd-performance.md). Check artifact completeness and input identity before comparing throughput. |
+| Build with and without the configured replay dependency. | Record whether the [strict replay target](lean/lakefile.lean) ran and its exit status. Keep compilation and replay results separate. |
+| Give archive replay a malformed block file and a missing mempool file. Repeat with an existing malformed mempool file. | Identify the input named by the first error. Correct only the mempool input and check that the block error is now visible. |
+
+#### Service continuity
+
+| Test condition | Observation and control |
+| --- | --- |
+| Report a healthy container after an unexpected restart. Repeat while the container is still starting. | Check the container identity and restart count at each phase. Compare with a clean start and an intentional stop and start. |
+| Create a non-genesis block and a known output. Restart, replace the pod and restore a stopped-volume archive in separate trials. | Check the block hash and the output in each trial. Use an empty volume as a negative control. Leave the stopped source unchanged. |
+| Let the service start on the last permitted poll. Repeat with a connection that stays refused. | Record the start and end of each phase. Check that the connection probe gets its own budget. Check the enclosing job limit in the [workflow](../.github/workflows/ci.yml). |
+| Hold a node guard while a monitor request reaches its deadline. Keep the monitor running. | Check the unresolved result and count state changes. Release the guard and check the final record. Repeat without delay. |
+| Restart the same receiver identity. Run a backend-only control after the same interval. | Record whether header and block delivery occurs; treat missing same-key I2P readmission as an unqualified failure until the known case is fixed. Vary one sender property at a time and report each [overlay backend](p2p-overlay-interop.md) separately. |
 
 ## 13. Local synchronization lifecycle evidence
 Tier: proposed in-tree local evidence; no externally verified evidence. Contract: [synchronization](contracts/synchronization.md). Owners: no implemented runner; each case stays a proposal for the synchronization test owner.
