@@ -18,6 +18,7 @@ Per [ecosystem-compatibility](contracts/ecosystem-compatibility.md) (`ECO-02`, `
 | [Core functional suite](#11-core-functional-suite-against-the-node-binary) | Measured baseline: 8 pass / 5 skip / 33 fail of 46 selected |
 | [Divergence monitor](#12-out-of-process-divergence-monitor-against-live-core) | Implemented / tested |
 | [Local synchronization lifecycle](#13-local-synchronization-lifecycle-evidence) | Proposed local evidence |
+| [Accounting and public-response lifecycle](#14-accounting-and-public-response-lifecycle-evidence) | Proposed local and interface evidence |
 
 ## Check recovery across subsystems
 
@@ -177,6 +178,7 @@ cat docs/api/ecosystem-compat.toml
 # CLN live cell with pinned artifacts; see docs/lightning-interop-matrix.md section 4 for the exact command
 timeout --signal=TERM --kill-after=30 900 bash scripts/verify-lightning-interop.sh --target cln --bitcoin-rs-bin <path-to-built-bitcoin-rs> --bitcoind-bin <path-to-bitcoin-core-31.1> --cln-bin <extract-dir>/usr/bin/lightningd --cln-release-archive <dir>/clightning-v26.06.9-Ubuntu-26.04-amd64.tar.xz --cln-library-path <dir>/libpq-probe/root/usr/lib/x86_64-linux-gnu
 ```
+
 ## 10. USDT / bpftrace observability validation
 Tier: in-tree probe ABI inspection; live bpftrace runs recorded. Docs: [tracing](tracing.md). Owners: `crates/consensus/probes.d`, `crates/consensus/sdt_notes_tests.rs`, `docs/tracing/smoke.bt` (from Core `contrib/tracing`). Verifies static USDT probe notes (`net`, `validation`, `mempool`) match Core probe ABI; live `bpftrace` runs are recorded in that document's Smoke test section with `net:*` and `validation:block_connected` fired and no mempool event delivery claimed, while BCC tracing remains planned.
 ```sh
@@ -275,3 +277,47 @@ A simulated peer or clock supplies local test evidence only.
 | Replay fixed deliveries with a test clock. Delay local apply and peer delivery separately. | Compare scheduling order, repeated bytes, request depth and final hash. Keep the wire and memory budgets fixed. |
 | Delay the first body and stage small successors. Sample below, at and above the model horizon. | Continue to the configured production limit. Release the first body and drain. Repeat with larger bodies to exercise the byte limit. |
 | Leave one pending request and enough small staged bodies to fill the combined count budget. | Keep byte capacity available. Follow the [worked example](book/src/how/header-sync-and-block-download.md). Check that the pending request keeps its slot. |
+## 14. Accounting and public-response lifecycle evidence
+Tier: proposed in-tree local and interface evidence; no externally verified evidence. Owners: no implemented runner; each case stays a proposal for the service or API owner. Contracts: [pool](contracts/pool.md), [mempool policy](contracts/mempool-policy.md), [external API](contracts/external-api.md).
+
+Use a disposable ledger and a regtest chain. Save the initial block hash and
+the case-specific block, transaction, share or PSBT identifier. Record when the ledger
+commits and when the client gets a reply. Use the [pool contract](contracts/pool.md)
+and [mempool policy](contracts/mempool-policy.md) to interpret the result.
+
+These cases describe proposed checks. For an interface comparison, get the
+pinned Bitcoin Core 31.1 product reference from the [reference set](contracts/reference-set.md).
+Record a difference against the [API contract](contracts/external-api.md)
+before proposing a change to a public response.
+
+### Ledger, mempool and template work
+
+| Test condition | Observation and control | Status |
+| --- | --- | --- |
+| Pause a block write after a share is recorded. Submit a stale parent through each pool protocol. | Check for a reply before and after durable completion. Count replies and ledger records. Send a separate rejection to verify that the session still works. | Unverified proposal from #2204 |
+| Keep one ledger write in flight. Exhaust the count and byte allowances in separate runs. | Attempt the same reservation while the write waits, after requeue and after completion. Check that the retry keeps its original charge exactly once. | Unverified proposal from #2204 |
+| Return an inconclusive result through the last permitted retry. Repeat with acceptance on the last retry. | Compare the final reply, outstanding waiters and available reservation capacity. Check that another maintenance pass does not repeat a completed submission. | Unverified proposal from #2204 |
+| Pause payout reconciliation at the write boundary. Set quarantine before release. | Compare the batch revision, balance and reservation. Clear quarantine and run reconciliation twice. Count the committed transitions. | Unverified proposal from #2204 |
+| Fail the last ledger write with both queues nonempty. | Check the primary error and both pending counts. Compare with a clean drain. Watch for ledger work after the worker is abandoned. | Unverified proposal from #2204 |
+| Start two sends of a local transaction and save before either completes. Fail both sends. | Restore into a fresh gateway and count pending entries. Repeat after one successful send and with a transaction from a peer. | Unverified proposal from #2204 |
+| Drain a second gateway from an observer of the first. Call back into the first with a full queue. | Check both event sequences and completion of the outer drain. Repeat with a caught observer panic. Check the next independent call on the same thread. | Unverified proposal from #2204 |
+| Expire the test clock while a restore snapshot returns. | Observe whether a confirmation read starts after expiry. Compare the result with a run that has time left and one with unavailable chain facts. | Unverified proposal from #2204 |
+| Use a missing chain fact, an oversized family and a bounded search that exhausts its attempts. | Compare the reported stop reason and number of attempts in each run. Keep the search budget fixed. | Unverified proposal from #2204 |
+| Pause an import after commit. Evict the entry through a separate mutation. | Compare the imported count with current membership. Repeat with a known entry and with a candidate that would displace a resident. | Unverified proposal from #2204 |
+| Pause shared template assembly. Attach two followers and cancel one. | Check the cancelled caller before releasing the producer. Compare the surviving reply with the shared template. Count selection passes. | Unverified proposal from #2204 |
+| Replay identical tip changes with and without membership churn. | Count completed template builds. Measure the delay from each tip change to the first usable job. Report worker wakes separately. | Unverified post-merge check A12 from #2163 |
+
+### RPC and REST comparisons
+
+| Test condition | Observation and control | Status |
+| --- | --- | --- |
+| Give the transaction index and the captured view different block hashes at the same height. | Check the transaction, block hash, time and confirmations as a unit. Repeat with the same hash. A retry must not attach metadata from a different occurrence. | Unverified proposal from #2204 |
+| Pause a mempool-aware output lookup after the pool read. Replace the tip with a different spend state. | Compare with both complete views and a retry. Check the stable result against REST. Repeat with the pool excluded. | Unverified proposal from #2204 |
+| Use a block with at least 500 bytes. Read the complete `/rest/blockpart/{hash}.bin` and `.hex` responses. | Compare them with the raw body and record status codes for JSON, an unknown hash and an oversized stored body. | Unverified proposal from #2204 |
+| Use the same hash with the documented `/rest/headers/{hash}.{format}` route and `count` query parameter. | Compare JSON, binary and hex results for the default, zero, maximum and one-above-maximum counts against the pinned reference count-before-hash request. | Unverified proposal from #2204 |
+| Read genesis and its first child through each verbose block and header interface. | Compare parent field presence and value across RPC and REST. Check the raw headers separately. | Unverified proposal from #2204 |
+| Use one block with a high version bit set. Read headers and both block representations. | Compare target width and coinbase fields with the reference. Check the transaction identifiers in the compact response. | Unverified proposal from #2204 |
+| Send a large PSBT through the HTTP listener using `utxoupdatepsbt` and feed its returned PSBT back to `utxoupdatepsbt` with the same descriptor/input. | Include the complete request envelope in the size. Compare metadata at the largest accepted size. Increase the encoded payload by one base64 quantum and record the error boundary. | Unverified proposal from #2204 |
+| Divide matching parent and output metadata between two PSBTs. Repeat with a one-satoshi difference. | Combine, decode and analyze the result. Record the first refusal or verify that every successful result is internally consistent. | Unverified proposal from #2204 |
+| Join the two PSBTs in both orders with shared proprietary and unknown keys. | Check key precedence with identical extended-key origins. Change one origin. Compare the errors in both orders. | Unverified proposal from #2204 |
+| Give the analysis and decode methods the same PSBT with nine satoshis in and ten out. | Compare the signed fee. Check the analysis role, error field and size estimate independently of transaction acceptance. | Complete post-merge check W10 from #2163; supersedes the earlier rejection proposal |
