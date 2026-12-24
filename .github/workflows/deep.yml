@@ -78,7 +78,9 @@ jobs:
         if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
           bash scripts/provision-ci-reference-fixtures.sh core
-          cargo nextest run --locked --no-fail-fast -p bitcoin-rs --no-default-features --features kernel
+          scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/bitcoin-rs-g17.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          BITCOIN_RS_G17_TARGET="$scratch/target" cargo nextest run --locked --no-fail-fast -p bitcoin-rs --no-default-features --features kernel
 
   # main-only lanes pinned to Rust 1.99.0.
   pinned:
