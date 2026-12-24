@@ -4,6 +4,7 @@
 
 The default build uses [Forge](../CONTRIBUTING.md#forge) with Rust 1.100.1.
 Install rustup, Bash, curl, tar and either `sha256sum` or `shasum`.
+On macOS, install the Xcode Command Line Tools.
 For the supported hosts and Cargo exceptions, see the [setup instructions](../CONTRIBUTING.md#forge).
 The workspace minimum is [Rust 1.99.0](policies/source-compatibility.md).
 
@@ -17,7 +18,8 @@ sudo apt-get install -y libboost-dev
 
 ## Build
 
-From the repository root, run `./forge setup` once. This installs Forge in the checkout.
+On a supported host, run `./forge setup` once from the repository root.
+On other hosts, skip setup and replace `./forge` with `cargo` in the commands below.
 Choose a build command from the table.
 
 | Lane | Command | Purpose |

@@ -54,7 +54,7 @@ Contents: [Install](#install) · [Quick start](#quick-start) · [Why bitcoin-rs]
 
 | Requirement | Details |
 | --- | --- |
-| Build tool | [Forge v0.2.3](https://github.com/0xtlt/forge/releases/tag/v0.2.3) with Rust 1.100.1 on Linux (x86-64 or Arm64 with glibc 2.39 or later) or Apple silicon. Install Bash, rustup, curl, tar and either sha256sum or shasum. See [setup and other hosts](CONTRIBUTING.md#forge). |
+| Build tool | [Forge v0.2.3](https://github.com/0xtlt/forge/releases/tag/v0.2.3) with Rust 1.100.1 on Linux (x86-64 or Arm64 with glibc 2.39 or later) or Apple silicon. Install Bash, rustup, curl, tar and either sha256sum or shasum. On macOS, install the Xcode Command Line Tools. |
 | Rust toolchain | `stable` with Rust 2024 edition support and workspace MSRV `1.99.0` ([`rust-toolchain.toml`](rust-toolchain.toml), [source compatibility policy](docs/policies/source-compatibility.md)) |
 | Default build (`zmq`) | C and C++ (C++17) compilers, `clang`, `libclang-dev`, `cmake`, and `ar` (`build-essential`, `clang`, `libclang-dev`, `cmake` on Debian/Ubuntu); RocksDB is the mandatory default storage engine, and ZeroMQ is compiled from bundled sources |
 | Minimal lane (`--no-default-features`) | Drops the bundled-ZeroMQ C++ build; RocksDB, secp256k1, and mimalloc still require C/C++ compilers, `clang`, `libclang-dev`, and `cmake` |
@@ -62,7 +62,7 @@ Contents: [Install](#install) · [Quick start](#quick-start) · [Why bitcoin-rs]
 
 ### Build from source
 
-Use the repository’s `./forge` command. It installs 0xtlt/forge in this checkout and uses Cargo for dependency resolution.
+On [supported hosts](CONTRIBUTING.md#forge), use the repository’s `./forge` command. It installs 0xtlt/forge in this checkout and uses Cargo for dependency resolution. On other hosts, skip setup and replace `./forge` with `cargo` in the build commands.
 
 ```sh
 git clone https://github.com/gosuda/bitcoin-rs.git

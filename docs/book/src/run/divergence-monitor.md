@@ -12,7 +12,8 @@ A reference node is a witness, not an authority. The monitor never moves your no
 
 The monitor refuses any URL with an `@` in it, such as `http://user:pass@host:8332`, and does not print that URL back. Credentials go only in auth files, so they never show up in the process list, the log, or the status output.
 
-Build it:
+On a [supported host](install.md#what-the-build-needs), run `./forge setup` once from the repository root.
+On other hosts, skip setup and replace `./forge` with `cargo` in the build command.
 
 ```sh
 ./forge build --locked --release -p bitcoin-rs-divergence-monitor

@@ -13,13 +13,15 @@ Archive replay answers requests for the headers in the archive. Synthetic replay
 
 ### Local and GitHub workflow stages
 
+The `check` and `smoke` stages require a [host that supports Forge](../../CONTRIBUTING.md#forge). Run `./forge setup` once from the repository root before you use those stages. The `measure` stage uses Cargo directly for comparisons with earlier measurements.
+
 ```bash
 scripts/ci-ibd.sh check
 scripts/ci-ibd.sh smoke
 TMPDIR=/var/tmp scripts/ci-ibd.sh measure
 ```
 
-The `IBD performance` workflow runs `check` on pull requests that touch the workflow itself, node binary, crates, workspace manifest or lockfile, Rust toolchain pin, `scripts/ci-setup.sh`, `scripts/ci-ibd.sh`, benchmark tools, benchmark documentation, or the IBD performance contract. The path list is in `.github/workflows/ibd-performance.yml`. All three stages are available on manual dispatch. `smoke` and `measure` write artifacts to `target/benchmarks/ibd` by default. Set `IBD_OUTPUT_DIR` to use another directory locally. To compare a measurement with a matched baseline, pass its JSON path as the second argument to `measure` locally or supply its workflow run ID on manual dispatch.
+The `IBD performance` workflow runs `check` on pull requests that touch the workflow itself, node binary, crates, workspace manifest or lockfile, Rust toolchain pin, `forge`, `scripts/ci-setup.sh`, `scripts/ci-ibd.sh`, benchmark tools, benchmark documentation, or the IBD performance contract. The path list is in `.github/workflows/ibd-performance.yml`. All three stages are available on manual dispatch. `smoke` and `measure` write artifacts to `target/benchmarks/ibd` by default. Set `IBD_OUTPUT_DIR` to use another directory locally. To compare a measurement with a matched baseline, pass its JSON path as the second argument to `measure` locally or supply its workflow run ID on manual dispatch.
 
 The Rust targets require the `ibd-bench` feature. The Python `run` command enables it when it builds the harness.
 

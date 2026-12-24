@@ -814,12 +814,16 @@ raw unshimmed reproductions under `results/raw-evidence*/`.
 
 ## Usage
 
+On a [supported host](../../CONTRIBUTING.md#forge), run `./forge setup` once
+from the repository root. On other hosts, skip setup and use `cargo` in
+place of `./forge` in step 2.
+
 ```sh
 # 1. Extract the pinned Core suite (idempotent; wipes and re-extracts)
 tools/core-functional/fetch-core-tests.sh --core-repo ~/git/bitcoin   # or: export BITCOIN_CORE_REPO=~/git/bitcoin
 
 # 2. Point at a built node binary
-cargo build --release --bin bitcoin-rs               # owned by other phases
+./forge build --locked --release --bin bitcoin-rs
 export BITCOIN_RS_BIN=$PWD/target/release/bitcoin-rs
 
 # 3. Run

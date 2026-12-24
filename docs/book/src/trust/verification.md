@@ -17,6 +17,8 @@ The contracts own the thresholds and the evidence records.
 
 ## Unit and property tests
 
+Before you run the Rust gates, follow the [build and test setup](../contribute/build-and-test.md#toolchain-and-build).
+
 [`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. In CI, `test-crates` runs as separate lanes for `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, and `wire`; locally, `storage` and `node-wire` remain group selectors that combine their old profiles. The script uses `./forge nextest run` when it is installed and falls back to `./forge test --no-fail-fast` otherwise.
 
 A test that carries a contract clause id above it appears in the generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md). The tag is the link between a rule and its proof. [Contracts and evidence](../contribute/contracts.md) explains the tag format.

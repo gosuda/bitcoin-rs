@@ -48,10 +48,12 @@ if [[ -z "${BITCOIN_RS_BIN:-}" ]]; then
     cat >&2 <<EOF
 run.sh: BITCOIN_RS_BIN is not set.
 
-Build (or locate) the bitcoin-rs node binary and export it, e.g.
-  ./forge build --release --bin bitcoin-rs
+From the repository root, run ./forge setup once on a supported host.
+On other hosts, skip setup and use cargo in place of ./forge.
+Build the node or use an existing binary. See tools/core-functional/README.md.
+  ./forge build --locked --release --bin bitcoin-rs
   export BITCOIN_RS_BIN="${REPO_ROOT}/target/release/bitcoin-rs"
-then re-run tools/core-functional/run.sh
+Then run tools/core-functional/run.sh again.
 EOF
     exit 2
 fi

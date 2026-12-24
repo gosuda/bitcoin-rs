@@ -4,7 +4,9 @@ Run the smallest gate that covers your change, then run the full gate before you
 
 ## Toolchain and build
 
-The workspace uses edition 2024. [`rust-toolchain.toml`](https://github.com/gosuda/bitcoin-rs/blob/main/rust-toolchain.toml) pins the stable channel with `rustfmt` and `clippy`, and a minimal profile. Cargo uses that toolchain. Run `./forge setup` in the repository root before you build or test. The [Forge launcher](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#forge) selects Rust 1.100.1 for its code generator.
+The workspace uses edition 2024. [`rust-toolchain.toml`](https://github.com/gosuda/bitcoin-rs/blob/main/rust-toolchain.toml) pins the stable channel with `rustfmt` and `clippy`, and a minimal profile. Cargo uses that toolchain.
+
+The Rust gates require a [host that supports Forge](../run/install.md#what-the-build-needs). On those hosts, run `./forge setup` once from the repository root. The [Forge launcher](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#forge) selects Rust 1.100.1 for its code generator. On other hosts, skip setup and replace `./forge` with `cargo` for individual builds and tests.
 
 The default build is kernel-free. `./forge build -p bitcoin-rs` uses the native Rust interpreter and links no C++ engine. The `kernel` feature compiles Bitcoin Core's engine in, and it needs `cmake` and `libboost-dev`. The feature is a capability, not a selection: `validation.engine` still chooses the engine at runtime, and `native` stays the default in every build.
 

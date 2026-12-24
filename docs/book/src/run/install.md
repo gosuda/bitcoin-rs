@@ -1,17 +1,21 @@
 # Install
 
-Build the default binary with `./forge build --locked --release -p bitcoin-rs`. The result is `target/release/bitcoin-rs`.
+The default build writes the binary to `target/release/bitcoin-rs`.
+On a [host that supports Forge](#what-the-build-needs), run these commands from the repository root.
 
 ```sh
 $ ./forge setup
 $ ./forge build --locked --release -p bitcoin-rs
 ```
 
+On other hosts, skip setup and run `cargo build --locked --release -p bitcoin-rs`.
+For the other build commands in this chapter, replace `./forge` with `cargo`.
+
 This chapter shows the commands but no build transcript. The transcripts in later chapters come from a binary built from the same source commit.
 
 ## What the build needs
 
-[Forge](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#forge) uses Rust 1.100.1 on Apple silicon and on Linux x86-64 or Arm64 with glibc 2.39 or later. Install rustup, Bash, curl, tar and either `sha256sum` or `shasum`. On other hosts, use `cargo` in place of `./forge` for the build. The minimum Rust version is 1.99.0. The policy is [source compatibility](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/source-compatibility.md).
+[Forge](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#forge) uses Rust 1.100.1 on Apple silicon and on Linux x86-64 or Arm64 with glibc 2.39 or later. Install rustup, Bash, curl, tar and either `sha256sum` or `shasum`. On macOS, install the Xcode Command Line Tools. The minimum Rust version is 1.99.0. The policy is [source compatibility](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/source-compatibility.md).
 
 The default build compiles bundled ZeroMQ and RocksDB from source. Install a C compiler, a C++17 compiler (`g++`), `clang`, `libclang-dev`, `cmake`, and `ar`; on Debian or Ubuntu that is `build-essential clang libclang-dev cmake`. You do not need system ZeroMQ headers, `pkg-config`, or `libsodium`.
 

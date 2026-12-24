@@ -17,7 +17,8 @@ This guide covers the development workflow, coding standards, and verification c
   owned by the
   [validation-default contract](docs/contracts/validation-default.md).
 
-From the repository root, install the tools for the local gates.
+The Rust gates need a [host that supports Forge](#forge). On those hosts,
+install the tools for the local gates from the repository root.
 
 ```sh
 rustup toolchain install stable --component rustfmt --component clippy
@@ -33,7 +34,7 @@ Use [`./forge`](forge) from the repository root. The command uses
 It never searches `PATH` for a command named `forge`.
 On x86-64 or Arm64 Linux with glibc 2.39 or later, or on Apple silicon,
 install Bash, rustup, curl, tar and either `sha256sum` or `shasum`.
-On macOS, install the Xcode command line tools.
+On macOS, install the Xcode Command Line Tools.
 
 Run `./forge setup` once per checkout and after a version change.
 The Forge backend requires Rust 1.100.1. If rustup does not have
@@ -58,7 +59,8 @@ Forge release cannot compile. Forge reports each retry. Set
 `FORGE_NO_LLVM_FALLBACK=1` to refuse retries there too. All other
 commands and hosts refuse retries.
 
-On other hosts, use Cargo explicitly with the same build and test arguments.
+If your host does not support Forge, skip setup. Use Cargo directly for
+individual commands such as `cargo build --locked --workspace`.
 The Bookworm images use Cargo because their glibc cannot run the Forge CLI.
 Rust 1.99.0 checks and dependency range checks keep their pinned compilers.
 Formatting, the contract index, dependency policy, fuzzing and formal tools
@@ -104,8 +106,8 @@ A failing profile stops its PR job. Other matrix jobs keep running.
 
 CI installs mold, Forge and cargo-nextest with
 `bash scripts/ci-setup.sh apt forge nextest`. The test lanes use
-`./forge nextest run` when cargo-nextest is available. Otherwise,
-the script runs `./forge test --no-fail-fast`.
+`./forge nextest run --locked --no-fail-fast` when cargo-nextest is available.
+Otherwise, the script runs `./forge test --locked --no-fail-fast`.
 
 `./forge test --workspace` and `./forge clippy --workspace` also enable the
 library defaults, which are now kernel-free (the `kernel` feature is an opt-in

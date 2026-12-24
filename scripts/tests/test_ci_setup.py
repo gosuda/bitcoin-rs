@@ -242,10 +242,13 @@ class CiSetupTests(unittest.TestCase):
         self.shared_original = SHARED_CHANGED.read_bytes() if SHARED_CHANGED.exists() else None
         self.addCleanup(self._drop_shared_changed)
 
-    def test_forge_rejects_a_bad_download_before_extraction(self):
+    def _forge_setup(self, glibc):
         shutil.copy2(REPO_ROOT / "forge", self.root / "forge")
         for name, body in {
+            "uname": "echo Linux",
+            "getconf": 'echo "glibc $TEST_GLIBC"',
             "rustup": """
+                touch rustup-started
                 case "$1" in
                     which) [ "${RUSTUP_AUTO_INSTALL:-1}" = 0 ] || touch global-install; exit 1 ;;
                     toolchain) [ "${RUSTUP_HOME:-}" = "$PWD/.forge/rustup" ] || touch global-install ;;
@@ -268,13 +271,22 @@ class CiSetupTests(unittest.TestCase):
             stub = self.bin / name
             stub.write_text("#!/bin/sh\nset -e\n" + body + "\n")
             stub.chmod(0o755)
-        run = subprocess.run(
+        return subprocess.run(
             ["bash", str(SCRIPT), "forge"],
             cwd=self.root,
-            env=self.base_env,
+            env=dict(self.base_env, TEST_GLIBC=glibc),
             capture_output=True,
             timeout=5,
         )
+
+    def test_forge_rejects_bookworm_before_installing_tools(self):
+        run = self._forge_setup("2.36")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse((self.root / "rustup-started").exists())
+        self.assertFalse((self.root / "downloaded").exists())
+
+    def test_forge_rejects_a_bad_download_before_extraction(self):
+        run = self._forge_setup("2.39")
         self.assertTrue((self.root / "downloaded").exists(), run.stderr)
         self.assertNotEqual(run.returncode, 0)
         self.assertFalse((self.root / "extracted").exists())

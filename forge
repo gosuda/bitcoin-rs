@@ -3,6 +3,14 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd)
 version=v0.2.3
+if [[ $(uname -s) == Linux ]]; then
+  if ! libc=$(getconf GNU_LIBC_VERSION) || [[ ! $libc =~ ^glibc\ ([0-9]+)\.([0-9]+)$ ]] ||
+     (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 39) )); then
+    echo "This checkout supports Forge $version on Linux with glibc 2.39 or later. Use Cargo directly on this host." >&2
+    exit 1
+  fi
+fi
+
 export RUSTUP_TOOLCHAIN=1.100.1 RUSTUP_AUTO_INSTALL=0
 if [[ -d $root/.forge/rustup ]] || ! rustup which --toolchain "$RUSTUP_TOOLCHAIN" cargo-clippy >/dev/null 2>&1; then
   export RUSTUP_HOME="$root/.forge/rustup"

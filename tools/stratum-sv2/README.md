@@ -25,7 +25,7 @@ docker compose -f tools/stratum-sv2/compose.yaml logs -f template-provider pool
 docker compose -f tools/stratum-sv2/compose.yaml down --timeout 30
 ```
 
-The provider builds from the repository root with Rust 1.100.0 and the standalone
+The provider image builds from the repository root with Rust 1.100.0 and the standalone
 lockfile. It uses native validation and RocksDB, and stores its regtest node in
 the existing `bitcoin-rs-data` volume. Do not run the previous separate node
 against that volume concurrently. No volume is reset by startup or shutdown.
@@ -45,7 +45,10 @@ upstream shutdown does not handle SIGTERM; Compose can kill those device
 processes after its timeout. The embedded provider handles SIGINT and joins
 its node workers before exiting.
 
-For a local build, run [Forge setup](../../CONTRIBUTING.md#forge) in the repository root. Then start the provider.
+On a [supported host](../../CONTRIBUTING.md#forge), run `./forge setup` once
+from the repository root. On other hosts, skip setup and replace `./forge`
+with `cargo` in the local build and test commands.
+To start the provider, run the following command.
 
 ```sh
 ./forge run --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml
