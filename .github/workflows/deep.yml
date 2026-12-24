@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: bash scripts/ci-setup.sh apt nextest corpus
+      - run: bash scripts/ci-setup.sh apt forge nextest corpus
       - run: bash scripts/provision-ci-reference-fixtures.sh core
       - run: ./scripts/ci-pr.sh ${{ matrix.lane }}
 
@@ -54,31 +54,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: bash scripts/ci-setup.sh apt nextest
+      - run: bash scripts/ci-setup.sh apt forge nextest
       - if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: bash scripts/ci-setup.sh corpus
       - name: Consensus kernel clippy
-        run: cargo clippy --locked -p bitcoin-rs-consensus --all-targets --features kernel -- -D warnings
+        run: ./forge clippy --locked -p bitcoin-rs-consensus --all-targets --features kernel -- -D warnings
       - name: Full-node kernel clippy
-        run: cargo clippy --locked -p bitcoin-rs --all-targets --no-default-features --features kernel -- -D warnings
+        run: ./forge clippy --locked -p bitcoin-rs --all-targets --no-default-features --features kernel -- -D warnings
       - name: Kernel oracle parity tests (merge gate)
         if: github.event_name == 'merge_group'
         run: |
-          cargo test --locked -p bitcoin-rs-consensus --features kernel --lib
-          cargo test --locked -p bitcoin-rs-consensus --features kernel --test suite -- shared_sighash:: overhaul_parse_parity:: kernel_block_parity:: kernel_boundary_parity:: kernel_vector_parity:: core_vectors::
+          ./forge test --locked -p bitcoin-rs-consensus --features kernel --lib
+          ./forge test --locked -p bitcoin-rs-consensus --features kernel --test suite -- shared_sighash:: overhaul_parse_parity:: kernel_block_parity:: kernel_boundary_parity:: kernel_vector_parity:: core_vectors::
       - name: Kernel consensus tests incl. ignored vectors (main)
         if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           BITCOIN_RS_FUZZ_CORPUS: /tmp/fuzz-corpus/corpus
-        run: cargo test --locked -p bitcoin-rs-consensus --features kernel --no-fail-fast -- --include-ignored
+        run: ./forge test --locked -p bitcoin-rs-consensus --features kernel --no-fail-fast -- --include-ignored
       - name: Node kernel clippy (main)
         if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        run: cargo clippy --locked -p bitcoin-rs-node --all-targets --features kernel -- -D warnings
+        run: ./forge clippy --locked -p bitcoin-rs-node --all-targets --features kernel -- -D warnings
       - name: Full-node binary tests (main)
         if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
           bash scripts/provision-ci-reference-fixtures.sh core
-          cargo nextest run --locked --no-fail-fast -p bitcoin-rs --no-default-features --features kernel
+          ./forge nextest run --locked --no-fail-fast -p bitcoin-rs --no-default-features --features kernel
 
   # main-only lanes pinned to Rust 1.99.0.
   pinned:

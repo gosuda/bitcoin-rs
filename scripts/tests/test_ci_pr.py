@@ -15,8 +15,8 @@ class ConsumerTargetTests(unittest.TestCase):
             shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
             scratch = root / "relative tmp"
             scratch.mkdir()
-            cargo = root / "cargo"
-            cargo.write_text(
+            forge = root / "forge"
+            forge.write_text(
                 '#!/bin/sh\n'
                 'if [ -n "${BITCOIN_RS_G17_TARGET:-}" ]; then\n'
                 '  mkdir "$BITCOIN_RS_G17_TARGET" || exit 1\n'
@@ -24,7 +24,7 @@ class ConsumerTargetTests(unittest.TestCase):
                 '  exit "$RESULT"\n'
                 'fi\n'
             )
-            cargo.chmod(0o755)
+            forge.chmod(0o755)
             for lane in ("test-binary", "test-workspace"):
                 for code in (0, 1):
                     with self.subTest(lane=lane, code=code):

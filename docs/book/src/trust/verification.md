@@ -17,7 +17,7 @@ The contracts own the thresholds and the evidence records.
 
 ## Unit and property tests
 
-[`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. In CI, `test-crates` runs as separate lanes for `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, and `wire`; locally, `storage` and `node-wire` remain group selectors that combine their old profiles. The script uses `cargo nextest` when it is installed and falls back to `cargo test --no-fail-fast` otherwise.
+[`scripts/ci-pr.sh`](https://github.com/gosuda/bitcoin-rs/blob/main/scripts/ci-pr.sh) composes the test lanes. `test-crates` runs the library suites, `test-binary` runs the node binary suite, and `test-workspace` runs the workspace level. `./scripts/ci-pr.sh test` runs all three in that order. In CI, `test-crates` runs as separate lanes for `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, and `wire`; locally, `storage` and `node-wire` remain group selectors that combine their old profiles. The script uses `./forge nextest run` when it is installed and falls back to `./forge test --no-fail-fast` otherwise.
 
 A test that carries a contract clause id above it appears in the generated [evidence index](https://github.com/gosuda/bitcoin-rs/blob/main/docs/contracts/evidence-index.md). The tag is the link between a rule and its proof. [Contracts and evidence](../contribute/contracts.md) explains the tag format.
 
@@ -54,7 +54,7 @@ Fuzz builds enable AddressSanitizer, value profiling, debug assertions, and inte
 The corpus verdict gate is separate from a live campaign:
 
 ```
-BITCOIN_RS_FUZZ_CORPUS=../bitcoin-rs-fuzz-corpus/corpus cargo test --locked -p bitcoin-rs-consensus --test suite differential::
+BITCOIN_RS_FUZZ_CORPUS=../bitcoin-rs-fuzz-corpus/corpus ./forge test --locked -p bitcoin-rs-consensus --test suite differential::
 ```
 
 When the corpus directory is absent the gate skips with a notice. When `verdicts.json` is absent it degrades to the verdict-shape check and reports the downgrade. A seed that decodes to neither `accepted` nor `rejected:<kind>` fails the gate.
@@ -102,7 +102,7 @@ The tool pins are Apalache 0.62.4, its release archive, and the JAR digest. Prov
 The in-process oracle compares the native interpreter with Bitcoin Core's C++ engine on named fixtures:
 
 ```
-cargo test --locked -p bitcoin-rs-consensus --features kernel --test suite -- kernel_block_parity:: kernel_boundary_parity:: kernel_vector_parity:: --nocapture
+./forge test --locked -p bitcoin-rs-consensus --features kernel --test suite -- kernel_block_parity:: kernel_boundary_parity:: kernel_vector_parity:: --nocapture
 ```
 
 [`docs/validation-tooling.md`](https://github.com/gosuda/bitcoin-rs/blob/main/docs/validation-tooling.md) owns the lane and its prerequisites. It needs `cmake`, `libboost-dev`, and a C++ toolchain. The comparison covers six mainnet fixtures and synthetic consensus limits. It does not run the full Core corpus, and the vector test excludes `BADTX` rows that fail before script verification.

@@ -41,15 +41,15 @@ campaign=( "$python_bin" tools/benchmark-campaign/ibd_bench.py )
 case "$1" in
   check)
     "$python_bin" -m unittest discover -s tools/benchmark-campaign -p 'test_*.py' -v
-    cargo test "${bench_args[@]}" --bench evidence
-    cargo clippy "${bench_args[@]}" --bench evidence --bench sync_pipeline -- -D warnings
-    cargo clippy --locked -p bitcoin-rs --no-default-features --features ibd-bench \
+    ./forge test "${bench_args[@]}" --bench evidence
+    ./forge clippy "${bench_args[@]}" --bench evidence --bench sync_pipeline -- -D warnings
+    ./forge clippy --locked -p bitcoin-rs --no-default-features --features ibd-bench \
       --bin bitcoin-rs -- -D warnings
     ;;
   smoke)
-    cargo test "${bench_args[@]}" --bench sync_pipeline -- --smoke \
+    ./forge test "${bench_args[@]}" --bench sync_pipeline -- --smoke \
       --output "$output_dir/smoke.json"
-    cargo test "${bench_args[@]}" --bench sync_pipeline -- --mode window-attribution \
+    ./forge test "${bench_args[@]}" --bench sync_pipeline -- --mode window-attribution \
       --arm control --output "$output_dir/smoke-window.json"
     ;;
   measure)

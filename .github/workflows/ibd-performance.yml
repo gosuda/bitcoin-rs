@@ -10,6 +10,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - forge
       - scripts/ci-setup.sh
       - docs/benchmarks/**
       - docs/contracts/ibd-performance.md
@@ -53,6 +54,8 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/ci-setup.sh apt
+      - if: env.IBD_STAGE != 'measure'
+        run: ./forge setup
       - name: Download baseline evidence
         if: github.event_name == 'workflow_dispatch' && inputs.stage == 'measure' && inputs.baseline_run_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

@@ -17,18 +17,54 @@ This guide covers the development workflow, coding standards, and verification c
   owned by the
   [validation-default contract](docs/contracts/validation-default.md).
 
-From the repository root, install and select stable:
+From the repository root, install the tools for the local gates.
 
 ```sh
 rustup toolchain install stable --component rustfmt --component clippy
-rustup override set stable
+./forge setup
 cargo install --locked cargo-deny
-cargo install --locked cargo-nextest --version 0.9.154  # optional; ci-pr.sh falls back to cargo test
+cargo install --locked cargo-nextest --version 0.9.154  # optional; ci-pr.sh can use ./forge test
 ```
 
-[`rust-toolchain.toml`](rust-toolchain.toml), CI, pre-commit hooks, and the
-local commands above all select stable. Explicit `+nightly` commands below are
-limited to checks that require nightly Rust.
+### Forge
+
+Use [`./forge`](forge) from the repository root. The command uses
+[0xtlt/forge](https://github.com/0xtlt/forge/releases/tag/v0.2.3) and Cargo.
+It never searches `PATH` for a command named `forge`.
+On x86-64 or Arm64 Linux with glibc 2.39 or later, or on Apple silicon,
+install Bash, rustup, curl, tar and either `sha256sum` or `shasum`.
+On macOS, install the Xcode command line tools.
+
+Run `./forge setup` once per checkout and after a version change.
+The Forge backend requires Rust 1.100.1. If rustup does not have
+that toolchain with Clippy, setup installs both in `.forge/rustup`.
+Setup compares the release archive with
+the SHA-256 in `./forge` before it extracts the tools into `.forge/`.
+It leaves the Rust default and the shell path unchanged.
+
+Use `./forge build --locked --workspace` for a normal build.
+For an offline build, first run `./forge fetch --locked` with
+network access. Then run `./forge build --frozen --workspace`.
+Forge puts intermediate files in `target/forge-build` by default and
+keeps the usual binary paths. If you set a custom target or build directory,
+use a separate one for each compiler. Direct builds disable the shared
+store, native cache and replay. Nextest uses the store in this checkout
+because Forge cannot forward `--no-store` to that plugin.
+
+On Apple silicon, Forge can retry individual crates with LLVM for
+`test`, `nextest` and the `pq_block_validation` gate under the test profile.
+The test suites and that benchmark use NEON instructions that this
+Forge release cannot compile. Forge reports each retry. Set
+`FORGE_NO_LLVM_FALLBACK=1` to refuse retries there too. All other
+commands and hosts refuse retries.
+
+On other hosts, use Cargo explicitly with the same build and test arguments.
+The Bookworm images use Cargo because their glibc cannot run the Forge CLI.
+Rust 1.99.0 checks and dependency range checks keep their pinned compilers.
+Formatting, the contract index, dependency policy, fuzzing and formal tools
+use Cargo directly. The IBD measurement campaign keeps its Cargo compiler
+for comparisons with existing measurements. The repository toolchain for
+Cargo remains [stable](rust-toolchain.toml).
 
 Start with the affected package or test while developing, then run the
 applicable CI checks before submitting. The workflow files define the complete
@@ -66,13 +102,12 @@ Use `storage` to run `storage-engine` and `index` together, or `node-wire`
 to run `node` and `wire`. Omit the selector to run all six.
 A failing profile stops its PR job. Other matrix jobs keep running.
 
-In CI the test lanes run under cargo-nextest's pooled scheduler and link
-with mold (`bash scripts/ci-setup.sh apt nextest` installs both: `apt`
-provides mold and `nextest` fetches the pinned cargo-nextest); where
-nextest is not installed the script falls back to `cargo test --no-fail-fast`,
-so local runs and hooks need no extra tooling.
+CI installs mold, Forge and cargo-nextest with
+`bash scripts/ci-setup.sh apt forge nextest`. The test lanes use
+`./forge nextest run` when cargo-nextest is available. Otherwise,
+the script runs `./forge test --no-fail-fast`.
 
-Plain `cargo test --workspace` and `cargo clippy --workspace` also enable the
+`./forge test --workspace` and `./forge clippy --workspace` also enable the
 library defaults, which are now kernel-free (the `kernel` feature is an opt-in
 capability; the engine a run uses is `validation.engine` at runtime), so plain
 workspace commands need no kernel toolchain. The script passes the kernel-free
@@ -175,24 +210,24 @@ Compiles with the mandatory default RocksDB storage engine and the
 `libbitcoinkernel` verification oracle (requires `cmake` and `libboost-dev`):
 
 ```sh
-cargo test -p bitcoin-rs --no-fail-fast \
+./forge test -p bitcoin-rs --no-fail-fast \
   --features "kernel"
 
-cargo clippy -p bitcoin-rs --all-targets \
+./forge clippy -p bitcoin-rs --all-targets \
   --features "kernel" -- -D warnings
 
-cargo clippy -p bitcoin-rs-node --all-targets --features kernel -- -D warnings
-cargo clippy -p bitcoin-rs-consensus --all-targets --features kernel -- -D warnings
+./forge clippy -p bitcoin-rs-node --all-targets --features kernel -- -D warnings
+./forge clippy -p bitcoin-rs-consensus --all-targets --features kernel -- -D warnings
 ```
 
 ### Consensus test vectors and parity gate
 
 ```sh
 # Run deterministic consensus vectors
-cargo test -p bitcoin-rs-consensus --no-fail-fast -- --include-ignored
+./forge test -p bitcoin-rs-consensus --no-fail-fast -- --include-ignored
 
 # Run differential kernel parity verification (requires kernel feature)
-cargo test -p bitcoin-rs-consensus --features kernel \
+./forge test -p bitcoin-rs-consensus --features kernel \
   --test suite -- kernel_block_parity:: kernel_boundary_parity:: kernel_vector_parity:: --nocapture
 ```
 
@@ -253,7 +288,7 @@ Live observable-behavior check against a pinned Core 31.1 `bitcoind`
 reproduction details in [`docs/validation-tooling.md`](docs/validation-tooling.md#1-live-bitcoin-core-p2p-and-chain-identity-differential)):
 
 ```sh
-cargo build --locked -p bitcoin-rs --profile quickstart --features zmq
+./forge build --locked -p bitcoin-rs --profile quickstart --features zmq
 scripts/run-p2p-core-interop.sh \
   --bitcoind-command "$(scripts/install-bitcoind.sh --print-path)" \
   --bitcoin-rs-command target/quickstart/bitcoin-rs

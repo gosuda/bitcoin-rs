@@ -45,10 +45,10 @@ upstream shutdown does not handle SIGTERM; Compose can kill those device
 processes after its timeout. The embedded provider handles SIGINT and joins
 its node workers before exiting.
 
-For a local build without Docker:
+For a local build, run [Forge setup](../../CONTRIBUTING.md#forge) in the repository root. Then start the provider.
 
 ```sh
-cargo run --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml
+./forge run --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml
 ```
 
 Configuration: `TP_LISTEN` (default `0.0.0.0:8442`), `TP_PRIVATE_KEY_HEX`,
@@ -125,8 +125,8 @@ microseconds, canonical submission results, and the resulting applied height.
 ## Validation and measurement
 
 ```sh
-cargo test --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml
-cargo clippy --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml --all-targets -- -D warnings
+./forge test --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml
+./forge clippy --locked --manifest-path tools/stratum-sv2/template-provider/Cargo.toml --all-targets -- -D warnings
 ```
 
 The public-Node test uses a real datadir without a mock or test feature. It

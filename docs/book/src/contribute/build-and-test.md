@@ -4,9 +4,9 @@ Run the smallest gate that covers your change, then run the full gate before you
 
 ## Toolchain and build
 
-The workspace uses edition 2024. [`rust-toolchain.toml`](https://github.com/gosuda/bitcoin-rs/blob/main/rust-toolchain.toml) pins the stable channel with `rustfmt` and `clippy`, and a minimal profile. Running `cargo` from the repository root selects that toolchain.
+The workspace uses edition 2024. [`rust-toolchain.toml`](https://github.com/gosuda/bitcoin-rs/blob/main/rust-toolchain.toml) pins the stable channel with `rustfmt` and `clippy`, and a minimal profile. Cargo uses that toolchain. Run `./forge setup` in the repository root before you build or test. The [Forge launcher](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#forge) selects Rust 1.100.1 for its code generator.
 
-The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Rust interpreter and links no C++ engine. The `kernel` feature compiles Bitcoin Core's engine in, and it needs `cmake` and `libboost-dev`. The feature is a capability, not a selection: `validation.engine` still chooses the engine at runtime, and `native` stays the default in every build.
+The default build is kernel-free. `./forge build -p bitcoin-rs` uses the native Rust interpreter and links no C++ engine. The `kernel` feature compiles Bitcoin Core's engine in, and it needs `cmake` and `libboost-dev`. The feature is a capability, not a selection: `validation.engine` still chooses the engine at runtime, and `native` stays the default in every build.
 
 ## The gates
 
@@ -15,7 +15,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 | Subcommand | What it runs |
 | :--- | :--- |
 | `fmt` | `cargo fmt --all -- --check` |
-| `clippy [lane]` | Kernel-free clippy profiles (`all`, `services`, `node-runtime`) with a production cargo check of the `bitcoin-rs` binary in `services` |
+| `clippy [lane]` | Kernel-free clippy profiles (`all`, `services`, `node-runtime`) with a production `./forge check` of the `bitcoin-rs` binary in `services` |
 | `test-crates [lane]` | Library test lanes (`all`, `silent-payments`, `storage-engine`, `index`, `consensus-chain`, `node`, `wire`); local groups `storage` and `node-wire` run the storage and index pair or the node and wire pair |
 | `test-binary` | Node binary test lane |
 | `test-workspace` | Workspace test lane |
@@ -31,7 +31,7 @@ The default build is kernel-free. `cargo build -p bitcoin-rs` uses the native Ru
 
 The Clippy checks split into lanes: `services` and `node-runtime`. Run both by default or select one by name. The `services` lane runs clippy over the workspace except `bitcoin-rs`, `bitcoin-rs-node`, `bitcoin-rs-consensus`, `bitcoin-rs-chain`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p`, with the `silent-payments` and `zmq` features of `bitcoin-rs-wire` enabled, then checks `bitcoin-rs-chain` natively, checks `bitcoin-rs-node` with `zmq`, `silent-payments`, and `p2mr-pqsig`, and adds a production check of the `bitcoin-rs` binary. The `node-runtime` lane checks `bitcoin-rs`, `bitcoin-rs-e2e`, and `bitcoin-rs-p2p` directly, runs the `bitcoin-rs` process suite with default features, and checks `bitcoin-rs-consensus` with native and `p2mr-pqsig` features. Keeping the syn host-feature graphs in separate jobs avoids building RocksDB twice in one job. A clippy run over only the workspace misses those per-crate feature sets.
 
-CI passes the individual `test-crates` selectors `storage-engine`, `index`, `node`, and `wire` alongside `silent-payments` and `consensus-chain`; locally, `storage` still combines the `storage-engine` and `index` profiles, and `node-wire` still combines the `node` and `wire` profiles. The test lanes use `cargo nextest` when it is installed and fall back to `cargo test --no-fail-fast` without it. The two runners are not identical in coverage: `cargo nextest` does not run doctests, while the `cargo test` fallback in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
+CI passes the individual `test-crates` selectors `storage-engine`, `index`, `node`, and `wire` alongside `silent-payments` and `consensus-chain`; locally, `storage` still combines the `storage-engine` and `index` profiles, and `node-wire` still combines the `node` and `wire` profiles. The test lanes use `./forge nextest` when it is installed and fall back to `./forge test --no-fail-fast` without it. The two runners are not identical in coverage: `./forge nextest` does not run doctests, while `./forge test` in `test-workspace` runs library doctests such as the `compile_fail` examples in `crates/storage/src/commit.rs`.
 
 `cargo deny` failures are bug reports, not lint noise. The deny lane resolves the storage backends and the kernel graph without building the kernel.
 
@@ -40,13 +40,13 @@ CI passes the individual `test-crates` selectors `storage-engine`, `index`, `nod
 For a change in one crate, start with the narrow test target:
 
 ```
-cargo test --locked -p bitcoin-rs-consensus --lib
+./forge test --locked -p bitcoin-rs-consensus --lib
 ```
 
 Replace the package and target with the owner you changed. A single test name narrows it further:
 
 ```
-cargo test --locked -p bitcoin-rs-consensus --lib superfluous_segwit_marker_is_rejected
+./forge test --locked -p bitcoin-rs-consensus --lib superfluous_segwit_marker_is_rejected
 ```
 
 The exact filter is useful when a contract test names the behavior.
@@ -61,7 +61,7 @@ The `lint` job checks formatting, dependency policy, the contract index, and scr
 
 [Deep checks](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#post-merge-ci-lanes) add book, binary, workspace, and kernel checks on merge groups. Pushes to `main` and manual Deep runs also test the full node with the C++ kernel, run ignored consensus vectors, and compare the node with Core. [Scheduled checks](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#feature-combinations) cover compatibility. The model checker runs only on request. See [the verification rules](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#pull-request-verification).
 
-> **Warning** A local `cargo test` is not lane parity. The required GitHub Actions checks must pass on the branch revision. A local approximation with different features or a different runner never counts.
+> **Warning** A local `./forge test` is not lane parity. The required GitHub Actions checks must pass on the branch revision. A local approximation with different features or a different runner never counts.
 
 ## Read a gate result
 

@@ -1,16 +1,17 @@
 # Install
 
-Build the default binary with `cargo build --locked --release -p bitcoin-rs`. The result is `target/release/bitcoin-rs`.
+Build the default binary with `./forge build --locked --release -p bitcoin-rs`. The result is `target/release/bitcoin-rs`.
 
 ```sh
-$ cargo build --locked --release -p bitcoin-rs
+$ ./forge setup
+$ ./forge build --locked --release -p bitcoin-rs
 ```
 
 This chapter shows the commands but no build transcript. The transcripts in later chapters come from a binary built from the same source commit.
 
 ## What the build needs
 
-The workspace uses the `stable` channel; the MSRV is Rust 1.99.0. The policy is [source compatibility](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/source-compatibility.md).
+[Forge](https://github.com/gosuda/bitcoin-rs/blob/main/CONTRIBUTING.md#forge) uses Rust 1.100.1 on Apple silicon and on Linux x86-64 or Arm64 with glibc 2.39 or later. Install rustup, Bash, curl, tar and either `sha256sum` or `shasum`. On other hosts, use `cargo` in place of `./forge` for the build. The minimum Rust version is 1.99.0. The policy is [source compatibility](https://github.com/gosuda/bitcoin-rs/blob/main/docs/policies/source-compatibility.md).
 
 The default build compiles bundled ZeroMQ and RocksDB from source. Install a C compiler, a C++17 compiler (`g++`), `clang`, `libclang-dev`, `cmake`, and `ar`; on Debian or Ubuntu that is `build-essential clang libclang-dev cmake`. You do not need system ZeroMQ headers, `pkg-config`, or `libsodium`.
 
@@ -26,9 +27,9 @@ Choose the lane for its purpose. The default binary is kernel-free.
 
 | Lane | Command | What it contains |
 | --- | --- | --- |
-| Default | `cargo build --locked --release -p bitcoin-rs` | Mandatory RocksDB storage, bundled ZeroMQ, native validation |
-| Minimal native | `cargo build --locked --release -p bitcoin-rs --no-default-features` | Mandatory RocksDB storage, ZeroMQ off |
-| Kernel | `CARGO_TARGET_DIR=target/oracle cargo build --locked --release -p bitcoin-rs --features kernel` | Optional `bitcoinkernel` validation and oracle lane |
+| Default | `./forge build --locked --release -p bitcoin-rs` | Mandatory RocksDB storage, bundled ZeroMQ, native validation |
+| Minimal native | `./forge build --locked --release -p bitcoin-rs --no-default-features` | Mandatory RocksDB storage, ZeroMQ off |
+| Kernel | `CARGO_TARGET_DIR=target/oracle ./forge build --locked --release -p bitcoin-rs --features kernel` | Optional `bitcoinkernel` validation and oracle lane |
 
 The default feature set in `bin/bitcoin-rs/Cargo.toml` is `zmq`. RocksDB is the mandatory default storage engine, always compiled into the binary; `fjall` and `redb` are removed from runtime.
 
@@ -37,7 +38,7 @@ Keep the kernel lane in its own `CARGO_TARGET_DIR` when you need to prove that a
 For a faster compile during development, the workspace defines a `quickstart` profile. It inherits the release profile with link-time optimization off and 16 codegen units:
 
 ```sh
-$ cargo build --locked -p bitcoin-rs --profile quickstart
+$ ./forge build --locked -p bitcoin-rs --profile quickstart
 ```
 
 The binary lands at `target/quickstart/bitcoin-rs`. Keep performance work on the release profile; the two profiles do not produce equivalent measurements.

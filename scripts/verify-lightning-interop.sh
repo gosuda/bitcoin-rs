@@ -284,7 +284,7 @@ Options:
   --bitcoin-rs-source <dir>    Checkout the --bitcoin-rs-bin was built from (default: the checkout
                                holding this script). Before a live run the runner hashes every tracked
                                and untracked (not ignored) build input (Cargo.toml, Cargo.lock,
-                               rust-toolchain.toml, .cargo/, bin/, crates/) into
+                               rust-toolchain.toml, forge, .cargo/, bin/, crates/) into
                                bitcoin-rs-source-identity.json and refuses (exit 1) when any input is
                                newer than the binary, a tracked input is missing, git cannot list them,
                                the root lacks Cargo.toml and crates/ inputs, or the binary is unreadable
@@ -556,7 +556,7 @@ pid_alive() {
 }
 
 # Records which checkout the bitcoin-rs binary was built from: exact identity of every tracked and
-# untracked-but-not-ignored build input under Cargo.toml, Cargo.lock, rust-toolchain.toml, .cargo/,
+# untracked-but-not-ignored build input under Cargo.toml, Cargo.lock, rust-toolchain.toml, forge, .cargo/,
 # build.rs files, bin/ and crates/. Writes SOURCE_IDENTITY_JSON. With --allow-stale-bitcoin-rs a
 # failing guard records the failure (stale_allowed=true) instead of exiting 1. Called after WORKDIR
 # exists and before any live run; after the run, record_bitcoin_rs_source_identity "after" adds the
@@ -594,7 +594,7 @@ identity = {
 }
 
 tracked, untracked = [], []
-PATHSPECS = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.rs", ".cargo", "bin", "crates"]
+PATHSPECS = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "forge", "build.rs", ".cargo", "bin", "crates"]
 # Read-only git access: GIT_OPTIONAL_LOCKS=0 keeps status from refreshing the index stat cache
 # (which would take index.lock and mutate the shared git state under the parent's ownership fence).
 GIT_READ_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS="0")

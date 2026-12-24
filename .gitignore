@@ -1,4 +1,5 @@
 /target
+/.forge/
 **/target
 /build_dir
 **/build_dir

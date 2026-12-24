@@ -45,7 +45,7 @@ def main() -> int:
     parser.add_argument("--ivnp-revision", action="store_true")
     parser.add_argument("--ivnpd", type=Path)
     parser.add_argument("--tor", type=Path)
-    parser.add_argument("--cargo", default="cargo")
+    parser.add_argument("--cargo", default=str(Path(__file__).resolve().parents[1] / "forge"))
     parser.add_argument("--evidence", type=Path, default=Path("target/overlay-interop"))
     args = parser.parse_args()
     if args.ivnp_revision:

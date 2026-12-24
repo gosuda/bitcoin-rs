@@ -54,6 +54,7 @@ Contents: [Install](#install) · [Quick start](#quick-start) · [Why bitcoin-rs]
 
 | Requirement | Details |
 | --- | --- |
+| Build tool | [Forge v0.2.3](https://github.com/0xtlt/forge/releases/tag/v0.2.3) with Rust 1.100.1 on Linux (x86-64 or Arm64 with glibc 2.39 or later) or Apple silicon. Install Bash, rustup, curl, tar and either sha256sum or shasum. See [setup and other hosts](CONTRIBUTING.md#forge). |
 | Rust toolchain | `stable` with Rust 2024 edition support and workspace MSRV `1.99.0` ([`rust-toolchain.toml`](rust-toolchain.toml), [source compatibility policy](docs/policies/source-compatibility.md)) |
 | Default build (`zmq`) | C and C++ (C++17) compilers, `clang`, `libclang-dev`, `cmake`, and `ar` (`build-essential`, `clang`, `libclang-dev`, `cmake` on Debian/Ubuntu); RocksDB is the mandatory default storage engine, and ZeroMQ is compiled from bundled sources |
 | Minimal lane (`--no-default-features`) | Drops the bundled-ZeroMQ C++ build; RocksDB, secp256k1, and mimalloc still require C/C++ compilers, `clang`, `libclang-dev`, and `cmake` |
@@ -61,20 +62,21 @@ Contents: [Install](#install) · [Quick start](#quick-start) · [Why bitcoin-rs]
 
 ### Build from source
 
-Clone the repository and compile the `bitcoin-rs` binary:
+Use the repository’s `./forge` command. It installs 0xtlt/forge in this checkout and uses Cargo for dependency resolution.
 
 ```sh
 git clone https://github.com/gosuda/bitcoin-rs.git
 cd bitcoin-rs
+./forge setup
 
 # Local exploration profile (inherits release, disables fat LTO, raises codegen-units)
-cargo build --locked --profile quickstart -p bitcoin-rs
+./forge build --locked --profile quickstart -p bitcoin-rs
 
 # Or minimal native build without the ZeroMQ C library
-cargo build --locked --profile quickstart -p bitcoin-rs --no-default-features
+./forge build --locked --profile quickstart -p bitcoin-rs --no-default-features
 ```
 
-For sustained synchronization or benchmarking, compile with `--release` (`cargo build --locked --release -p bitcoin-rs`) and record the exact profile and feature flags with any measurement. See [Getting started](docs/getting-started.md) for Docker and optional `kernel` build lanes.
+For sustained synchronization or benchmarking, compile with `--release` (`./forge build --locked --release -p bitcoin-rs`) and record the exact profile and feature flags with any measurement. See [Getting started](docs/getting-started.md) for Docker and optional `kernel` build lanes.
 
 ---
 
@@ -179,9 +181,9 @@ Maps: [docs index](docs/README.md), [contracts](docs/contracts/README.md), [BIP 
 ./scripts/ci-pr.sh clippy
 ./scripts/ci-pr.sh test-crates
 
-# Or run individual workspace Cargo commands (kernel-free by default)
-cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets -- -D warnings
+# Or run individual workspace commands (kernel-free by default)
+./forge test --locked --workspace
+./forge clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 Heavy binary and workspace test lanes (`./scripts/ci-pr.sh test-binary` and `./scripts/ci-pr.sh test-workspace`) first provision pinned Bitcoin Core reference fixtures via `bash scripts/provision-ci-reference-fixtures.sh core`.

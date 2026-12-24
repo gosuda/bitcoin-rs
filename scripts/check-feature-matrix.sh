@@ -36,9 +36,9 @@ while IFS=$'\t' read -r name package lane args; do
     pure) [[ "${lane}" == pure ]] || continue ;;
     native) [[ "${lane}" == native ]] || continue ;;
   esac
-  log "${name}: cargo check --locked -p ${package} ${args}"
+  log "${name}: ./forge check --locked -p ${package} ${args}"
   # shellcheck disable=SC2086
-  cargo check --locked -p "${package}" ${args}
+  ./forge check --locked -p "${package}" ${args}
   checked=$((checked + 1))
 done < "${MATRIX}"
 

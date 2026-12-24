@@ -15,7 +15,7 @@ The monitor refuses any URL with an `@` in it, such as `http://user:pass@host:83
 Build it:
 
 ```sh
-cargo build --locked --release -p bitcoin-rs-divergence-monitor
+./forge build --locked --release -p bitcoin-rs-divergence-monitor
 ```
 
 ## Run it

@@ -1,6 +1,7 @@
 """CI path selection, simultaneous checks and corpus refresh."""
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -145,6 +146,7 @@ class ChangedPathTests(unittest.TestCase):
     def test_shared_inputs_select_an_unrelated_job(self) -> None:
         for path in (
             ".github/workflows/ci.yml",
+            "forge",
             "scripts/ci-pr.sh",
             "scripts/ci-setup.sh",
         ):
@@ -239,6 +241,44 @@ class CiSetupTests(unittest.TestCase):
         self.base_env["STUB_STATE"] = str(self.state)
         self.shared_original = SHARED_CHANGED.read_bytes() if SHARED_CHANGED.exists() else None
         self.addCleanup(self._drop_shared_changed)
+
+    def test_forge_rejects_a_bad_download_before_extraction(self):
+        shutil.copy2(REPO_ROOT / "forge", self.root / "forge")
+        for name, body in {
+            "rustup": """
+                case "$1" in
+                    which) [ "${RUSTUP_AUTO_INSTALL:-1}" = 0 ] || touch global-install; exit 1 ;;
+                    toolchain) [ "${RUSTUP_HOME:-}" = "$PWD/.forge/rustup" ] || touch global-install ;;
+                    run) echo "host: x86_64-unknown-linux-gnu" ;;
+                esac
+            """,
+            "curl": """
+                while [ "$#" -gt 1 ]; do
+                    if [ "$1" = -o ]; then
+                        echo unverified > "$2"
+                        touch downloaded
+                        exit 0
+                    fi
+                    shift
+                done
+                exit 2
+            """,
+            "tar": "touch extracted",
+        }.items():
+            stub = self.bin / name
+            stub.write_text("#!/bin/sh\nset -e\n" + body + "\n")
+            stub.chmod(0o755)
+        run = subprocess.run(
+            ["bash", str(SCRIPT), "forge"],
+            cwd=self.root,
+            env=self.base_env,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertTrue((self.root / "downloaded").exists(), run.stderr)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse((self.root / "extracted").exists())
+        self.assertFalse((self.root / "global-install").exists())
 
     def _drop_shared_changed(self):
         if self.shared_original is None:

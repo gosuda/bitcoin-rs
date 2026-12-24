@@ -29,11 +29,9 @@ class FeatureMatrixTest(unittest.TestCase):
             (scripts / "feature-matrix.tsv").write_text(
                 "root\troot-package\tpure\t--no-default-features\n"
             )
-            shims = root / "bin"
-            shims.mkdir()
             # Run Cargo's actual workspace resolver, not a fake cwd assertion.
             # No compilation or dependency resolution is needed for this boundary.
-            shim = shims / "cargo"
+            shim = root / "forge"
             shim.write_text(
                 f"#!{sys.executable}\n"
                 "import os, subprocess, sys\n"
@@ -47,7 +45,6 @@ class FeatureMatrixTest(unittest.TestCase):
             shim.chmod(0o755)
             environment = {
                 **os.environ,
-                "PATH": str(shims) + os.pathsep + os.environ["PATH"],
                 "REAL_CARGO": cargo,
                 "EXPECTED_MANIFEST": str((root / "Cargo.toml").resolve()),
             }

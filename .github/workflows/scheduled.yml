@@ -54,11 +54,12 @@ jobs:
           persist-credentials: false
       - if: matrix.lane == 'native'
         run: bash scripts/ci-setup.sh apt
+      - run: ./forge setup
       - run: scripts/check-feature-matrix.sh ${{ matrix.lane }}
       - if: matrix.lane == 'native'
         run: |
-          cargo test --locked -p bitcoin-rs-consensus --no-default-features --test sdt_notes
-          cargo test --locked -p bitcoin-rs-consensus --features usdt --test sdt_notes
+          ./forge test --locked -p bitcoin-rs-consensus --no-default-features --test sdt_notes
+          ./forge test --locked -p bitcoin-rs-consensus --features usdt --test sdt_notes
 
   msrv:
     if: github.event_name == 'schedule' || inputs.lane == 'compat'
@@ -90,10 +91,10 @@ jobs:
           persist-credentials: false
       - name: Install external backends
         run: |
-          bash scripts/ci-setup.sh apt
+          bash scripts/ci-setup.sh apt forge
           sudo apt-get update -qq && sudo apt-get install -y -qq tor golang-go
           git clone -q https://github.com/gosuda/IVNP.git /tmp/ivnp
           git -C /tmp/ivnp checkout "$(python3 scripts/overlay-interop.py --ivnp-revision)"
           (cd /tmp/ivnp && GOTOOLCHAIN=go1.27.5+auto go build -mod=readonly -o /tmp/ivnpd ./cmd/ivnpd)
-      - run: cargo build --locked --bin bitcoin-rs
+      - run: ./forge build --locked --bin bitcoin-rs
       - run: python3 scripts/overlay-interop.py --ivnpd /tmp/ivnpd --tor /usr/bin/tor

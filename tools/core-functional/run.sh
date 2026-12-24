@@ -49,7 +49,7 @@ if [[ -z "${BITCOIN_RS_BIN:-}" ]]; then
 run.sh: BITCOIN_RS_BIN is not set.
 
 Build (or locate) the bitcoin-rs node binary and export it, e.g.
-  cargo build --release --bin bitcoin-rs
+  ./forge build --release --bin bitcoin-rs
   export BITCOIN_RS_BIN="${REPO_ROOT}/target/release/bitcoin-rs"
 then re-run tools/core-functional/run.sh
 EOF

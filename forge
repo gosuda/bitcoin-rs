@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")" && pwd)
+version=v0.2.3
+export RUSTUP_TOOLCHAIN=1.100.1 RUSTUP_AUTO_INSTALL=0
+if [[ -d $root/.forge/rustup ]] || ! rustup which --toolchain "$RUSTUP_TOOLCHAIN" cargo-clippy >/dev/null 2>&1; then
+  export RUSTUP_HOME="$root/.forge/rustup"
+  if [[ ${1:-} == setup ]]; then
+    rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+  fi
+fi
+compiler=$(rustup run "$RUSTUP_TOOLCHAIN" rustc -vV)
+host=$(sed -n 's/^host: //p' <<< "$compiler")
+extension=so
+case "$host" in
+  x86_64-unknown-linux-gnu) sha=6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432 ;;
+  aarch64-unknown-linux-gnu) sha=4d71e975668f456607d8bfdfdc415598e4633df59abc3fd3dbc0e37a62ea125a ;;
+  aarch64-apple-darwin)
+    sha=9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6
+    extension=dylib
+    clang=$(xcrun --find clang)
+    export CC="${CC:-$clang}"
+    export DYLD_FALLBACK_LIBRARY_PATH="${DYLD_FALLBACK_LIBRARY_PATH:-${LIBCLANG_PATH:-${clang%/*}/../lib}}"
+    ;;
+  *) echo "Forge $version does not support this host here: $host" >&2; exit 1 ;;
+esac
+
+export FORGE_HOME="$root/.forge/$version-$host-$sha"
+export FORGE_BACKEND="$FORGE_HOME/backend/librustc_codegen_forge.$extension"
+export FORGE_STORE="$FORGE_HOME/store"
+export FORGE_NATIVE_CACHE=0 FORGE_REPLAY=0
+case "$host:$* " in
+  aarch64-apple-darwin:"test "*|aarch64-apple-darwin:"nextest "*|\
+  aarch64-apple-darwin:"bench "*' --bench pq_block_validation --profile test '*)
+    export FORGE_NO_LLVM_FALLBACK="${FORGE_NO_LLVM_FALLBACK:-0}"
+    if [[ $FORGE_NO_LLVM_FALLBACK == 0 ]]; then
+      echo "Forge can retry individual crates with LLVM for this macOS Arm test. Set FORGE_NO_LLVM_FALLBACK=1 to forbid this." >&2
+    fi
+    ;;
+  *) export FORGE_NO_LLVM_FALLBACK=1 ;;
+esac
+unset FORGE_CARGO FORGE_RUSTC
+bin="$FORGE_HOME/bin/forge"
+
+install_forge() (
+  mkdir -p "$root/.forge"
+  tmp=$(mktemp -d "$root/.forge/install.XXXXXXXX")
+  trap 'rm -r -- "$tmp"' EXIT
+  curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+    "https://github.com/0xtlt/forge/releases/download/$version/forge-$version-$host.tar.gz" \
+    -o "$tmp/forge.tar.gz"
+  if command -v sha256sum >/dev/null; then
+    digest=$(sha256sum < "$tmp/forge.tar.gz")
+  else
+    digest=$(shasum -a 256 < "$tmp/forge.tar.gz")
+  fi
+  if [[ ${digest%% *} != "$sha" ]]; then
+    echo "Forge $version for $host failed SHA-256 verification" >&2
+    exit 1
+  fi
+  mkdir "$tmp/release"
+  tar -xzf "$tmp/forge.tar.gz" -C "$tmp/release"
+  mv "$tmp/release" "$FORGE_HOME"
+)
+
+if [[ ${1:-} == setup ]]; then
+  if [[ ! -d $FORGE_HOME ]]; then
+    install_forge
+  fi
+  set -- --version
+fi
+if [[ ! -x $bin || ! -f $FORGE_BACKEND ]]; then
+  if [[ -d $FORGE_HOME ]]; then
+    echo "Remove the incomplete installation at $FORGE_HOME." >&2
+  fi
+  echo "Run ./forge setup to install Forge $version in this checkout." >&2
+  exit 1
+fi
+
+if [[ -z ${CARGO_BUILD_BUILD_DIR:-} && -z ${CARGO_TARGET_DIR:-} && -z ${CARGO_BUILD_TARGET_DIR:-} ]]; then
+  export CARGO_BUILD_BUILD_DIR='{workspace-root}/target/forge-build'
+fi
+if [[ -n ${CI:-} ]]; then
+  export FORGE_VERBOSE=1
+fi
+case "${1:-}" in
+  --version|-V|-vV) echo "$compiler" ;;
+  nextest|doctor) ;;
+  *) set -- --no-store "$@" ;;
+esac
+exec "$bin" "+$RUSTUP_TOOLCHAIN" "$@"

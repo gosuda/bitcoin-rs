@@ -2,7 +2,10 @@
 
 ## Prerequisites
 
-The repository development toolchain is `stable`; the workspace MSRV is Rust `1.99.0`. See [policies/source-compatibility.md](policies/source-compatibility.md).
+The default build uses [Forge](../CONTRIBUTING.md#forge) with Rust 1.100.1.
+Install rustup, Bash, curl, tar and either `sha256sum` or `shasum`.
+For the supported hosts and Cargo exceptions, see the [setup instructions](../CONTRIBUTING.md#forge).
+The workspace minimum is [Rust 1.99.0](policies/source-compatibility.md).
 
 The default build compiles bundled ZeroMQ from source, so it needs C and C++ compilers plus `ar` (`build-essential` on Debian/Ubuntu); no system ZeroMQ headers, `pkg-config`, or `libsodium` are needed. A C compiler stays required without the `zmq` feature (vendored secp256k1 and mimalloc). Building RocksDB requires a C++17 compiler (such as `g++`), `clang`, `libclang-dev`, and `cmake` (`sudo apt-get install -y build-essential clang libclang-dev cmake`).
 
@@ -14,13 +17,14 @@ sudo apt-get install -y libboost-dev
 
 ## Build
 
-Build configurations:
+From the repository root, run `./forge setup` once. This installs Forge in the checkout.
+Choose a build command from the table.
 
 | Lane | Command | Purpose |
 | --- | --- | --- |
-| Default | `cargo build --locked --release -p bitcoin-rs` | Normal binary: RocksDB, `zmq`; no kernel |
-| Minimal native | `cargo build --locked --release -p bitcoin-rs --no-default-features` | RocksDB storage, ZeroMQ off |
-| Kernel | `CARGO_TARGET_DIR=target/oracle cargo build --locked --release -p bitcoin-rs --features kernel` | Optional `bitcoinkernel` validation/oracle lane |
+| Default | `./forge build --locked --release -p bitcoin-rs` | Normal binary: RocksDB, `zmq`; no kernel |
+| Minimal native | `./forge build --locked --release -p bitcoin-rs --no-default-features` | RocksDB storage, ZeroMQ off |
+| Kernel | `CARGO_TARGET_DIR=target/oracle ./forge build --locked --release -p bitcoin-rs --features kernel` | Optional `bitcoinkernel` validation/oracle lane |
 
 Keep the kernel lane in a separate `CARGO_TARGET_DIR` when proving a kernel-free build. BIP324 v2 transport is on by default, as in Bitcoin Core; `--v2transport=false` keeps every connection on v1. See [bip-support.md](bip-support.md).
 
@@ -335,7 +339,7 @@ Storage snapshots are collected by a separate Linux-only tool after stopping
 the node:
 
 ```sh
-cargo run --locked -p bitcoin-rs-storage-footprint -- .bitcoin-rs \
+./forge run --locked -p bitcoin-rs-storage-footprint -- .bitcoin-rs \
   > ../bitcoin-rs-footprint.json
 ```
 
@@ -367,7 +371,7 @@ Startup replay distinguishes cold revalidation from recovery after an accepted c
 Setting `kernel` on a build without the `kernel` feature fails at startup with an unsupported-build error. The error message is: ``validation engine `kernel` is not supported by this build: bitcoinkernel support is not compiled in (enable the `kernel` feature)``. The failure comes before chain state opens or workers start. The node never substitutes another engine silently.
 
 ```sh
-cargo build --release -p bitcoin-rs --features kernel
+./forge build --release -p bitcoin-rs --features kernel
 ./target/release/bitcoin-rs --data-dir .bitcoin-rs --validation-engine kernel
 ```
 
@@ -388,7 +392,7 @@ The experiment follows BIP360 version 0.13.0. For a single-leaf tree, the contro
 - The `RULE_PROFILE` file records `bip360-p2mr-v0.13.0-pqsig`. Earlier builds recorded `bip360-p2mr` or `bip360-p2mr-pqsig`. This build refuses both old markers, with or without the experiment. Keep your old directory unchanged. Do not edit the marker. Start the new experiment in a separate, empty directory.
 
 ```sh
-cargo build --release -p bitcoin-rs --features p2mr-pqsig
+./forge build --release -p bitcoin-rs --features p2mr-pqsig
 ./target/release/bitcoin-rs --network regtest --data-dir .bitcoin-rs-p2mr-0.13.0 --bip360-p2mr-experiment
 ```
 
