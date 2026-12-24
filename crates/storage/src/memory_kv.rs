@@ -251,6 +251,46 @@ impl KvSnapshot for MemorySnapshot {
     }
 }
 
+impl MemoryKvStore {
+    fn checkpoint_with_image_sync(
+        &self,
+        dir: &std::path::Path,
+        sync_image: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> Result<(), StorageError> {
+        std::fs::create_dir_all(dir).map_err(StorageError::Io)?;
+        let guard = self.cfs.read();
+        let file_path = dir.join(MEMORY_KV_FILE);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"MEMKV01\0");
+        let cf_len = u32::try_from(guard.len())
+            .map_err(|_| StorageError::InvalidOperation("too many column families"))?;
+        bytes.extend_from_slice(&cf_len.to_le_bytes());
+        for map in guard.iter() {
+            let map_len = u32::try_from(map.len())
+                .map_err(|_| StorageError::InvalidOperation("too many entries"))?;
+            bytes.extend_from_slice(&map_len.to_le_bytes());
+            for (k, v) in map.iter() {
+                let k_len = u32::try_from(k.len())
+                    .map_err(|_| StorageError::InvalidOperation("key too long"))?;
+                bytes.extend_from_slice(&k_len.to_le_bytes());
+                bytes.extend_from_slice(k);
+                let v_len = u32::try_from(v.len())
+                    .map_err(|_| StorageError::InvalidOperation("value too long"))?;
+                bytes.extend_from_slice(&v_len.to_le_bytes());
+                bytes.extend_from_slice(v);
+            }
+        }
+        drop(guard);
+        let mut file = std::fs::File::create(&file_path).map_err(StorageError::Io)?;
+        file.write_all(&bytes).map_err(StorageError::Io)?;
+        sync_image(&mut file).map_err(StorageError::Io)?;
+        let directory = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+            .map_err(StorageError::Io)?;
+        crate::checkpoint::fs::sync_dir(&directory).map_err(StorageError::Io)?;
+        Ok(())
+    }
+}
+
 impl KvStore for MemoryKvStore {
     fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let guard = self.cfs.read();
@@ -384,37 +424,7 @@ impl KvStore for MemoryKvStore {
     }
 
     fn checkpoint(&self, dir: &std::path::Path) -> Result<(), StorageError> {
-        std::fs::create_dir_all(dir).map_err(StorageError::Io)?;
-        let guard = self.cfs.read();
-        let file_path = dir.join(MEMORY_KV_FILE);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"MEMKV01\0");
-        let cf_len = u32::try_from(guard.len())
-            .map_err(|_| StorageError::InvalidOperation("too many column families"))?;
-        bytes.extend_from_slice(&cf_len.to_le_bytes());
-        for map in guard.iter() {
-            let map_len = u32::try_from(map.len())
-                .map_err(|_| StorageError::InvalidOperation("too many entries"))?;
-            bytes.extend_from_slice(&map_len.to_le_bytes());
-            for (k, v) in map.iter() {
-                let k_len = u32::try_from(k.len())
-                    .map_err(|_| StorageError::InvalidOperation("key too long"))?;
-                bytes.extend_from_slice(&k_len.to_le_bytes());
-                bytes.extend_from_slice(k);
-                let v_len = u32::try_from(v.len())
-                    .map_err(|_| StorageError::InvalidOperation("value too long"))?;
-                bytes.extend_from_slice(&v_len.to_le_bytes());
-                bytes.extend_from_slice(v);
-            }
-        }
-        drop(guard);
-        let mut file = std::fs::File::create(&file_path).map_err(StorageError::Io)?;
-        file.write_all(&bytes).map_err(StorageError::Io)?;
-        file.sync_all().map_err(StorageError::Io)?;
-        let directory = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
-            .map_err(StorageError::Io)?;
-        crate::checkpoint::fs::sync_dir(&directory).map_err(StorageError::Io)?;
-        Ok(())
+        self.checkpoint_with_image_sync(dir, |file| file.sync_all())
     }
 
     fn engine_cache_bytes(&self) -> u64 {
@@ -474,21 +484,21 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     // RCV-10
     #[test]
     fn checkpoint_propagates_image_sync_failure() -> TestResult {
         let temp = tempfile::tempdir()?;
-        std::os::unix::fs::symlink("/dev/null", temp.path().join(MEMORY_KV_FILE))?;
         let store = MemoryKvStore::new();
         store.put(ColumnFamily::Coins, b"durable-coin", b"coin-value")?;
 
-        let result = store.checkpoint(temp.path());
+        let result = store.checkpoint_with_image_sync(temp.path(), |_| {
+            Err(std::io::Error::other("injected image sync failure"))
+        });
 
         assert!(
             matches!(&result, Err(StorageError::Io(error))
-                if error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error())),
-            "checkpoint must propagate the image fsync EINVAL, got {result:?}"
+                if error.to_string() == "injected image sync failure"),
+            "checkpoint must propagate the image sync failure, got {result:?}"
         );
         Ok(())
     }
