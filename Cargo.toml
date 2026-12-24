@@ -339,3 +339,8 @@ split-debuginfo = "unpacked"
 opt-level = 3
 debug     = "limited"
 split-debuginfo = "unpacked"
+
+# The dev profile asks Rust for limited debuginfo, but the cc crate treats any
+# nonzero debug setting as full DWARF for RocksDB's large C++ object set.
+[profile.dev.package.rust-librocksdb-sys]
+debug = "none"
