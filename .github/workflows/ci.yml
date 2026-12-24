@@ -58,11 +58,6 @@ jobs:
       - name: Fetch the locked registry
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
         run: cargo fetch --locked
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
       - run: bash scripts/ci-setup.sh deny
       - run: ./scripts/ci-pr.sh fmt
       - run: ./scripts/ci-pr.sh deny
@@ -71,6 +66,11 @@ jobs:
         run: |
           for f in deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.advisory-db-cache.outputs.cache-hit != 'true'
         with:
