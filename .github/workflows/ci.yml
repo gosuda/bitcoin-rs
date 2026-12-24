@@ -43,11 +43,21 @@ jobs:
             echo "::error::Research branch ${HEAD_REF} must not target ${BASE_REF}. Open a focused production PR instead (docs/policies/bip-adoption.md#branch-and-synchronization-rules)."
             exit 1
           fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: advisory-db-cache
         with:
           path: ~/.cargo/advisory-dbs
           key: ${{ runner.os }}-cargo-deny-db-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-deny-db-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Fetch the locked registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        run: cargo fetch --locked
       - run: bash scripts/ci-setup.sh deny
       - run: ./scripts/ci-pr.sh fmt
       - run: ./scripts/ci-pr.sh deny
@@ -56,6 +66,16 @@ jobs:
         run: |
           for f in deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.advisory-db-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: ${{ runner.os }}-cargo-deny-db-${{ hashFiles('Cargo.lock') }}
 
   fuzz:
     name: fuzz${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
@@ -183,7 +203,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
@@ -198,7 +219,8 @@ jobs:
           version="$(rustc -vV)"
           digest="$(sha256sum <<< "$version")"
           printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
         with:
           path: |
             target/debug/.fingerprint
@@ -220,6 +242,18 @@ jobs:
             test-*) ./scripts/ci-pr.sh test-crates "${LANE#test-}" ;;
             *) exit 2 ;;
           esac
+      - name: Remove workspace artifacts before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            !target/debug/.fingerprint/bitcoin-rs-*
+          key: ${{ runner.os }}-${{ runner.arch }}-build-${{ matrix.lane }}-${{ steps.compiler.outputs.key }}
 
   ci-gate:
     name: ci-gate${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
