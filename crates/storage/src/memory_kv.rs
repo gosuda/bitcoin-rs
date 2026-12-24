@@ -255,7 +255,7 @@ impl MemoryKvStore {
     fn checkpoint_with_image_sync(
         &self,
         dir: &std::path::Path,
-        sync_image: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+        sync_image: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> Result<(), StorageError> {
         std::fs::create_dir_all(dir).map_err(StorageError::Io)?;
         let guard = self.cfs.read();
@@ -283,7 +283,7 @@ impl MemoryKvStore {
         drop(guard);
         let mut file = std::fs::File::create(&file_path).map_err(StorageError::Io)?;
         file.write_all(&bytes).map_err(StorageError::Io)?;
-        sync_image(&mut file).map_err(StorageError::Io)?;
+        sync_image(&file).map_err(StorageError::Io)?;
         let directory = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
             .map_err(StorageError::Io)?;
         crate::checkpoint::fs::sync_dir(&directory).map_err(StorageError::Io)?;
@@ -424,7 +424,7 @@ impl KvStore for MemoryKvStore {
     }
 
     fn checkpoint(&self, dir: &std::path::Path) -> Result<(), StorageError> {
-        self.checkpoint_with_image_sync(dir, |file| file.sync_all())
+        self.checkpoint_with_image_sync(dir, std::fs::File::sync_all)
     }
 
     fn engine_cache_bytes(&self) -> u64 {
