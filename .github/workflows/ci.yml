@@ -49,6 +49,20 @@ jobs:
           path: ~/.cargo/advisory-dbs
           key: ${{ runner.os }}-cargo-deny-db-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-deny-db-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Fetch the locked registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        run: cargo fetch --locked
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
       - run: bash scripts/ci-setup.sh deny
       - run: ./scripts/ci-pr.sh fmt
       - run: ./scripts/ci-pr.sh deny
@@ -228,11 +242,9 @@ jobs:
             test-*) ./scripts/ci-pr.sh test-crates "${LANE#test-}" ;;
             *) exit 2 ;;
           esac
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+      - name: Remove workspace artifacts before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
         with:
