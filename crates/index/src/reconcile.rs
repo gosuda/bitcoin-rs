@@ -53,21 +53,53 @@ pub enum CursorDecodeError {
     InvalidLength { expected: usize, found: usize },
 }
 
+pub(crate) struct RollbackWitness {
+    pub(crate) ancestor_height: u32,
+    pub(crate) identities: crate::writer::RollbackIdentities,
+}
+
 pub(crate) mod block_tree {
+    use super::RollbackWitness;
     use bitcoin_rs_chain::chain::{BlockTree, NodeId};
     use bitcoin_rs_consensus::primitives::Hash256;
 
     #[must_use]
-    pub(crate) fn rollback_depth(
+    pub(crate) fn rollback_witness(
         tree: &BlockTree,
         position: Hash256,
         position_height: u32,
         active_tip: NodeId,
-    ) -> Option<u32> {
+        identity_limit: u32,
+    ) -> Option<RollbackWitness> {
         let position_id = tree.lookup(position)?;
         let ancestor = tree.find_common_ancestor(position_id, active_tip)?;
         let ancestor_height = tree.node(ancestor).ok().map(|node| node.height)?;
-        Some(position_height.saturating_sub(ancestor_height))
+        let depth = position_height.saturating_sub(ancestor_height);
+        let mut identities = crate::writer::RollbackIdentities::new();
+        if depth > identity_limit {
+            return Some(RollbackWitness {
+                ancestor_height,
+                identities,
+            });
+        }
+        let mut id = position_id;
+        let mut expected_height = position_height;
+        for _ in 0..depth {
+            let node = tree.node(id).ok()?;
+            if node.height != expected_height {
+                return None;
+            }
+            identities.insert(node.height, node.hash.to_le_bytes());
+            id = node.parent?;
+            expected_height = expected_height.checked_sub(1)?;
+        }
+        if id != ancestor {
+            return None;
+        }
+        Some(RollbackWitness {
+            ancestor_height,
+            identities,
+        })
     }
 
     #[must_use]

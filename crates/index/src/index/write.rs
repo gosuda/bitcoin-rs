@@ -1025,6 +1025,28 @@ impl<S: KvStore> IndexWriter<S> {
         cursor: ConsumerCursorUpdate<'_>,
         spent_scripts: &dyn SpentCoins,
     ) -> Result<(), IndexError> {
+        let disconnected_identities = crate::writer::RollbackIdentities::new();
+        self.commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+            fence,
+            capabilities,
+            prev,
+            body,
+            cursor,
+            spent_scripts,
+            &disconnected_identities,
+        )
+    }
+
+    pub(crate) fn commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+        &mut self,
+        fence: IndexWriteFence,
+        capabilities: IndexCapabilities,
+        prev: Option<IndexWatermark>,
+        body: &[u8],
+        cursor: ConsumerCursorUpdate<'_>,
+        spent_scripts: &dyn SpentCoins,
+        disconnected_identities: &crate::writer::RollbackIdentities,
+    ) -> Result<(), IndexError> {
         validate_cursor_update(cursor)?;
         let capabilities = tail_rollback_group(fence.watermarks, capabilities);
         let current = fence
@@ -1068,6 +1090,7 @@ impl<S: KvStore> IndexWriter<S> {
                 retired,
                 &mut fence,
                 crate::segment::format::TAIL_MAX_BYTES,
+                disconnected_identities,
             )?
         } else {
             self.indexer.store.new_batch()

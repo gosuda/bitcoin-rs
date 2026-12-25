@@ -71,13 +71,13 @@ pub struct IndexWriteFence {
     state: IndexWriteFenceState,
     revision: Option<u64>,
     pub(super) watermarks: IndexWatermarks,
-    pub(super) first_disconnected: u32,
+    pub(super) first_disconnected: Option<u32>,
 }
 
 impl IndexWriteFence {
     pub(crate) fn for_rollback(self, first_disconnected: u32) -> Self {
         Self {
-            first_disconnected,
+            first_disconnected: Some(first_disconnected),
             ..self
         }
     }
@@ -322,7 +322,7 @@ pub(super) fn capture_write_fence<S: KvStore>(
         state,
         revision,
         watermarks,
-        first_disconnected: 0,
+        first_disconnected: None,
     })
 }
 

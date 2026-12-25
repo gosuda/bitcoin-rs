@@ -21,8 +21,8 @@ pub mod segment;
 #[cfg(feature = "silent-payments")]
 pub mod silent_payments;
 pub use writer::{
-    CompactFilterAttachment, CompactFilterRow, ScriptHistoryAttachment, TxIndexWriter,
-    TxLookupAttachment,
+    CompactFilterAttachment, CompactFilterRow, RollbackIdentities, ScriptHistoryAttachment,
+    TxIndexWriter, TxLookupAttachment,
 };
 pub mod types;
 mod writer;

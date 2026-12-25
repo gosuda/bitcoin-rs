@@ -95,6 +95,7 @@ impl Worker {
         watermarks: IndexWatermarks,
         capabilities: IndexCapabilities,
         watermark: IndexWatermark,
+        disconnected_identities: &crate::writer::RollbackIdentities,
     ) -> Result<Option<IndexWatermark>, DerivedIndexWorkerError> {
         let capabilities = crate::index::tail_rollback_group(watermarks, capabilities);
         let watermark_hash = Hash256::from_le_bytes(&watermark.hash);
@@ -148,6 +149,7 @@ impl Worker {
                 &body,
                 cursor,
                 spent,
+                disconnected_identities,
             )
             .map_err(DerivedIndexWorkerError::Index)?;
         if capabilities.contains(IndexCapability::CompactFilters) {
