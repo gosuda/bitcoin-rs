@@ -19,6 +19,7 @@ use bitcoin_rs_storage::checkpoint::current_schema_bytes;
 use bitcoin_rs_storage::committed_facts::{
     CommittedBlock, CreatedOutput, FactsScript, SpentPrevout, TxFacts,
 };
+use bitcoin_rs_storage::data_dir_lock::DataDirLock;
 use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_KEY, DurableHead};
 use bitcoin_rs_storage::pruning::{load_executed_frontier, prune_to_height};
 use bitcoin_rs_storage::utxo::contract::decode_undo_record;
@@ -139,6 +140,39 @@ fn rebuild_index_resets_derived_rows_and_stamps_the_current_format() -> TestResu
     let store = Arc::new(RocksDbStore::open(datadir.join("txindex"))?);
     let writer = IndexWriter::open(Arc::clone(&store), 2)?;
     assert_eq!(writer.watermarks()?.script_live, None);
+    Ok(())
+}
+
+// IDX-05
+#[test]
+fn rebuild_index_refuses_a_locked_data_dir_before_opening_backends() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = seeded_datadir(root.path())?;
+    let lock = DataDirLock::acquire(&datadir)
+        .map_err(|error| TestError::Assertion(format!("fixture lock must acquire: {error}")))?;
+
+    let output = rebuild(&datadir)?;
+    assert!(
+        !output.status.success(),
+        "a locked data directory must refuse the rebuild"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Cannot obtain a lock"),
+        "refusal must name the data directory lock: {stderr}"
+    );
+    assert!(!datadir.join("txindex_rebuild_scratch").try_exists()?);
+    let store = RocksDbStore::open(datadir.join("txindex"))?;
+    assert_eq!(count_rows(&store, ColumnFamily::ScriptLive)?, 3);
+    assert_eq!(
+        store.get(ColumnFamily::Funding, &[0xAA; 10])?.as_deref(),
+        Some([0x01_u8, 0x02].as_slice())
+    );
+    drop(store);
+    drop(lock);
+
+    let output = rebuild(&datadir)?;
+    parse_rebuild_report(&output)?;
     Ok(())
 }
 

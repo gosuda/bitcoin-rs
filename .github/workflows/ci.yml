@@ -200,17 +200,25 @@ jobs:
       matrix:
         lane: [clippy-services, clippy-node-runtime, test-silent-payments, test-storage-engine, test-index, test-consensus-chain, test-node, test-wire]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout-changes
+      - name: Detect lane inputs
+        id: lane-inputs
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(crates/|bin/|e2e/|tools/|testdata/|docs/rpc-reference\.md$|(.*/)?\.gitattributes$|clippy\.toml$|rustfmt\.toml$|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then echo changed=false >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          echo changed=true >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cargo-registry-cache
+        if: steps.lane-inputs.outputs.changed == 'true'
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-registry-
-      - run: bash scripts/ci-setup.sh apt
+      - if: steps.lane-inputs.outputs.changed == 'true'
+        run: bash scripts/ci-setup.sh apt
       - name: Identify the compiler
+        if: steps.lane-inputs.outputs.changed == 'true'
         id: compiler
         env:
           BUILD_INPUTS: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-pr.sh', 'scripts/ci-setup.sh', '.github/workflows/ci.yml') }}
@@ -221,6 +229,7 @@ jobs:
           printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: build-cache
+        if: steps.lane-inputs.outputs.changed == 'true'
         with:
           path: |
             target/debug/.fingerprint
@@ -228,11 +237,12 @@ jobs:
             target/debug/deps
             !target/debug/.fingerprint/bitcoin-rs-*
           key: ${{ runner.os }}-${{ runner.arch }}-build-${{ matrix.lane }}-${{ steps.compiler.outputs.key }}
-      - if: startsWith(matrix.lane, 'test-')
+      - if: steps.lane-inputs.outputs.changed == 'true' && startsWith(matrix.lane, 'test-')
         run: bash scripts/ci-setup.sh nextest
-      - if: matrix.lane == 'test-consensus-chain'
+      - if: steps.lane-inputs.outputs.changed == 'true' && matrix.lane == 'test-consensus-chain'
         run: bash scripts/ci-setup.sh corpus
       - name: Run lane
+        if: steps.lane-inputs.outputs.changed == 'true'
         env:
           LANE: ${{ matrix.lane }}
         run: |
@@ -243,10 +253,10 @@ jobs:
             *) exit 2 ;;
           esac
       - name: Remove workspace artifacts before caching
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        if: steps.lane-inputs.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
         run: cargo clean --workspace
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        if: steps.lane-inputs.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
         with:
           path: |
             target/debug/.fingerprint
