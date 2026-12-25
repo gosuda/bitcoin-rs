@@ -256,7 +256,8 @@ fn signatures(result: &mut Value, input: &Input) {
         let _ = result.insert("partial_signatures", sigs);
     }
     if let Some(sighash) = input.sighash_type {
-        let name = match sighash.to_u32().to_le_bytes()[0] {
+        let name = match sighash.to_u32() {
+            0 => "DEFAULT",
             1 => "ALL",
             2 => "NONE",
             3 => "SINGLE",

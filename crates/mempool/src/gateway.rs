@@ -1578,6 +1578,7 @@ impl MempoolGateway {
         };
         let mut elected = false;
         let mut pending = None;
+        let mut lifecycle_update_failed = false;
         let outcome = {
             let mut pool = pool;
             pool.accepted_capture = bodies_wanted.then(Vec::new);
@@ -1600,10 +1601,10 @@ impl MempoolGateway {
                         }
                     }
                 }
-                self.update_admission_lifecycle(&pool, result);
                 if !result.changes.is_empty() && self.observer.is_some() {
                     pending = Some((result.clone(), captured));
                 }
+                lifecycle_update_failed = !self.update_admission_lifecycle(&pool, result, budget);
             }
             outcome
         };
@@ -1627,6 +1628,9 @@ impl MempoolGateway {
         drop(order);
         if elected {
             self.drain();
+        }
+        if lifecycle_update_failed {
+            return Err(refused());
         }
         Ok(outcome)
     }
@@ -1760,11 +1764,22 @@ impl MempoolGateway {
             .map(|tx| (**tx).clone())
     }
 
-    fn update_admission_lifecycle(&self, pool: &Mempool, result: &MutationResult) {
+    fn update_admission_lifecycle(
+        &self,
+        pool: &Mempool,
+        result: &MutationResult,
+        budget: Option<crate::snapshot::SnapshotBudget<'_>>,
+    ) -> bool {
         if result.changes.is_empty() {
-            return;
+            return true;
         }
-        let mut lifecycle = self.lifecycle.lock();
+        let lifecycle = match budget {
+            Some(budget) => self.lifecycle.try_lock_until(budget.deadline),
+            None => Some(self.lifecycle.lock()),
+        };
+        let Some(mut lifecycle) = lifecycle else {
+            return false;
+        };
         for change in &result.changes {
             if matches!(change.outcome, crate::mutation::MutationOutcome::Accepted) {
                 let txid = Txid::from(change.txid);
@@ -1774,6 +1789,7 @@ impl MempoolGateway {
                 }
             }
         }
+        true
     }
 
     fn drain(&self) {

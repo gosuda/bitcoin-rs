@@ -578,6 +578,29 @@ mod tests {
 
     // API-02
     #[test]
+    fn decode_matches_the_full_psbt_sighash_value() {
+        let rpc = Handler::new(Arc::new(Context::new()));
+        let mut psbt = fixture(10);
+        for (raw, expected) in [
+            (0, "DEFAULT"),
+            (1, "ALL"),
+            (2, "NONE"),
+            (3, "SINGLE"),
+            (0x81, "ALL|ANYONECANPAY"),
+            (0x82, "NONE|ANYONECANPAY"),
+            (0x83, "SINGLE|ANYONECANPAY"),
+            (0x101, ""),
+        ] {
+            psbt.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(raw));
+            let decoded = rpc
+                .dispatch("decodepsbt", &json!([encoded(&psbt)]))
+                .expect("decode sighash");
+            assert_eq!(decoded["inputs"][0]["sighash"].as_str(), Some(expected));
+        }
+    }
+
+    // API-02
+    #[test]
     fn totals_above_the_money_limit_return_to_creator_and_never_quote_a_fee() {
         let rpc = Handler::new(Arc::new(Context::new()));
         let mut tx = fixture(1).unsigned_tx;
@@ -1189,46 +1212,51 @@ mod tests {
 
     // API-02
     #[test]
-    fn updater_returns_reusable_output_exactly_at_the_body_limit() {
+    fn updater_returns_reusable_output_inside_the_envelope_allowance() {
         let coin = TxOut {
             value: Amount::from_sat(35),
             script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
         };
         let limit = crate::server::MAX_BODY_BYTES;
+        let encoded_limit = limit - crate::server::JSON_RPC_ENVELOPE_ALLOWANCE_BYTES;
         let rpc = live_coin_handler(&coin);
-        let (input_text, expected) = padded_updater_pair(limit / 4 * 3, coin);
-        assert!(input_text.len() < limit);
+        let (input_text, expected) = padded_updater_pair(encoded_limit / 4 * 3, coin);
+        assert!(input_text.len() < encoded_limit);
         let updated = rpc
             .dispatch("utxoupdatepsbt", &json!([input_text]))
             .expect("at limit");
         let text = updated.as_str().expect("string");
-        assert_eq!(text.len(), limit);
+        assert_eq!(text.len(), encoded_limit);
         assert_eq!(decoded(&updated), expected);
+        let envelope = sonic_rs::json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"utxoupdatepsbt",
+            "params":[text],
+        });
+        let envelope = sonic_rs::to_string(&envelope).expect("request envelope");
+        assert!(envelope.len() <= limit);
         let again = rpc
             .dispatch("utxoupdatepsbt", &json!([text]))
             .expect("reuse at limit");
-        assert_eq!(again.as_str().expect("string").len(), limit);
+        assert_eq!(again.as_str().expect("string").len(), encoded_limit);
         assert_eq!(decoded(&again), expected);
     }
 
     // API-02
     #[test]
-    fn updater_rejects_output_one_base64_quantum_over_the_body_limit() {
+    fn updater_rejects_output_one_base64_quantum_over_the_reusable_limit() {
         let coin = TxOut {
             value: Amount::from_sat(35),
             script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
         };
-        let limit = crate::server::MAX_BODY_BYTES;
+        let limit =
+            crate::server::MAX_BODY_BYTES - crate::server::JSON_RPC_ENVELOPE_ALLOWANCE_BYTES;
         let rpc = live_coin_handler(&coin);
         let (input_text, expected) = padded_updater_pair(limit / 4 * 3 + 1, coin);
         let over_text = encoded(&expected);
         assert_eq!(over_text.len(), limit + 4);
-        assert_eq!(
-            rpc.dispatch("decodepsbt", &json!([over_text]))
-                .expect_err("over limit parse")
-                .code(),
-            -22
-        );
+        assert!(over_text.len() > limit);
         assert!(input_text.len() < limit);
         assert_eq!(
             rpc.dispatch("utxoupdatepsbt", &json!([input_text]))

@@ -498,18 +498,9 @@ fn owned_tail_log_ranges(
         let Some(watermark) = watermark else {
             continue;
         };
-        let descriptor = snapshot.get(ColumnFamily::IdxMeta, &segment::meta_gen_key(capability))?;
-        let first = descriptor
-            .as_deref()
-            .and_then(segment::IndexGeneration::decode_meta_value)
-            .filter(|descriptor| {
-                let tail = &descriptor.tail;
-                tail.tail_lo <= tail.tail_hi.saturating_add(1)
-                    && (tail.tail_hi > watermark.height
-                        || (tail.tail_hi == watermark.height && tail.tail_hash == watermark.hash))
-            })
-            .map_or(0, |descriptor| descriptor.tail.tail_lo);
-        *range = Some(first..=watermark.height);
+        *range = Some(segment::owned_tail_log_range(
+            snapshot, capability, watermark,
+        )?);
     }
     Ok(ranges)
 }

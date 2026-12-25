@@ -24,6 +24,7 @@ const MAX_CONNECTION_REQUESTS: usize = 1_000;
 const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1_024 * 1_024;
+pub(crate) const JSON_RPC_ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
 
 pub(crate) const MAX_BROADCAST_BODY_BYTES: usize = 800_000;
 
