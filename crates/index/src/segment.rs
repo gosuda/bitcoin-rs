@@ -1698,7 +1698,7 @@ mod tests {
 
     // PRJ-03, PRJ-05, REO-04
     #[test]
-    fn seal_owners_do_not_advance_a_capability_behind_the_cut()
+    fn seal_owners_retain_a_capability_with_rows_in_the_cut()
     -> Result<(), crate::portable::TestError> {
         use bitcoin_rs_storage::{ColumnFamily, KvStore, MemoryKvStore};
 
@@ -1747,7 +1747,7 @@ mod tests {
             &plan,
             crate::IndexCapabilities::TX_LOOKUP,
         )?;
-        assert_eq!(owners, crate::IndexCapabilities::TX_LOOKUP);
+        assert_eq!(owners, crate::IndexCapabilities::HISTORICAL);
         Ok(())
     }
 
@@ -2919,8 +2919,8 @@ fn seal_owners(
         };
         let range = owned_tail_log_range(snapshot, capability, watermark)?;
         let moves_owned_rows = range.start() <= range.end()
-            && *range.start() <= plan.first
-            && plan.cut <= *range.end();
+            && *range.start() <= plan.cut
+            && plan.first <= *range.end();
         if moves_owned_rows
             && plan.rows.iter().any(|(family, _, _)| match capability {
                 IndexCapability::TxLookup => *family == tail::Family::TxDir,
