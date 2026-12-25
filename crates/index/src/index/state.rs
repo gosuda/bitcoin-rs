@@ -48,6 +48,8 @@ const RESET_SCAN_LIMIT: PrefixScanLimit = PrefixScanLimit {
 
 const RESET_IDLE_TAG: u8 = 0xFF;
 
+const FULL_RESET_FLAG: u8 = 0x80;
+
 const RESET_IDLE_LEN: usize = 1 + size_of::<u64>();
 
 const RESET_CLAIM_LEN: usize = 1 + 2 * size_of::<u64>();
@@ -186,8 +188,15 @@ fn encode_claim(mask: u8, process_epoch: u64, base_version: u64) -> [u8; RESET_C
     value
 }
 
+fn reset_capability_mask(mask: u8) -> u8 {
+    mask & !FULL_RESET_FLAG
+}
+
 fn valid_reset_mask(mask: u8) -> bool {
-    mask != 0 && IndexCapabilities::from_mask(mask).is_ok()
+    let capabilities = reset_capability_mask(mask);
+    capabilities != 0
+        && IndexCapabilities::from_mask(capabilities).is_ok()
+        && (mask & FULL_RESET_FLAG == 0 || capabilities == IndexCapabilities::ALL.to_mask())
 }
 
 fn decode_le_u64(bytes: &[u8]) -> Result<u64, IndexError> {
@@ -228,7 +237,7 @@ impl<S: KvStore> super::IndexWriter<S> {
     pub(crate) fn check_startup_reset(store: &S) -> Result<(), IndexError> {
         if let Some(bytes) = store.get(ColumnFamily::UtxoMeta, RESET_CAPABILITIES_KEY)?
             && let ResetState::Claim { mask, .. } = parse_reset_state(&bytes)?
-            && mask == IndexCapabilities::ALL.to_mask()
+            && mask & FULL_RESET_FLAG != 0
         {
             match store.get_bounded(
                 ColumnFamily::UtxoMeta,
@@ -550,7 +559,7 @@ fn acquire_capability_reset<S: KvStore>(
     let requested_mask = match request {
         ResetRequest::Resume => 0,
         ResetRequest::Capabilities(selected) => selected.to_mask(),
-        ResetRequest::Full => IndexCapabilities::ALL.to_mask(),
+        ResetRequest::Full => FULL_RESET_FLAG | IndexCapabilities::ALL.to_mask(),
     };
     loop {
         let snapshot = store.snapshot()?;
@@ -633,7 +642,7 @@ pub(super) fn resume_capability_reset<S: KvStore>(
             return Ok(());
         };
         request = ResetRequest::Resume;
-        let capabilities = IndexCapabilities::from_mask(work.mask)?;
+        let capabilities = IndexCapabilities::from_mask(reset_capability_mask(work.mask))?;
         let scans = reset_scan_families(store, capabilities)?;
         let revision_bytes = work.revision.unwrap_or(0).to_le_bytes();
         let conditions = [
@@ -709,7 +718,7 @@ fn build_reset_batch<S: KvStore>(
         FORMAT_VERSION_KEY,
         &FORMAT_VERSION_VALUE,
     );
-    let capabilities = IndexCapabilities::from_mask(mask)?;
+    let capabilities = IndexCapabilities::from_mask(reset_capability_mask(mask))?;
     for capability in capabilities.iter() {
         batch.delete(ColumnFamily::UtxoMeta, capability.watermark_key());
         batch.delete(
@@ -866,6 +875,34 @@ mod tweak_fence_tests {
         let before = TweakFence::capture(store.snapshot().map_err(IndexError::from)?.as_ref())?;
         assert_ne!(before.publication.revision, 0);
         assert_eq!(reopened.block_tweaks_watermark()?, None);
+        Ok(())
+    }
+
+    // IDX-04, IDX-05
+    #[test]
+    fn reset_claims_distinguish_full_resets_without_tweak_publication()
+    -> Result<(), TweakIndexError> {
+        for (mask, expected) in [
+            (IndexCapabilities::ALL.to_mask(), false),
+            (FULL_RESET_FLAG | IndexCapabilities::ALL.to_mask(), true),
+        ] {
+            let store = Arc::new(MemoryKvStore::new());
+            let writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+            drop(writer);
+            store
+                .put(
+                    ColumnFamily::UtxoMeta,
+                    RESET_CAPABILITIES_KEY,
+                    &encode_claim(mask, 1, 0),
+                )
+                .map_err(IndexError::from)?;
+            let result = crate::IndexWriter::check_startup_reset(store.as_ref());
+            assert_eq!(
+                matches!(result, Err(IndexError::FullResetRequired)),
+                expected,
+                "mask {mask:#x}"
+            );
+        }
         Ok(())
     }
 

@@ -23,7 +23,7 @@ The clean path ends with:
 {"message":"bitcoin-rs node exited cleanly"}
 ```
 
-If any teardown step reports an error, the node skips the mempool snapshot and exits nonzero. The node publishes a clean checkpoint only on clean shutdown outside recovery, with no earlier error. If it skips publication, the log gives the reason.
+If any teardown step reports an error, the node skips the mempool snapshot and exits nonzero. The node publishes a clean checkpoint only on clean shutdown outside recovery, with no earlier error. If it skips publication after evaluating eligibility, the log gives the reason. If commit-producer or automatic-prune quiescence fails, publication is not attempted and no checkpoint skip line appears; shutdown instead reports that quiescence error.
 
 The signal handling source is [`crates/node/src/signal.rs`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/node/src/signal.rs), and the teardown sequence is in [`crates/node/src/lifecycle.rs`](https://github.com/gosuda/bitcoin-rs/blob/main/crates/node/src/lifecycle.rs).
 

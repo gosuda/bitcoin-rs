@@ -747,7 +747,7 @@ fn run(
     verify_block(&block, &built.prevouts, BlockScriptCache::Uncached)?.valid_duration()?;
     let mut probes = vec![("first", 0, layout[0] - 1)];
     if matches!(workload, Workload::Mixed) {
-        probes.extend([("SLH-DSA", 1, 0), ("Falcon", 2, 0)]);
+        probes.extend([("SLH-DSA", 1, 0), ("Falcon-512", 2, 0)]);
     }
     probes.push(("last", layout.len() - 1, 0));
     for (position, index, signature) in probes {

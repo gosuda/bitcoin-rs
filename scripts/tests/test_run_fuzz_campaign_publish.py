@@ -91,13 +91,13 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
             return []
         return sorted(str(path.relative_to(published)) for path in published.rglob("*"))
 
-    def _run_campaign(self):
+    def _run_campaign(self, companion=None):
         environment = os.environ.copy()
         environment["PATH"] = f"{self.stubs}{os.pathsep}{environment['PATH']}"
         environment["STUB_SYSROOT"] = str(self.root / "sysroot")
         environment["STUB_TARGET"] = TARGET
         environment["FUZZ_COVERAGE"] = "0"
-        environment["FUZZ_CORPUS_DIR"] = ""
+        environment["FUZZ_CORPUS_DIR"] = "" if companion is None else str(companion)
         for key in (
             "GITHUB_SHA",
             "GITHUB_REPOSITORY",
@@ -166,7 +166,7 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
         (self.corpus / hashlib.sha1(content).hexdigest()).symlink_to(real)
         self._assert_refused("non-regular")
 
-    def test_starter_seed_set_seeds_the_campaign(self):
+    def test_starter_seed_set_seeds_the_campaign_when_the_companion_lacks_the_target(self):
         starter = REPO_ROOT / "fuzz" / "seeds" / TARGET
         backup_parent = Path(
             tempfile.mkdtemp(prefix=".tmp-starter-backup-", dir=REPO_ROOT / "fuzz")
@@ -189,7 +189,9 @@ class RunFuzzCampaignPublishTests(unittest.TestCase):
             digest = hashlib.sha1(content).hexdigest()
             digests.append(digest)
             (starter / digest).write_bytes(content)
-        completed = self._run_campaign()
+        companion = self.root / "companion-corpus"
+        companion.mkdir()
+        completed = self._run_campaign(companion)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(self._published_entries(), sorted(digests))
 
