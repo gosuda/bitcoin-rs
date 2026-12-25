@@ -82,7 +82,7 @@
 - Window coin effects use ordered vout indexes instead of repeated output-vector scans.
 - Execution preserves valid committed prefixes when later window header admission fails.
 - Epoch-3 equal-head conversion streams authenticated checkpoint artifacts into synced atomic target files. Valid canonical header artifacts larger than 64 MiB no longer fail an extra whole-file publication limit.
-- With MDBX, the node now gives the entire chainstate cache allowance to `CoinStore` because MDBX does not use an engine cache. RocksDB and SurrealKV keep the equal split, with any odd byte going to coins. The index reservation and total cache budget do not change.
+- With MDBX, the node now gives the entire chainstate cache allowance to `CoinStore` because MDBX does not use an engine cache. RocksDB and SurrealKV keep the equal split, with any odd byte going to coins. The total cache budget does not change. Enabling silent payments now counts as index use, so it reserves the index share even when no optional index capability is enabled.
 - Script-history reads include sealed generations whose transaction ordinals start above zero.
 - Script activity counts each confirmed transaction once when it has several outputs or both funding and spending occurrences for the same script. Funding results still retain each distinct output.
 - Retiring one sealed index capability preserves transaction and spender directories while another published capability still needs them. Retiring the last owner reclaims those rows.
