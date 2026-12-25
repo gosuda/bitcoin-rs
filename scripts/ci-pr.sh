@@ -7,12 +7,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  echo "usage: $0 {fmt|clippy [lane]|test-crates [lane]|test-binary|test-workspace|test|deny|contracts|book|deep|all|proofs}" >&2
+  echo "usage: $0 {fmt|clippy [lane]|test-crates [lane]|test-binary [--shared-g17-scratch=PATH]|test-workspace [--shared-g17-scratch=PATH]|test|deny|contracts|book|deep|all|proofs}" >&2
   exit 2
 }
 
 [[ $# -ge 1 && $# -le 2 ]] || usage
-[[ $# -eq 1 || "$1" == "test-crates" || "$1" == "clippy" ]] || usage
+[[ $# -eq 1 || "$1" == "test-crates" || "$1" == "clippy" || "$1" == "test-binary" || "$1" == "test-workspace" ]] || usage
 
 failures=0
 collect_failures=false
@@ -219,12 +219,17 @@ test_crates_profiles() {
 }
 
 test_with_consumers() (
+  local shared_scratch="$1"
   local scratch
+  shift
   if [[ "${TMPDIR:-/tmp}" != /* ]]; then
     export TMPDIR="$PWD/$TMPDIR"
   fi
-  if [[ -n "${BITCOIN_RS_G17_SCRATCH:-}" ]]; then
-    scratch="$BITCOIN_RS_G17_SCRATCH"
+  if [[ -n "$shared_scratch" ]]; then
+    scratch="$shared_scratch"
+    if [[ "$scratch" != /* ]]; then
+      scratch="$PWD/$scratch"
+    fi
   else
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
     trap 'rm -rf -- "$scratch"' EXIT
@@ -241,28 +246,28 @@ test_binary_and_workspace_profiles() {
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
   printf -v cleanup_scratch 'rm -rf -- %q' "$scratch"
   trap "$cleanup_scratch" EXIT
-  export BITCOIN_RS_G17_SCRATCH="$scratch"
-  test_binary_profiles
-  test_workspace_profiles
-  unset BITCOIN_RS_G17_SCRATCH
+  test_binary_profiles "$scratch"
+  test_workspace_profiles "$scratch"
   rm -rf -- "$scratch"
   trap - EXIT
 }
 
 test_binary_profiles() {
+  local g17_shared_scratch="${1:-}"
   # Requires the pinned Core fixture. Formal checks have their own workflow.
   profile "test: bitcoin-rs binary" \
-    test_with_consumers -p bitcoin-rs
+    test_with_consumers "$g17_shared_scratch" -p bitcoin-rs
   profile "test: bitcoin-rs (bip360-p2mr-pqsig Core differential, p2mr-pqsig)" \
     cargo_test -p bitcoin-rs --features p2mr-pqsig --test suite bip360_p2mr::
 }
 
 test_workspace_profiles() {
+  local g17_shared_scratch="${1:-}"
   # Also expects the pinned fixtures: bin/bitcoin-rs is a workspace member,
   # so this profile runs its default-feature (zmq) test binaries,
   # including the process-harness suite that launches the pinned bitcoind.
   profile "test: workspace (kernel-free)" \
-    test_with_consumers --workspace \
+    test_with_consumers "$g17_shared_scratch" --workspace \
       --exclude bitcoin-rs-consensus --exclude bitcoin-rs-chain \
       --exclude bitcoin-rs-p2p \
       --exclude bitcoin-rs-node --exclude bitcoin-rs-wire \
@@ -529,11 +534,21 @@ case "$1" in
     ;;
 
   test-binary)
-    test_binary_profiles
+    if [[ $# -eq 2 ]]; then
+      [[ "$2" == --shared-g17-scratch=* ]] || usage
+      test_binary_profiles "${2#--shared-g17-scratch=}"
+    else
+      test_binary_profiles
+    fi
     ;;
 
   test-workspace)
-    test_workspace_profiles
+    if [[ $# -eq 2 ]]; then
+      [[ "$2" == --shared-g17-scratch=* ]] || usage
+      test_workspace_profiles "${2#--shared-g17-scratch=}"
+    else
+      test_workspace_profiles
+    fi
     ;;
 
   test)
@@ -547,9 +562,8 @@ case "$1" in
       fi
       scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || exit 1
       trap 'rm -rf -- "$scratch"' EXIT
-      export BITCOIN_RS_G17_SCRATCH="$scratch"
-      "$0" test-binary
-      "$0" test-workspace
+      "$0" test-binary "--shared-g17-scratch=$scratch"
+      "$0" test-workspace "--shared-g17-scratch=$scratch"
     )
     ;;
 
