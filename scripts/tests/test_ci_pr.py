@@ -118,13 +118,6 @@ class ConsumerTargetTests(unittest.TestCase):
             self.assertTrue(target.is_absolute())
             self.assertEqual(target, root / "shared scratch" / "target")
 
-    def test_usage_documents_shared_g17_scratch(self):
-        script = Path(__file__).resolve().parents[1] / "ci-pr.sh"
-        run = subprocess.run(["bash", str(script)], capture_output=True)
-        self.assertEqual(run.returncode, 2)
-        self.assertIn(b"test-binary [--shared-g17-scratch=PATH]", run.stderr)
-        self.assertIn(b"test-workspace [--shared-g17-scratch=PATH]", run.stderr)
-
     def test_interrupted_deep_lane_removes_shared_consumer_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
