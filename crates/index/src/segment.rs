@@ -1698,7 +1698,7 @@ mod tests {
 
     // PRJ-03, PRJ-05, REO-04
     #[test]
-    fn seal_owners_do_not_advance_a_capability_behind_the_cut()
+    fn seal_owners_retain_a_capability_with_rows_in_the_cut()
     -> Result<(), crate::portable::TestError> {
         use bitcoin_rs_storage::{ColumnFamily, KvStore, MemoryKvStore};
 
@@ -1711,7 +1711,7 @@ mod tests {
             gen_id: 0,
             coverage: super::Coverage::new(0, 1, watermark.hash),
             tail: super::TailDescriptor {
-                tail_lo: 2,
+                tail_lo: 0,
                 tail_hi: 1,
                 tail_hash: watermark.hash,
             },
@@ -1747,7 +1747,7 @@ mod tests {
             &plan,
             crate::IndexCapabilities::TX_LOOKUP,
         )?;
-        assert_eq!(owners, crate::IndexCapabilities::TX_LOOKUP);
+        assert_eq!(owners, crate::IndexCapabilities::HISTORICAL);
         Ok(())
     }
 

@@ -210,18 +210,17 @@ fn retain_filter(
 fn disconnected_retention_range(
     record: &SealedGen,
     current: IndexWatermark,
-    fence: &super::state::IndexWriteFence,
+    first_disconnected: Option<u32>,
 ) -> Result<(u32, u32), IndexError> {
-    let first = if record.coverage.first_height >= current.height {
-        current.height
-    } else {
-        record.coverage.first_height.max(
-            fence
-                .first_disconnected
-                .ok_or(IndexError::MissingRollbackBoundary)?,
-        )
-    };
-    Ok((first, record.coverage.last_height.min(current.height)))
+    let last = record.coverage.last_height.min(current.height);
+    if record.coverage.first_height > last {
+        return Ok((record.coverage.first_height, last));
+    }
+    let first = record
+        .coverage
+        .first_height
+        .max(first_disconnected.ok_or(IndexError::MissingRollbackBoundary)?);
+    Ok((first, last))
 }
 
 fn disconnected_identity(
@@ -259,7 +258,8 @@ impl<S: KvStore> IndexWriter<S> {
             if snapshot.get(ColumnFamily::IdxMeta, &key)?.is_none() {
                 continue;
             }
-            let (first, last) = disconnected_retention_range(record, current, fence)?;
+            let (first, last) =
+                disconnected_retention_range(record, current, fence.first_disconnected)?;
             for height in first..=last {
                 let expected = disconnected_identity(current, disconnected_identities, height)?;
                 drop(validated_filter(snapshot, record.gen_id, height, expected)?);
@@ -270,7 +270,8 @@ impl<S: KvStore> IndexWriter<S> {
             if snapshot.get(ColumnFamily::IdxMeta, &key)?.is_none() {
                 continue;
             }
-            let (first, last) = disconnected_retention_range(record, current, fence)?;
+            let (first, last) =
+                disconnected_retention_range(record, current, fence.first_disconnected)?;
             for height in first..=last {
                 if pending >= flush_at {
                     super::state::commit_ordinary(store, self.generation, fence, batch)?;
@@ -714,6 +715,7 @@ mod rollback_retire_tests {
         ConsumerCursorUpdate, IndexCapabilities, IndexCapability, IndexError, IndexWatermark,
         IndexWriter, PreparedBatch, PreparedBatchLimits, SpentCoin, SpentCoins,
     };
+    use crate::segment::{Coverage, SealedGen};
     use crate::{IndexReader, ScriptHash};
     use bitcoin_rs_consensus::primitives::{
         Amount, Block, BlockHash, CompactTarget, Hash256, Header, LockTime, OutPoint, Script,
@@ -957,6 +959,27 @@ mod rollback_retire_tests {
             third_body,
             consensus_bytes(&fourth),
         )
+    }
+
+    // REO-04, IDX-06
+    #[test]
+    fn retention_range_above_the_current_watermark_stays_empty()
+    -> Result<(), crate::portable::TestError> {
+        let record = SealedGen {
+            gen_id: 1,
+            coverage: Coverage::new(8, 12, [0x22; 32]),
+            next_ordinal: 0,
+        };
+        let current = IndexWatermark {
+            height: 5,
+            hash: [0x11; 32],
+        };
+        let (first, last) = super::disconnected_retention_range(&record, current, Some(1))?;
+        assert!(
+            first > last,
+            "a generation starting above the watermark has no row at that watermark: {first}..={last}"
+        );
+        Ok(())
     }
 
     // PRJ-05, REO-04, REO-05
@@ -1262,7 +1285,7 @@ mod rollback_retire_tests {
 
         let (fence, _) = writer.fenced_watermarks()?;
         let result = writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
-            fence,
+            fence.for_rollback(tip.height),
             IndexCapabilities::COMPACT_FILTERS,
             Some(base),
             &second_body,
@@ -2276,6 +2299,7 @@ mod rollback_retire_tests {
         let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
             .with_seal_scratch(scratch.path().to_path_buf());
         let (blocks, coins) = frontier_chain(36);
+        let witnesses = frontier_identities(&blocks)?;
         let caps = IndexCapabilities::ALL;
         for (height, block) in blocks.iter().take(33).enumerate() {
             commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins)?;
@@ -2334,8 +2358,8 @@ mod rollback_retire_tests {
         assert_eq!(filter.header, old_filter.header);
         for height in (33..=35).rev() {
             let (fence, _) = writer.fenced_watermarks()?;
-            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
-                fence,
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+                fence.for_rollback(33),
                 caps,
                 fixture_mark(&blocks, height)?,
                 &consensus_bytes(&blocks[height]),
@@ -2344,14 +2368,15 @@ mod rollback_retire_tests {
                     coins: &coins,
                     height,
                 },
+                &witnesses,
             )?;
         }
         assert_eq!(writer.watermarks()?.script_live, fixture_mark(&blocks, 33)?);
         assert_eq!(writer.watermarks()?.tx_lookup, fixture_mark(&blocks, 32)?);
         assert_frontier_queries(&writer, &blocks, 32)?;
         let (fence, _) = writer.fenced_watermarks()?;
-        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
-            fence,
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+            fence.for_rollback(31),
             IndexCapabilities::HISTORICAL.with_compact_filters(true),
             fixture_mark(&blocks, 31)?,
             &consensus_bytes(&blocks[31]),
@@ -2360,6 +2385,7 @@ mod rollback_retire_tests {
                 coins: &coins,
                 height: 31,
             },
+            &witnesses,
         )?;
         assert_eq!(writer.watermarks()?.tx_lookup, None);
         assert_eq!(writer.watermarks()?.script_history, None);
@@ -2428,6 +2454,16 @@ mod rollback_retire_tests {
             .transpose()
     }
 
+    fn frontier_identities(
+        blocks: &[Block],
+    ) -> Result<crate::writer::RollbackIdentities, std::num::TryFromIntError> {
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(height, block)| Ok((u32::try_from(height)?, *block.block_hash().as_bytes())))
+            .collect()
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum IndexStep {
         Live,
@@ -2450,6 +2486,35 @@ mod rollback_retire_tests {
         Ok(writer)
     }
 
+    fn split_horizon_rollback_target(
+        steps: &[IndexStep],
+        start: usize,
+        mut history: usize,
+        sealed: &[usize],
+    ) -> usize {
+        let mut seals = sealed.to_vec();
+        let mut target = history;
+        for step in &steps[start..] {
+            match step {
+                IndexStep::History => break,
+                IndexStep::Rollback if history > 0 => {
+                    if seals.last() == Some(&history) {
+                        seals.pop();
+                        history = seals.last().copied().unwrap_or(0);
+                    } else {
+                        history -= 1;
+                    }
+                    target = target.min(history);
+                }
+                IndexStep::Seal if history > seals.last().copied().unwrap_or(0) => {
+                    seals.push(history);
+                }
+                _ => {}
+            }
+        }
+        target
+    }
+
     fn run_split_horizon(
         seal_blocks: usize,
         tail_blocks: usize,
@@ -2461,6 +2526,7 @@ mod rollback_retire_tests {
         let historical = IndexCapabilities::HISTORICAL.with_compact_filters(true);
         let count = seal_blocks + tail_blocks + extra.len() + 2;
         let (blocks, coins) = frontier_chain(u32::try_from(count)?);
+        let witnesses = frontier_identities(&blocks)?;
         let dir = tempfile::tempdir()?;
         let scratch = tempfile::tempdir()?;
         let open = |generation| open_split_horizon_writer(dir.path(), scratch.path(), generation);
@@ -2486,7 +2552,7 @@ mod rollback_retire_tests {
         steps.extend(extra);
         let mut history = 0;
         let mut seals = Vec::new();
-        for step in steps {
+        for (step_index, step) in steps.iter().copied().enumerate() {
             match step {
                 Live | History | FailHistory => {
                     let (capabilities, cursor) = if matches!(step, Live) {
@@ -2532,8 +2598,11 @@ mod rollback_retire_tests {
                     let i = history - 1;
                     let prev = fixture_mark(&blocks, i)?;
                     let (fence, _) = writer.fenced_watermarks()?;
-                    writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
-                        fence,
+                    let first_disconnected = u32::try_from(split_horizon_rollback_target(
+                        &steps, step_index, history, &seals,
+                    ))?;
+                    writer.commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+                        fence.for_rollback(first_disconnected),
                         historical,
                         prev,
                         &consensus_bytes(&blocks[i]),
@@ -2542,6 +2611,7 @@ mod rollback_retire_tests {
                             coins: &coins,
                             height: i,
                         },
+                        &witnesses,
                     )?;
                     if seals.last() == Some(&history) {
                         seals.pop();
@@ -2691,6 +2761,7 @@ mod rollback_retire_tests {
         let dir = tempfile::tempdir()?;
         let scratch = tempfile::tempdir()?;
         let (blocks, coins) = frontier_chain(7);
+        let witnesses = frontier_identities(&blocks)?;
         let historical = IndexCapabilities::HISTORICAL.with_compact_filters(true);
         let open = |generation| open_split_horizon_writer(dir.path(), scratch.path(), generation);
         let commit = |writer: &mut IndexWriter<RocksDbStore>, caps, height: usize| {
@@ -2750,8 +2821,8 @@ mod rollback_retire_tests {
 
         for (height, remaining) in [(4_usize, Some(3)), (3, Some(1)), (1, None)] {
             let (fence, _) = writer.fenced_watermarks()?;
-            writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
-                fence,
+            writer.commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+                fence.for_rollback(1),
                 historical,
                 Some(frontier_mark(&blocks, height - 1)?),
                 &consensus_bytes(&blocks[height]),
@@ -2760,6 +2831,7 @@ mod rollback_retire_tests {
                     coins: &coins,
                     height,
                 },
+                &witnesses,
             )?;
             assert_durable_split_horizon(&writer, &blocks, remaining, Some(6))?;
         }
