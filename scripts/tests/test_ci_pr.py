@@ -35,6 +35,7 @@ class ConsumerTargetTests(unittest.TestCase):
                             "PATH": os.pathsep.join((str(root), os.defpath)),
                             "TMPDIR": scratch.name,
                             "RESULT": str(code),
+                            "BITCOIN_RS_G17_SCRATCH": str(root / "inherited scratch"),
                         }
                         run = subprocess.run(
                             ["bash", str(script), lane], cwd=root, env=env, capture_output=True
