@@ -734,7 +734,7 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
 - The operator MUST restore complete history before enabling filters.
 - `getblockfilter` serves basic filters for blocks on the applied active chain.
 - `getblockfilter` also serves a basic filter for a disconnected block when rollback retained that filter. The answer carries the filter bytes and the chained header that the block had while active.
-- Retention has no height cutoff and no time cutoff. Retention lasts until a selective reset or a rebuild clears the `Filters` family. A deep reorganization past the rollback rebuild cutover takes the rebuild path and clears the stale rows with the family.
+- Retention has no height cutoff and no time cutoff. Selective reset or rebuild can clear active `Filters` family rows, but hash-keyed stale rows remain until a full reset reclaims their prefix.
 - A common-prefix block keeps no stale copy from a sealed retirement. The block receives a fresh active row when the index re-applies the active branch.
 - Core also indexes disconnected filters by hash. The local rebuild and history limits above still apply.
 - Blocks disconnected before this retention existed have no stale row. The query returns no filter for those blocks. No migration creates those rows. The RPC returns -5 for those blocks.
