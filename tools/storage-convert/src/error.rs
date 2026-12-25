@@ -32,6 +32,9 @@ pub(crate) enum ConvertError {
     )]
     PendingIndexReset(PathBuf),
 
+    #[error("{0}")]
+    DataDirLock(#[from] bitcoin_rs_storage::data_dir_lock::DataDirLockError),
+
     #[error("failed to open storage engine: {0}")]
     EngineOpen(#[from] EngineOpenError),
     #[cfg(any(not(feature = "surrealkv"), not(feature = "mdbx")))]
