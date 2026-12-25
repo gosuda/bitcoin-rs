@@ -91,6 +91,40 @@ class ConsumerTargetTests(unittest.TestCase):
                     self.assertEqual(target.parent.parent, scratch)
                     self.assertFalse(target.parent.exists())
 
+    def test_explicit_relative_shared_scratch_becomes_absolute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            script = root / "scripts" / "ci-pr.sh"
+            script.parent.mkdir()
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            script.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text(
+                '#!/bin/sh\n'
+                'if [ -n "${BITCOIN_RS_G17_TARGET:-}" ]; then\n'
+                '  printf "%s\n" "$BITCOIN_RS_G17_TARGET" > observed\n'
+                'fi\n'
+            )
+            cargo.chmod(0o755)
+            env = {"PATH": os.pathsep.join((str(root), os.defpath))}
+            run = subprocess.run(
+                ["bash", str(script), "test-binary", "--shared-g17-scratch=shared scratch"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            target = Path((root / "observed").read_text().strip())
+            self.assertTrue(target.is_absolute())
+            self.assertEqual(target, root / "shared scratch" / "target")
+
+    def test_usage_documents_shared_g17_scratch(self):
+        script = Path(__file__).resolve().parents[1] / "ci-pr.sh"
+        run = subprocess.run(["bash", str(script)], capture_output=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn(b"test-binary [--shared-g17-scratch=PATH]", run.stderr)
+        self.assertIn(b"test-workspace [--shared-g17-scratch=PATH]", run.stderr)
+
     def test_interrupted_deep_lane_removes_shared_consumer_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

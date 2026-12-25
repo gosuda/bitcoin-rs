@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  echo "usage: $0 {fmt|clippy [lane]|test-crates [lane]|test-binary|test-workspace|test|deny|contracts|book|deep|all|proofs}" >&2
+  echo "usage: $0 {fmt|clippy [lane]|test-crates [lane]|test-binary [--shared-g17-scratch=PATH]|test-workspace [--shared-g17-scratch=PATH]|test|deny|contracts|book|deep|all|proofs}" >&2
   exit 2
 }
 
@@ -227,6 +227,9 @@ test_with_consumers() (
   fi
   if [[ -n "$shared_scratch" ]]; then
     scratch="$shared_scratch"
+    if [[ "$scratch" != /* ]]; then
+      scratch="$PWD/$scratch"
+    fi
   else
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
     trap 'rm -rf -- "$scratch"' EXIT
