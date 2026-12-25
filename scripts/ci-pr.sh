@@ -223,10 +223,31 @@ test_with_consumers() (
   if [[ "${TMPDIR:-/tmp}" != /* ]]; then
     export TMPDIR="$PWD/$TMPDIR"
   fi
-  scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
-  trap 'rm -rf -- "$scratch"' EXIT
+  if [[ -n "${BITCOIN_RS_G17_SCRATCH:-}" ]]; then
+    scratch="$BITCOIN_RS_G17_SCRATCH"
+  else
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$scratch"' EXIT
+  fi
   BITCOIN_RS_G17_TARGET="$scratch/target" cargo_test "$@"
 )
+
+test_binary_and_workspace_profiles() {
+  local scratch
+  local cleanup_scratch
+  if [[ "${TMPDIR:-/tmp}" != /* ]]; then
+    export TMPDIR="$PWD/$TMPDIR"
+  fi
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
+  printf -v cleanup_scratch 'rm -rf -- %q' "$scratch"
+  trap "$cleanup_scratch" EXIT
+  export BITCOIN_RS_G17_SCRATCH="$scratch"
+  test_binary_profiles
+  test_workspace_profiles
+  unset BITCOIN_RS_G17_SCRATCH
+  rm -rf -- "$scratch"
+  trap - EXIT
+}
 
 test_binary_profiles() {
   # Requires the pinned Core fixture. Formal checks have their own workflow.
@@ -520,8 +541,16 @@ case "$1" in
     # lanes as parallel jobs (.github/workflows/ci.yml); this subcommand
     # stays the full sequential gate for pre-commit and local use.
     "$0" test-crates
-    "$0" test-binary
-    "$0" test-workspace
+    (
+      if [[ "${TMPDIR:-/tmp}" != /* ]]; then
+        export TMPDIR="$PWD/$TMPDIR"
+      fi
+      scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || exit 1
+      trap 'rm -rf -- "$scratch"' EXIT
+      export BITCOIN_RS_G17_SCRATCH="$scratch"
+      "$0" test-binary
+      "$0" test-workspace
+    )
     ;;
 
   deny)
@@ -567,8 +596,7 @@ case "$1" in
     collect_failures=true
     clippy_profiles
     test_crates_profiles all
-    test_binary_profiles
-    test_workspace_profiles
+    test_binary_and_workspace_profiles
     finish
     ;;
 
