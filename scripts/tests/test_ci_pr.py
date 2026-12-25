@@ -1,7 +1,9 @@
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -87,6 +89,58 @@ class ConsumerTargetTests(unittest.TestCase):
                     target = Path(observations[0][0])
                     self.assertEqual(target.parent.parent, scratch)
                     self.assertFalse(target.parent.exists())
+
+    def test_interrupted_deep_lane_removes_shared_consumer_scratch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            script = root / "scripts" / "ci-pr.sh"
+            script.parent.mkdir()
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            script.chmod(0o755)
+            scratch = root / "relative tmp"
+            scratch.mkdir()
+            cargo = root / "cargo"
+            cargo.write_text(
+                '#!/bin/sh\n'
+                'if [ -n "${BITCOIN_RS_G17_TARGET:-}" ]; then\n'
+                '  printf "%s\\n" "$BITCOIN_RS_G17_TARGET" >> observed\n'
+                '  sleep 30\n'
+                'fi\n'
+            )
+            cargo.chmod(0o755)
+            env = {
+                "PATH": os.pathsep.join((str(root), os.defpath)),
+                "TMPDIR": scratch.name,
+            }
+            process = subprocess.Popen(
+                ["bash", str(script), "deep"],
+                cwd=root,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            target = None
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    observed = root / "observed"
+                    if observed.exists():
+                        lines = [line for line in observed.read_text().splitlines() if line]
+                        if lines:
+                            target = Path(lines[0])
+                            break
+                    time.sleep(0.01)
+                self.assertIsNotNone(target)
+                os.killpg(process.pid, signal.SIGINT)
+                process.wait(timeout=5)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertEqual(target.parent.parent, scratch)
+            self.assertFalse(target.parent.exists())
 
 
 if __name__ == "__main__":

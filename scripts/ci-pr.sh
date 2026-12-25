@@ -234,15 +234,19 @@ test_with_consumers() (
 
 test_binary_and_workspace_profiles() {
   local scratch
+  local cleanup_scratch
   if [[ "${TMPDIR:-/tmp}" != /* ]]; then
     export TMPDIR="$PWD/$TMPDIR"
   fi
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/bitcoin-rs-g17.XXXXXXXX") || return 1
+  printf -v cleanup_scratch 'rm -rf -- %q' "$scratch"
+  trap "$cleanup_scratch" EXIT
   export BITCOIN_RS_G17_SCRATCH="$scratch"
   test_binary_profiles
   test_workspace_profiles
   unset BITCOIN_RS_G17_SCRATCH
   rm -rf -- "$scratch"
+  trap - EXIT
 }
 
 test_binary_profiles() {
