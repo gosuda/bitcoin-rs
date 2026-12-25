@@ -2305,7 +2305,10 @@ mod tests {
             assert!(admission.join().is_ok());
             assert!(matches!(outcome, Ok(Err(SubmitError::RetryExhausted))));
         });
-        assert!(gateway.read().contains_txid(&child.txid()));
+        assert!(
+            !gateway.read().contains_txid(&child.txid()),
+            "a refused import must not leave its transaction committed"
+        );
     }
 
     // MPL-04

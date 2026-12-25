@@ -835,7 +835,7 @@ impl MempoolGateway {
             };
             let result = self.commit(
                 origin,
-                move |pool| {
+                move |pool, _lifecycle| {
                     pool.commit_pool_change(plan)
                         .map_err(RbfError::into_pool_error)
                 },
@@ -881,7 +881,7 @@ impl MempoolGateway {
             };
             let result = self.commit(
                 origin,
-                move |pool| pool.commit_pool_change(plan),
+                move |pool, _lifecycle| pool.commit_pool_change(plan),
                 |result| Some(result),
                 || crate::RbfError::from(crate::MempoolError::DeliveryQueueFull),
             );
@@ -934,7 +934,7 @@ impl MempoolGateway {
         let outcome = self.commit_until(
             request.origin,
             budget,
-            |pool| {
+            |pool, lifecycle| {
                 self.check_admission_state(
                     pool,
                     request.expected_generation,
@@ -943,16 +943,13 @@ impl MempoolGateway {
                     Some(prepared.stamp),
                 )?;
                 if claim.is_some_and(|(claim, announcer)| {
-                    !self.lifecycle.lock().orphans.is_current(claim, announcer)
+                    !lifecycle.orphans.is_current(claim, announcer)
                 }) {
                     return Ok(AdmitOutcome::AlreadyKnown);
                 }
                 let txid = request.tx.txid();
                 if pool.contains_txid(&txid) {
-                    self.lifecycle
-                        .lock()
-                        .orphans
-                        .remove_transaction_variants(txid);
+                    lifecycle.orphans.remove_transaction_variants(txid);
                     return Ok(AdmitOutcome::AlreadyKnown);
                 }
                 if let Some((error, scope)) = prepared.rejection {
@@ -963,7 +960,7 @@ impl MempoolGateway {
                             return Err(AdmitError::MempoolChanged);
                         }
                     }
-                    self.record_peer_failure(pool, request, error, scope);
+                    self.record_peer_failure(pool, &mut *lifecycle, request, error, scope);
                     return Err(error);
                 }
                 let default_reject_scope = rejection_scope(&request.tx, None);
@@ -985,7 +982,13 @@ impl MempoolGateway {
                     })
                     .map_err(|error| {
                         let error = replacement_rejection(error);
-                        self.record_peer_failure(pool, request, error, default_reject_scope);
+                        self.record_peer_failure(
+                            pool,
+                            &mut *lifecycle,
+                            request,
+                            error,
+                            default_reject_scope,
+                        );
                         error
                     })
             },
@@ -1302,7 +1305,7 @@ impl MempoolGateway {
         }
         self.commit(
             AdmissionOrigin::Reorg,
-            |pool| {
+            |pool, _lifecycle| {
                 let fence = crate::admission::AdmissionFence::ChainChange(change.odd_generation());
                 if fence.current(self) != Some(change.odd_generation()) {
                     return Err(ChainChangeError::GenerationMoved);
@@ -1323,7 +1326,7 @@ impl MempoolGateway {
     ) -> Result<MutationResult, MempoolError> {
         self.commit(
             origin,
-            |pool| Ok(pool.remove_for_block(facts, height, now)),
+            |pool, _lifecycle| Ok(pool.remove_for_block(facts, height, now)),
             |result| Some(result),
             || MempoolError::DeliveryQueueFull,
         )
@@ -1339,7 +1342,7 @@ impl MempoolGateway {
     ) -> Result<MutationResult, MempoolError> {
         self.commit(
             origin,
-            |pool| Ok(pool.settle_for_block(facts, commit_id, height, now)),
+            |pool, _lifecycle| Ok(pool.settle_for_block(facts, commit_id, height, now)),
             |result| Some(result),
             || MempoolError::DeliveryQueueFull,
         )
@@ -1365,7 +1368,7 @@ impl MempoolGateway {
         }
         Some(self.commit(
             origin,
-            |pool| Ok(pool.expire(now)),
+            |pool, _lifecycle| Ok(pool.expire(now)),
             |result| Some(result),
             || MempoolError::DeliveryQueueFull,
         ))
@@ -1380,7 +1383,7 @@ impl MempoolGateway {
     ) -> Result<MutationResult, MempoolError> {
         self.commit(
             origin,
-            |pool| Ok(pool.evict_below_fee_rate(threshold_sat_per_kvb)),
+            |pool, _lifecycle| Ok(pool.evict_below_fee_rate(threshold_sat_per_kvb)),
             |result| Some(result),
             || MempoolError::DeliveryQueueFull,
         )
@@ -1400,7 +1403,7 @@ impl MempoolGateway {
         let plan = inputs.verify();
         self.commit(
             origin,
-            move |pool| {
+            move |pool, _lifecycle| {
                 pool.commit_pool_change(plan)
                     .map_err(RbfError::into_pool_error)
             },
@@ -1413,7 +1416,7 @@ impl MempoolGateway {
     pub fn clear(&self, origin: AdmissionOrigin) -> Result<MutationResult, MempoolError> {
         self.commit(
             origin,
-            |pool| Ok(Mempool::clear(pool)),
+            |pool, _lifecycle| Ok(Mempool::clear(pool)),
             |result| Some(result),
             || MempoolError::DeliveryQueueFull,
         )
@@ -1528,7 +1531,7 @@ impl MempoolGateway {
     pub(crate) fn commit<T, E>(
         &self,
         origin: AdmissionOrigin,
-        mutate: impl FnOnce(&mut Mempool) -> Result<T, E>,
+        mutate: impl FnOnce(&mut Mempool, &mut crate::orphan::AdmissionLifecycle) -> Result<T, E>,
         mutation: impl FnOnce(&T) -> Option<&MutationResult>,
         refused: impl FnOnce() -> E,
     ) -> Result<T, E> {
@@ -1539,7 +1542,7 @@ impl MempoolGateway {
         &self,
         origin: AdmissionOrigin,
         budget: Option<crate::snapshot::SnapshotBudget<'_>>,
-        mutate: impl FnOnce(&mut Mempool) -> Result<T, E>,
+        mutate: impl FnOnce(&mut Mempool, &mut crate::orphan::AdmissionLifecycle) -> Result<T, E>,
         mutation: impl FnOnce(&T) -> Option<&MutationResult>,
         refused: impl FnOnce() -> E,
     ) -> Result<T, E> {
@@ -1562,15 +1565,27 @@ impl MempoolGateway {
         }
         let locks = match budget {
             Some(budget) => budget.lock_for_update(
-                || Some((self.pool.try_write()?, self.commit_order.try_lock()?)),
+                || {
+                    let pool = self.pool.try_write()?;
+                    let order = self.commit_order.try_lock()?;
+                    let lifecycle = self.lifecycle.try_lock()?;
+                    Some((pool, order, lifecycle))
+                },
                 |end| {
                     let pool = self.pool.try_write_until(end)?;
-                    Some((pool, self.commit_order.try_lock_until(end)?))
+                    let order = self.commit_order.try_lock_until(end)?;
+                    let lifecycle = self.lifecycle.try_lock_until(end)?;
+                    Some((pool, order, lifecycle))
                 },
             ),
-            None => Some((self.pool.write(), self.commit_order.lock())),
+            None => {
+                let pool = self.pool.write();
+                let order = self.commit_order.lock();
+                let lifecycle = self.lifecycle.lock();
+                Some((pool, order, lifecycle))
+            }
         };
-        let Some((pool, order)) = locks else {
+        let Some((pool, order, mut lifecycle)) = locks else {
             if reserved {
                 self.release_reservation();
             }
@@ -1578,11 +1593,10 @@ impl MempoolGateway {
         };
         let mut elected = false;
         let mut pending = None;
-        let mut lifecycle_update_failed = false;
         let outcome = {
             let mut pool = pool;
             pool.accepted_capture = bodies_wanted.then(Vec::new);
-            let outcome = mutate(&mut pool);
+            let outcome = mutate(&mut pool, &mut lifecycle);
             let captured = pool.accepted_capture.take().unwrap_or_default();
             let outcome = outcome.inspect_err(|_| {
                 if reserved {
@@ -1604,10 +1618,11 @@ impl MempoolGateway {
                 if !result.changes.is_empty() && self.observer.is_some() {
                     pending = Some((result.clone(), captured));
                 }
-                lifecycle_update_failed = !self.update_admission_lifecycle(&pool, result, budget);
+                Self::update_admission_lifecycle(&pool, result, &mut lifecycle);
             }
             outcome
         };
+        drop(lifecycle);
         if let Some((result, captured)) = pending {
             let transactions = Self::join_accepted_bodies(&result, captured, bodies_wanted);
             let mut publish = self.publish.lock();
@@ -1628,9 +1643,6 @@ impl MempoolGateway {
         drop(order);
         if elected {
             self.drain();
-        }
-        if lifecycle_update_failed {
-            return Err(refused());
         }
         Ok(outcome)
     }
@@ -1673,6 +1685,7 @@ impl MempoolGateway {
     fn record_peer_failure(
         &self,
         pool: &Mempool,
+        lifecycle: &mut crate::orphan::AdmissionLifecycle,
         request: &AdmissionRequest,
         error: AdmitError,
         scope: RejectScope,
@@ -1688,7 +1701,6 @@ impl MempoolGateway {
                 &pool.policy_snapshot().standardness,
                 request.next_block_script_flags,
             );
-        let mut lifecycle = self.lifecycle.lock();
         if hold {
             lifecycle
                 .orphans
@@ -1705,12 +1717,13 @@ impl MempoolGateway {
     pub(crate) fn record_peer_package_refusal(
         &self,
         pool: &Mempool,
+        lifecycle: &mut crate::orphan::AdmissionLifecycle,
         requests: &[AdmissionRequest],
         prepared: &[PreparedAdmission],
     ) {
         for (request, job) in requests.iter().zip(prepared) {
             if let Some((error, scope)) = job.rejection {
-                self.record_peer_failure(pool, request, error, scope);
+                self.record_peer_failure(pool, &mut *lifecycle, request, error, scope);
             }
         }
     }
@@ -1765,21 +1778,10 @@ impl MempoolGateway {
     }
 
     fn update_admission_lifecycle(
-        &self,
         pool: &Mempool,
         result: &MutationResult,
-        budget: Option<crate::snapshot::SnapshotBudget<'_>>,
-    ) -> bool {
-        if result.changes.is_empty() {
-            return true;
-        }
-        let lifecycle = match budget {
-            Some(budget) => self.lifecycle.try_lock_until(budget.deadline),
-            None => Some(self.lifecycle.lock()),
-        };
-        let Some(mut lifecycle) = lifecycle else {
-            return false;
-        };
+        lifecycle: &mut crate::orphan::AdmissionLifecycle,
+    ) {
         for change in &result.changes {
             if matches!(change.outcome, crate::mutation::MutationOutcome::Accepted) {
                 let txid = Txid::from(change.txid);
@@ -1789,7 +1791,6 @@ impl MempoolGateway {
                 }
             }
         }
-        true
     }
 
     fn drain(&self) {
@@ -2095,7 +2096,7 @@ mod tests {
             .prepare_package(vec![expired_entry, surviving_entry], 1)?;
         let result = gateway.commit(
             AdmissionOrigin::Rpc,
-            |pool| pool.commit_package(plan),
+            |pool, _lifecycle| pool.commit_package(plan),
             |result| Some(result),
             || crate::MempoolError::DeliveryQueueFull,
         )?;
@@ -2144,7 +2145,7 @@ mod tests {
         let mut capture_enabled = false;
         let failure: Result<crate::MutationResult, ()> = gateway.commit(
             AdmissionOrigin::Rpc,
-            |pool| {
+            |pool, _lifecycle| {
                 let capture = pool.accepted_capture.as_mut().ok_or(())?;
                 capture_enabled = true;
                 capture.push((stale.txid(), Arc::clone(&stale)));

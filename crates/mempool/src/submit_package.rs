@@ -648,7 +648,7 @@ impl MempoolGateway {
             }
             let result = self.commit(
                 origin,
-                |pool| {
+                |pool, lifecycle| {
                     self.check_admission_state(
                         pool,
                         generation,
@@ -657,7 +657,12 @@ impl MempoolGateway {
                         Some(stamp),
                     )?;
                     if let Some(error) = verdict {
-                        self.record_peer_package_refusal(pool, &requests, &prepared);
+                        self.record_peer_package_refusal(
+                            pool,
+                            &mut *lifecycle,
+                            &requests,
+                            &prepared,
+                        );
                         return Err(error);
                     }
                     let plan = plan.map_err(crate::AdmitError::Policy)?;

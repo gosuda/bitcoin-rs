@@ -1711,7 +1711,7 @@ mod tests {
             gen_id: 0,
             coverage: super::Coverage::new(0, 1, watermark.hash),
             tail: super::TailDescriptor {
-                tail_lo: 2,
+                tail_lo: 0,
                 tail_hi: 1,
                 tail_hash: watermark.hash,
             },
@@ -2919,8 +2919,8 @@ fn seal_owners(
         };
         let range = owned_tail_log_range(snapshot, capability, watermark)?;
         let moves_owned_rows = range.start() <= range.end()
-            && *range.start() <= plan.cut
-            && plan.first <= *range.end();
+            && *range.start() <= plan.first
+            && plan.cut <= *range.end();
         if moves_owned_rows
             && plan.rows.iter().any(|(family, _, _)| match capability {
                 IndexCapability::TxLookup => *family == tail::Family::TxDir,
