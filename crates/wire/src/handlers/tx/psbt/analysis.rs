@@ -1,10 +1,11 @@
 use alloc::sync::Arc;
 
+use bitcoin::hashes::{Hash as _, hash160};
 use bitcoin::hex::DisplayHex as _;
 use bitcoin::key::TapTweak;
 use bitcoin::psbt::{Input, Psbt};
 use bitcoin::script::Instruction;
-use bitcoin::secp256k1::{Parity, Secp256k1, VerifyOnly};
+use bitcoin::secp256k1::{Secp256k1, VerifyOnly};
 use bitcoin::sighash::Prevouts;
 use bitcoin::transaction::{InputWeightPrediction, predict_weight};
 use bitcoin::{PublicKey, Script, TxOut, Witness};
@@ -235,8 +236,7 @@ fn missing(input: &Input, vout: u32, row: &mut Value, secp: &Secp256k1<VerifyOnl
         {
             let (output_key, _) = internal_key.tap_tweak(secp, input.tap_merkle_root);
             if output_key.serialize() == script.as_bytes()[2..] {
-                let even_key = PublicKey::new(internal_key.public_key(Parity::Even));
-                let key_id = even_key.pubkey_hash().to_string();
+                let key_id = hash160::Hash::hash(&internal_key.serialize()).to_string();
                 let _ = row.insert("missing", json!({"signatures":[key_id]}));
                 return Role::Signer;
             }
@@ -442,7 +442,16 @@ mod tests {
         let secret = bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).expect("secret");
         let keypair = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &secret);
         let (internal_key, _) = bitcoin::XOnlyPublicKey::from_keypair(&keypair);
-        let script_pubkey = ScriptBuf::new_p2tr(&secp, internal_key, None);
+        let leaf_script = bitcoin::script::Builder::new()
+            .push_x_only_key(&internal_key)
+            .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+            .into_script();
+        let leaf_hash = bitcoin::taproot::TapLeafHash::from_script(
+            &leaf_script,
+            bitcoin::taproot::LeafVersion::TapScript,
+        );
+        let merkle_root = bitcoin::taproot::TapNodeHash::from_byte_array(leaf_hash.to_byte_array());
+        let script_pubkey = ScriptBuf::new_p2tr(&secp, internal_key, Some(merkle_root));
         let mut psbt = Psbt::from_unsigned_tx(Transaction {
             version: transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
@@ -458,21 +467,19 @@ mod tests {
             script_pubkey,
         });
         psbt.inputs[0].tap_internal_key = Some(internal_key);
-        psbt.inputs[0].tap_key_origins.insert(
-            internal_key,
-            (
-                vec![bitcoin::taproot::TapLeafHash::from_script(
-                    Script::from_bytes(&[0x51]),
-                    bitcoin::taproot::LeafVersion::TapScript,
-                )],
-                Default::default(),
-            ),
-        );
+        psbt.inputs[0].tap_merkle_root = Some(merkle_root);
+        psbt.inputs[0]
+            .tap_key_origins
+            .insert(internal_key, (vec![leaf_hash], Default::default()));
         let ctx = Arc::new(Context::new());
         let params = json!([super::super::encode(&psbt)]);
         let analysis = analyzepsbt(&ctx, &params).expect("analysis");
         assert_eq!(analysis["next"].as_str(), Some("signer"));
         assert_eq!(analysis["inputs"][0]["next"].as_str(), Some("signer"));
+        assert_eq!(
+            analysis["inputs"][0]["missing"]["signatures"],
+            json!(["0cec539b5f85ec0b557d337c76f2534c53456af0"])
+        );
     }
 
     #[test]
