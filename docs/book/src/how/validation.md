@@ -69,7 +69,7 @@ With `Kernel` selected, block parsing uses `bitcoinkernel::Block::new` and scrip
 
 `ValidationMode` controls which historical scripts the apply path may skip:
 
-- `AssumeValid` is the default. Scripts are skipped only while all of these hold: an anchor is configured, the assume-valid height is nonzero, the block height is at or below that setting, the block is at or below the pinned height, the gate is trusted, and both the pinned hash and the block being checked are on the best header chain.
+- `AssumeValid` is the default. Scripts are skipped only while all of these hold: an anchor is configured, the assume-valid height is nonzero, the block height is at or below that setting, the block is at or below the pinned height, the gate is trusted, and both the pinned hash and the block being checked are on the best header chain. Skipping is not proof that those scripts are valid: a historical input script that would fail can be committed when the gate skips it. The trust assumption is the pinned anchor's chain, not script execution.
 - `Full` checks every incoming block's scripts. Configuration rejects an explicit `--assume-valid-height` in this mode, even zero.
 
 Skipping scripts never skips structure. Block admission still runs proof-of-work checks, merkle binding, BIP30 and BIP34 checks, finality, and sigop limits. The apply profile records the split: `block_rules_us` and `bip30_bip34_us` measure structure, and `script_verify_us` measures input scripts. A coinbase-only block shows zero input-script time because it has no input scripts to run.

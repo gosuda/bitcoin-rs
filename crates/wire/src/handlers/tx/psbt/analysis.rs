@@ -341,7 +341,27 @@ fn predict_input(input: &Input, vout: u32, role: Role) -> Option<InputWeightPred
     if script_pubkey.is_p2wpkh() {
         Some(InputWeightPrediction::ground_p2wpkh(1))
     } else if script_pubkey.is_p2pkh() && input.non_witness_utxo.is_some() {
-        Some(InputWeightPrediction::ground_p2pkh_compressed(1))
+        let key_id = &script_pubkey.as_bytes()[3..23];
+        let matches = |key: &PublicKey| key.pubkey_hash()[..] == *key_id;
+        if input
+            .partial_sigs
+            .keys()
+            .any(|key| !key.compressed && matches(key))
+        {
+            Some(InputWeightPrediction::from_slice(2 + 65 + 71, &[]))
+        } else if input
+            .partial_sigs
+            .keys()
+            .any(|key| key.compressed && matches(key))
+            || input
+                .bip32_derivation
+                .keys()
+                .any(|key| matches(&PublicKey::new(*key)))
+        {
+            Some(InputWeightPrediction::ground_p2pkh_compressed(1))
+        } else {
+            None
+        }
     } else if script_pubkey.is_p2sh()
         && input
             .redeem_script
@@ -398,5 +418,40 @@ mod tests {
         assert_eq!(analysis["fee"].as_f64(), Some(-0.00000001));
         assert_eq!(analysis["estimated_vsize"].as_u64(), Some(88));
         assert_eq!(analysis["estimated_feerate"].as_f64(), Some(-0.00000012));
+    }
+
+    #[test]
+    fn unfinished_p2pkh_prediction_uses_the_known_key_encoding() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).expect("secret");
+        let uncompressed = PublicKey::new_uncompressed(secret.public_key(&secp));
+        let mut input = Input::default();
+        input.non_witness_utxo = Some(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: ScriptBuf::new_p2pkh(&uncompressed.pubkey_hash()),
+            }],
+        });
+        input.partial_sigs.insert(
+            uncompressed,
+            bitcoin::ecdsa::Signature {
+                signature: secp
+                    .sign_ecdsa(&bitcoin::secp256k1::Message::from_digest([1; 32]), &secret),
+                sighash_type: bitcoin::EcdsaSighashType::All,
+            },
+        );
+
+        let predicted = predict_input(&input, 0, Role::Signer).expect("prediction");
+        let compressed = InputWeightPrediction::ground_p2pkh_compressed(1);
+        assert_eq!(
+            predicted.weight().to_wu() - compressed.weight().to_wu(),
+            32 * 4
+        );
+
+        input.partial_sigs.clear();
+        assert!(predict_input(&input, 0, Role::Signer).is_none());
     }
 }

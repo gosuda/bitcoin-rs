@@ -220,6 +220,7 @@ pub(crate) mod tweak_row {
     use super::{TWEAK_ROW_BYTES, TweakIndexError};
     use crate::silent_payments::{BlockTweaks, MAX_BODY_BYTES, TaprootCandidate, TransactionTweak};
     use bitcoin_rs_consensus::primitives::{BlockHash, Hash256, Txid};
+    use secp256k1::{PublicKey, Scalar};
     use sha2::{Digest as _, Sha256};
 
     pub(crate) const VERSION: u8 = 1;
@@ -337,10 +338,10 @@ pub(crate) mod tweak_row {
                 let input_public_key_sum = take(&mut input)?;
                 let input_hash = take(&mut input)?;
                 let tweak = take(&mut input)?;
-                if !matches!(input_public_key_sum[0], 2 | 3)
-                    || !matches!(tweak[0], 2 | 3)
-                    || input_hash == [0; 32]
-                {
+                PublicKey::from_slice(&input_public_key_sum).ok()?;
+                PublicKey::from_slice(&tweak).ok()?;
+                let scalar = Scalar::from_be_bytes(input_hash).ok()?;
+                if scalar == Scalar::ZERO {
                     return None;
                 }
                 let n = count(&mut input)?;
@@ -748,6 +749,63 @@ mod tests {
             damaged.extend_from_slice(&Sha256::digest(&damaged));
             assert!(super::tweak_row::parse(0, &damaged).is_none());
         }
+        Ok(())
+    }
+
+    // IDX-05
+    #[cfg(feature = "silent-payments")]
+    #[test]
+    fn tweak_decoder_refuses_noncurve_keys_and_nonscalar_input_hashes()
+    -> Result<(), super::TweakIndexError> {
+        use crate::silent_payments::{BlockTweaks, TaprootCandidate, TransactionTweak};
+        use bitcoin_rs_consensus::primitives::BlockHash;
+        use secp256k1::{PublicKey, Scalar};
+
+        const GENERATOR: [u8; 33] = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+        const ORDER: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        assert!(PublicKey::from_slice(&GENERATOR).is_ok());
+        assert!(Scalar::from_be_bytes(ORDER).is_err());
+        let Some(noncurve) = (0_u8..=255)
+            .map(|fill| {
+                let mut key = [fill; 33];
+                key[0] = 2;
+                key
+            })
+            .find(|key| PublicKey::from_slice(key).is_err())
+        else {
+            panic!("a non-curve compressed key fixture");
+        };
+        let block = |input_public_key_sum, input_hash, tweak| BlockTweaks {
+            hash: BlockHash::from(Hash256::from_le_bytes(&[9; 32])),
+            transactions: vec![TransactionTweak {
+                txid: Txid::from(Hash256::from_le_bytes(&[3; 32])),
+                input_public_key_sum,
+                input_hash,
+                tweak,
+                outputs: vec![TaprootCandidate {
+                    vout: 0,
+                    output_key: [4; 32],
+                }],
+            }],
+        };
+        let decodes = |block: &BlockTweaks| -> Result<bool, super::TweakIndexError> {
+            let bytes = super::tweak_row::encode(7, [0; 32], true, block)?;
+            Ok(super::tweak_row::parse(7, &bytes)
+                .and_then(super::tweak_row::Row::decode)
+                .is_some())
+        };
+        assert!(decodes(&block(GENERATOR, [1; 32], GENERATOR))?);
+        assert!(!decodes(&block(noncurve, [1; 32], GENERATOR))?);
+        assert!(!decodes(&block(GENERATOR, ORDER, GENERATOR))?);
+        assert!(!decodes(&block(GENERATOR, [1; 32], noncurve))?);
         Ok(())
     }
 

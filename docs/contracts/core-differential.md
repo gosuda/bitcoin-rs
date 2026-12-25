@@ -12,6 +12,7 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 - The bash script serves POSIX shells; `install-bitcoind.ps1` serves native PowerShell.
 - The harness reuses a cached prefix only when its stamp matches that SHA-256 hash.
 - The check MUST also verify that `bitcoind -version` completes successfully and reports `v31.1`.
+- Proof: no indexed in-tree proof covers the actual platform downloads yet; the evidence index records this clause as a gap. `scripts/tests/test_install_bitcoind.py` covers cache reuse/replacement and the version probe for the bash installer, and `scripts/tests/test_install_bitcoind_ps1.py` covers the native PowerShell lane on Windows, but both are outside the Rust/Lean/TLA contract indexer.
 
 ### `CORE-02`: Observable chain identity matches after P2P sync
 

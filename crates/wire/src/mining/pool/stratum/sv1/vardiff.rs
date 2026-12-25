@@ -240,6 +240,12 @@ mod tests {
         );
         let exact = suggestion("1.000000000000000001").expect("exact decimal");
         assert!(session.suggest(&policy, exact));
+        assert_eq!(
+            suggestion("0.000000000000000001e0")
+                .expect("long exponent spelling")
+                .as_str(),
+            "0.000000000000000001"
+        );
         assert!(!session.suggest(&policy, suggestion("1").expect("decimal")));
         assert!(!session.suggest(
             &policy,

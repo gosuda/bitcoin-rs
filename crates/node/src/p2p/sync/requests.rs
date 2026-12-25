@@ -478,13 +478,7 @@ impl BlockSync {
         now: Instant,
     ) -> Option<PeerSource> {
         let _dispatch = self.getdata_dispatch.lock();
-        if self
-            .scheduler
-            .lock()
-            .window
-            .pending_owner(&front_hash)
-            .is_some_and(|current| current != owner)
-        {
+        if self.scheduler.lock().window.pending_owner(&front_hash) != Some(owner) {
             return None;
         }
         let sessions = self.peer_table.usable_peers();

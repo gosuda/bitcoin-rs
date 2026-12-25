@@ -2768,6 +2768,7 @@ mod tests {
         }
     }
 
+    // P2P-05
     #[test]
     fn service_and_range_gate_both_request_paths() -> TestResult {
         use super::frontier::{BodyState, ChainFrontier, RequiredBody, SyncFrontier, UsablePeer};
@@ -2833,6 +2834,12 @@ mod tests {
             usable_peers: vec![usable_peer],
         };
 
+        assert_eq!(
+            sync.send_cold_front_hedge(owner, recent_hash, 15, Instant::now()),
+            None,
+            "a hedge without a pending owner would send an unsolicited request"
+        );
+        assert!(limited_rx.try_recv().is_err());
         let (historical, _) = sync.sync_peer_selection(
             &frontier(14, historical_hash, usable.clone()),
             Instant::now(),
@@ -2847,6 +2854,13 @@ mod tests {
             sync.sync_peer_selection(&frontier(15, recent_hash, usable), Instant::now());
         assert_eq!(recent.request_peers.len(), 1);
         assert_eq!(recent.request_peers[0].source, limited);
+
+        {
+            let mut scheduler = sync.scheduler.lock();
+            let super::SchedulerState { window, stager, .. } = &mut *scheduler;
+            assert!(window.mark_owned_fetch(stager, owner, historical_hash, 14, Instant::now()));
+            assert!(window.mark_owned_fetch(stager, owner, recent_hash, 15, Instant::now()));
+        }
 
         assert_eq!(
             sync.send_cold_front_hedge(owner, historical_hash, 14, Instant::now()),
@@ -2889,10 +2903,10 @@ mod tests {
         let checked_at = struck_at + budget.staller_cooldown;
         {
             let mut scheduler = sync.scheduler.lock();
-            scheduler.window.mark_peer_unresponsive(struck, struck_at);
-            scheduler
-                .window
-                .credit_delivery_from(expected[1].0, struck, None, checked_at);
+            let super::SchedulerState { window, stager, .. } = &mut *scheduler;
+            assert!(window.mark_owned_fetch(stager, owner, expected[0].0, 1, struck_at));
+            window.mark_peer_unresponsive(struck, struck_at);
+            window.credit_delivery_from(expected[1].0, struck, None, checked_at);
         }
 
         assert_eq!(

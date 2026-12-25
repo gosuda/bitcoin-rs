@@ -206,13 +206,14 @@ Owners:
 - Each transaction stores its full id, compressed input key sum, input hash, 33-byte tweak and ordered `(vout, output key)` pairs. Equal keys at different output positions remain distinct.
 - The reader MUST bound the encoded value by `TWEAK_ROW_BYTES` before it copies the row. It MUST bound the transaction and output counts before allocation.
 - `UtxoMeta` key `00 42` holds the version, revision and optional tweak watermark. An absent publication means no coverage.
-- Proof: `crates/index/src/types.rs` (`bounded_tweak_decoder_refuses_count_bombs_and_noncanonical_rows`) and `crates/index/src/index/write.rs` (`tweak_rows_preserve_duplicates_and_refuse_damaged_coverage`).
+- Proof: `crates/index/src/types.rs` (`bounded_tweak_decoder_refuses_count_bombs_and_noncanonical_rows`, `tweak_decoder_refuses_noncurve_keys_and_nonscalar_input_hashes`) and `crates/index/src/index/write.rs` (`tweak_rows_preserve_duplicates_and_refuse_damaged_coverage`).
 - An older namespace marker returns `IndexError::UnsupportedTxIndexFormatVersion`.
 - In that case, worker startup MUST close the rejected store and recreate only its dedicated namespace before it opens the replacement store.
 - An unversioned populated store and a valid interrupted full reset use the same path.
-- A full reset claim selects all ordinary capabilities and has no surviving tweak publication. The mask alone does not authorize namespace removal.
+- A reset claim's high bit (`0x80`) marks a full reset. The remaining bits select ordinary capabilities; the full marker is valid only when all ordinary capabilities are selected.
+- A full reset claim has no surviving tweak publication. An all-capability mask without the full marker is an ordinary reset and does not authorize namespace removal by itself. This reading also applies to claims written before the marker existed; an interrupted legacy full reset cannot be distinguished from an interrupted ordinary reset and therefore fails closed as ordinary.
 - If a tweak publication survives, startup MUST resume the ordinary reset in the store. This rule includes a publication with an empty watermark.
-- Proof: `crates/index/src/index/state.rs` (`interrupted_ordinary_reset_cannot_authorize_tweak_namespace_removal`).
+- Proof: `crates/index/src/index/state.rs` (`interrupted_ordinary_reset_cannot_authorize_tweak_namespace_removal`, `reset_claims_distinguish_full_resets_without_tweak_publication`).
 - Startup MUST publish and sync a `.txindex.reset` intent in the data root before it removes the namespace.
 - A crash before fixed-name intent publication can leave an unpublished temporary file in the data root.
 - Only the fixed `.txindex.reset` path with the expected intent contents authorizes namespace removal. An unpublished temporary file does not authorize removal.

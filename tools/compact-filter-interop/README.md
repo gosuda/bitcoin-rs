@@ -37,7 +37,8 @@ The pinned Core v31.1 fixture lives at
 `cargo test -p bitcoin-rs-index core_filter_vectors_read_back_through_the_segment_snapshot`.
 
 Enable serving with `--blockfilterindex` (boolean; default false). Only basic
-filters on the active chain are supported. Catch-up/reconciliation refuses
-queries instead of returning partial data; restore the required history and
-restart. Stale-block filters and `scanblocks` are not implemented.
+filters are supported. P2P requests serve active-chain blocks; the
+`getblockfilter` RPC can also return a retained disconnected block's filter by
+hash. Catch-up/reconciliation refuses queries instead of returning partial
+data; restore the required history and restart. `scanblocks` is not implemented.
 See [the indexing contract](../../docs/contracts/indexing.md).
