@@ -13,14 +13,15 @@ class ConsumerTargetTests(unittest.TestCase):
             script = root / "scripts" / "ci-pr.sh"
             script.parent.mkdir()
             shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            script.chmod(0o755)
             scratch = root / "relative tmp"
             scratch.mkdir()
             cargo = root / "cargo"
             cargo.write_text(
                 '#!/bin/sh\n'
                 'if [ -n "${BITCOIN_RS_G17_TARGET:-}" ]; then\n'
-                '  mkdir "$BITCOIN_RS_G17_TARGET" || exit 1\n'
-                '  echo "$BITCOIN_RS_G17_TARGET" > observed\n'
+                '  if mkdir "$BITCOIN_RS_G17_TARGET" 2>/dev/null; then state=fresh; else state=reused; fi\n'
+                '  printf "%s %s\\n" "$BITCOIN_RS_G17_TARGET" "$state" >> observed\n'
                 '  exit "$RESULT"\n'
                 'fi\n'
             )
@@ -38,10 +39,54 @@ class ConsumerTargetTests(unittest.TestCase):
                         )
                         self.assertEqual(run.returncode, code, run.stderr)
                         observed = root / "observed"
-                        target = Path(observed.read_text().strip())
+                        target_text, state = observed.read_text().strip().rsplit(None, 1)
+                        target = Path(target_text)
                         observed.unlink()
+                        self.assertEqual(state, "fresh")
                         self.assertEqual(target.parent.parent, scratch)
                         self.assertFalse(target.parent.exists())
+
+    def test_composite_lanes_reuse_one_consumer_target_for_binary_and_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            script = root / "scripts" / "ci-pr.sh"
+            script.parent.mkdir()
+            shutil.copyfile(Path(__file__).resolve().parents[1] / script.name, script)
+            script.chmod(0o755)
+            scratch = root / "relative tmp"
+            scratch.mkdir()
+            cargo = root / "cargo"
+            cargo.write_text(
+                '#!/bin/sh\n'
+                'if [ -n "${BITCOIN_RS_G17_TARGET:-}" ]; then\n'
+                '  if mkdir "$BITCOIN_RS_G17_TARGET" 2>/dev/null; then state=fresh; else state=reused; fi\n'
+                '  printf "%s %s\\n" "$BITCOIN_RS_G17_TARGET" "$state" >> observed\n'
+                'fi\n'
+            )
+            cargo.chmod(0o755)
+            env = {
+                "PATH": os.pathsep.join((str(root), os.defpath)),
+                "TMPDIR": scratch.name,
+            }
+            for lane in ("test", "deep"):
+                with self.subTest(lane=lane):
+                    run = subprocess.run(
+                        ["bash", str(script), lane], cwd=root, env=env, capture_output=True
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    observed = root / "observed"
+                    observations = [
+                        line.rsplit(None, 1)
+                        for line in observed.read_text().splitlines()
+                    ]
+                    observed.unlink()
+                    self.assertEqual(len(observations), 2)
+                    self.assertEqual(observations[0][1], "fresh")
+                    self.assertEqual(observations[1][1], "reused")
+                    self.assertEqual(observations[0][0], observations[1][0])
+                    target = Path(observations[0][0])
+                    self.assertEqual(target.parent.parent, scratch)
+                    self.assertFalse(target.parent.exists())
 
 
 if __name__ == "__main__":
