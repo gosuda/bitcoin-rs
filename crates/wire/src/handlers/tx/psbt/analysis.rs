@@ -1,9 +1,10 @@
 use alloc::sync::Arc;
 
 use bitcoin::hex::DisplayHex as _;
+use bitcoin::key::TapTweak;
 use bitcoin::psbt::{Input, Psbt};
 use bitcoin::script::Instruction;
-use bitcoin::secp256k1::{Secp256k1, VerifyOnly};
+use bitcoin::secp256k1::{Parity, Secp256k1, VerifyOnly};
 use bitcoin::sighash::Prevouts;
 use bitcoin::transaction::{InputWeightPrediction, predict_weight};
 use bitcoin::{PublicKey, Script, TxOut, Witness};
@@ -68,7 +69,7 @@ pub(crate) fn analyzepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, 
         } else if can_finalize(&mut psbt, index, &secp) {
             Role::Finalizer
         } else {
-            missing(&psbt.inputs[index], vout, &mut row)
+            missing(&psbt.inputs[index], vout, &mut row, &secp)
         };
         let _ = row.insert("next", json!(role.name()));
         rows.push(row);
@@ -172,7 +173,7 @@ fn can_finalize(psbt: &mut Psbt, index: usize, secp: &Secp256k1<VerifyOnly>) -> 
     psbt.finalize_inp_mut(secp, index).is_ok()
 }
 
-fn missing(input: &Input, vout: u32, row: &mut Value) -> Role {
+fn missing(input: &Input, vout: u32, row: &mut Value, secp: &Secp256k1<VerifyOnly>) -> Role {
     let Some(coin) = funding_output(input, vout) else {
         return Role::Updater;
     };
@@ -226,6 +227,24 @@ fn missing(input: &Input, vout: u32, row: &mut Value) -> Role {
             json!({"signatures":[key_id.to_lower_hex_string()]}),
         );
         return Role::Signer;
+    }
+    if script.is_p2tr() {
+        if input.tap_key_sig.is_none()
+            && let Some(internal_key) = input.tap_internal_key
+            && input
+                .tap_key_origins
+                .get(&internal_key)
+                .is_some_and(|(leaf_hashes, _)| leaf_hashes.is_empty())
+        {
+            let (output_key, _) = internal_key.tap_tweak(secp, input.tap_merkle_root);
+            if output_key.serialize() == script.as_bytes()[2..] {
+                let even_key = PublicKey::new(internal_key.public_key(Parity::Even));
+                let key_id = even_key.pubkey_hash().to_string();
+                let _ = row.insert("missing", json!({"signatures":[key_id]}));
+                return Role::Signer;
+            }
+        }
+        return Role::Updater;
     }
     let missing = if let Some(key) = script.p2pk_public_key() {
         vec![key.pubkey_hash().to_string()]
@@ -418,6 +437,38 @@ mod tests {
         assert_eq!(analysis["fee"].as_f64(), Some(-0.00000001));
         assert_eq!(analysis["estimated_vsize"].as_u64(), Some(88));
         assert_eq!(analysis["estimated_feerate"].as_f64(), Some(-0.00000012));
+    }
+
+    #[test]
+    fn unsigned_taproot_keypath_input_is_ready_for_signer() {
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[9; 32]).expect("secret");
+        let keypair = bitcoin::secp256k1::Keypair::from_secret_key(&secp, &secret);
+        let (internal_key, _) = bitcoin::XOnlyPublicKey::from_keypair(&keypair);
+        let script_pubkey = ScriptBuf::new_p2tr(&secp, internal_key, None);
+        let mut psbt = Psbt::from_unsigned_tx(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(10),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        })
+        .expect("unsigned transaction");
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(9),
+            script_pubkey,
+        });
+        psbt.inputs[0].tap_internal_key = Some(internal_key);
+        psbt.inputs[0]
+            .tap_key_origins
+            .insert(internal_key, (Vec::new(), Default::default()));
+        let ctx = Arc::new(Context::new());
+        let params = json!([super::super::encode(&psbt)]);
+        let analysis = analyzepsbt(&ctx, &params).expect("analysis");
+        assert_eq!(analysis["next"].as_str(), Some("signer"));
+        assert_eq!(analysis["inputs"][0]["next"].as_str(), Some("signer"));
     }
 
     #[test]

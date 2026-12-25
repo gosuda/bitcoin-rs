@@ -1535,7 +1535,11 @@ mod tests {
             let socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
             socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
             socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-            let response = send_authenticated(socket, body)?;
+            let response = if surface == RpcSurface::Public {
+                send_authenticated_without_body(socket, body)?
+            } else {
+                send_authenticated(socket, body)?
+            };
             assert!(
                 response.starts_with(&format!("HTTP/1.1 {status} ")),
                 "{response}"
@@ -4336,16 +4340,33 @@ mod tests {
         send_authenticated(socket, body)
     }
 
-    fn send_authenticated(mut socket: TcpStream, body: &str) -> Result<String, TestError> {
+    fn write_authenticated_head(socket: &mut TcpStream, body_len: usize) -> io::Result<()> {
         write!(
             socket,
-            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )?;
-        socket.shutdown(Shutdown::Write)?;
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn read_response(socket: &mut TcpStream) -> Result<String, TestError> {
         let mut response = String::new();
         socket.read_to_string(&mut response)?;
         Ok(response)
+    }
+
+    fn send_authenticated(mut socket: TcpStream, body: &str) -> Result<String, TestError> {
+        write_authenticated_head(&mut socket, body.len())?;
+        write!(socket, "{body}")?;
+        socket.shutdown(Shutdown::Write)?;
+        read_response(&mut socket)
+    }
+
+    fn send_authenticated_without_body(
+        mut socket: TcpStream,
+        body: &str,
+    ) -> Result<String, TestError> {
+        write_authenticated_head(&mut socket, body.len())?;
+        socket.shutdown(Shutdown::Write)?;
+        read_response(&mut socket)
     }
 
     fn assert_socket_error(response: &str, message: &str) -> Result<(), TestError> {
