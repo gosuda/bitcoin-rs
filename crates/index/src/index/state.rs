@@ -75,7 +75,8 @@ pub struct IndexWriteFence {
 }
 
 impl IndexWriteFence {
-    pub(crate) fn for_rollback(self, first_disconnected: u32) -> Self {
+    #[must_use]
+    pub fn for_rollback(self, first_disconnected: u32) -> Self {
         Self {
             first_disconnected: Some(first_disconnected),
             ..self

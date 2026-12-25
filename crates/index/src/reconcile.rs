@@ -182,7 +182,8 @@ pub trait ChainCursorSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::{CURSOR_BYTE_LEN, ConsumerCursor, CursorDecodeError};
-    use bitcoin_rs_consensus::primitives::Hash256;
+    use bitcoin_rs_chain::chain::{BlockTree, NodeStatus};
+    use bitcoin_rs_consensus::primitives::{BlockHash, CompactTarget, Hash256, Header};
 
     // IDX-05
     #[test]
@@ -199,6 +200,49 @@ mod tests {
         assert_eq!(&bytes[8..16], &0x1112_1314_1516_1718_u64.to_le_bytes());
         assert_eq!(&bytes[16..20], &0x2122_2324_u32.to_le_bytes());
         assert_eq!(ConsumerCursor::from_bytes(&bytes), Ok(cursor));
+    }
+
+    fn witness_header(prev: BlockHash, height: u32, branch: u8) -> Header {
+        Header {
+            version: 1,
+            prev_blockhash: prev,
+            merkle_root: Hash256::from_le_bytes(&[branch; 32]),
+            time: height,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: u32::from(branch),
+        }
+    }
+
+    // REO-04, IDX-06
+    #[test]
+    fn rollback_witness_names_each_disconnected_hash() -> Result<(), crate::portable::TestError> {
+        let mut tree = BlockTree::new();
+        let genesis_header = witness_header(BlockHash::default(), 0, 0);
+        let genesis_id = tree.insert_header(genesis_header, NodeStatus::HeaderValid)?;
+        let mut insert_branch = |branch| {
+            let mut prev = genesis_header.compute_hash();
+            let mut hashes = Vec::new();
+            let mut active_tip = genesis_id;
+            for height in 1..=3 {
+                let header = witness_header(prev, height, branch);
+                active_tip = tree.insert_header(header, NodeStatus::HeaderValid)?;
+                prev = header.compute_hash();
+                hashes.push(Hash256::from(prev));
+            }
+            Ok::<_, bitcoin_rs_chain::chain::ChainError>((hashes, active_tip))
+        };
+        let (a_hashes, _) = insert_branch(0)?;
+        let (_, active_tip) = insert_branch(1)?;
+        let witness = super::block_tree::rollback_witness(&tree, a_hashes[2], 3, active_tip, 3)
+            .ok_or("fork witness")?;
+        assert_eq!(witness.ancestor_height, 0);
+        let expected: crate::writer::RollbackIdentities = a_hashes
+            .iter()
+            .zip(1..=3)
+            .map(|(hash, height)| (height, hash.to_le_bytes()))
+            .collect();
+        assert_eq!(witness.identities, expected);
+        Ok(())
     }
 
     // IDX-05

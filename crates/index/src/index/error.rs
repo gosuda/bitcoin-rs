@@ -46,6 +46,8 @@ pub enum IndexError {
     MissingWatermarkIdentity { height: u32, hash: [u8; 32] },
     #[error("disconnected rollback identity is missing at height {height}")]
     MissingRollbackIdentity { height: u32 },
+    #[error("rollback fence is missing its first disconnected height")]
+    MissingRollbackBoundary,
     #[error("prepared TxIndex mutation size overflow")]
     MutationSizeOverflow,
     #[error("prepared TxIndex transition is not contiguous with {watermark:?}")]

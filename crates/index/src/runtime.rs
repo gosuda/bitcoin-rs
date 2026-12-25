@@ -8761,33 +8761,6 @@ mod recovery_tests {
         }
     }
 
-    // REO-04, IDX-06
-    #[test]
-    fn rollback_witness_names_each_disconnected_hash() {
-        let f = ForkFixture::new(3);
-        let active = f.tip(f.b[2]);
-        let witness = crate::reconcile::block_tree::rollback_witness(
-            &f.tree.read(),
-            f.a[2].1,
-            3,
-            active.tip_id,
-            3,
-        )
-        .expect("fork witness");
-        assert_eq!(witness.ancestor_height, 0);
-        let expected: crate::writer::RollbackIdentities =
-            f.a.iter()
-                .enumerate()
-                .map(|(index, (_, hash))| {
-                    (
-                        u32::try_from(index).expect("height index") + 1,
-                        hash.to_le_bytes(),
-                    )
-                })
-                .collect();
-        assert_eq!(witness.identities, expected);
-    }
-
     // IDX-07
     #[test]
     fn missing_undo_pauses_the_tail_group_at_the_fork_point() {
