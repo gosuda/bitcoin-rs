@@ -1572,6 +1572,72 @@ mod rollback_retire_tests {
 
     // REO-04, REO-05, IDX-06
     #[test]
+    fn capability_rebuild_preserves_unrelated_retained_filters()
+    -> Result<(), crate::portable::TestError> {
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+            .with_seal_scratch(scratch.path().to_path_buf());
+        let (first_body, second_body, third_body) = filter_chain3();
+        commit_filter_block(&mut writer, 0, &first_body)?;
+        let base = commit_filter_block(&mut writer, 1, &second_body)?;
+        let tip = commit_filter_block(&mut writer, 2, &third_body)?;
+        let state = writer.tail_for(Some(tip))?;
+        writer.seal_through(state, tip.height, IndexCapabilities::COMPACT_FILTERS)?;
+        writer.tail = None;
+        let snapshot = writer.snapshot()?;
+        let base_filter = snapshot
+            .compact_filter(base.height, &base.hash)?
+            .ok_or("sealed disconnected base filter")?;
+        let tip_filter = snapshot
+            .compact_filter(tip.height, &tip.hash)?
+            .ok_or("sealed tip filter")?;
+        drop(snapshot);
+
+        let mut witness = crate::writer::RollbackIdentities::new();
+        witness.insert(base.height, base.hash);
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
+            fence.for_rollback(base.height),
+            IndexCapabilities::COMPACT_FILTERS,
+            Some(base),
+            &third_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+            &witness,
+        )?;
+
+        writer.reset_capabilities(IndexCapabilities::COMPACT_FILTERS)?;
+        let snapshot = writer.snapshot()?;
+        assert_eq!(
+            snapshot.stale_compact_filter(&base.hash)?,
+            Some(base_filter),
+            "selective rebuild keeps the unrelated disconnected base filter"
+        );
+        assert_eq!(
+            snapshot.stale_compact_filter(&tip.hash)?,
+            Some(tip_filter),
+            "selective rebuild keeps the unrelated disconnected tip filter"
+        );
+        assert_eq!(writer.watermarks()?.compact_filters, None);
+        drop(snapshot);
+        drop(writer);
+
+        IndexWriter::reset_index(store.as_ref(), 2)?;
+        assert!(
+            prefix_rows(
+                &store,
+                ColumnFamily::IdxMeta,
+                crate::segment::format::STALE_FILTER_PREFIX,
+            )?
+            .is_empty(),
+            "full reset reclaims retained disconnected filters"
+        );
+        Ok(())
+    }
+
+    // REO-04, REO-05, IDX-06
+    #[test]
     fn sealed_retirement_retains_only_disconnected_heights()
     -> Result<(), crate::portable::TestError> {
         let scratch = tempfile::tempdir()?;

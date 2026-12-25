@@ -719,7 +719,7 @@ Proof: `crates/index/src/runtime/query/scripts.rs::spender_uses_indexed_creation
   - Watermark key `00 46` in `UtxoMeta` stores the usual height and hash.
 - Rows, header-chain advancement, cursor, and watermark commit atomically through the existing writer fence.
 - `attach_compact_filter_segment` refuses an existing watermark with `WatermarkMismatch`. Without a watermark, it returns `CompactFiltersPopulated` if it finds legacy `01 46` rows in `UtxoMeta` or any rows in `ColumnFamily::Filters`. It does not convert either layout in place. An unsupported format at startup follows `IDX-05`.
-- Selective reset deletes the `Filters` family rows, its `IdxMeta` segment metadata, the retained filter prefix in `IdxMeta`, the legacy `01 46` prefix in `UtxoMeta`, and the watermark.
+- Selective reset deletes the `Filters` family rows, its `IdxMeta` segment metadata, the legacy `01 46` prefix in `UtxoMeta`, and the watermark. It preserves hash-keyed retained rollback filters in `IdxMeta`; only a full reset reclaims that prefix.
 - Rollback removes the disconnected block's row before reconnecting the active branch.
 - A tail unwind MUST copy the disconnected filter and rewind the watermark in one commit. If the write fails, the active row and watermark remain unchanged.
 - When a sealed generation retires, the writer reads exact keys after the fork through the old tip. If the fork is unknown, the writer starts at height zero. The writer MUST NOT scan the common prefix when the fork is known.

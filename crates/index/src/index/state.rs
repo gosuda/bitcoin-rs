@@ -729,7 +729,7 @@ fn build_reset_batch<S: KvStore>(
         let (sealed_start, sealed_end) = crate::segment::sealed_gen_range(capability);
         batch.delete_range(ColumnFamily::IdxMeta, &sealed_start, &sealed_end);
     }
-    if capabilities.contains(IndexCapability::CompactFilters) {
+    if mask & FULL_RESET_FLAG != 0 {
         batch.delete_range(
             ColumnFamily::IdxMeta,
             crate::segment::format::STALE_FILTER_PREFIX,
