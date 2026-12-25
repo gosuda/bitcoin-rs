@@ -180,7 +180,7 @@ call identity-checked `PeerTable` methods directly. `P2pService` does not
 hold a second window. See `P2P-02` in `docs/contracts/p2p-wire.md`.
 
 ### assumevalid
-Skipping script-signature verification for blocks at or below a trusted height while performing every other consensus check. Mainnet defaults to the hash-pinned anchor below; other networks default to height 0. `--assume-valid-height 0` requests full verification; a custom nonzero height skips without hash gating.
+Skipping script-signature verification for blocks at or below a trusted height while performing every other consensus check. Skipped scripts are not independently validated, so an otherwise consensus-valid block with an invalid script can be accepted in the pinned range. Mainnet defaults to the hash-pinned anchor below; other networks default to height 0. `--assume-valid-height 0` disables script skipping for incoming blocks in assume-valid mode; it neither selects full mode nor revalidates blocks already committed. Nonzero heights other than the pinned network anchor fail startup.
 
 ### Hash-pinned assume-valid anchor
 The mainnet checkpoint (height 938343, block `00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac`). Script verification is skipped at or below it only after the active header chain is shown to contain this exact hash; sub-anchor header tips and diverged chains verify fully.

@@ -53,7 +53,7 @@ jobs:
         id: cargo-registry-cache
         with:
           path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-registry-
       - name: Fetch the locked registry
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
@@ -70,7 +70,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
         with:
           path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.advisory-db-cache.outputs.cache-hit != 'true'
         with:
@@ -207,7 +207,7 @@ jobs:
         id: cargo-registry-cache
         with:
           path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-registry-
       - run: bash scripts/ci-setup.sh apt
       - name: Identify the compiler

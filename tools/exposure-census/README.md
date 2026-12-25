@@ -53,14 +53,17 @@ not an atomic RPC snapshot. It cannot detect a change that restores every
 observed value between reads. It starts from genesis on every run, so the
 next successful collection reflects the active branch after a reorg.
 
-`bitcoin_exposure_at_rest_sats` and `bitcoin_exposure_at_rest_outputs` count
-confirmed `EXPOSED_AT_REST` outputs. `bitcoin_exposure_dormant_p2pk_tip_outputs`
-counts direct P2PK outputs spent in the tip block. The corresponding
-`mempool` gauge counts confirmed outputs spent by pending transactions, at the
-next block height. Each has a `_sats` and a `_burst` gauge. The example counts
-spends at least 144 blocks old and sets each burst gauge to 1 at three or more
-outputs in that source. These are operator choices, not evidence of theft.
-No signal changes transaction admission, mining or consensus.
+`bitcoin_exposure_height` records the replay tip height.
+`bitcoin_exposure_at_rest_outputs` and `bitcoin_exposure_at_rest_sats` count
+confirmed `EXPOSED_AT_REST` outputs. For each source `tip` and `mempool`,
+`bitcoin_exposure_dormant_p2pk_<source>_outputs` and
+`bitcoin_exposure_dormant_p2pk_<source>_sats` count direct P2PK outputs spent in
+the tip block or confirmed outputs spent by pending transactions at the next
+block height. `bitcoin_exposure_dormant_p2pk_<source>_burst` is 1 when that
+source's output count reaches the configured burst threshold. The example counts
+spends at least 144 blocks old and uses a threshold of three outputs. These are
+operator choices, not evidence of theft. No signal changes transaction
+admission, mining or consensus.
 
 The driver connects only to loopback. It accepts at most height 100,000,
 256 MiB of block hex lines and 10,000 transactions in 32 MiB of mempool text.

@@ -33,6 +33,7 @@ pub const MAX_CONFIGURE_EXTENSIONS: usize = 16;
 pub const MAX_EXTENSION_NAME_LEN: usize = 64;
 pub const MAX_JSON_DEPTH: usize = 8;
 pub const MAX_DIFFICULTY_TEXT_LEN: usize = 20;
+const MAX_DIFFICULTY_JSON_TEXT_LEN: usize = MAX_DIFFICULTY_TEXT_LEN + 12;
 
 pub fn push_hex(out: &mut String, bytes: &[u8]) {
     out.push_str(&primitives_hex_encode(bytes));
@@ -454,7 +455,7 @@ pub fn decode_line(line: &[u8]) -> Result<Incoming, DecodeFailure> {
                 .ok()
                 .and_then(|number| {
                     let raw = number.as_raw_str();
-                    (raw.len() <= MAX_DIFFICULTY_TEXT_LEN).then(|| CompactString::from(raw))
+                    (raw.len() <= MAX_DIFFICULTY_JSON_TEXT_LEN).then(|| CompactString::from(raw))
                 })
         } else {
             None

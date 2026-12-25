@@ -30,20 +30,46 @@ impl Difficulty {
         let Some((base, exponent)) = text.split_once(['e', 'E']) else {
             return Self::parse(text);
         };
-        let units = Self::parse(base)?.units;
         let exponent: i32 = exponent.parse().map_err(|_| DifficultyError::Malformed)?;
-        let factor = 10_u128
-            .checked_pow(exponent.unsigned_abs())
+        let (whole, fraction) = match base.split_once('.') {
+            Some((whole, fraction)) => (whole, Some(fraction)),
+            None => (base, None),
+        };
+        let canonical = !whole.is_empty()
+            && (whole == "0" || !whole.starts_with('0'))
+            && fraction.is_none_or(|fraction| !fraction.is_empty())
+            && whole
+                .bytes()
+                .chain(fraction.unwrap_or_default().bytes())
+                .all(|byte| byte.is_ascii_digit());
+        if !canonical {
+            return Err(DifficultyError::Malformed);
+        }
+        let digits = whole
+            .bytes()
+            .chain(fraction.unwrap_or_default().bytes())
+            .try_fold(0_u128, |value, byte| {
+                value
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(u128::from(byte - b'0')))
+            })
             .ok_or(DifficultyError::Malformed)?;
-        let scaled = if exponent < 0 {
-            if !units.is_multiple_of(factor) {
+        let places = i64::try_from(fraction.unwrap_or_default().len())
+            .map_err(|_| DifficultyError::Malformed)?;
+        let adjustment = i64::from(exponent) + 18 - places;
+        let power = u32::try_from(adjustment.unsigned_abs())
+            .ok()
+            .and_then(|power| 10_u128.checked_pow(power))
+            .ok_or(DifficultyError::Malformed)?;
+        let scaled = if adjustment >= 0 {
+            digits
+                .checked_mul(power)
+                .ok_or(DifficultyError::Malformed)?
+        } else {
+            if !digits.is_multiple_of(power) {
                 return Err(DifficultyError::Malformed);
             }
-            units / factor
-        } else {
-            units
-                .checked_mul(factor)
-                .ok_or(DifficultyError::Malformed)?
+            digits / power
         };
         Self::from_units(scaled)
     }
@@ -240,6 +266,18 @@ mod tests {
         );
         let exact = suggestion("1.000000000000000001").expect("exact decimal");
         assert!(session.suggest(&policy, exact));
+        assert_eq!(
+            suggestion("0.000000000000000001e0")
+                .expect("long exponent spelling")
+                .as_str(),
+            "0.000000000000000001"
+        );
+        assert_eq!(
+            suggestion("0.0000000000000000001e1")
+                .expect("shifted exponent spelling")
+                .as_str(),
+            "0.000000000000000001"
+        );
         assert!(!session.suggest(&policy, suggestion("1").expect("decimal")));
         assert!(!session.suggest(
             &policy,
