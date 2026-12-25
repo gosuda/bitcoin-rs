@@ -231,10 +231,7 @@ fn missing(input: &Input, vout: u32, row: &mut Value, secp: &Secp256k1<VerifyOnl
     if script.is_p2tr() {
         if input.tap_key_sig.is_none()
             && let Some(internal_key) = input.tap_internal_key
-            && input
-                .tap_key_origins
-                .get(&internal_key)
-                .is_some_and(|(leaf_hashes, _)| leaf_hashes.is_empty())
+            && input.tap_key_origins.contains_key(&internal_key)
         {
             let (output_key, _) = internal_key.tap_tweak(secp, input.tap_merkle_root);
             if output_key.serialize() == script.as_bytes()[2..] {
@@ -461,9 +458,16 @@ mod tests {
             script_pubkey,
         });
         psbt.inputs[0].tap_internal_key = Some(internal_key);
-        psbt.inputs[0]
-            .tap_key_origins
-            .insert(internal_key, (Vec::new(), Default::default()));
+        psbt.inputs[0].tap_key_origins.insert(
+            internal_key,
+            (
+                vec![bitcoin::taproot::TapLeafHash::from_script(
+                    Script::from_bytes(&[0x51]),
+                    bitcoin::taproot::LeafVersion::TapScript,
+                )],
+                Default::default(),
+            ),
+        );
         let ctx = Arc::new(Context::new());
         let params = json!([super::super::encode(&psbt)]);
         let analysis = analyzepsbt(&ctx, &params).expect("analysis");
