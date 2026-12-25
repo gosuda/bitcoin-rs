@@ -3616,6 +3616,13 @@ mod tests {
                 }
                 std::thread::yield_now();
             }
+            trigger
+                .close_and_join(std::time::Instant::now() + Duration::from_secs(5))
+                .map_err(|error| {
+                    TestError::message(format!(
+                        "released automatic prune worker could not be rejoined: {error}"
+                    ))
+                })?;
             if !completed {
                 return Err(TestError::message(
                     "NodeState::drop waited past the shutdown deadline on a stalled prune pass",

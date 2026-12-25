@@ -29,7 +29,7 @@ low-level trait requirements of `rust-lightning`. Those traits are
 keeping LDK dependencies entirely out of the authoritative `bitcoin-rs` workspace
 dependency graph and default CI.
 
-`tools/ldk` is a proof-of-concept adapter:
+`tools/ldk` is a proof-of-concept L1 adapter:
 - It does not manage Lightning channels, peer sessions, or `ChannelMonitor`
   state.
 - It does not host an LDK Server daemon, gRPC service, or macaroon store.

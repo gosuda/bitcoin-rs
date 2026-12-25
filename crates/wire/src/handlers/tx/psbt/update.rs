@@ -245,6 +245,10 @@ fn remove_redundant_transactions(psbt: &mut Psbt) {
     }
 }
 
+fn reusable_psbt_bytes() -> usize {
+    (crate::server::MAX_BODY_BYTES - crate::server::JSON_RPC_ENVELOPE_ALLOWANCE_BYTES) / 4 * 3
+}
+
 pub(crate) fn utxoupdatepsbt(
     ctx: &Arc<Context>,
     params: &Value,
@@ -288,7 +292,7 @@ pub(crate) fn utxoupdatepsbt(
     }
     remove_redundant_transactions(&mut psbt);
     let bytes = psbt.serialize();
-    if bytes.len() > crate::server::MAX_BODY_BYTES / 4 * 3 {
+    if bytes.len() > reusable_psbt_bytes() {
         return Err(update_limit());
     }
     Ok(sonic_rs::json!(base64::encode(&bytes)))

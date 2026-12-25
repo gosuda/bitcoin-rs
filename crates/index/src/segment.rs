@@ -1698,6 +1698,61 @@ mod tests {
 
     // PRJ-03, PRJ-05, REO-04
     #[test]
+    fn seal_owners_do_not_advance_a_capability_behind_the_cut()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, MemoryKvStore};
+
+        let store = MemoryKvStore::new();
+        let watermark = crate::IndexWatermark {
+            height: 1,
+            hash: [9; 32],
+        };
+        let descriptor = super::GenerationDescriptor {
+            gen_id: 0,
+            coverage: super::Coverage::new(0, 1, watermark.hash),
+            tail: super::TailDescriptor {
+                tail_lo: 2,
+                tail_hi: 1,
+                tail_hash: watermark.hash,
+            },
+        };
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::UtxoMeta, &[0, b'S'], &watermark.to_bytes());
+        batch.put(
+            ColumnFamily::IdxMeta,
+            &super::meta_gen_key(crate::IndexCapability::ScriptHistory),
+            &super::IndexGeneration::encode_meta_value(&descriptor),
+        );
+        store.write_durable(batch)?;
+        let plan = super::tail::PrefixCut {
+            first: 0,
+            cut: 3,
+            cut_hash: [3; 32],
+            next_ordinal: 0,
+            rows: vec![(
+                super::tail::Family::TxDir,
+                encode_tx_dir_key(0, &[1; 32], 0).to_vec(),
+                Vec::new(),
+            )],
+            script_hashes: hashbrown::HashMap::new(),
+            prefix_stats: hashbrown::HashMap::new(),
+            dict_deletes: Vec::new(),
+            gen0_stats: Vec::new(),
+            tail_first: Some(4),
+            tail_at: Some((4, [4; 32])),
+        };
+        let snapshot = store.snapshot()?;
+        let owners = super::seal_owners(
+            snapshot.as_ref(),
+            &plan,
+            crate::IndexCapabilities::TX_LOOKUP,
+        )?;
+        assert_eq!(owners, crate::IndexCapabilities::TX_LOOKUP);
+        Ok(())
+    }
+
+    // PRJ-03, PRJ-05, REO-04
+    #[test]
     #[expect(clippy::expect_used)]
     fn lagging_filters_seal_full_transaction_tail_without_losing_its_owner() {
         use super::read::SegmentSnapshot;
@@ -2817,6 +2872,28 @@ pub fn seal_tail_generation<S: bitcoin_rs_storage::KvStore>(
     ingest_cut(store, gen_id, plan, capabilities, scratch)
 }
 
+pub(crate) fn owned_tail_log_range(
+    snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+    capability: IndexCapability,
+    watermark: crate::IndexWatermark,
+) -> Result<std::ops::RangeInclusive<u32>, crate::IndexError> {
+    let descriptor = snapshot.get(
+        bitcoin_rs_storage::ColumnFamily::IdxMeta,
+        &meta_gen_key(capability),
+    )?;
+    let first = descriptor
+        .as_deref()
+        .and_then(IndexGeneration::decode_meta_value)
+        .filter(|descriptor| {
+            let tail = &descriptor.tail;
+            tail.tail_lo <= tail.tail_hi.saturating_add(1)
+                && (tail.tail_hi > watermark.height
+                    || (tail.tail_hi == watermark.height && tail.tail_hash == watermark.hash))
+        })
+        .map_or(0, |descriptor| descriptor.tail.tail_lo);
+    Ok(first..=watermark.height)
+}
+
 fn seal_owners(
     snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
     plan: &tail::PrefixCut,
@@ -2824,28 +2901,40 @@ fn seal_owners(
 ) -> Result<IndexCapabilities, crate::IndexError> {
     let mut capabilities = capabilities;
     for capability in IndexCapability::ALL {
-        if capability == IndexCapability::ScriptLive
-            || snapshot
-                .get(
-                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
-                    &meta_gen_key(capability),
-                )?
-                .is_none()
+        if capability == IndexCapability::ScriptLive {
+            continue;
+        }
+        if snapshot
+            .get(
+                bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                &meta_gen_key(capability),
+            )?
+            .is_none()
         {
             continue;
         }
-        if plan.rows.iter().any(|(family, _, _)| match capability {
-            IndexCapability::TxLookup => *family == tail::Family::TxDir,
-            IndexCapability::ScriptHistory => matches!(
-                family,
-                tail::Family::TxDir
-                    | tail::Family::ScriptDict
-                    | tail::Family::ScriptPost
-                    | tail::Family::SpendDir
-            ),
-            IndexCapability::CompactFilters => *family == tail::Family::Filters,
-            IndexCapability::ScriptLive => false,
-        }) {
+        let Some(watermark) = crate::IndexWatermark::read_from_snapshot(snapshot, capability)?
+        else {
+            continue;
+        };
+        let range = owned_tail_log_range(snapshot, capability, watermark)?;
+        let moves_owned_rows = range.start() <= range.end()
+            && *range.start() <= plan.cut
+            && plan.first <= *range.end();
+        if moves_owned_rows
+            && plan.rows.iter().any(|(family, _, _)| match capability {
+                IndexCapability::TxLookup => *family == tail::Family::TxDir,
+                IndexCapability::ScriptHistory => matches!(
+                    family,
+                    tail::Family::TxDir
+                        | tail::Family::ScriptDict
+                        | tail::Family::ScriptPost
+                        | tail::Family::SpendDir
+                ),
+                IndexCapability::CompactFilters => *family == tail::Family::Filters,
+                IndexCapability::ScriptLive => false,
+            })
+        {
             capabilities = capabilities.insert(capability);
         }
     }

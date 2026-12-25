@@ -6437,6 +6437,10 @@ mod supervisor_tests {
             "namespace must be claimable after clean shutdown"
         );
         NAMESPACE_REGISTRY.release(&namespace_key, 999);
+        assert!(matches!(
+            **inputs.lifecycle.load(),
+            DerivedIndexLifecycle::ShutdownAbandoned
+        ));
 
         let second_open =
             bitcoin_rs_storage::RocksDbStore::open_with_cache(&store_dir, 8 * 1024 * 1024);

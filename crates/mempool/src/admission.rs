@@ -2280,6 +2280,36 @@ mod tests {
 
     // MPL-04
     #[test]
+    fn import_lifecycle_lock_wait_is_bounded() {
+        let gateway = gateway();
+        let (parent, child) = parent_and_child();
+        insert_parent(&gateway, parent, AdmissionOrigin::Rpc);
+        let lifecycle = gateway.lifecycle.lock();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let (gateway, child) = (&gateway, &child);
+            let admission = scope.spawn(move || {
+                let result = gateway.submit_import(
+                    Arc::clone(child),
+                    1,
+                    &Coins(vec![]),
+                    SnapshotBudget {
+                        deadline: Instant::now() + std::time::Duration::from_millis(100),
+                        cancelled: &|| false,
+                    },
+                );
+                assert!(done_tx.send(result).is_ok());
+            });
+            let outcome = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(lifecycle);
+            assert!(admission.join().is_ok());
+            assert!(matches!(outcome, Ok(Err(SubmitError::RetryExhausted))));
+        });
+        assert!(gateway.read().contains_txid(&child.txid()));
+    }
+
+    // MPL-04
+    #[test]
     fn cancelled_import_cannot_clean_up_orphans_after_a_lock_wait() {
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;

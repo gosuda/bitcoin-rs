@@ -6,7 +6,7 @@ The project's shared vocabulary is [`CONCEPTS.md`](https://github.com/gosuda/bit
 
 **Apply frontier.** The greatest height up to which every block has been validated and committed to the UTXO set in one unbroken run. One missing block at the frontier stalls all apply progress, which is how a slow peer freezes sync.
 
-**assumevalid.** Skipping script-signature verification for blocks at or below a trusted height while still performing every other consensus check. Mainnet defaults to the hash-pinned anchor; other networks default to height 0. `--assume-valid-height 0` disables script skipping for incoming blocks. It does not select `--validation-mode full` or revalidate stored blocks.
+**assumevalid.** Skipping script-signature verification for blocks at or below a trusted height while still performing every other consensus check. A block on the trusted pinned chain can therefore pass with an invalid script at or below the assume-valid height. Mainnet defaults to the hash-pinned anchor; other networks default to height 0. `--assume-valid-height 0` disables script skipping for incoming blocks. It does not select `--validation-mode full` or revalidate stored blocks.
 
 **BIP324 decoy packet.** A version-2 transport frame marked as a decoy, or a message-less frame of an empty or undefined type. It returns control to the session one packet at a time and does not count as receive activity, so a decoy-only peer expires on receive silence at 20 minutes.
 

@@ -107,6 +107,17 @@ fn finish_worker(
     open_abandoned: &bitcoin_rs_consensus::latch::LatchWriter,
 ) {
     let registry = &*NAMESPACE_REGISTRY;
+    let interrupted_open = matches!(result, Ok(()) | Err(DerivedIndexWorkerError::Stopped))
+        && matches!(**lifecycle.load(), DerivedIndexLifecycle::Opening);
+    if interrupted_open {
+        publish_lifecycle(
+            lifecycle,
+            generation,
+            DerivedIndexLifecycle::ShutdownAbandoned,
+        );
+        registry.release(namespace_key, generation.id());
+        return;
+    }
     if let Err(error) = result {
         if error.abandoned_open() {
             open_abandoned.trigger();
