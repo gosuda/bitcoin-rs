@@ -71,13 +71,14 @@ pub struct IndexWriteFence {
     state: IndexWriteFenceState,
     revision: Option<u64>,
     pub(super) watermarks: IndexWatermarks,
-    pub(super) first_disconnected: u32,
+    pub(super) first_disconnected: Option<u32>,
 }
 
 impl IndexWriteFence {
-    pub(crate) fn for_rollback(self, first_disconnected: u32) -> Self {
+    #[must_use]
+    pub fn for_rollback(self, first_disconnected: u32) -> Self {
         Self {
-            first_disconnected,
+            first_disconnected: Some(first_disconnected),
             ..self
         }
     }
@@ -322,7 +323,7 @@ pub(super) fn capture_write_fence<S: KvStore>(
         state,
         revision,
         watermarks,
-        first_disconnected: 0,
+        first_disconnected: None,
     })
 }
 
@@ -728,7 +729,7 @@ fn build_reset_batch<S: KvStore>(
         let (sealed_start, sealed_end) = crate::segment::sealed_gen_range(capability);
         batch.delete_range(ColumnFamily::IdxMeta, &sealed_start, &sealed_end);
     }
-    if capabilities.contains(IndexCapability::CompactFilters) {
+    if mask & FULL_RESET_FLAG != 0 {
         batch.delete_range(
             ColumnFamily::IdxMeta,
             crate::segment::format::STALE_FILTER_PREFIX,

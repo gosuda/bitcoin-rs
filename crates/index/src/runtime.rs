@@ -1098,7 +1098,9 @@ impl DerivedIndexWorkerError {
     fn requires_capability_rebuild(&self) -> bool {
         matches!(
             self,
-            Self::MissingBody { .. } | Self::Index(IndexError::MissingWatermarkIdentity { .. })
+            Self::MissingBody { .. }
+                | Self::Index(IndexError::MissingWatermarkIdentity { .. })
+                | Self::Index(IndexError::MissingRollbackIdentity { .. })
         )
     }
 }

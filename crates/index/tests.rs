@@ -1362,12 +1362,13 @@ mod compact_filters {
         );
         assert_eq!(
             reopened.snapshot()?.stale_compact_filter(&child_hash)?,
-            Some(child_filter)
+            Some(child_filter.clone())
         );
         reopened.reset_capabilities(IndexCapabilities::COMPACT_FILTERS)?;
         assert_eq!(
             reopened.snapshot()?.stale_compact_filter(&child_hash)?,
-            None
+            Some(child_filter),
+            "selective rebuild keeps disconnected rollback evidence"
         );
         assert_eq!(reopened.watermarks()?.tx_lookup, mark);
         Ok(())

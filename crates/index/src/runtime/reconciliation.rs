@@ -423,6 +423,8 @@ impl Worker {
         DerivedIndexWorkerError,
     > {
         let mut reported_ahead = false;
+        let empty_identities = crate::writer::RollbackIdentities::new();
+        let mut witness_cache: Option<crate::reconcile::RollbackWitness> = None;
         while let Some((capabilities, watermark)) = self.rollback_selection(watermarks, target) {
             if self.runtime.should_stop() {
                 return Ok(ControlFlow::Break(ReconcileAction::Stalled));
@@ -434,14 +436,22 @@ impl Worker {
                 reported_ahead = true;
                 self.report_index_ahead(capabilities, watermark, target)?;
             }
-            let depth = target.and_then(|t| {
-                crate::reconcile::block_tree::rollback_depth(
-                    &self.block_tree.read(),
-                    Hash256::from_le_bytes(&watermark.hash),
-                    watermark.height,
-                    t.tip_id,
-                )
-            });
+            if witness_cache.as_ref().is_none_or(|witness| {
+                witness.identities.get(&watermark.height) != Some(&watermark.hash)
+            }) {
+                witness_cache = target.and_then(|t| {
+                    crate::reconcile::block_tree::rollback_witness(
+                        &self.block_tree.read(),
+                        Hash256::from_le_bytes(&watermark.hash),
+                        watermark.height,
+                        t.tip_id,
+                        self.rollback_rebuild_cutover,
+                    )
+                });
+            }
+            let witness = witness_cache.as_ref();
+            let depth =
+                witness.map(|witness| watermark.height.saturating_sub(witness.ancestor_height));
             if depth.is_some_and(|depth| depth > self.rollback_rebuild_cutover) {
                 tracing::warn!(
                     depth,
@@ -469,6 +479,7 @@ impl Worker {
                 watermarks,
                 capabilities,
                 watermark,
+                witness.map_or(&empty_identities, |witness| &witness.identities),
             )? {
                 ControlFlow::Break(action) => return Ok(ControlFlow::Break(action)),
                 ControlFlow::Continue((next_f, next_w)) => {
@@ -486,6 +497,7 @@ impl Worker {
         watermarks: IndexWatermarks,
         capabilities: IndexCapabilities,
         watermark: IndexWatermark,
+        disconnected_identities: &crate::writer::RollbackIdentities,
     ) -> Result<
         ControlFlow<ReconcileAction, (IndexWriteFence, IndexWatermarks)>,
         DerivedIndexWorkerError,
@@ -496,7 +508,13 @@ impl Worker {
         ) else {
             return Ok(ControlFlow::Break(ReconcileAction::Stalled));
         };
-        let result = self.rollback_one(fence, watermarks, capabilities, watermark);
+        let result = self.rollback_one(
+            fence,
+            watermarks,
+            capabilities,
+            watermark,
+            disconnected_identities,
+        );
         drop(credit);
         match result {
             Ok(_) => {

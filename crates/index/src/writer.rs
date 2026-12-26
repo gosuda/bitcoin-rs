@@ -16,6 +16,8 @@ use bitcoin_rs_storage::ColumnFamily;
 #[cfg(feature = "silent-payments")]
 use bitcoin_rs_storage::CommittedBlock;
 
+pub type RollbackIdentities = std::collections::BTreeMap<u32, [u8; 32]>;
+
 pub struct TxLookupAttachment<'a> {
     pub headers: &'a [&'a [u8; crate::types::HEADER_ROW_SIZE]],
     pub base: IndexWatermark,
@@ -120,6 +122,7 @@ pub trait TxIndexWriter: Send + Sync {
         body: &[u8],
         cursor: ConsumerCursorUpdate<'_>,
         spent_scripts: &dyn SpentCoins,
+        disconnected_identities: &RollbackIdentities,
     ) -> Result<(), IndexError>;
     fn reset_capabilities(&self, capabilities: IndexCapabilities) -> Result<(), IndexError>;
     fn reset_unpublished_script_live(&self) -> Result<bool, IndexError>;
@@ -288,15 +291,17 @@ where
         body: &[u8],
         cursor: ConsumerCursorUpdate<'_>,
         spent_scripts: &dyn SpentCoins,
+        disconnected_identities: &RollbackIdentities,
     ) -> Result<(), IndexError> {
         self.write()
-            .commit_rollback_one_for_with_cursor_with_spent_scripts(
+            .commit_rollback_one_for_with_cursor_with_spent_scripts_and_identities(
                 fence,
                 capabilities,
                 prev,
                 body,
                 cursor,
                 spent_scripts,
+                disconnected_identities,
             )
     }
 
