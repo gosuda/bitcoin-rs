@@ -102,6 +102,7 @@ pub(crate) struct CheckpointPublisher {
     pub(crate) chain_events: Arc<ChainEventPublisher>,
     pub(crate) durable_tip_height: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) store: Arc<dyn bitcoin_rs_storage::KvStore>,
+    pub(crate) retry_full_marker: std::sync::atomic::AtomicBool,
     pub(crate) on_published: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -181,6 +182,10 @@ impl CheckpointPublisher {
         }
         let applied_tip = self.applied_tip.load_full();
         self.publish_frozen(applied_tip.as_deref(), retirement, exclusive_apply)
+    }
+
+    pub(crate) fn full_marker_retirement_pending(&self) -> bool {
+        self.retry_full_marker.load(Ordering::Acquire)
     }
 
     pub(crate) fn settle_disconnect_debt(
@@ -289,15 +294,17 @@ impl CheckpointPublisher {
                 host_data_dir: &self.data_dir,
             },
         )?;
-        let _exclusive_apply =
-            if marker.is_none() && matches!(retirement, DisconnectRetirement::Ordinary) {
-                drop(exclusive_apply);
-                #[cfg(test)]
-                FENCE_RELEASED.set(Some(std::time::Instant::now()));
-                None
-            } else {
-                Some(exclusive_apply)
-            };
+        let _exclusive_apply = if marker.is_none()
+            && !self.full_marker_retirement_pending()
+            && matches!(retirement, DisconnectRetirement::Ordinary)
+        {
+            drop(exclusive_apply);
+            #[cfg(test)]
+            FENCE_RELEASED.set(Some(std::time::Instant::now()));
+            None
+        } else {
+            Some(exclusive_apply)
+        };
         #[cfg(feature = "test-seam")]
         bitcoin_rs_consensus::test_gate::point_in("chain::checkpoint::publish", &self.data_dir);
         let reference = captured.publish()?;
@@ -331,7 +338,10 @@ impl CheckpointPublisher {
             }
             #[cfg(test)]
             pass_full_marker_retirement_gate();
-            retire_full_revalidation_marker(&self.data_dir)?;
+            let cleared = retire_full_revalidation_marker(&self.data_dir);
+            self.retry_full_marker
+                .store(cleared.is_err(), Ordering::Release);
+            cleared?;
         }
         self.durable_tip_height.store(tip.height, Ordering::Release);
         #[cfg(test)]
@@ -580,6 +590,9 @@ mod tests {
             chain_events: Arc::clone(&base.chain_events),
             durable_tip_height: Arc::clone(&base.durable_tip_height),
             store: Arc::clone(&base.store),
+            retry_full_marker: std::sync::atomic::AtomicBool::new(
+                base.full_marker_retirement_pending(),
+            ),
             on_published: parking_lot::Mutex::new(base.on_published.lock().clone()),
         })
     }
