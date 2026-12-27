@@ -7881,9 +7881,14 @@ mod portable_bundle {
     impl ExportGate {
         fn wait_once(&self) {
             let release = self.release.lock().expect("export gate lock").take();
-            if let Some(release) = release {
-                let _ = self.entered.send(());
-                let _ = release.recv();
+            if let Some(release) = release
+                && self.entered.send(()).is_ok()
+            {
+                assert_ne!(
+                    release.recv_timeout(Duration::from_secs(30)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "export did not receive the release signal"
+                );
             }
         }
     }
@@ -9099,6 +9104,7 @@ mod portable_bundle {
                 ..Start::default()
             },
         );
+        let resume_export = release_tx;
         entered_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("export captured its base and reached the first body resolve");
@@ -9108,7 +9114,9 @@ mod portable_bundle {
             "manifest published before export completed"
         );
         node.tip.store(Some(tip_b));
-        drop(release_tx);
+        resume_export
+            .send(())
+            .expect("export still paused during the branch switch");
         node.wait_reconciling();
         node.stop();
         assert!(
