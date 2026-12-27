@@ -4421,6 +4421,31 @@ mod prune_then_reorg {
         Ok(appended)
     }
 
+    fn memory_store_with_closed_block_file(
+        rows: &[(u32, &[u8])],
+        encoded_max_height: u32,
+    ) -> TestResult<(
+        Arc<MemoryStore>,
+        tempfile::TempDir,
+        FlatFileBlockStore,
+        Vec<StoredRow>,
+    )> {
+        let data_dir = tempdir()?;
+        let seeding = FlatFileBlockStore::open(data_dir.path())?;
+        let store = Arc::new(MemoryStore::default());
+        let appended = write_body_rows(&store, &seeding, rows)?;
+        std::fs::File::create(data_dir.path().join("blocks/blk00001.dat"))?;
+        let block_files = FlatFileBlockStore::open(data_dir.path())?;
+        let mut batch = store.new_batch();
+        batch.put(
+            BLOCK_DATA_CF,
+            &block_file_max_height_key(appended[0].2.file_no),
+            &encode_block_file_max_height(encoded_max_height),
+        );
+        store.write(batch)?;
+        Ok((store, data_dir, block_files, appended))
+    }
+
     // ARCH-08, SYNC-07
     #[test]
     fn undo_pruning_keeps_records_the_durable_tip_still_needs() -> TestResult {
@@ -4594,6 +4619,92 @@ mod prune_then_reorg {
         );
         assert!(!row_stored(&store, &block_file_max_height_key(2))?);
         assert!(row_stored(&store, &block_file_max_height_key(1))?);
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn stale_file_max_height_keeps_the_retained_locator_readable_at_staging() -> TestResult {
+        let (store, _data_dir, block_files, rows) =
+            memory_store_with_closed_block_file(&[(9, b"nine body"), (10, b"ten body")], 9)?;
+        assert_eq!(rows[0].2.file_no, rows[1].2.file_no);
+        let file_no = rows[0].2.file_no;
+        let retention = Arc::new(RetentionRegistry::new());
+        let lease = retention.acquire(10)?;
+
+        let staged = prune_at(&store, &block_files, &retention, 10)?;
+
+        assert!(!staged.file_numbers.contains(&file_no));
+        assert!(!row_stored(&store, &block_body_key(9, fake_hash(9)))?);
+        assert!(row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert_eq!(
+            block_files.load(rows[1].2, rows[1].0, *rows[1].1.as_byte_array())?,
+            Some(b"ten body".to_vec())
+        );
+        assert!(block_files.file_path(file_no).exists());
+        assert!(row_stored(&store, &block_file_max_height_key(file_no))?);
+
+        lease.release();
+        let mut accurate = store.new_batch();
+        accurate.put(
+            BLOCK_DATA_CF,
+            &block_file_max_height_key(file_no),
+            &encode_block_file_max_height(10),
+        );
+        store.write(accurate)?;
+
+        let reclaimed = prune_at(&store, &block_files, &retention, 11)?;
+
+        assert!(reclaimed.file_numbers.contains(&file_no));
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert!(!block_files.file_path(file_no).exists());
+        assert!(!row_stored(&store, &block_file_max_height_key(file_no))?);
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn frontier_reclaim_keeps_the_file_behind_a_retained_locator_at_restart() -> TestResult {
+        let (store, _data_dir, block_files, rows) =
+            memory_store_with_closed_block_file(&[(9, b"nine body"), (10, b"ten body")], 9)?;
+        let file_no = rows[0].2.file_no;
+        let mut frontier_batch = store.new_batch();
+        frontier_batch.put(
+            ColumnFamily::UtxoMeta,
+            EXECUTED_FRONTIER_KEY,
+            &10_u32.to_be_bytes(),
+        );
+        store.write(frontier_batch)?;
+
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert_eq!(
+            block_files.load(rows[1].2, rows[1].0, *rows[1].1.as_byte_array())?,
+            Some(b"ten body".to_vec())
+        );
+        assert!(block_files.file_path(file_no).exists());
+        assert!(row_stored(&store, &block_file_max_height_key(file_no))?);
+
+        let mut committed = store.new_batch();
+        committed.delete(BLOCK_DATA_CF, &block_body_key(9, fake_hash(9)));
+        committed.delete(BLOCK_DATA_CF, &block_body_key(10, fake_hash(10)));
+        committed.put(
+            BLOCK_DATA_CF,
+            &block_file_max_height_key(file_no),
+            &encode_block_file_max_height(10),
+        );
+        committed.put(
+            ColumnFamily::UtxoMeta,
+            EXECUTED_FRONTIER_KEY,
+            &11_u32.to_be_bytes(),
+        );
+        store.write(committed)?;
+
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(!block_files.file_path(file_no).exists());
+        assert!(!row_stored(&store, &block_file_max_height_key(file_no))?);
         Ok(())
     }
 

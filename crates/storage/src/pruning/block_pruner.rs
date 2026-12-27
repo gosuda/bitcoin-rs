@@ -101,6 +101,7 @@ pub(crate) fn stage_flat_block_file_prune<S: KvStore>(
     let target_bytes = policy.target_size_bytes();
     let mut total_bytes = 0_u64;
     let mut candidates = Vec::new();
+    let mut conflicting_files: Vec<u32> = Vec::new();
     for row in store.iter_prefix(BLOCK_DATA_CF, BLOCK_BODY_PREFIX_BYTES)? {
         let (key, value) = row?;
         if key.len() != KEY_LEN {
@@ -117,13 +118,30 @@ pub(crate) fn stage_flat_block_file_prune<S: KvStore>(
         let height = row_height(&key, BLOCK_BODY_PREFIX_BYTES)
             .unwrap_or_else(|| prune_below_height.saturating_sub(1));
         let below_horizon = height < prune_below_height;
+        if selected_file
+            && height >= prune_below_height
+            && !conflicting_files.contains(&position.file_no)
+        {
+            conflicting_files.push(position.file_no);
+        }
         if selected_file || below_horizon {
-            candidates.push((key, row_bytes, height, selected_file));
+            candidates.push((key, row_bytes, height, selected_file, position.file_no));
+        }
+    }
+    if !conflicting_files.is_empty() {
+        file_numbers.retain(|file_no| !conflicting_files.contains(file_no));
+        candidates.retain(|candidate| {
+            candidate.2 < prune_below_height || !conflicting_files.contains(&candidate.4)
+        });
+        for candidate in &mut candidates {
+            if conflicting_files.contains(&candidate.4) {
+                candidate.3 = false;
+            }
         }
     }
     let mut remaining_bytes = total_bytes;
     let mut outcome = PruneOutcome::default();
-    for (key, row_bytes, height, selected_file) in candidates {
+    for (key, row_bytes, height, selected_file, _file_no) in candidates {
         if !selected_file && remaining_bytes <= target_bytes {
             continue;
         }

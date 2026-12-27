@@ -333,6 +333,32 @@ pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
         }
         file_numbers.push(file_number);
     }
+    let mut retained_file_numbers = Vec::new();
+    if !file_numbers.is_empty() {
+        for row in store.iter_prefix(
+            block_pruner::BLOCK_DATA_CF,
+            block_pruner::BLOCK_BODY_PREFIX_BYTES,
+        )? {
+            let (key, value) = row?;
+            let Some((height, _hash)) = decode_block_body_locator(&key) else {
+                continue;
+            };
+            if height < frontier.height() {
+                continue;
+            }
+            let position = crate::BlockFilePosition::decode(&value).ok_or_else(|| {
+                StorageError::IncompatibleData(format!(
+                    "invalid persisted block body position at height {height}"
+                ))
+            })?;
+            if file_numbers.contains(&position.file_no)
+                && !retained_file_numbers.contains(&position.file_no)
+            {
+                retained_file_numbers.push(position.file_no);
+            }
+        }
+    }
+    file_numbers.retain(|file_number| !retained_file_numbers.contains(file_number));
     reclaim_staged_flat_block_files(store, block_files, &file_numbers)
 }
 
