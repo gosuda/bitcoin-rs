@@ -17,6 +17,8 @@ pub struct RetentionRegistry {
 struct RegistryInner {
     next_ticket: u64,
     pruned_below: u32,
+    uncertain_below: u32,
+    uncertainty_epoch: u64,
     reservations: Vec<u32>,
     floors: HashMap<u64, LeaseEntry>,
 }
@@ -24,6 +26,7 @@ struct RegistryInner {
 impl RegistryInner {
     fn refusal_line(&self) -> u32 {
         self.pruned_below
+            .max(self.uncertain_below)
             .max(self.reservations.iter().copied().max().unwrap_or(0))
     }
 
@@ -180,6 +183,14 @@ impl RetentionRegistry {
         }
     }
 
+    pub(super) fn pending_prune(&self) -> Option<PendingPrune<'_>> {
+        let inner = self.inner.lock();
+        (inner.uncertain_below != 0).then_some(PendingPrune {
+            registry: self,
+            epoch: inner.uncertainty_epoch,
+        })
+    }
+
     fn commit_reservation(&self, line: u32, executed: u32) {
         let mut inner = self.inner.lock();
         Self::release_reservation(&mut inner, line);
@@ -270,6 +281,21 @@ impl MandatoryRetention {
     }
 }
 
+pub(super) struct PendingPrune<'a> {
+    registry: &'a RetentionRegistry,
+    epoch: u64,
+}
+
+impl PendingPrune<'_> {
+    pub(super) fn confirm(self, frontier: ExecutedFrontier) {
+        let mut inner = self.registry.inner.lock();
+        inner.pruned_below = inner.pruned_below.max(frontier.get());
+        if inner.uncertainty_epoch == self.epoch {
+            inner.uncertain_below = 0;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PruneReservation {
     registry: Arc<RetentionRegistry>,
@@ -290,8 +316,10 @@ impl PruneReservation {
         line
     }
 
-    pub(crate) fn fail_closed(self) {
-        core::mem::forget(self);
+    pub(super) fn fail_closed(self) {
+        let mut inner = self.registry.inner.lock();
+        inner.uncertain_below = inner.uncertain_below.max(self.line);
+        inner.uncertainty_epoch = inner.uncertainty_epoch.wrapping_add(1);
     }
 }
 
@@ -476,6 +504,58 @@ mod tests {
         drop(aborted);
         assert_eq!(registry.pruned_below(), 500);
         assert_eq!(held(registry.acquire(699)).floor(), 699);
+    }
+
+    #[test]
+    fn repeated_uncertainty_releases_owners_and_keeps_one_refusal_watermark() {
+        let registry = Arc::new(RetentionRegistry::new());
+        let witness = Arc::downgrade(&registry);
+        for line in (1..=256).rev() {
+            registry.reserve(line).fail_closed();
+            assert!(registry.inner.lock().reservations.is_empty());
+            assert_eq!(Arc::strong_count(&registry), 1);
+            assert_eq!(registry.pruned_below(), 0);
+            assert!(matches!(
+                registry.history_from(255, RetentionBudget::Unlimited),
+                Err(HistoryUnavailable::Reserved { below: 256 })
+            ));
+        }
+        drop(registry);
+        assert!(witness.upgrade().is_none());
+    }
+
+    #[test]
+    fn earlier_barrier_preserves_new_uncertainty_and_independent_reservations() {
+        let registry = Arc::new(RetentionRegistry::new());
+        let outer = registry.reserve(700);
+        registry.reserve(500).fail_closed();
+        let Some(earlier) = registry.pending_prune() else {
+            panic!("missing uncertain prune");
+        };
+        let newer = registry.reserve(600);
+        registry.reserve(500).fail_closed();
+        earlier.confirm(ExecutedFrontier::new(300));
+        assert_eq!(registry.pruned_below(), 300);
+        assert!(registry.acquire(699).is_err());
+        drop(outer);
+        assert!(registry.acquire(599).is_err());
+        drop(newer);
+        assert!(matches!(
+            registry.history_from(499, RetentionBudget::Unlimited),
+            Err(HistoryUnavailable::Reserved { below: 500 })
+        ));
+        let Some(later) = registry.pending_prune() else {
+            panic!("new failure lost during earlier barrier");
+        };
+        let same_line = registry.reserve(500);
+        later.confirm(ExecutedFrontier::new(350));
+        assert!(registry.acquire(499).is_err());
+        drop(same_line);
+        assert_eq!(held(registry.acquire(350)).floor(), 350);
+        assert!(matches!(
+            registry.history_from(349, RetentionBudget::Unlimited),
+            Err(HistoryUnavailable::Pruned { below: 350 })
+        ));
     }
 
     #[test]

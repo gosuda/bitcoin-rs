@@ -483,13 +483,17 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         if shutdown.is_triggered() {
             return Ok(None);
         }
-        if let Err(error) = bitcoin_rs_storage::pruning::reclaim_pruned_flat_block_files(
-            &*self.store,
-            &self.block_files,
-        ) {
+        if let Err(error) = self
+            .retention
+            .reclaim_pruned_flat_block_files(&*self.store, &self.block_files)
+        {
             log::warn!(
                 "failed to reclaim orphaned pruned block files; continuing automatic prune pass: {error}"
             );
+        }
+        {
+            let mut heights = self.heights.lock();
+            heights.executed = heights.executed.max(self.retention.pruned_below());
         }
         if self.authority.block_body_store().is_none() {
             return Ok(None);
