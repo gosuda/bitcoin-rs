@@ -739,9 +739,34 @@ impl NodeState {
                 deadline,
             ) {
                 Ok(Some(report)) => {
-                    if report.limited != 0 {
+                    if report.limited_missing_facts != 0 {
                         tracing::warn!(
                             limited = report.limited,
+                            limited_missing_facts = report.limited_missing_facts,
+                            package_attempts = report.package_attempts,
+                            "mempool snapshot candidates not restored because admission chain facts were unavailable"
+                        );
+                    }
+                    if report.limited_cluster_size != 0 {
+                        tracing::warn!(
+                            limited = report.limited,
+                            limited_cluster_size = report.limited_cluster_size,
+                            package_attempts = report.package_attempts,
+                            "mempool snapshot candidates not restored because a saved family exceeds the cluster limit"
+                        );
+                    }
+                    if report.limited_retry_exhausted != 0 {
+                        tracing::warn!(
+                            limited = report.limited,
+                            limited_retry_exhausted = report.limited_retry_exhausted,
+                            package_attempts = report.package_attempts,
+                            "mempool snapshot candidates not restored because admission retry exhaustion stopped a family"
+                        );
+                    }
+                    if report.limited_subset_budget != 0 {
+                        tracing::warn!(
+                            limited = report.limited,
+                            limited_subset_budget = report.limited_subset_budget,
                             package_attempts = report.package_attempts,
                             "mempool snapshot candidates not restored because bounded subset search did not complete"
                         );
@@ -761,6 +786,10 @@ impl NodeState {
                         skipped = report.skipped,
                         timed_out = report.timed_out,
                         limited = report.limited,
+                        limited_missing_facts = report.limited_missing_facts,
+                        limited_cluster_size = report.limited_cluster_size,
+                        limited_retry_exhausted = report.limited_retry_exhausted,
+                        limited_subset_budget = report.limited_subset_budget,
                         package_attempts = report.package_attempts,
                         elapsed_ms = started.elapsed().as_millis(),
                         status = if report.skipped == 0 && !report.timed_out {
