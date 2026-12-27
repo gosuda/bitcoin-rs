@@ -647,6 +647,29 @@ mod tests {
         key
     }
 
+    // I04, PRJ-09
+    #[test]
+    fn tx_lookup_seal_refuses_ordinals_past_the_last_representable_one() {
+        use super::tx_lookup_seal;
+
+        assert_eq!(
+            tx_lookup_seal(0, 0, [0; 32], 1, u32::MAX - 1)
+                .map(|seal| seal.next_ordinal)
+                .ok(),
+            Some(u32::MAX)
+        );
+        assert!(matches!(
+            tx_lookup_seal(0, 0, [0; 32], 2, u32::MAX - 1),
+            Err(IndexError::Storage(StorageError::IncompatibleData(message)))
+                if message == "restored segment exceeds u32 ordinals"
+        ));
+        assert!(matches!(
+            tx_lookup_seal(0, 0, [0; 32], 1, u32::MAX),
+            Err(IndexError::Storage(StorageError::IncompatibleData(message)))
+                if message == "restored segment exceeds u32 ordinals"
+        ));
+    }
+
     // SNP-05
     #[test]
     fn short_key_fails_stage_streamed() -> Result<(), StageError> {

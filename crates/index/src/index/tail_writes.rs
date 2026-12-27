@@ -4270,7 +4270,8 @@ mod planned_tail_bytes_tests {
                     continue;
                 }
                 let mut state = TailWriterState::new();
-                state.next_ordinal = u32::MAX;
+                // 2^28 is the smallest ordinal whose uvarint posting delta is five bytes wide, keeping the widest-posting byte coverage reachable under the checked allocator.
+                state.next_ordinal = 1 << 28;
                 let fresh = appended_family_bytes(block, &prepared, &mut state)?;
                 assert_covers(planned, fresh, &context);
                 assert_eq!(

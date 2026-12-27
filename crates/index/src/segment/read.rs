@@ -2,7 +2,7 @@
 type HistoryAnswer = Vec<(Vec<u8>, Vec<u8>)>;
 
 use super::format;
-use super::{Coverage, IndexGeneration, meta_gen_key};
+use super::{Coverage, IndexGeneration, decode_sealed_gen_record, meta_gen_key};
 use crate::types::{
     HashPrefixRow, SPENDING_RECORD_KEY_LEN, ScriptHash, ScriptHashRow, ScriptHistoryOccurrence,
     SpendingPrefixRow, TxPosition, TxPositionValue, TxidRow,
@@ -1011,16 +1011,10 @@ fn read_scopes(
         let gen_bytes = record_key
             .strip_prefix(record_prefix.as_slice())
             .ok_or_else(|| malformed("generation record key"))?;
-        let segment_id = u64::from_be_bytes(
-            gen_bytes
-                .try_into()
-                .map_err(|_| malformed("generation record key"))?,
-        );
-        let coverage =
-            Coverage::from_bytes(&value).ok_or_else(|| malformed("generation record"))?;
+        let sealed = decode_sealed_gen_record(gen_bytes, &value)?;
         scopes.push(Scope::Sealed {
-            segment_id,
-            coverage,
+            segment_id: sealed.gen_id,
+            coverage: sealed.coverage,
         });
     }
     let tail = head.tail;
@@ -1894,6 +1888,108 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    // I03, PRJ-05
+    #[test]
+    fn read_scopes_refuses_malformed_sealed_generation_records()
+    -> Result<(), crate::portable::TestError> {
+        use super::super::{
+            GenerationDescriptor, SealedGen, TailDescriptor, encode_sealed_gen, sealed_gen_key,
+            sealed_gen_prefix,
+        };
+        use bitcoin_rs_storage::{KvStore as _, MemoryKvStore};
+
+        let capability = IndexCapability::ScriptHistory;
+        let coverage = Coverage::new(1, 2, [3; 32]);
+        let valid_value = encode_sealed_gen(&SealedGen {
+            gen_id: 7,
+            coverage,
+            next_ordinal: 9,
+        })
+        .to_vec();
+        let meta_key = meta_gen_key(capability);
+        let meta_value = IndexGeneration::encode_meta_value(&GenerationDescriptor {
+            gen_id: 7,
+            coverage,
+            tail: TailDescriptor {
+                tail_lo: 1,
+                tail_hi: 0,
+                tail_hash: [0; 32],
+            },
+        });
+        let valid_key = sealed_gen_key(capability, 7);
+
+        let mut cases: Vec<(Vec<u8>, Vec<u8>, Option<&str>)> =
+            vec![(valid_key.clone(), valid_value.clone(), None)];
+        for truncated_len in [39, 40, 43] {
+            cases.push((
+                valid_key.clone(),
+                valid_value[..truncated_len].to_vec(),
+                Some("malformed generation record"),
+            ));
+        }
+        let mut trailing_value = valid_value.clone();
+        trailing_value.push(0);
+        cases.push((
+            valid_key.clone(),
+            trailing_value,
+            Some("malformed generation record"),
+        ));
+        cases.push((
+            valid_key.clone(),
+            encode_sealed_gen(&SealedGen {
+                gen_id: 7,
+                coverage: Coverage::new(2, 1, [3; 32]),
+                next_ordinal: 9,
+            })
+            .to_vec(),
+            Some("malformed generation record"),
+        ));
+        for suffix_len in [7, 9] {
+            let mut record_key = sealed_gen_prefix(capability);
+            record_key.resize(record_key.len() + suffix_len, 0);
+            cases.push((
+                record_key,
+                valid_value.clone(),
+                Some("malformed generation record key"),
+            ));
+        }
+
+        for (record_key, record_value, expected_error) in cases {
+            let store = MemoryKvStore::new();
+            store.put(ColumnFamily::IdxMeta, &meta_key, &meta_value)?;
+            store.put(ColumnFamily::IdxMeta, &record_key, &record_value)?;
+            let snapshot = store.snapshot()?;
+            let result = read_scopes(snapshot.as_ref(), capability);
+            assert_eq!(
+                snapshot.get(ColumnFamily::IdxMeta, &record_key)?,
+                Some(record_value.clone())
+            );
+            match expected_error {
+                None => {
+                    assert_eq!(
+                        result.ok().flatten(),
+                        Some(vec![Scope::Sealed {
+                            segment_id: 7,
+                            coverage,
+                        }])
+                    );
+                }
+                Some(message) => {
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(IndexError::Storage(StorageError::IncompatibleData(
+                                stored
+                            ))) if stored.contains(message)
+                        ),
+                        "expected {message:?}, got {result:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn fixture(txs: u32) -> FixtureRows {
