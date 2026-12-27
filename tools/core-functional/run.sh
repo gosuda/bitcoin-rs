@@ -66,11 +66,6 @@ if [[ ! -d "${DEST}/test/functional/test_framework" ]]; then
     exit 2
 fi
 
-# The framework finds the node through BITCOIND or <BUILDDIR>/bin/bitcoind;
-# both point at the wrapper (fetch-core-tests.sh also maintains this symlink).
-mkdir -p "${DEST}/bin"
-ln -sfn "${SCRIPT_DIR}/bin/bitcoind-wrapper" "${DEST}/bin/bitcoind"
-
 if [[ ${#TESTS[@]} -eq 0 ]]; then
     mapfile -t TESTS < <(sed '/^#/d;/^$/d' "${SCRIPT_DIR}/tests/clean-candidates.txt")
 fi
@@ -85,6 +80,17 @@ for test in "${TESTS[@]}"; do
     fi
     NORMALIZED+=("${name}")
 done
+
+DUPLICATES="$(printf '%s\n' "${NORMALIZED[@]}" | sort | uniq -d)"
+if [[ -n "${DUPLICATES}" ]]; then
+    echo "run.sh: duplicate test names after normalization: ${DUPLICATES}" >&2
+    exit 2
+fi
+
+# The framework finds the node through BITCOIND or <BUILDDIR>/bin/bitcoind;
+# both point at the wrapper (fetch-core-tests.sh also maintains this symlink).
+mkdir -p "${DEST}/bin"
+ln -sfn "${SCRIPT_DIR}/bin/bitcoind-wrapper" "${DEST}/bin/bitcoind"
 
 if [[ -z "${RESULTS_DIR}" ]]; then
     RESULTS_DIR="${REPO_ROOT}/target/core-functional/results/$(date -u +%Y%m%dT%H%M%SZ)"
@@ -101,4 +107,5 @@ exec python3 "${SCRIPT_DIR}/bin/runner.py" \
     --config "${RESULTS_DIR}/config.ini" \
     --results-dir "${RESULTS_DIR}" \
     --jobs "${JOBS}" \
-    --timeout "${TIMEOUT}"
+    --timeout "${TIMEOUT}" \
+    --required-file "${SCRIPT_DIR}/tests/clean-candidates.txt"
