@@ -294,17 +294,15 @@ impl CheckpointPublisher {
                 host_data_dir: &self.data_dir,
             },
         )?;
-        let _exclusive_apply = if marker.is_none()
-            && !self.full_marker_retirement_pending()
-            && matches!(retirement, DisconnectRetirement::Ordinary)
-        {
-            drop(exclusive_apply);
-            #[cfg(test)]
-            FENCE_RELEASED.set(Some(std::time::Instant::now()));
-            None
-        } else {
-            Some(exclusive_apply)
-        };
+        let _exclusive_apply =
+            if marker.is_none() && matches!(retirement, DisconnectRetirement::Ordinary) {
+                drop(exclusive_apply);
+                #[cfg(test)]
+                FENCE_RELEASED.set(Some(std::time::Instant::now()));
+                None
+            } else {
+                Some(exclusive_apply)
+            };
         #[cfg(feature = "test-seam")]
         bitcoin_rs_consensus::test_gate::point_in("chain::checkpoint::publish", &self.data_dir);
         let reference = captured.publish()?;
@@ -1057,6 +1055,56 @@ mod tests {
             "an ordinary publication must release the apply fence for the digest"
         );
         assert!(published.is_some());
+        Ok(())
+    }
+
+    // RCV-14, RCV-15, SYNC-03
+    #[test]
+    fn ordinary_pending_full_marker_retry_releases_the_fence_for_the_digest() -> TestResult {
+        let fixture = rocks_chain(1)?;
+        assert!(fixture.chain.undo_store.load_disconnect_marker()?.is_none());
+        std::fs::write(
+            fixture.data_dir.join(FULL_REVALIDATION_MARKER),
+            b"required\n",
+        )?;
+        let publisher = fixture
+            .chain
+            .checkpoint_publisher
+            .as_ref()
+            .ok_or(TestError::Missing("checkpoint publisher"))?;
+        publisher.retry_full_marker.store(true, Ordering::Release);
+        assert!(publisher.full_marker_retirement_pending());
+        let next = fixture.blocks[2].clone();
+        let gated = publish_with_phase_gates(&fixture.chain)?;
+        let fence_held_at_capture = gated.await_capture()?;
+        gated.release_capture()?;
+        let fence_held_at_digest = gated.await_digest()?;
+        let (applier, applied) = apply_in_background(&fixture.chain, &next);
+        let applied_during_digest = applied.recv_timeout(Duration::from_secs(10)).is_ok();
+        let published = gated.finish()?;
+        applier
+            .join()
+            .map_err(|_| TestError::WorkerPanicked("apply thread panicked"))??;
+        assert!(
+            fence_held_at_capture,
+            "an ordinary pending-retry publication must hold the apply fence for capture"
+        );
+        assert!(
+            !fence_held_at_digest,
+            "an ordinary pending-retry publication without a disconnect marker must release the apply fence for the digest"
+        );
+        assert!(
+            applied_during_digest,
+            "apply must not wait for the digest of a pending-retry publication that captured no disconnect marker"
+        );
+        assert!(published.is_some());
+        assert_eq!(
+            fixture.chain.applied_tip_snapshot().map(|tip| tip.height),
+            Some(2)
+        );
+        assert!(fixture.chain.undo_store.load_disconnect_marker()?.is_none());
+        assert!(!fixture.data_dir.join(FULL_REVALIDATION_MARKER).exists());
+        assert!(!publisher.full_marker_retirement_pending());
         Ok(())
     }
 
