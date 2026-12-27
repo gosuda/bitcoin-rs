@@ -385,8 +385,6 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-    static LAST_TEARDOWN_SUMMARY: std::cell::RefCell<Option<TeardownSummary>> =
-        const { std::cell::RefCell::new(None) };
     static TEARDOWN_DEADLINES: std::cell::RefCell<Vec<std::time::Instant>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -402,19 +400,6 @@ const fn mark_bootstrap_drain_reached() {}
 #[cfg(test)]
 fn bootstrap_drain_was_reached() -> bool {
     BOOTSTRAP_DRAIN_REACHED.with(std::cell::Cell::take)
-}
-
-#[cfg(test)]
-fn record_teardown_summary(summary: &TeardownSummary) {
-    LAST_TEARDOWN_SUMMARY.with(|slot| *slot.borrow_mut() = Some(summary.clone()));
-}
-
-#[cfg(not(test))]
-const fn record_teardown_summary(_summary: &TeardownSummary) {}
-
-#[cfg(test)]
-fn take_teardown_summary() -> Option<TeardownSummary> {
-    LAST_TEARDOWN_SUMMARY.with(|slot| slot.borrow_mut().take())
 }
 
 #[cfg(test)]
@@ -636,14 +621,17 @@ impl NodeServices {
                 save_mempool_snapshot(state);
             }
         }
-        if let Some(summary) = first_error.summary(closed_for_recovery) {
-            tracing::error!(
-                secondary_errors = ?summary.secondary,
-                dropped_secondary_errors = summary.dropped_secondary,
-                closed_for_recovery = summary.closed_for_recovery,
-                "teardown completed with additional failure context; the first error is returned"
+        let recovery_behind_first = closed_for_recovery && first_error.first.is_some();
+        if !first_error.secondary.is_empty()
+            || first_error.dropped_secondary != 0
+            || recovery_behind_first
+        {
+            log::error!(
+                "teardown completed with additional failure context; the first error is returned; secondary_errors={:?}, dropped_secondary_errors={}, closed_for_recovery={}",
+                first_error.secondary,
+                first_error.dropped_secondary,
+                closed_for_recovery
             );
-            record_teardown_summary(&summary);
         }
         if let Some(error) = first_error.first {
             return Err(error);
@@ -996,32 +984,11 @@ fn publish_clean_checkpoint_if_eligible(
 
 const MAX_SECONDARY_TEARDOWN_ERRORS: usize = 8;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct TeardownSummary {
-    secondary: Vec<&'static str>,
-    dropped_secondary: usize,
-    closed_for_recovery: bool,
-}
-
 #[derive(Default)]
 struct TeardownErrors {
     first: Option<RunError>,
     secondary: Vec<&'static str>,
     dropped_secondary: usize,
-}
-
-impl TeardownErrors {
-    fn summary(&mut self, closed_for_recovery: bool) -> Option<TeardownSummary> {
-        let recovery_behind_first = closed_for_recovery && self.first.is_some();
-        if self.secondary.is_empty() && self.dropped_secondary == 0 && !recovery_behind_first {
-            return None;
-        }
-        Some(TeardownSummary {
-            secondary: core::mem::take(&mut self.secondary),
-            dropped_secondary: self.dropped_secondary,
-            closed_for_recovery,
-        })
-    }
 }
 
 fn teardown_stage(error: &RunError) -> &'static str {
@@ -1511,6 +1478,79 @@ mod tests {
         config.p2p.listen.clear();
         config.observability.metrics_bind = None;
         config
+    }
+
+    const TEARDOWN_LOG_CHILD_ENV: &str = "BITCOIN_RS_TEARDOWN_LOG_CHILD";
+    const TEARDOWN_LOG_CHILD_MARKER: &str = "teardown-log-child-ran";
+
+    std::thread_local! {
+        static CAPTURED_ERROR_LOGS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct TeardownErrorCapture;
+
+    impl log::Log for TeardownErrorCapture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Error
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Error {
+                let message = format!("{}", record.args());
+                if message.starts_with("teardown completed with additional failure context") {
+                    CAPTURED_ERROR_LOGS.with(|slot| {
+                        slot.borrow_mut().push(message);
+                    });
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_teardown_error_capture() -> Result<(), TestError> {
+        log::set_logger(&TeardownErrorCapture).map_err(|error| {
+            TestError::Message(format!(
+                "teardown log child must own logger installation: {error}"
+            ))
+        })?;
+        log::set_max_level(log::LevelFilter::Error);
+        Ok(())
+    }
+
+    fn take_teardown_summary_records() -> Vec<String> {
+        CAPTURED_ERROR_LOGS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+    }
+
+    fn enter_teardown_log_child(test_name: &str) -> Result<bool, TestError> {
+        if std::env::var_os(TEARDOWN_LOG_CHILD_ENV).is_some() {
+            println!("{TEARDOWN_LOG_CHILD_MARKER}");
+            install_teardown_error_capture()?;
+            let _ = take_teardown_summary_records();
+            return Ok(true);
+        }
+        let full = format!("{}::{test_name}", module_path!());
+        let (_, exact) = full.split_once("::").ok_or_else(|| {
+            TestError::Message(format!("test module path must contain ::: {full}"))
+        })?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", exact])
+            .arg("--nocapture")
+            .env(TEARDOWN_LOG_CHILD_ENV, "1")
+            .output()?;
+        let status = output.status;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            status.success(),
+            "teardown log child {test_name} failed with {status}: {stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains(TEARDOWN_LOG_CHILD_MARKER),
+            "teardown log child {test_name} did not run: {stdout}{stderr}"
+        );
+        Ok(false)
     }
 
     // BUD-04
@@ -3078,8 +3118,12 @@ mod tests {
     // EMB-09
     #[test]
     fn producer_and_core_joins_share_one_absolute_teardown_deadline() -> Result<(), TestError> {
+        if !enter_teardown_log_child(
+            "producer_and_core_joins_share_one_absolute_teardown_deadline",
+        )? {
+            return Ok(());
+        }
         let _ = take_teardown_deadlines();
-        let _ = take_teardown_summary();
         let temp = tempfile::tempdir()?;
         let config = isolated_config(&temp.path().join("node-shared-deadline"));
         let mut state = NodeState::open(config, None)?;
@@ -3107,7 +3151,6 @@ mod tests {
         let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
         let elapsed = started.elapsed();
         let deadlines = take_teardown_deadlines();
-        let summary = take_teardown_summary();
         let _ = event_release_tx.send(());
         let _ = core_release_tx.send(());
         assert!(
@@ -3132,10 +3175,15 @@ mod tests {
             elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
             "two stalled groups took {elapsed:?}; a fresh deadline was taken inside a join group"
         );
-        let summary = summary.ok_or_else(|| TestError::Missing("structured teardown summary"))?;
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
         assert!(
-            summary.secondary.contains(&"tx ingress consumer"),
-            "core join timeout missing from summary: {summary:?}"
+            records[0].contains("\"tx ingress consumer\""),
+            "core join timeout missing from record: {records:?}"
+        );
+        assert!(
+            records[0].contains("dropped_secondary_errors=0, closed_for_recovery=false"),
+            "record: {records:?}"
         );
         assert_eq!(std::fs::read(&current)?, previous);
         event_exited_rx
@@ -3150,8 +3198,10 @@ mod tests {
     // EMB-01
     #[test]
     fn quiescent_producer_and_core_joins_publish_checkpoint() -> Result<(), TestError> {
+        if !enter_teardown_log_child("quiescent_producer_and_core_joins_publish_checkpoint")? {
+            return Ok(());
+        }
         let _ = take_teardown_deadlines();
-        let _ = take_teardown_summary();
         let temp = tempfile::tempdir()?;
         let config = isolated_config(&temp.path().join("node-quiescent-deadline"));
         let mut state = NodeState::open(config, None)?;
@@ -3186,7 +3236,8 @@ mod tests {
         let _ = event_release_tx.send(());
         let _ = core_release_tx.send(());
         services.teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
-        assert_eq!(take_teardown_summary(), None);
+        let records = take_teardown_summary_records();
+        assert!(records.is_empty(), "records: {records:?}");
         let deadlines = take_teardown_deadlines();
         assert_eq!(
             deadlines.len(),
@@ -3455,7 +3506,11 @@ mod tests {
     #[test]
     fn teardown_summary_retains_metrics_and_recovery_behind_event_loop_error()
     -> Result<(), TestError> {
-        let _ = take_teardown_summary();
+        if !enter_teardown_log_child(
+            "teardown_summary_retains_metrics_and_recovery_behind_event_loop_error",
+        )? {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let mut state = NodeState::open(isolated_config(temp.path()), None)?;
         let (current, previous) = seed_checkpoint(&state)?;
@@ -3488,10 +3543,16 @@ mod tests {
             matches!(result, Err(RunError::EventLoopPanicked)),
             "{result:?}"
         );
-        let summary = take_teardown_summary()
-            .ok_or_else(|| TestError::Missing("structured teardown summary"))?;
-        assert!(summary.closed_for_recovery, "{summary:?}");
-        assert_eq!(summary.secondary, vec!["closed for recovery", "metrics"]);
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert!(
+            records[0].contains("secondary_errors=[\"closed for recovery\", \"metrics\"]"),
+            "record: {records:?}"
+        );
+        assert!(
+            records[0].contains("dropped_secondary_errors=0, closed_for_recovery=true"),
+            "record: {records:?}"
+        );
         assert_eq!(std::fs::read(&current)?, previous);
         Ok(())
     }
@@ -3499,7 +3560,9 @@ mod tests {
     // EMB-01
     #[test]
     fn teardown_summary_bounds_secondary_failures() -> Result<(), TestError> {
-        let _ = take_teardown_summary();
+        if !enter_teardown_log_child("teardown_summary_bounds_secondary_failures")? {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let mut state = NodeState::open(isolated_config(temp.path()), None)?;
         let mut services = NodeServices::default();
@@ -3520,16 +3583,18 @@ mod tests {
             matches!(result, Err(RunError::EventLoopPanicked)),
             "{result:?}"
         );
-        let summary = take_teardown_summary()
-            .ok_or_else(|| TestError::Missing("structured teardown summary"))?;
-        assert_eq!(summary.secondary.len(), MAX_SECONDARY_TEARDOWN_ERRORS);
-        assert_eq!(summary.dropped_secondary, 4);
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert_eq!(
+            records[0].matches("\"rpc listener\"").count(),
+            MAX_SECONDARY_TEARDOWN_ERRORS,
+            "record: {}",
+            records[0]
+        );
         assert!(
-            summary
-                .secondary
-                .iter()
-                .all(|stage| *stage == "rpc listener"),
-            "{summary:?}"
+            records[0].contains("dropped_secondary_errors=4"),
+            "record: {}",
+            records[0]
         );
         Ok(())
     }
@@ -3537,12 +3602,15 @@ mod tests {
     // EMB-01
     #[test]
     fn successful_teardown_emits_no_failure_summary() -> Result<(), TestError> {
-        let _ = take_teardown_summary();
+        if !enter_teardown_log_child("successful_teardown_emits_no_failure_summary")? {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let mut state = NodeState::open(isolated_config(temp.path()), None)?;
         let mut services = NodeServices::default();
         services.teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
-        assert_eq!(take_teardown_summary(), None);
+        let records = take_teardown_summary_records();
+        assert!(records.is_empty(), "records: {records:?}");
         Ok(())
     }
 
