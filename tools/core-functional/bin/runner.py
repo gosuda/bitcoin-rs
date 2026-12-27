@@ -11,21 +11,29 @@ lane; see tools/core-functional/README.md.
 Every invocation, serial or parallel, single-test or many, primes the
 shared cache under the same bounded cache lock before any test runs, and
 releases the lock before case execution. A missing cache is built by
-create_cache.py in a private staging cache on the same filesystem under
-the shared parent; only when that build succeeds and produces node0 is
-node0 atomically renamed into the shared cache. An existing node0 is
-reused as-is: create_cache.py still runs under the lock against the
-shared cache and the framework skips mining when node0 exists, while
-the runner itself never deletes or replaces shared-cache contents, so
-pre-existing seeds survive success, failure, and timeout. A failed or
-timed-out build removes only its private staging tree, so a bare
-partial node0 never enters the shared cache and existing cache data
-survives.
+create_cache.py in a private staging cache inside the shared cache root
+(hence on the same filesystem); only when that build succeeds and
+produces node0 is node0 atomically renamed into place in the shared
+cache. An existing node0 is reused as-is: create_cache.py still runs
+under the lock against the shared cache and the framework skips mining
+when node0 exists, while the runner itself never deletes or replaces
+shared-cache contents, so pre-existing seeds survive success, failure,
+and timeout. A failed or timed-out build removes only its private
+staging tree, so a bare partial node0 never enters the shared cache and
+existing cache data survives. A failed (not timed-out) prime in a
+single-test run with no shared node0 falls back to an empty private
+cache under the attempt directory, which clean-chain tests ignore and
+which cached-chain tests fail against themselves because the cached
+chain they expect is absent; timeouts and multi-test runs instead keep
+the create_cache gate, so no test runs after a timed-out prime or a
+failed prime with more than one test.
 
 Each test runs as its own process-group leader and a timeout kills the whole
 group: a timed-out framework process leaves its node processes running
 (SIGTERM to the python parent never runs its cleanup), and those orphans hold
-RPC/p2p ports for the rest of the parallel run.
+RPC/p2p ports for the rest of the parallel run. Cancellation likewise
+stops and reaps only the owned child group, before any staging cleanup
+runs, and then re-raises KeyboardInterrupt.
 
 Each invocation gets a new child under the results parent and only the cache is shared.
 """
@@ -136,11 +144,16 @@ def _run_timed_process(command: list[str], cwd: pathlib.Path, env: dict[str, str
         except subprocess.TimeoutExpired:
             _terminate_process_group(proc)
             return proc.returncode, True
+        except KeyboardInterrupt:
+            _terminate_process_group(proc)
+            raise
         return proc.returncode, False
 
 
-def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> CaseResult:
+def run_one(test: str, args: argparse.Namespace, env: dict[str, str], cache_dir: pathlib.Path | str | None = None) -> CaseResult:
     """Run a single test file; return its result record."""
+    if cache_dir is None:
+        cache_dir = args.cache_dir
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
     script = test_dir / f"{test}.py"
     results_dir = pathlib.Path(args.results_dir).resolve()
@@ -151,7 +164,7 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> CaseRes
         sys.executable, str(script),
         f"--configfile={pathlib.Path(args.config).resolve()}",
         f"--tmpdir={tmpdir}",
-        f"--cachedir={args.cache_dir}",
+        f"--cachedir={cache_dir}",
     ]
     tmp = results_dir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -214,7 +227,7 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
     cache_dir = pathlib.Path(args.cache_dir)
     shared_node0 = cache_dir / "node0"
     preexisting = shared_node0.exists()
-    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
     results_dir = pathlib.Path(args.results_dir).resolve()
     scratch = results_dir / "cache-create"
@@ -226,7 +239,7 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
     stdout_path = logs / "create_cache.stdout.log"
     stderr_path = logs / "create_cache.stderr.log"
     started = time.monotonic()
-    staging = contextlib.nullcontext(None) if preexisting else tempfile.TemporaryDirectory(dir=cache_dir.parent, prefix=".cache-build-")
+    staging = contextlib.nullcontext(None) if preexisting else tempfile.TemporaryDirectory(dir=cache_dir, prefix=".cache-build-")
     with staging as staging_root:
         build_cache = cache_dir if staging_root is None else pathlib.Path(staging_root) / "cache"
         build_cache.mkdir(parents=True, exist_ok=True)
@@ -242,7 +255,7 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
         if timed_out:
             return PrimeOutcome(PrimeStatus.TIMEOUT, exit_code, f"create_cache.py timed out after {args.timeout}s; aborting before any test run", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
         if exit_code != 0:
-            return PrimeOutcome(PrimeStatus.FAILED, exit_code, f"create_cache.py failed (exit {exit_code}); aborting before any test run", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+            return PrimeOutcome(PrimeStatus.FAILED, exit_code, f"create_cache.py failed (exit {exit_code})", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
         if not (build_cache / "node0").is_dir():
             return PrimeOutcome(PrimeStatus.FAILED, None, "create_cache.py succeeded but did not produce node0; refusing to publish an incomplete shared cache", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
         if staging_root is not None:
@@ -359,13 +372,26 @@ def main() -> int:
 
     cache_started = time.monotonic()
     outcome = prime_cache(args, env)
+    effective_cache_dir = args.cache_dir
     if outcome.status is not PrimeStatus.SUCCESS:
-        record = failure_record("create_cache", time.monotonic() - cache_started, outcome)
-        publish_report(args, env, [record], started, error=outcome.message)
-        return 2 if outcome.status is PrimeStatus.TIMEOUT else (outcome.exit_code if outcome.exit_code else 1)
+        if (
+            outcome.status is PrimeStatus.FAILED
+            and len(args.tests) == 1
+            and not (pathlib.Path(args.cache_dir) / "node0").exists()
+        ):
+            effective_cache_dir = results_dir / "private-cache"
+            effective_cache_dir.mkdir(parents=True, exist_ok=True)
+            print(
+                f"cache priming failed; using private cache for single test: {effective_cache_dir}",
+                flush=True,
+            )
+        else:
+            record = failure_record("create_cache", time.monotonic() - cache_started, outcome)
+            publish_report(args, env, [record], started, error=outcome.message)
+            return 2 if outcome.status is PrimeStatus.TIMEOUT else (outcome.exit_code if outcome.exit_code else 1)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(run_one, test, args, env): test for test in args.tests}
+        futures = {pool.submit(run_one, test, args, env, effective_cache_dir): test for test in args.tests}
         records = []
         for future in concurrent.futures.as_completed(futures):
             record = future.result()
