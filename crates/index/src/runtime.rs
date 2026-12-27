@@ -7129,6 +7129,23 @@ mod recovery_tests {
         }
     }
 
+    struct FixtureBodySource(Arc<MapBodyStore>);
+
+    impl BlockBodySource for FixtureBodySource {
+        fn block_body(
+            &self,
+            height: u32,
+            hash: bitcoin_rs_consensus::primitives::BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Ok(self
+                .0
+                .bodies
+                .lock()
+                .get(&(height, Hash256::from(hash).to_le_bytes()))
+                .cloned())
+        }
+    }
+
     fn bounded_fixture_value(
         value: Option<&Vec<u8>>,
         limit: usize,
@@ -9240,6 +9257,287 @@ mod recovery_tests {
             "abandoned branch answers equal the winning-chain bulk build"
         );
         assert!(h.index_ahead_call().is_none(), "equal height is not ahead");
+    }
+
+    // IDX-03, IDX-06
+    #[test]
+    fn paused_replay_batch_refuses_tip_reads_and_serves_only_declared_prefix() {
+        use crate::RetryReason;
+        use bitcoin_rs_chain::{
+            ApplyError, Chainstate, ConnectOutcome,
+            chain::regtest_fixture::{coinbase, mined_block_with_prev_hash},
+            events::ChainEventPublisher,
+            mutation::{BlockSubmission, ConnectObserver},
+        };
+        use bitcoin_rs_consensus::primitives::{Block as ChainBlock, BlockImage, Network, Script};
+        use bitcoin_rs_storage::utxo::{
+            UtxoSet,
+            stats::{CoinStats, CoinStatsListener},
+        };
+
+        struct CommittedBodyPublisher<'a> {
+            bodies: &'a MapBodyStore,
+            runtime: &'a DerivedIndexRuntime,
+        }
+        impl ConnectObserver for CommittedBodyPublisher<'_> {
+            type Change = ();
+            type Error = StorageError;
+
+            fn begin(&self) -> Result<(), ApplyError> {
+                Ok(())
+            }
+
+            fn connected(
+                &self,
+                block: &BlockImage,
+                outcome: &ConnectOutcome,
+            ) -> Result<(), StorageError> {
+                self.bodies
+                    .persist_block_body(outcome.height, outcome.hash, block.bytes())
+            }
+
+            fn finish(&self, (): ()) -> Result<(), ApplyError> {
+                self.runtime.wake();
+                Ok(())
+            }
+        }
+
+        let genesis = Network::Regtest.genesis_block();
+        let genesis_txid = genesis.txs[0].txid();
+        let mut f = ForkFixture {
+            tree: Arc::new(RwLock::new(BlockTree::new())),
+            bodies: Arc::new(MapBodyStore {
+                bodies: Mutex::default(),
+                undo: Mutex::default(),
+                undo_read_failures: Mutex::default(),
+                stop_on_absent_body: Mutex::default(),
+                on_sync: Mutex::default(),
+                bounded_body_reads: Default::default(),
+            }),
+            genesis: genesis.block_hash().0,
+            a: Vec::new(),
+            b: Vec::new(),
+        };
+        let h = Harness::new(&f, u32::MAX);
+        let chain = Chainstate::new(
+            Network::Regtest,
+            Arc::new(ArcSwapOption::empty()),
+            Arc::clone(&h.applied_tip),
+            Arc::clone(&f.tree),
+            Arc::new(UtxoSet::new()),
+            Arc::new(CoinStatsListener::new(CoinStats::default())),
+            Arc::new(ChainEventPublisher::detached(0)),
+        );
+        let source = CommittedBodyPublisher {
+            bodies: &f.bodies,
+            runtime: &h.runtime,
+        };
+        let submit = |block: &ChainBlock| {
+            let image = BlockImage::from_local(block.clone());
+            let BlockSubmission::Committed(outcome) = chain
+                .submit_block(&image, &source, None::<fn() -> bool>)
+                .expect("foreground submission")
+            else {
+                panic!("fresh block was already committed");
+            };
+            assert_eq!(outcome.hash, block.block_hash().0);
+            outcome
+        };
+        let branch = |tag| {
+            let mut parent = genesis.block_hash();
+            (1..=4)
+                .map(|height| {
+                    let mut tx = coinbase(height);
+                    tx.outputs[0].script_pubkey = Script::from_bytes(vec![tag]);
+                    let block = mined_block_with_prev_hash(parent, height, vec![tx])
+                        .expect("mine distinct regtest coinbase");
+                    parent = block.block_hash();
+                    block
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = branch(0x51);
+        let b = branch(0x52);
+        submit(&genesis);
+        for block in &a {
+            let outcome = submit(block);
+            f.a.push((outcome.tip.tip_id, outcome.hash));
+        }
+        f.persist_branch_undo(&f.a);
+        let a4 = chain.applied_tip_snapshot().expect("original tip");
+        h.settle(&mut None);
+        h.assert_at(&a4);
+        let engine = Arc::new(DerivedIndexQueryEngine::new(
+            Arc::clone(&h.runtime),
+            Arc::new(crate::Indexer::new(Arc::clone(&h.store))),
+            BlockTreeReader::new(Arc::clone(&f.tree)),
+            TipReader::new(Arc::clone(&h.applied_tip)),
+            Some(Arc::new(FixtureBodySource(Arc::clone(&f.bodies))) as Arc<dyn BlockBodySource>),
+            QueryEngineLive {
+                enabled: IndexCapabilities::HISTORICAL,
+                generation: Arc::new(Generation::new(1)),
+                chain_transition: None,
+            },
+        ));
+        let captured = engine
+            .transaction_at_answer(&genesis_txid)
+            .expect("genesis answer at captured tip");
+        assert_eq!(captured.coverage.height, 4);
+        let captured_tx = captured
+            .value
+            .as_ref()
+            .expect("genesis in captured coverage");
+        assert_eq!(captured_tx.0, 0);
+        assert_eq!(captured_tx.1.0.txid(), genesis_txid);
+        assert_eq!(captured.block_hash, a4.hash);
+        for block in a.iter().rev() {
+            chain
+                .disconnect_block(block)
+                .expect("disconnect original branch");
+        }
+        for block in &b[..3] {
+            let outcome = submit(block);
+            f.b.push((outcome.tip.tip_id, outcome.hash));
+        }
+        f.persist_branch_undo(&f.b);
+        let b3 = chain.applied_tip_snapshot().expect("replacement tip");
+        assert_eq!((b3.height, b3.hash), (3, b[2].block_hash().0));
+        let mut pending = None;
+        for _ in 0..64 {
+            let action = h.worker.reconcile_once(&mut pending).expect("replay pass");
+            assert!(
+                !matches!(action, ReconcileAction::CaughtUp | ReconcileAction::Stalled),
+                "replay must buffer a batch before catching up, got {action:?}"
+            );
+            if pending.is_some() {
+                break;
+            }
+        }
+        let prepared = pending.take().expect("paused replay batch");
+        assert_eq!(
+            h.watermarks().tx_lookup,
+            Some(IndexWatermark {
+                height: 0,
+                hash: f.genesis.to_le_bytes()
+            }),
+            "rollback leaves only the common genesis prefix durable"
+        );
+        let b2_txid = b[1].txs[0].txid();
+        let b4_txid = b[3].txs[0].txid();
+        let utxo = chain.utxo_reader();
+        let coin_at_tip = |tip: &TipSnapshot, block: &ChainBlock| {
+            assert_eq!(tip.hash, block.block_hash().0);
+            let coin = utxo
+                .get_entry(&OutPoint::new(block.txs[0].txid(), 0))
+                .expect("read active coin")
+                .expect("captured tip coinbase is unspent");
+            assert_eq!(coin.height, tip.height);
+            assert_eq!(coin.txout, block.txs[0].outputs[0]);
+        };
+        let (sync_entered, entered) = crossbeam_channel::bounded(1);
+        let (release_sync, resume) = crossbeam_channel::bounded::<()>(1);
+        *f.bodies.on_sync.lock() = Some(Box::new(move || {
+            sync_entered.send(()).expect("signal paused replay");
+            resume
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release replay");
+        }));
+        let (result, advanced, prefix) = std::thread::scope(|scope| {
+            let worker = &h.worker;
+            let replay = scope.spawn(move || worker.sync_and_commit(prepared));
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("pause inside body sync");
+
+            let pending_coverage = TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+                IndexCapability::TxLookup,
+            ));
+            assert_eq!(engine.transaction(&b2_txid), Err(pending_coverage.clone()));
+            assert_eq!(
+                engine.transaction_block(&genesis_txid),
+                Err(pending_coverage.clone())
+            );
+            let prefix = engine
+                .transaction_at_answer(&genesis_txid)
+                .expect("declared genesis prefix stays servable");
+            assert_eq!((prefix.height, prefix.block_hash), (b3.height, b3.hash));
+            coin_at_tip(&b3, &b[2]);
+            assert!(
+                utxo.get_entry(&OutPoint::new(b4_txid, 0))
+                    .expect("future coin")
+                    .is_none()
+            );
+
+            let (committed, receipt) = crossbeam_channel::bounded(1);
+            let next = &b[3];
+            scope.spawn(move || {
+                committed
+                    .send(submit(next))
+                    .expect("deliver foreground receipt");
+            });
+            let outcome = receipt
+                .recv_timeout(Duration::from_secs(2))
+                .expect("foreground commit must not wait for replay");
+            let advanced = chain.applied_tip_snapshot().expect("new applied tip");
+            assert_eq!((advanced.height, advanced.hash), (4, next.block_hash().0));
+            let snapshot = chain
+                .commit_authority()
+                .store()
+                .snapshot()
+                .expect("chain snapshot");
+            let head = bitcoin_rs_storage::durable_head::read_snapshot_head(snapshot.as_ref())
+                .expect("read durable head")
+                .expect("committed head");
+            assert_eq!(
+                (head.height, head.tip, head.commit_id),
+                (4, advanced.hash, outcome.commit_id)
+            );
+            coin_at_tip(&advanced, next);
+            assert_eq!(engine.transaction(&b4_txid), Err(pending_coverage));
+            release_sync.send(()).expect("release paused replay");
+            (replay.join().expect("replay thread"), advanced, prefix)
+        });
+        assert_eq!(prefix.coverage.height, 0);
+        assert_eq!(prefix.coverage.floor, 0);
+        assert_eq!(prefix.coverage.hash, f.genesis);
+        let served = prefix.value.expect("genesis transaction inside coverage");
+        assert_eq!(served.0, 0);
+        assert_eq!(served.1.0.txid(), genesis_txid);
+        assert_eq!(
+            result.expect("paused batch commits after release"),
+            Some(at(&b3))
+        );
+        f.b.push((advanced.tip_id, advanced.hash));
+        f.persist_branch_undo(&f.b);
+        h.settle(&mut pending);
+        h.assert_at(&advanced);
+        for (txid, block) in [(b2_txid, &b[1]), (b4_txid, &b[3])] {
+            let (tx, location) = engine
+                .transaction_block(&txid)
+                .expect("covered transaction query")
+                .expect("paused query was not a true miss");
+            assert_eq!(tx, block.txs[0]);
+            assert_eq!(location.hash, block.block_hash().0);
+        }
+        let blocks = committed_chain(&f, &f.b, 0, advanced.height);
+        let oracle = bulk_oracle(&blocks);
+        let bulk_view =
+            crate::segment::SegmentSnapshot::open(oracle.store.snapshot().expect("bulk snapshot"))
+                .expect("bulk view");
+        let live_view =
+            crate::segment::SegmentSnapshot::open(h.store.snapshot().expect("live snapshot"))
+                .expect("live view");
+        assert_eq!(
+            winner_answers(&live_view, &blocks),
+            winner_answers(&bulk_view, &blocks),
+            "released replay equals an independent bulk build at the advanced tip"
+        );
+        let abandoned = committed_chain(&f, &f.a, 1, a4.height);
+        assert_eq!(
+            winner_answers(&live_view, &abandoned),
+            winner_answers(&bulk_view, &abandoned),
+            "abandoned branch answers equal the winning-chain bulk build"
+        );
     }
 
     // RCV-07
