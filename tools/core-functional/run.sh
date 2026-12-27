@@ -7,7 +7,8 @@
 # Options:
 #   --jobs N           parallel tests (default 4)
 #   --timeout SECS     per-test timeout (default 300)
-#   --results-dir DIR  default target/core-functional/results/<timestamp>
+#   --results-dir DIR  parent dir for per-attempt report dirs (default target/core-functional/results)
+#                      the shared chain cache stays at DIR/cache
 #   --dest DIR         extraction dir (default target/core-functional/core-v31.1;
 #                      create it first with fetch-core-tests.sh)
 #   --list             print the clean-candidate test names and exit
@@ -17,7 +18,8 @@
 #   BITCOIN_RS_EXTRA_ARGS  (optional) extra bitcoin-rs flags, appended verbatim
 #                      by the wrapper after translation
 #
-# Exit codes: 0 no failures, 1 at least one FAIL, 2 usage/environment error.
+# Exit codes: 0 no failures, 1 at least one FAIL, 2 usage/environment error, or the
+# exit code from create_cache.py if cache setup fails.
 
 set -euo pipefail
 
@@ -87,7 +89,7 @@ for test in "${TESTS[@]}"; do
 done
 
 if [[ -z "${RESULTS_DIR}" ]]; then
-    RESULTS_DIR="${REPO_ROOT}/target/core-functional/results/$(date -u +%Y%m%dT%H%M%SZ)"
+    RESULTS_DIR="${REPO_ROOT}/target/core-functional/results"
 fi
 mkdir -p "${RESULTS_DIR}"
 
@@ -98,7 +100,6 @@ exec python3 "${SCRIPT_DIR}/bin/runner.py" \
     --tests "${NORMALIZED[@]}" \
     --dest "${DEST}" \
     --template "${SCRIPT_DIR}/config.ini" \
-    --config "${RESULTS_DIR}/config.ini" \
     --results-dir "${RESULTS_DIR}" \
     --jobs "${JOBS}" \
     --timeout "${TIMEOUT}"

@@ -19,6 +19,8 @@ Each test runs as its own process-group leader and a timeout kills the whole
 group: a timed-out framework process leaves its node processes running
 (SIGTERM to the python parent never runs its cleanup), and those orphans hold
 RPC/p2p ports for the rest of the parallel run.
+
+Each invocation gets a new child under the results parent and only the cache is shared.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import fcntl
 import json
 import os
 import pathlib
@@ -33,17 +36,29 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from typing import TypedDict
 
 LOG_TAIL_LINES = 30
 POST_KILL_WAIT_SECS = 30
+
+
+class CaseResult(TypedDict):
+    name: str
+    status: str
+    exit_code: int | None
+    timeout: bool
+    duration_secs: float
+    log_tail: str | None
+    stdout_tail: str | None
+    stderr_tail: str | None
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="run.sh", add_help=False)
     parser.add_argument("--tests", nargs="+", required=True)
     parser.add_argument("--dest", required=True, help="extraction dir (core-v31.1)")
-    parser.add_argument("--config", required=True, help="rendered config.ini path")
     parser.add_argument("--results-dir", required=True)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=300)
@@ -74,7 +89,7 @@ def log_tail(path: pathlib.Path | str) -> str | None:
     return "\n".join(lines[-LOG_TAIL_LINES:]) if lines else None
 
 
-def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[str, object]:
+def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> CaseResult:
     """Run a single test file; return its result record."""
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
     script = test_dir / f"{test}.py"
@@ -86,7 +101,7 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[st
         sys.executable, str(script),
         f"--configfile={pathlib.Path(args.config).resolve()}",
         f"--tmpdir={tmpdir}",
-        f"--cachedir={results_dir / 'cache'}",
+        f"--cachedir={args.cache_dir}",
     ]
     tmp = results_dir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -128,6 +143,23 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> dict[st
 
 
 def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
+    lock_path = args.cache_dir.parent / "cache-create.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + args.timeout
+    with lock_path.open("a+") as lock_file:
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for the shared cache lock")
+                time.sleep(min(0.05, remaining))
+        return _prime_cache(args, env)
+
+
+def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
     """Build the shared chain cache once, serially, before the pool starts.
 
     Core's test_runner.py runs create_cache.py the same way before its
@@ -148,7 +180,7 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
         sys.executable, str(test_dir / "create_cache.py"),
         f"--configfile={pathlib.Path(args.config).resolve()}",
         f"--tmpdir={scratch}",
-        f"--cachedir={results_dir / 'cache'}",
+        f"--cachedir={args.cache_dir}",
     ]
     print("priming shared chain cache (create_cache.py, serial)", flush=True)
     logs = results_dir / "cache-create-logs"
@@ -191,12 +223,90 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
     return 0
 
 
+def failure_record(name: str, exit_code: int | None, duration_secs: float, message: str, stdout_tail: str | None = None, stderr_tail: str | None = None) -> CaseResult:
+    return {"name": name, "status": "FAIL", "exit_code": exit_code, "timeout": False, "duration_secs": round(duration_secs, 1), "log_tail": None, "stdout_tail": stdout_tail, "stderr_tail": stderr_tail if stderr_tail is not None else message}
+
+
+def publish_report(args: argparse.Namespace, env: dict[str, str], records: list[CaseResult], started: float, error: str | None = None) -> int:
+    attempt_dir = pathlib.Path(args.results_dir).resolve()
+    base_dir = pathlib.Path(args.base_results_dir).resolve()
+    config_path = pathlib.Path(args.config)
+    counts = {status: sum(1 for r in records if r["status"] == status)
+              for status in ("PASS", "SKIP", "FAIL")}
+    provenance: dict[str, str] = {}
+    try:
+        for line in (pathlib.Path(args.dest) / "PROVENANCE").read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                provenance[key] = value
+    except FileNotFoundError:
+        provenance = {}
+    except (OSError, UnicodeError) as exc:
+        provenance = {}
+        sys.stderr.write(f"runner: warning: could not read PROVENANCE file: {exc}\n")
+    wall_secs = round(time.monotonic() - started, 1)
+    report: dict[str, object] = {
+        "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "attempt_id": attempt_dir.name,
+        "status": "FAIL" if counts["FAIL"] or error else "PASS",
+        "error": error,
+        "core_tag": provenance.get("core_tag"),
+        "core_commit": provenance.get("core_commit"),
+        "core_source_repo": provenance.get("source_repo"),
+        "dest": str(args.dest),
+        "bitcoin_rs_bin": env.get("BITCOIN_RS_BIN"),
+        "config": str(config_path),
+        "results_dir": str(attempt_dir),
+        "base_results_dir": str(base_dir),
+        "shared_cache_dir": str(args.cache_dir),
+        "jobs": args.jobs,
+        "timeout_secs": args.timeout,
+        "wall_secs": wall_secs,
+        "totals": {"pass": counts["PASS"], "skip": counts["SKIP"],
+                   "fail": counts["FAIL"], "total": len(records)},
+        "tests": records,
+    }
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    (attempt_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    totals_line = (f"- totals: **{counts['PASS']} pass** / {counts['SKIP']} skip / {counts['FAIL']} fail "
+                   f"of {len(records)} in {wall_secs}s")
+    if error:
+        totals_line += f"; error: {error}"
+    lines = [
+        "# Core functional lane results",
+        "",
+        f"- generated: {report['generated_utc']}",
+        f"- Core: {report['core_tag']} ({report['core_commit']}) from {report['core_source_repo']}",
+        f"- node binary: `{report['bitcoin_rs_bin']}` via bin/bitcoind-wrapper",
+        totals_line,
+        "",
+        "| test | status | duration (s) |",
+        "|------|--------|--------------|",
+    ]
+    for record in records:
+        suffix = " (timeout)" if record.get("timeout") else ""
+        lines.append(f"| {record['name']} | {record['status']}{suffix} | {record['duration_secs']} |")
+    (attempt_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    print(f"\nreport: {attempt_dir / 'report.md'}")
+    print(f"        {attempt_dir / 'report.json'}")
+    return counts["FAIL"]
+
+
 def main() -> int:
     args = parse_args()
-    results_dir = pathlib.Path(args.results_dir).resolve()
-    results_dir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    base_dir = pathlib.Path(args.results_dir).resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    attempt_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"attempt-{stamp}-{os.getpid()}-", dir=base_dir))
+    args.base_results_dir = str(base_dir)
+    args.results_dir = str(attempt_dir)
+    args.cache_dir = base_dir / "cache"
+    results_dir = attempt_dir
     config_path = results_dir / "config.ini"
-    render_config(args.template, pathlib.Path(args.dest).resolve(), config_path)
+    args.config = str(config_path)
 
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
@@ -204,17 +314,35 @@ def main() -> int:
         + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
 
     print(f"results dir : {results_dir}")
+    print(f"attempt id  : {attempt_dir.name}")
+    print(f"shared cache: {args.cache_dir}")
     print(f"core tests  : {args.dest}")
     print(f"node binary : {env.get('BITCOIN_RS_BIN', '<unset>')}")
     print(f"wrapper     : {env.get('BITCOIND', '<unset>')}")
     print(f"tests={len(args.tests)} jobs={args.jobs} timeout={args.timeout}s", flush=True)
 
+    try:
+        render_config(args.template, pathlib.Path(args.dest).resolve(), config_path)
+    except (OSError, UnicodeError) as exc:
+        publish_report(args, env, [failure_record("setup", None, time.monotonic() - started, str(exc))], started, error=f"setup failed: {exc}")
+        print(f"runner: setup failed: {exc}", file=sys.stderr)
+        return 2
+
     if len(args.tests) > 1 and args.jobs > 1:
-        code = prime_cache(args, env)
+        cache_started = time.monotonic()
+        try:
+            code = prime_cache(args, env)
+        except OSError as exc:
+            publish_report(args, env, [failure_record("setup", None, time.monotonic() - cache_started, str(exc))], started, error=f"setup failed: {exc}")
+            print(f"runner: setup failed: {exc}", file=sys.stderr)
+            return 2
         if code:
+            message = f"create_cache.py failed (exit {code}); aborting before the parallel run"
+            logs = results_dir / "cache-create-logs"
+            record = failure_record("create_cache", code, time.monotonic() - cache_started, message, stdout_tail=log_tail(logs / "create_cache.stdout.log"), stderr_tail=log_tail(logs / "create_cache.stderr.log"))
+            publish_report(args, env, [record], started, error=message)
             return code
 
-    started = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = {pool.submit(run_one, test, args, env): test for test in args.tests}
         records = []
@@ -227,54 +355,7 @@ def main() -> int:
                   f"({record['duration_secs']}s)", flush=True)
     records.sort(key=lambda record: record["name"])
 
-    totals = {status: sum(1 for r in records if r["status"] == status)
-              for status in ("PASS", "SKIP", "FAIL")}
-    provenance = {}
-    try:
-        for line in (pathlib.Path(args.dest) / "PROVENANCE").read_text().splitlines():
-            key, sep, value = line.partition("=")
-            if sep:
-                provenance[key] = value
-    except OSError:
-        pass
-
-    report = {
-        "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "core_tag": provenance.get("core_tag"),
-        "core_commit": provenance.get("core_commit"),
-        "core_source_repo": provenance.get("source_repo"),
-        "dest": str(args.dest),
-        "bitcoin_rs_bin": env.get("BITCOIN_RS_BIN"),
-        "config": str(config_path),
-        "jobs": args.jobs,
-        "timeout_secs": args.timeout,
-        "wall_secs": round(time.monotonic() - started, 1),
-        "totals": {"pass": totals["PASS"], "skip": totals["SKIP"],
-                   "fail": totals["FAIL"], "total": len(records)},
-        "tests": records,
-    }
-    (results_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-    lines = [
-        "# Core functional lane results",
-        "",
-        f"- generated: {report['generated_utc']}",
-        f"- Core: {report['core_tag']} ({report['core_commit']}) from {report['core_source_repo']}",
-        f"- node binary: `{report['bitcoin_rs_bin']}` via bin/bitcoind-wrapper",
-        f"- totals: **{totals['PASS']} pass** / {totals['SKIP']} skip / {totals['FAIL']} fail "
-        f"of {len(records)} in {report['wall_secs']}s",
-        "",
-        "| test | status | duration (s) |",
-        "|------|--------|--------------|",
-    ]
-    for record in records:
-        suffix = " (timeout)" if record["timeout"] else ""
-        lines.append(f"| {record['name']} | {record['status']}{suffix} | {record['duration_secs']} |")
-    (results_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    print(f"\nreport: {results_dir / 'report.md'}")
-    print(f"        {results_dir / 'report.json'}")
-    return 1 if totals["FAIL"] else 0
+    return int(publish_report(args, env, records, started) != 0)
 
 
 if __name__ == "__main__":
