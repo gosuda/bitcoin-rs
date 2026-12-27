@@ -12028,6 +12028,410 @@ mod segment_recovery {
         Ok(())
     }
 
+    const STAGING_KEY: &[u8] = b"seal/staging";
+    const COMMITTED_KEY: &[u8] = b"seal/committed";
+
+    type StoredRow = (ColumnFamily, Vec<u8>, Vec<u8>);
+
+    fn store_dump(store: &RocksDbStore) -> Result<Vec<StoredRow>, TestError> {
+        let snapshot = store.snapshot()?;
+        let mut rows = Vec::new();
+        for &cf in ColumnFamily::ALL {
+            for item in snapshot.iter_prefix(cf, b"")? {
+                let (key, value) = item?;
+                rows.push((cf, key, value));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn interrupted_seal_store(fault: SealFault) -> Result<(TempDir, RocksDbStore), TestError> {
+        let blocks = one_spend_generation();
+        let (dir, store) = tail_only_store(&blocks)?;
+        arm_seal_fault(Some(fault));
+        let sealed = seal_tail_generation(&store, 1, 1, IndexCapabilities::ALL, tempdir()?.path());
+        arm_seal_fault(None);
+        assert!(sealed.is_err(), "injected fault must abort the seal");
+        Ok((dir, store))
+    }
+
+    fn required_marker(store: &RocksDbStore, key: &[u8]) -> Result<Vec<u8>, TestError> {
+        let marker = store
+            .snapshot()?
+            .get(ColumnFamily::IdxMeta, key)?
+            .ok_or("seal marker must exist")?;
+        assert_eq!(marker.len(), 53, "seal marker must be exactly 53 bytes");
+        Ok(marker)
+    }
+
+    fn put_marker(store: &RocksDbStore, key: &[u8], value: &[u8]) -> Result<(), TestError> {
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::IdxMeta, key, value);
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    fn delete_marker(store: &RocksDbStore, key: &[u8]) -> Result<(), TestError> {
+        let mut batch = store.new_batch();
+        batch.delete(ColumnFamily::IdxMeta, key);
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn no_seal_markers_reopen_twice_without_changes() -> Result<(), TestError> {
+        let blocks = one_spend_generation();
+        let (_dir, store) = tail_only_store(&blocks)?;
+        {
+            let snapshot = store.snapshot()?;
+            assert!(
+                snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_none(),
+                "staging marker must be absent from a tail-only store"
+            );
+            assert!(
+                snapshot
+                    .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                    .is_none(),
+                "committed marker must be absent from a tail-only store"
+            );
+        }
+        let before = store_dump(&store)?;
+        recover_segments(&store)?;
+        recover_segments(&store)?;
+        assert_eq!(
+            store_dump(&store)?,
+            before,
+            "reopening with no seal markers must not change stored rows"
+        );
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn staging_alone_rolls_back_and_second_reopen_is_noop() -> Result<(), TestError> {
+        for fault in [SealFault::AfterStaging, SealFault::AfterIngest] {
+            let (_dir, store) = interrupted_seal_store(fault)?;
+            {
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_some(),
+                    "staging marker must be present before recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                        .is_none(),
+                    "committed marker must be absent before recovery"
+                );
+            }
+            recover_segments(&store)?;
+            for cf in SEGMENT_CFS {
+                assert_eq!(
+                    family_rows(&store, cf, &gen_prefix())?,
+                    0,
+                    "{cf:?} gen rows must roll back"
+                );
+                assert!(
+                    family_rows(&store, cf, &tail_prefix())? > 0,
+                    "{cf:?} tail rows must survive the rollback"
+                );
+            }
+            {
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_none(),
+                    "staging marker must clear during recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                        .is_none(),
+                    "committed marker must stay absent after recovery"
+                );
+            }
+            let before = store_dump(&store)?;
+            recover_segments(&store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "a second reopen after staging rollback must not change stored rows"
+            );
+        }
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn matching_committed_pair_completes_and_second_reopen_is_noop() -> Result<(), TestError> {
+        for fault in [SealFault::AfterCommitted, SealFault::AfterPublish] {
+            let (_dir, store) = interrupted_seal_store(fault)?;
+            let staging = required_marker(&store, STAGING_KEY)?;
+            let committed = required_marker(&store, COMMITTED_KEY)?;
+            assert_eq!(
+                staging, committed,
+                "staging and committed markers must match before recovery"
+            );
+            recover_segments(&store)?;
+            for cf in SEGMENT_CFS {
+                assert_eq!(
+                    family_rows(&store, cf, &tail_prefix())?,
+                    0,
+                    "{cf:?} tail must clear on completion"
+                );
+                assert!(
+                    family_rows(&store, cf, &gen_prefix())? > 0,
+                    "{cf:?} gen rows must publish on completion"
+                );
+            }
+            {
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_none(),
+                    "staging marker must clear during recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                        .is_none(),
+                    "committed marker must clear during recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(
+                            ColumnFamily::IdxMeta,
+                            &meta_gen_key(IndexCapability::TxLookup)
+                        )?
+                        .is_some(),
+                    "TxLookup descriptor must publish on completion"
+                );
+            }
+            let before = store_dump(&store)?;
+            recover_segments(&store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "a second reopen after committed completion must not change stored rows"
+            );
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum BadSealMarker {
+        ShortStagingAlone,
+        ShortCommittedAlone,
+        ShortStagingWithValidCommitted,
+        OverlongStagingAlone,
+        OverlongCommittedPair,
+        InvalidMaskStagingAlone,
+        InvalidMaskPair,
+        InvertedCoverageStagingAlone,
+        OrphanCommitted,
+        MismatchedGeneration,
+        MismatchedCoverageFirstHeight,
+        MismatchedCoverageLastHeight,
+        MismatchedCoverageHash,
+        MismatchedOwnerMask,
+        MismatchedNextOrdinal,
+    }
+
+    fn tamper_seal_markers(store: &RocksDbStore, case: BadSealMarker) -> Result<(), TestError> {
+        match case {
+            BadSealMarker::ShortStagingAlone | BadSealMarker::ShortStagingWithValidCommitted => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging.truncate(10);
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::ShortCommittedAlone => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed.truncate(10);
+                put_marker(store, COMMITTED_KEY, &committed)?;
+                delete_marker(store, STAGING_KEY)?;
+            }
+            BadSealMarker::OverlongStagingAlone => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging.push(0);
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::OverlongCommittedPair => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging.push(0);
+                put_marker(store, STAGING_KEY, &staging)?;
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed.push(0);
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::InvalidMaskStagingAlone => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[48] = 0;
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::InvalidMaskPair => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[48] = 0;
+                put_marker(store, STAGING_KEY, &staging)?;
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[48] = 0;
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::InvertedCoverageStagingAlone => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[8..12].copy_from_slice(&2u32.to_le_bytes());
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::OrphanCommitted => {
+                delete_marker(store, STAGING_KEY)?;
+            }
+            BadSealMarker::MismatchedGeneration => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[0..8].copy_from_slice(&2u64.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedCoverageFirstHeight => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[8..12].copy_from_slice(&0u32.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedCoverageLastHeight => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[12..16].copy_from_slice(&2u32.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedCoverageHash => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[16] ^= 0xFF;
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedOwnerMask => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[48] = 0b0001;
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedNextOrdinal => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                let mut next_ordinal_raw = [0u8; 4];
+                next_ordinal_raw.copy_from_slice(&committed[49..53]);
+                let next_ordinal = u32::from_le_bytes(next_ordinal_raw) + 1;
+                committed[49..53].copy_from_slice(&next_ordinal.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+        }
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn invalid_seal_markers_refuse_twice_without_mutation() -> Result<(), TestError> {
+        let cases: [(&str, SealFault, BadSealMarker); 15] = [
+            (
+                "ShortStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::ShortStagingAlone,
+            ),
+            (
+                "ShortCommittedAlone",
+                SealFault::AfterCommitted,
+                BadSealMarker::ShortCommittedAlone,
+            ),
+            (
+                "ShortStagingWithValidCommitted",
+                SealFault::AfterCommitted,
+                BadSealMarker::ShortStagingWithValidCommitted,
+            ),
+            (
+                "OverlongStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::OverlongStagingAlone,
+            ),
+            (
+                "OverlongCommittedPair",
+                SealFault::AfterCommitted,
+                BadSealMarker::OverlongCommittedPair,
+            ),
+            (
+                "InvalidMaskStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::InvalidMaskStagingAlone,
+            ),
+            (
+                "InvalidMaskPair",
+                SealFault::AfterCommitted,
+                BadSealMarker::InvalidMaskPair,
+            ),
+            (
+                "InvertedCoverageStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::InvertedCoverageStagingAlone,
+            ),
+            (
+                "OrphanCommitted",
+                SealFault::AfterCommitted,
+                BadSealMarker::OrphanCommitted,
+            ),
+            (
+                "MismatchedGeneration",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedGeneration,
+            ),
+            (
+                "MismatchedCoverageFirstHeight",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedCoverageFirstHeight,
+            ),
+            (
+                "MismatchedCoverageLastHeight",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedCoverageLastHeight,
+            ),
+            (
+                "MismatchedCoverageHash",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedCoverageHash,
+            ),
+            (
+                "MismatchedOwnerMask",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedOwnerMask,
+            ),
+            (
+                "MismatchedNextOrdinal",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedNextOrdinal,
+            ),
+        ];
+        for (label, fault, case) in cases {
+            let (_dir, store) = interrupted_seal_store(fault)?;
+            tamper_seal_markers(&store, case)?;
+            let before = store_dump(&store)?;
+            assert!(
+                matches!(
+                    recover_segments(&store),
+                    Err(bitcoin_rs_index::IndexError::InvalidSealMarker)
+                ),
+                "{label}: first recovery must refuse the invalid seal marker"
+            );
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "{label}: first refused recovery must not mutate the store"
+            );
+            assert!(
+                matches!(
+                    recover_segments(&store),
+                    Err(bitcoin_rs_index::IndexError::InvalidSealMarker)
+                ),
+                "{label}: second recovery must refuse the invalid seal marker"
+            );
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "{label}: second refused recovery must not mutate the store"
+            );
+        }
+        Ok(())
+    }
+
     // PRJ-05
     #[test]
     fn writer_open_completes_an_interrupted_seal() -> Result<(), TestError> {

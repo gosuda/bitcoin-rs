@@ -2588,11 +2588,14 @@ fn seal_marker_value(
 }
 
 fn decode_seal_marker(bytes: &[u8]) -> Option<(u64, Coverage, IndexCapabilities, u32)> {
-    if bytes.len() < SEAL_MARKER_LEN {
+    if bytes.len() != SEAL_MARKER_LEN {
         return None;
     }
     let gen_id = u64::from_le_bytes(bytes[..8].try_into().ok()?);
     let coverage = Coverage::from_bytes(&bytes[8..48])?;
+    if coverage.first_height > coverage.last_height {
+        return None;
+    }
     let capabilities = IndexCapabilities::from_mask(bytes[48]).ok()?;
     let next_ordinal = u32::from_le_bytes(bytes[49..53].try_into().ok()?);
     Some((gen_id, coverage, capabilities, next_ordinal))
@@ -3228,49 +3231,58 @@ fn remove_seal_markers<S: bitcoin_rs_storage::KvStore>(store: &S) -> Result<(), 
 /// tombstoned retirement. A seal staged without its committed marker rolls
 /// back to the intact tail; once the committed marker exists the sealed
 /// rows win and the tail clears, descriptors publish, and markers remove.
+/// The staging/committed marker pair is validated before any mutation:
+/// only no markers, a staging marker alone, or a matching committed pair
+/// are accepted. Any other state (short, overlong or undecodable marker,
+/// orphan committed marker, mismatched pair) returns
+/// `InvalidSealMarker` with the store untouched.
 // PRJ-05, REO-04
 pub fn recover_segments<S: bitcoin_rs_storage::KvStore>(
     store: &S,
 ) -> Result<(), crate::IndexError> {
     let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-    let staging = snapshot
-        .get(bitcoin_rs_storage::ColumnFamily::IdxMeta, SEAL_STAGING_KEY)?
-        .filter(|bytes| bytes.len() >= SEAL_MARKER_LEN);
-    let committed = snapshot
-        .get(
-            bitcoin_rs_storage::ColumnFamily::IdxMeta,
-            SEAL_COMMITTED_KEY,
-        )?
-        .filter(|bytes| bytes.len() >= SEAL_MARKER_LEN);
+    let staging = snapshot.get(bitcoin_rs_storage::ColumnFamily::IdxMeta, SEAL_STAGING_KEY)?;
+    let committed = snapshot.get(
+        bitcoin_rs_storage::ColumnFamily::IdxMeta,
+        SEAL_COMMITTED_KEY,
+    )?;
     drop(snapshot);
 
-    let staged = staging.as_deref().map_or_else(
-        || Err(crate::IndexError::InvalidSealMarker),
-        |bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker),
-    );
-    if let Some(bytes) = committed.as_deref() {
-        let (gen_id, coverage, capabilities, _next_ordinal) =
-            decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker)?;
-        let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-        let landed = snapshot
-            .get(
-                bitcoin_rs_storage::ColumnFamily::IdxMeta,
-                &tail::log_key(coverage.first_height),
-            )?
-            .is_none();
-        drop(snapshot);
-        if !landed {
+    let staged = staging
+        .as_deref()
+        .map(|bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker))
+        .transpose()?;
+    let committed = committed
+        .as_deref()
+        .map(|bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker))
+        .transpose()?;
+
+    match (staged, committed) {
+        (None, None) => {}
+        (Some(staged), None) => {
+            rollback_seal(store, staged.0)?;
+        }
+        (Some(staged), Some(committed)) if staged == committed => {
+            let gen_id = committed.0;
+            let coverage = committed.1;
+            let capabilities = committed.2;
             let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-            let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
+            let landed = snapshot
+                .get(
+                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                    &tail::log_key(coverage.first_height),
+                )?
+                .is_none();
             drop(snapshot);
-            commit_cut(store, &plan, gen_id, coverage, capabilities)?;
+            if !landed {
+                let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
+                let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
+                drop(snapshot);
+                commit_cut(store, &plan, gen_id, coverage, capabilities)?;
+            }
+            remove_seal_markers(store)?;
         }
-        remove_seal_markers(store)?;
-        if staged.is_err() {
-            return Err(crate::IndexError::InvalidSealMarker);
-        }
-    } else if let Ok((gen_id, _coverage, _capabilities, _next)) = staged {
-        rollback_seal(store, gen_id)?;
+        _ => return Err(crate::IndexError::InvalidSealMarker),
     }
     recover_retirements(store)
 }
