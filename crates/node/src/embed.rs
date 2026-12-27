@@ -410,6 +410,9 @@ impl Node {
             .await
     }
 
+    /// Dispatches clean shutdown on the first poll. Once dispatched, shutdown
+    /// continues if the caller drops the future. Dropping an unpolled future
+    /// drops the node without publishing a clean checkpoint.
     pub async fn shutdown(self) -> Result<(), NodeError> {
         Placement::Shutdown
             .run(move || self.shutdown_blocking())
@@ -992,5 +995,159 @@ mod tests {
         assert!(mempool.read().contains_txid(&child_id));
 
         block_on(node.shutdown()).expect("clean shutdown");
+    }
+
+    struct ClearLifecycleGate {
+        kind: crate::lifecycle::LifecycleGateKind,
+        data_dir: std::path::PathBuf,
+    }
+
+    impl Drop for ClearLifecycleGate {
+        fn drop(&mut self) {
+            crate::lifecycle::clear_lifecycle_gate(self.kind, &self.data_dir);
+        }
+    }
+
+    fn checkpoint_current(data_dir: &std::path::Path) -> Option<Vec<u8>> {
+        std::fs::read(data_dir.join("chainstate-checkpoints").join("CURRENT")).ok()
+    }
+
+    fn reopen_after_drop(data_dir: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match NodeState::open(embedded_config(data_dir), None) {
+                Ok(state) => {
+                    drop(state);
+                    return;
+                }
+                Err(_error) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "datadir lock must be released after the dropped lifecycle future settles"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    // ARCH-05
+    #[test]
+    fn dropping_startup_future_after_service_creation_releases_lock_without_clean_checkpoint() {
+        let bound = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node-drop-startup");
+        let node = block_on(Node::start(
+            embedded_config(&data_dir),
+            crate::RuntimeInputs::default(),
+        ))
+        .expect("first startup");
+        block_on(node.shutdown()).expect("first clean shutdown");
+        let baseline = checkpoint_current(&data_dir);
+
+        let (entered, _entries) = crate::lifecycle::arm_lifecycle_gate(
+            crate::lifecycle::LifecycleGateKind::StartupFinish,
+            &data_dir,
+        );
+        let _clear_gate = ClearLifecycleGate {
+            kind: crate::lifecycle::LifecycleGateKind::StartupFinish,
+            data_dir: data_dir.clone(),
+        };
+        {
+            let mut future = std::pin::pin!(Node::start(
+                embedded_config(&data_dir),
+                crate::RuntimeInputs::default(),
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                future.as_mut().poll(&mut cx),
+                std::task::Poll::Pending
+            ));
+            entered
+                .recv_timeout(bound)
+                .expect("startup must reach the finish gate after service creation");
+        }
+        crate::lifecycle::release_lifecycle_gate(
+            crate::lifecycle::LifecycleGateKind::StartupFinish,
+            &data_dir,
+        );
+        reopen_after_drop(&data_dir);
+        assert_eq!(
+            checkpoint_current(&data_dir).as_ref(),
+            baseline.as_ref(),
+            "a dropped startup must not publish a clean checkpoint"
+        );
+    }
+
+    // ARCH-05
+    #[test]
+    fn dropping_dispatched_shutdown_future_publishes_clean_checkpoint_exactly_once() {
+        let bound = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node-drop-shutdown");
+        let node = block_on(Node::start(
+            embedded_config(&data_dir),
+            crate::RuntimeInputs::default(),
+        ))
+        .expect("startup");
+        let baseline = checkpoint_current(&data_dir);
+
+        let (entered, entries) = crate::lifecycle::arm_lifecycle_gate(
+            crate::lifecycle::LifecycleGateKind::CleanCheckpoint,
+            &data_dir,
+        );
+        let _clear_gate = ClearLifecycleGate {
+            kind: crate::lifecycle::LifecycleGateKind::CleanCheckpoint,
+            data_dir: data_dir.clone(),
+        };
+        {
+            let mut future = std::pin::pin!(node.shutdown());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                future.as_mut().poll(&mut cx),
+                std::task::Poll::Pending
+            ));
+            entered
+                .recv_timeout(bound)
+                .expect("dispatched shutdown must reach checkpoint publication");
+        }
+        crate::lifecycle::release_lifecycle_gate(
+            crate::lifecycle::LifecycleGateKind::CleanCheckpoint,
+            &data_dir,
+        );
+        reopen_after_drop(&data_dir);
+        assert_eq!(
+            entries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a dispatched shutdown dropped mid-publication must publish exactly once"
+        );
+        assert_ne!(
+            checkpoint_current(&data_dir).as_ref(),
+            baseline.as_ref(),
+            "a dispatched shutdown must still publish its clean checkpoint"
+        );
+    }
+
+    // ARCH-05
+    #[test]
+    fn dropping_unpolled_shutdown_future_uses_node_drop_without_clean_checkpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("node-unpolled-shutdown");
+        let node = block_on(Node::start(
+            embedded_config(&data_dir),
+            crate::RuntimeInputs::default(),
+        ))
+        .expect("startup");
+        let baseline = checkpoint_current(&data_dir);
+        let future = node.shutdown();
+        drop(future);
+        assert_eq!(
+            checkpoint_current(&data_dir).as_ref(),
+            baseline.as_ref(),
+            "an unpolled shutdown future must follow Node drop semantics"
+        );
+        let resumed =
+            NodeState::open(embedded_config(&data_dir), None).expect("datadir lock released");
+        drop(resumed);
     }
 }

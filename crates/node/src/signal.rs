@@ -19,18 +19,26 @@ pub(crate) struct ShutdownHandler {
 impl ShutdownHandler {
     pub(crate) fn install(request_shutdown: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let mut signals = Signals::new([SIGTERM, SIGINT])?;
-        let handle = signals.handle();
-        let thread = thread::spawn(move || {
-            for _signal in signals.forever() {
-                request_shutdown();
-            }
-        });
+        let mut handler = Self {
+            handle: signals.handle(),
+            thread: None,
+        };
+        #[cfg(test)]
+        if let Some(error) = testing::take_spawn_failure() {
+            return Err(error);
+        }
+        handler.thread = Some(
+            thread::Builder::new()
+                .name("signal-forwarding".to_string())
+                .spawn(move || {
+                    for _signal in signals.forever() {
+                        request_shutdown();
+                    }
+                })?,
+        );
         #[cfg(test)]
         testing::note_installed();
-        Ok(Self {
-            handle,
-            thread: Some(thread),
-        })
+        Ok(handler)
     }
 
     pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
@@ -65,6 +73,7 @@ pub(crate) mod testing {
     thread_local! {
         static INSTALLED: Cell<usize> = const { Cell::new(0) };
         static CLOSED: Cell<usize> = const { Cell::new(0) };
+        static FAIL_NEXT_SPAWN: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn note_installed() {
@@ -81,6 +90,20 @@ pub(crate) mod testing {
 
     pub(crate) fn closed_total() -> usize {
         CLOSED.with(Cell::get)
+    }
+
+    pub(crate) fn fail_next_spawn() {
+        FAIL_NEXT_SPAWN.with(|flag| flag.set(true));
+    }
+
+    pub(crate) fn take_spawn_failure() -> Option<std::io::Error> {
+        if FAIL_NEXT_SPAWN.with(|flag| flag.replace(false)) {
+            Some(std::io::Error::other(
+                "injected signal forwarding spawn failure",
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -106,24 +129,91 @@ mod tests {
 
     #[test]
     fn signal_handler_supports_repeated_lifecycles() -> TestResult<()> {
-        let installed_before = testing::installed_total();
-        let closed_before = testing::closed_total();
-
         for _ in 0..2 {
             let mut handler = ShutdownHandler::install(|| {})?;
+            assert!(handler.thread.is_some(), "the forwarding thread is running");
+
             handler
                 .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+
+            assert!(
+                handler.thread.is_none(),
+                "close_and_join must join and release the forwarding thread"
+            );
+        }
+        Ok(())
+    }
+
+    // ARCH-05
+    #[test]
+    fn spawn_failure_after_registration_rolls_back_and_retry_forwards_one_signal_in_child()
+    -> TestResult<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CHILD_ENV: &str = "BITCOIN_RS_SIGNAL_SPAWN_FAILURE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let module_path = module_path!();
+            let test_path = module_path
+                .split_once("::")
+                .map_or(module_path, |(_, rest)| rest);
+            let test_name = format!(
+                "{test_path}::spawn_failure_after_registration_rolls_back_and_retry_forwards_one_signal_in_child"
+            );
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .status()?;
+            assert!(
+                status.success(),
+                "isolated child signal test must succeed, got {status}"
+            );
+            return Ok(());
         }
 
-        assert_eq!(
-            testing::installed_total(),
-            installed_before + 2,
-            "each lifecycle installs exactly one handler"
+        testing::fail_next_spawn();
+        let failed_forwards = Arc::new(AtomicUsize::new(0));
+        let failed_clone = Arc::clone(&failed_forwards);
+        let failed = ShutdownHandler::install(move || {
+            failed_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(
+            failed.is_err(),
+            "injected spawn failure must make install return an error"
+        );
+
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let forwarded_clone = Arc::clone(&forwarded);
+        let mut handler = ShutdownHandler::install(move || {
+            forwarded_clone.fetch_add(1, Ordering::SeqCst);
+        })?;
+
+        signal_hook::low_level::raise(signal_hook::consts::signal::SIGTERM)?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while forwarded.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the forwarded SIGTERM"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        handler.close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+
+        assert!(
+            handler.thread.is_none(),
+            "close_and_join must join and release the forwarding thread"
         );
         assert_eq!(
-            testing::closed_total(),
-            closed_before + 2,
-            "each lifecycle must close and join its handler"
+            forwarded.load(Ordering::SeqCst),
+            1,
+            "the retry must forward exactly one signal"
+        );
+        assert_eq!(
+            failed_forwards.load(Ordering::SeqCst),
+            0,
+            "the failed install must leave no forwarder behind"
         );
         Ok(())
     }
