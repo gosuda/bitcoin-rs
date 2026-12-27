@@ -430,9 +430,18 @@ impl<S: KvStore> NodePruneService<S> {
                         let stored = bitcoin_rs_storage::pruning::load_pruneheight(&*self.store)
                             .map_err(|error| PruneServiceError::failed(error.to_string()))?;
                         if stored > published {
-                            self.retention
-                                .reclaim_pruned_flat_block_files(&*self.store, &self.block_files)
+                            let reclaim_error = self
+                                .retention
+                                .confirm_unpublished_prune(&*self.store, &self.block_files)
                                 .map_err(|error| PruneServiceError::failed(error.to_string()))?;
+                            if let Some(error) = reclaim_error {
+                                log::warn!(
+                                    "failed to reclaim flat block files after prune recovery; files remain queued: {error}"
+                                );
+                            }
+                            let mut heights = self.heights.lock();
+                            heights.requested = stored;
+                            heights.executed = heights.executed.max(self.retention.pruned_below());
                         }
                         published
                             .max(stored)
@@ -768,6 +777,112 @@ mod prune {
             assert!(store.get(BLOCK_DATA_CF, &file_key)?.is_none());
             assert!(current.try_exists()?);
         }
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn manual_prune_requires_sync_but_advances_past_an_unlinkable_file() -> Result<(), TestError> {
+        use bitcoin_rs_storage::block_body::{BlockBodyStore, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::pruning::BLOCK_DATA_CF;
+        use bitcoin_rs_storage::{PersistFault, RocksDbStore};
+
+        let dir = tempfile::tempdir()?;
+        let authority = prune_authority(dir.path())?;
+        let data_dir = dir.path().join("node");
+        std::fs::create_dir_all(data_dir.join("chainstate"))?;
+        let store = Arc::new(RocksDbStore::open_with_cache(
+            data_dir.join("chainstate"),
+            0,
+        )?);
+        let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3; 32]);
+        let file_key = bitcoin_rs_storage::block_file_max_height_key(0);
+        let blocks = data_dir.join("blocks");
+        let rotated = blocks.join("blk00000.dat");
+        {
+            let files = Arc::new(FlatFileBlockStore::open(&data_dir)?);
+            let bodies = IndexedBlockBodyStore::new(Arc::clone(&store), files);
+            bodies.persist_block_body(99, hash, &[1; 16])?;
+            bodies.sync()?;
+        }
+        let original = std::fs::read(&rotated)?;
+        std::fs::write(blocks.join("blk00001.dat"), b"")?;
+        let block_files = Arc::new(FlatFileBlockStore::open(&data_dir)?);
+        let bodies = IndexedBlockBodyStore::new(Arc::clone(&store), Arc::clone(&block_files));
+        bodies.persist_block_body(109, hash, &[2; 16])?;
+        bodies.persist_block_body(110, hash, &[3; 16])?;
+        bodies.sync()?;
+        let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::new());
+        let service = NodePruneService::new(
+            Arc::clone(&store),
+            block_files,
+            authority.chainstate(),
+            Arc::new(AtomicU32::new(400)),
+            Arc::clone(&retention),
+        )?;
+
+        for (fault, height) in [
+            (PersistFault::FailSync, 100),
+            (PersistFault::FailFlush, 110),
+        ] {
+            store.arm_persist_fault(fault);
+            assert!(service.prune_to_height(height).is_err());
+            assert_eq!(service.status().pruneheight, None);
+            assert_eq!(retention.pruned_below(), 0);
+            assert!(retention.acquire(99).is_err());
+            assert_eq!(load_pruneheight(&*store)?, Some(100));
+            assert_eq!(ExecutedFrontier::reconstruct(&*store)?.height(), 100);
+            assert!(
+                store
+                    .get(BLOCK_DATA_CF, &block_body_key(99, hash))?
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get(BLOCK_DATA_CF, &block_body_key(109, hash))?
+                    .is_some()
+            );
+            assert!(store.get(BLOCK_DATA_CF, &file_key)?.is_some());
+            assert_eq!(std::fs::read(&rotated)?, original);
+        }
+
+        let held = blocks.join("held");
+        std::fs::rename(&rotated, &held)?;
+        std::fs::create_dir(&rotated)?;
+        for (request, standing) in [(50, 100), (110, 110)] {
+            let result = service
+                .prune_to_height(request)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            assert_eq!(result.pruneheight, standing);
+            assert_eq!(service.status().pruneheight, Some(standing));
+            assert_eq!(load_pruneheight(&*store)?, Some(standing));
+            assert_eq!(ExecutedFrontier::reconstruct(&*store)?.height(), standing);
+            assert_eq!(retention.pruned_below(), standing);
+            assert!(rotated.is_dir());
+            assert!(store.get(BLOCK_DATA_CF, &file_key)?.is_some());
+        }
+        assert!(
+            store
+                .get(BLOCK_DATA_CF, &block_body_key(109, hash))?
+                .is_none()
+        );
+        assert!(
+            store
+                .get(BLOCK_DATA_CF, &block_body_key(110, hash))?
+                .is_some()
+        );
+
+        std::fs::remove_dir(&rotated)?;
+        std::fs::rename(&held, &rotated)?;
+        let result = service
+            .prune_to_height(20)
+            .map_err(|error| TestError::message(error.to_string()))?;
+        assert_eq!(result.pruneheight, 110);
+        assert_eq!(service.status().pruneheight, Some(110));
+        assert_eq!(retention.pruned_below(), 110);
+        assert!(!rotated.try_exists()?);
+        assert!(store.get(BLOCK_DATA_CF, &file_key)?.is_none());
+        assert_eq!(bodies.load_block_body(110, hash)?, Some(vec![3; 16]));
         Ok(())
     }
 

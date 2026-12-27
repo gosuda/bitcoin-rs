@@ -341,12 +341,34 @@ impl RetentionRegistry {
         let Some(pending) = self.pending_prune() else {
             return reclaim_pruned_flat_block_files(store, block_files);
         };
-        let frontier = ExecutedFrontier::reconstruct(store)?;
-        let file_numbers = pruned_file_numbers(store, block_files, frontier)?;
-        store.flush()?;
-        pending.confirm(frontier);
+        let file_numbers = confirm_pruned_files(store, block_files, Some(pending))?;
         unlink_pruned_files_after_sync(store, block_files, &file_numbers)
     }
+
+    /// `Ok` confirms the visible prune even when no files are eligible or no
+    /// reservation remains. Its optional error concerns only post-sync cleanup.
+    pub fn confirm_unpublished_prune<S: crate::KvStore>(
+        &self,
+        store: &S,
+        block_files: &crate::FlatFileBlockStore,
+    ) -> Result<Option<PruneError>, PruneError> {
+        let file_numbers = confirm_pruned_files(store, block_files, self.pending_prune())?;
+        Ok(unlink_pruned_files_after_sync(store, block_files, &file_numbers).err())
+    }
+}
+
+fn confirm_pruned_files<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+    pending: Option<lease::PendingPrune<'_>>,
+) -> Result<Vec<u32>, PruneError> {
+    let frontier = ExecutedFrontier::reconstruct(store)?;
+    let file_numbers = pruned_file_numbers(store, block_files, frontier)?;
+    store.flush()?;
+    if let Some(pending) = pending {
+        pending.confirm(frontier);
+    }
+    Ok(file_numbers)
 }
 
 fn pruned_file_numbers<S: crate::KvStore>(
