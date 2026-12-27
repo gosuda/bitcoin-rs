@@ -8,12 +8,19 @@ and writes report.json (machine) + report.md (human) into the results dir.
 The reports are the evidence owner for any compatibility claim made from this
 lane; see tools/core-functional/README.md.
 
-Cache handling copies Bitcoin Core's own test_runner.py: before the parallel
-pool starts, create_cache.py (a num_nodes=0 framework run whose
-_initialize_chain mines the 199-block regtest chain into --cachedir) is run
-once, serially, so parallel jobs never race to build the shared cache on the
-same node0 datadir and ports. The framework itself skips mining when the
-cache node dir already exists, so a pre-seeded cache is reused as-is.
+Every invocation, serial or parallel, single-test or many, primes the
+shared cache under the same bounded cache lock before any test runs, and
+releases the lock before case execution. A missing cache is built by
+create_cache.py in a private staging cache on the same filesystem under
+the shared parent; only when that build succeeds and produces node0 is
+node0 atomically renamed into the shared cache. An existing node0 is
+reused as-is: create_cache.py still runs under the lock against the
+shared cache and the framework skips mining when node0 exists, while
+the runner itself never deletes or replaces shared-cache contents, so
+pre-existing seeds survive success, failure, and timeout. A failed or
+timed-out build removes only its private staging tree, so a bare
+partial node0 never enters the shared cache and existing cache data
+survives.
 
 Each test runs as its own process-group leader and a timeout kills the whole
 group: a timed-out framework process leaves its node processes running
@@ -23,10 +30,9 @@ RPC/p2p ports for the rest of the parallel run.
 Each invocation gets a new child under the results parent and only the cache is shared.
 """
 
-from __future__ import annotations
-
 import argparse
 import concurrent.futures
+import contextlib
 import datetime
 import fcntl
 import json
@@ -38,7 +44,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TypedDict
+from enum import Enum
+from typing import NamedTuple, TextIO, TypedDict
 
 LOG_TAIL_LINES = 30
 POST_KILL_WAIT_SECS = 30
@@ -53,6 +60,20 @@ class CaseResult(TypedDict):
     log_tail: str | None
     stdout_tail: str | None
     stderr_tail: str | None
+
+
+class PrimeStatus(Enum):
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+    TIMEOUT = "TIMEOUT"
+
+
+class PrimeOutcome(NamedTuple):
+    status: PrimeStatus
+    exit_code: int | None
+    message: str
+    stdout_tail: str | None = None
+    stderr_tail: str | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,6 +110,35 @@ def log_tail(path: pathlib.Path | str) -> str | None:
     return "\n".join(lines[-LOG_TAIL_LINES:]) if lines else None
 
 
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    for _ in range(2):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=POST_KILL_WAIT_SECS)
+        except subprocess.TimeoutExpired:
+            continue
+        break
+    if proc.returncode is None:
+        try:
+            proc.wait(timeout=POST_KILL_WAIT_SECS)
+        except subprocess.TimeoutExpired:
+            return
+
+
+def _run_timed_process(command: list[str], cwd: pathlib.Path, env: dict[str, str], timeout_secs: float, stdout_path: pathlib.Path, stderr_path: pathlib.Path) -> tuple[int | None, bool]:
+    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True, stdout=stdout_file, stderr=stderr_file)
+        try:
+            proc.wait(timeout=timeout_secs)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc)
+            return proc.returncode, True
+        return proc.returncode, False
+
+
 def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> CaseResult:
     """Run a single test file; return its result record."""
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
@@ -108,123 +158,102 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> CaseRes
     stdout_path = tmp / f"{test}.stdout.log"
     stderr_path = tmp / f"{test}.stderr.log"
     started = time.monotonic()
-    timed_out = False
-    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-        proc = subprocess.Popen(
-            command, cwd=test_dir, env=env, start_new_session=True,
-            stdout=stdout_file, stderr=stderr_file)
-        try:
-            proc.communicate(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.communicate(timeout=POST_KILL_WAIT_SECS)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.communicate()
+    exit_code, timed_out = _run_timed_process(command, test_dir, env, args.timeout, stdout_path, stderr_path)
     duration = time.monotonic() - started
     return {
         "name": test,
-        "status": classify(proc.returncode, timed_out),
-        "exit_code": proc.returncode,
+        "status": classify(exit_code, timed_out),
+        "exit_code": exit_code,
         "timeout": timed_out,
         "duration_secs": round(duration, 1),
-        "log_tail": log_tail(tmpdir / "test_framework.log") if proc.returncode != 0 else None,
+        "log_tail": log_tail(tmpdir / "test_framework.log") if exit_code != 0 else None,
         "stdout_tail": log_tail(stdout_path),
         "stderr_tail": log_tail(stderr_path),
     }
 
 
-def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
-    lock_path = args.cache_dir.parent / "cache-create.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + args.timeout
-    with lock_path.open("a+") as lock_file:
-        while True:
-            try:
-                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("timed out waiting for the shared cache lock")
-                time.sleep(min(0.05, remaining))
-        return _prime_cache(args, env)
+def _acquire_lock(lock_file: TextIO, timeout_secs: float) -> bool:
+    deadline = time.monotonic() + timeout_secs
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
 
 
-def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
-    """Build the shared chain cache once, serially, before the pool starts.
+def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
+    """Acquire the shared cache lock with a bounded wait, then prime under it.
 
-    Core's test_runner.py runs create_cache.py the same way before its
-    parallel job handlers: without it, several non-clean-chain tests can
-    simultaneously observe the missing <results>/cache/node0 and race to
-    build it on the same cache datadir and ports, or copy a half-built
-    cache. Runs only when tests actually run in parallel (Core's own
-    condition); the framework skips mining when the cache node dir already
-    exists, so pre-seeded caches are reused, not rebuilt. Returns 0 on
-    success or the failing exit code (the run then aborts, as Core's
-    runner re-raises)."""
+    The bounded lock wait uses args.timeout as its deadline; the lock covers
+    priming/publication only, not case execution, and is released before
+    any test runs.
+    """
+    lock_path = pathlib.Path(args.cache_dir).parent / "cache-create.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+") as lock_file:
+            if _acquire_lock(lock_file, args.timeout):
+                outcome = _prime_cache(args, env)
+            else:
+                outcome = PrimeOutcome(PrimeStatus.TIMEOUT, None, f"timed out waiting for the shared cache lock after {args.timeout}s")
+    except OSError as exc:
+        outcome = PrimeOutcome(PrimeStatus.FAILED, None, f"setup failed: {exc}")
+    if outcome.status is not PrimeStatus.SUCCESS:
+        sys.stderr.write(f"runner: {outcome.message}\n")
+        if outcome.stderr_tail:
+            sys.stderr.write(outcome.stderr_tail + "\n")
+    return outcome
+
+
+def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
+    """Publish a privately built node0 only on success, with the cache lock held."""
+    cache_dir = pathlib.Path(args.cache_dir)
+    shared_node0 = cache_dir / "node0"
+    preexisting = shared_node0.exists()
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
     results_dir = pathlib.Path(args.results_dir).resolve()
     scratch = results_dir / "cache-create"
     if scratch.exists():
         shutil.rmtree(scratch)  # framework requires a nonexistent --tmpdir
-    command = [
-        sys.executable, str(test_dir / "create_cache.py"),
-        f"--configfile={pathlib.Path(args.config).resolve()}",
-        f"--tmpdir={scratch}",
-        f"--cachedir={args.cache_dir}",
-    ]
     print("priming shared chain cache (create_cache.py, serial)", flush=True)
     logs = results_dir / "cache-create-logs"
     logs.mkdir(parents=True, exist_ok=True)
     stdout_path = logs / "create_cache.stdout.log"
     stderr_path = logs / "create_cache.stderr.log"
     started = time.monotonic()
-    with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-        proc = subprocess.Popen(
-            command, cwd=test_dir, env=env, start_new_session=True,
-            stdout=stdout_file, stderr=stderr_file)
-        try:
-            proc.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            for _ in range(2):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=POST_KILL_WAIT_SECS)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            sys.stderr.write(f"runner: create_cache.py timed out after {args.timeout}s; aborting before the parallel run\n")
-            for path in (stdout_path, stderr_path):
-                tail = log_tail(path)
-                if tail:
-                    sys.stderr.write(tail + "\n")
-            return proc.returncode or 1
-    if proc.returncode != 0:
-        sys.stderr.write(f"runner: create_cache.py failed (exit {proc.returncode});"
-                         " aborting before the parallel run\n")
-        for path in (stdout_path, stderr_path):
-            tail = log_tail(path)
-            if tail:
-                sys.stderr.write(tail + "\n")
-        return proc.returncode or 1
-    print(f"cache ready in {time.monotonic() - started:.1f}s", flush=True)
-    return 0
+    staging = contextlib.nullcontext(None) if preexisting else tempfile.TemporaryDirectory(dir=cache_dir.parent, prefix=".cache-build-")
+    with staging as staging_root:
+        build_cache = cache_dir if staging_root is None else pathlib.Path(staging_root) / "cache"
+        build_cache.mkdir(parents=True, exist_ok=True)
+        command = [
+            sys.executable, str(test_dir / "create_cache.py"),
+            f"--configfile={pathlib.Path(args.config).resolve()}",
+            f"--tmpdir={scratch}",
+            f"--cachedir={build_cache}",
+        ]
+        exit_code, timed_out = _run_timed_process(command, test_dir, env, args.timeout, stdout_path, stderr_path)
+        stdout_tail = log_tail(stdout_path)
+        stderr_tail = log_tail(stderr_path)
+        if timed_out:
+            return PrimeOutcome(PrimeStatus.TIMEOUT, exit_code, f"create_cache.py timed out after {args.timeout}s; aborting before any test run", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+        if exit_code != 0:
+            return PrimeOutcome(PrimeStatus.FAILED, exit_code, f"create_cache.py failed (exit {exit_code}); aborting before any test run", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+        if not (build_cache / "node0").is_dir():
+            return PrimeOutcome(PrimeStatus.FAILED, None, "create_cache.py succeeded but did not produce node0; refusing to publish an incomplete shared cache", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+        if staging_root is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            os.rename(build_cache / "node0", shared_node0)
+        print(f"cache ready in {time.monotonic() - started:.1f}s", flush=True)
+        return PrimeOutcome(PrimeStatus.SUCCESS, 0, "")
 
 
-def failure_record(name: str, exit_code: int | None, duration_secs: float, message: str, stdout_tail: str | None = None, stderr_tail: str | None = None) -> CaseResult:
-    return {"name": name, "status": "FAIL", "exit_code": exit_code, "timeout": False, "duration_secs": round(duration_secs, 1), "log_tail": None, "stdout_tail": stdout_tail, "stderr_tail": stderr_tail if stderr_tail is not None else message}
+def failure_record(name: str, duration_secs: float, outcome: PrimeOutcome) -> CaseResult:
+    return {"name": name, "status": "FAIL", "exit_code": outcome.exit_code, "timeout": outcome.status is PrimeStatus.TIMEOUT, "duration_secs": round(duration_secs, 1), "log_tail": None, "stdout_tail": outcome.stdout_tail, "stderr_tail": outcome.stderr_tail if outcome.stderr_tail is not None else outcome.message}
 
 
 def publish_report(args: argparse.Namespace, env: dict[str, str], records: list[CaseResult], started: float, error: str | None = None) -> int:
@@ -324,24 +353,16 @@ def main() -> int:
     try:
         render_config(args.template, pathlib.Path(args.dest).resolve(), config_path)
     except (OSError, UnicodeError) as exc:
-        publish_report(args, env, [failure_record("setup", None, time.monotonic() - started, str(exc))], started, error=f"setup failed: {exc}")
+        publish_report(args, env, [failure_record("setup", time.monotonic() - started, PrimeOutcome(PrimeStatus.FAILED, None, str(exc)))], started, error=f"setup failed: {exc}")
         print(f"runner: setup failed: {exc}", file=sys.stderr)
         return 2
 
-    if len(args.tests) > 1 and args.jobs > 1:
-        cache_started = time.monotonic()
-        try:
-            code = prime_cache(args, env)
-        except OSError as exc:
-            publish_report(args, env, [failure_record("setup", None, time.monotonic() - cache_started, str(exc))], started, error=f"setup failed: {exc}")
-            print(f"runner: setup failed: {exc}", file=sys.stderr)
-            return 2
-        if code:
-            message = f"create_cache.py failed (exit {code}); aborting before the parallel run"
-            logs = results_dir / "cache-create-logs"
-            record = failure_record("create_cache", code, time.monotonic() - cache_started, message, stdout_tail=log_tail(logs / "create_cache.stdout.log"), stderr_tail=log_tail(logs / "create_cache.stderr.log"))
-            publish_report(args, env, [record], started, error=message)
-            return code
+    cache_started = time.monotonic()
+    outcome = prime_cache(args, env)
+    if outcome.status is not PrimeStatus.SUCCESS:
+        record = failure_record("create_cache", time.monotonic() - cache_started, outcome)
+        publish_report(args, env, [record], started, error=outcome.message)
+        return 2 if outcome.status is PrimeStatus.TIMEOUT else (outcome.exit_code if outcome.exit_code else 1)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = {pool.submit(run_one, test, args, env): test for test in args.tests}

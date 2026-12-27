@@ -18,7 +18,9 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from typing import TextIO
 
 RUNNER = Path(__file__).resolve().parents[1] / "bin" / "runner.py"
 
@@ -88,12 +90,15 @@ class PrimeCacheTimeoutTests(unittest.TestCase):
             )
             args = make_args(root / "dest", results, 2)
             started = time.monotonic()
-            code = runner.prime_cache(args, dict(os.environ))
+            outcome = runner.prime_cache(args, dict(os.environ))
             elapsed = time.monotonic() - started
-            self.assertNotEqual(code, 0)
+            self.assertIs(outcome.status, runner.PrimeStatus.TIMEOUT)
+            self.assertNotIn(outcome.exit_code, (None, 0))
             self.assertLess(elapsed, 30.0)
             stub_pid = int(pid_file.read_text(encoding="utf-8").strip())
             self.assertTrue(wait_pid_dead(stub_pid))
+            self.assertFalse((results / "cache" / "node0").exists())
+            self.assertEqual(list(results.rglob(".cache-build-*")), [])
 
 
 class RunOnePipeTests(unittest.TestCase):
@@ -165,12 +170,12 @@ class PrimeCacheDetachedPipeHolderTests(unittest.TestCase):
             env = dict(os.environ)
             env["RUNNER_TEST_HOLDER_PID"] = str(pid_file)
             args = make_args(root / "dest", results, 1)
-            outcome: dict[str, object] = {}
+            outcome: dict[str, runner.PrimeOutcome] = {}
             original_wait = runner.POST_KILL_WAIT_SECS
             runner.POST_KILL_WAIT_SECS = 2
             try:
                 worker = threading.Thread(
-                    target=lambda: outcome.setdefault("code", runner.prime_cache(args, env)),
+                    target=lambda: outcome.setdefault("outcome", runner.prime_cache(args, env)),
                     daemon=True,
                 )
                 started = time.monotonic()
@@ -192,10 +197,27 @@ class PrimeCacheDetachedPipeHolderTests(unittest.TestCase):
             self.assertLess(
                 elapsed, 10.0, "prime_cache drained a detached pipe holder after the kill deadline"
             )
-            self.assertNotEqual(outcome.get("code", 0), 0)
+            self.assertIsNotNone(outcome.get("outcome"))
+            self.assertIs(outcome["outcome"].status, runner.PrimeStatus.TIMEOUT)
+            self.assertFalse((results / "cache" / "node0").exists())
 
 
 class AttemptIsolationTests(unittest.TestCase):
+    @staticmethod
+    def _success_cache_body() -> str:
+        return (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "cachedir = next(\n"
+            "    arg.split('=', 1)[1]\n"
+            "    for arg in sys.argv\n"
+            "    if arg.startswith('--cachedir=')\n"
+            ")\n"
+            "node0 = Path(cachedir) / 'node0'\n"
+            "node0.mkdir(parents=True, exist_ok=True)\n"
+            "(node0 / 'complete.txt').write_text('complete\\n', encoding='utf-8')\n"
+        )
+
     def _write_dest(self, root: Path, create_cache_body: str) -> tuple[Path, Path]:
         dest = root / "dest"
         functional = dest / "test" / "functional"
@@ -218,26 +240,21 @@ class AttemptIsolationTests(unittest.TestCase):
         return dest, template
 
     def _invoke(
-        self, dest: Path, base: Path, template: Path
+        self,
+        dest: Path,
+        base: Path,
+        template: Path,
+        tests: tuple[str, ...] = ("alpha", "beta"),
+        jobs: int = 2,
+        timeout: int = 10,
+        env_extra: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        command = self._runner_command(
+            dest, base, template, tests=tests, jobs=jobs, timeout=timeout
+        )
         return subprocess.run(
-            [
-                sys.executable,
-                str(RUNNER),
-                "--tests",
-                "alpha",
-                "beta",
-                "--dest",
-                str(dest),
-                "--template",
-                str(template),
-                "--results-dir",
-                str(base),
-                "--jobs",
-                "2",
-                "--timeout",
-                "10",
-            ],
+            command,
+            env={**os.environ, **(env_extra or {})},
             capture_output=True,
             check=False,
             text=True,
@@ -250,13 +267,144 @@ class AttemptIsolationTests(unittest.TestCase):
     def _load(self, path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
 
+    @staticmethod
+    def _runner_command(
+        dest: Path,
+        base: Path,
+        template: Path,
+        tests: tuple[str, ...] = ("alpha", "beta"),
+        jobs: int = 2,
+        timeout: int = 10,
+    ) -> list[str]:
+        return [
+            sys.executable,
+            str(RUNNER),
+            "--tests",
+            *tests,
+            "--dest",
+            str(dest),
+            "--template",
+            str(template),
+            "--results-dir",
+            str(base),
+            "--jobs",
+            str(jobs),
+            "--timeout",
+            str(timeout),
+        ]
+
+    @classmethod
+    def _start_runner(
+        cls,
+        dest: Path,
+        base: Path,
+        template: Path,
+        stdout_path: Path,
+        stderr_path: Path,
+        tests: tuple[str, ...] = ("alpha", "beta"),
+        jobs: int = 2,
+        timeout: int = 10,
+        env_extra: dict[str, str] | None = None,
+    ) -> tuple[subprocess.Popen[str], TextIO, TextIO]:
+        command = cls._runner_command(
+            dest,
+            base,
+            template,
+            tests=tests,
+            jobs=jobs,
+            timeout=timeout,
+        )
+        stdout_path.parent.mkdir(parents=True, exist_ok=True)
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        out_handle = stdout_path.open("w", encoding="utf-8")
+        err_handle = stderr_path.open("w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdout=out_handle,
+                stderr=err_handle,
+                env={**os.environ, **(env_extra or {})},
+                text=True,
+            )
+        except OSError:
+            try:
+                out_handle.close()
+            except OSError:
+                pass
+            try:
+                err_handle.close()
+            except OSError:
+                pass
+            raise
+        return proc, out_handle, err_handle
+
+    def _wait_until(
+        self,
+        predicate: Callable[[], bool],
+        description: str = "condition",
+        timeout: float = 15.0,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            if predicate():
+                return True
+            if time.monotonic() >= deadline:
+                self.fail(
+                    f"Timed out waiting for {description} after {timeout} seconds"
+                )
+                return False
+            time.sleep(0.02)
+
+    def _finish(
+        self, proc: subprocess.Popen[str], label: str = "runner"
+    ) -> int | None:
+        try:
+            return proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self._stop_owned(proc)
+            self.fail(f"{label} did not finish within 30 seconds")
+            return proc.poll()
+
+    @staticmethod
+    def _stop_owned(proc: subprocess.Popen[str] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+        except OSError:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    @staticmethod
+    def _staging_leftovers(base: Path) -> list[Path]:
+        return sorted(Path(base).glob(".cache-build-*"))
+
     # CORE-07
     def test_failed_cache_publishes_terminal_report_and_preserves_prior_pass(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            dest, template = self._write_dest(root, "raise SystemExit(0)\n")
+            dest, template = self._write_dest(root, self._success_cache_body())
             base = root / "results"
             seed_path = base / "cache" / "node0" / "seed.txt"
             seed_path.parent.mkdir(parents=True)
@@ -266,6 +414,7 @@ class AttemptIsolationTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
             reports = self._reports(base)
             self.assertEqual(len(reports), 1)
+            self.assertEqual(seed_path.read_bytes(), b"seed\n")
             prior_path = reports[0]
             prior_json_bytes = prior_path.read_bytes()
             prior_md_paths = sorted(prior_path.parent.glob("*.md"))
@@ -325,7 +474,7 @@ class AttemptIsolationTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            dest, template = self._write_dest(root, "raise SystemExit(0)\n")
+            dest, template = self._write_dest(root, self._success_cache_body())
             base = root / "results"
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [
@@ -335,6 +484,16 @@ class AttemptIsolationTests(unittest.TestCase):
                 procs = [future.result() for future in futures]
             for proc in procs:
                 self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertTrue(
+                (base / "cache" / "node0" / "complete.txt").exists()
+            )
+            self.assertEqual(
+                (base / "cache" / "node0" / "complete.txt").read_text(
+                    encoding="utf-8"
+                ),
+                "complete\n",
+            )
+            self.assertEqual(self._staging_leftovers(base), [])
             reports = self._reports(base)
             self.assertEqual(len(reports), 2)
             self.assertEqual(len({path.parent for path in reports}), 2)
@@ -350,6 +509,336 @@ class AttemptIsolationTests(unittest.TestCase):
                 self.assertEqual(
                     report["shared_cache_dir"], str(base.resolve() / "cache")
                 )
+
+    def test_failed_fresh_build_leaves_no_shared_node0_then_clean_attempt_succeeds(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest, template = self._write_dest(root, self._success_cache_body())
+            base = root / "results"
+            seed_path = base / "cache" / "seed.txt"
+            seed_path.parent.mkdir(parents=True)
+            seed_path.write_bytes(b"keep\n")
+            (dest / "test" / "functional" / "create_cache.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "cachedir = next(\n"
+                "    arg.split('=', 1)[1]\n"
+                "    for arg in sys.argv\n"
+                "    if arg.startswith('--cachedir=')\n"
+                ")\n"
+                "node0 = Path(cachedir) / 'node0'\n"
+                "node0.mkdir(parents=True, exist_ok=True)\n"
+                "(node0 / 'partial.txt').write_text('partial', encoding='utf-8')\n"
+                "print('cache boom', file=sys.stderr)\n"
+                "sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            proc = self._invoke(
+                dest, base, template, tests=("alpha",), jobs=1, timeout=10
+            )
+            self.assertEqual(proc.returncode, 3)
+            self.assertFalse((base / "cache" / "node0").exists())
+            self.assertEqual(seed_path.read_bytes(), b"keep\n")
+            self.assertEqual(self._staging_leftovers(base), [])
+            reports = self._reports(base)
+            self.assertEqual(len(reports), 1)
+            prior_path = reports[0]
+            prior_bytes = prior_path.read_bytes()
+            failed = self._load(prior_path)
+            self.assertEqual(len(failed["tests"]), 1)
+            record = failed["tests"][0]
+            self.assertEqual(record["name"], "create_cache")
+            self.assertEqual(record["status"], "FAIL")
+            self.assertEqual(record["exit_code"], 3)
+            self.assertFalse(record["timeout"])
+
+            (dest / "test" / "functional" / "create_cache.py").write_text(
+                self._success_cache_body(), encoding="utf-8"
+            )
+            proc = self._invoke(
+                dest, base, template, tests=("alpha",), jobs=1, timeout=10
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertEqual(
+                (base / "cache" / "node0" / "complete.txt").read_text(
+                    encoding="utf-8"
+                ),
+                "complete\n",
+            )
+            self.assertEqual(seed_path.read_bytes(), b"keep\n")
+            self.assertEqual(self._staging_leftovers(base), [])
+            reports = self._reports(base)
+            self.assertEqual(len(reports), 2)
+            self.assertEqual(prior_path.read_bytes(), prior_bytes)
+            newest_paths = [path for path in reports if path != prior_path]
+            self.assertEqual(len(newest_paths), 1)
+            newest = self._load(newest_paths[0])
+            self.assertEqual(newest["status"], "PASS")
+            self.assertEqual(newest["totals"]["pass"], 1)
+
+    def test_cache_timeout_is_labelled_in_json_and_markdown_and_preserves_existing_cache(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest, template = self._write_dest(
+                root,
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "cachedir = next(\n"
+                "    arg.split('=', 1)[1]\n"
+                "    for arg in sys.argv\n"
+                "    if arg.startswith('--cachedir=')\n"
+                ")\n"
+                "node0 = Path(cachedir) / 'node0'\n"
+                "node0.mkdir(parents=True, exist_ok=True)\n"
+                "(node0 / 'partial.txt').write_text('partial', encoding='utf-8')\n"
+                "time.sleep(30)\n",
+            )
+            base = root / "results"
+            seed_path = base / "cache" / "seed.txt"
+            seed_path.parent.mkdir(parents=True)
+            seed_path.write_bytes(b"keep\n")
+            proc = self._invoke(
+                dest, base, template, tests=("alpha",), jobs=1, timeout=2
+            )
+            self.assertEqual(proc.returncode, 2)
+            reports = self._reports(base)
+            self.assertEqual(len(reports), 1)
+            report = self._load(reports[0])
+            self.assertEqual(len(report["tests"]), 1)
+            record = report["tests"][0]
+            self.assertEqual(record["name"], "create_cache")
+            self.assertEqual(record["status"], "FAIL")
+            self.assertTrue(record["timeout"])
+            self.assertEqual(record["exit_code"], -signal.SIGKILL)
+            report_md = (reports[0].parent / "report.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("| create_cache | FAIL (timeout) |", report_md)
+            self.assertEqual(seed_path.read_bytes(), b"keep\n")
+            self.assertFalse((base / "cache" / "node0").exists())
+            self.assertEqual(self._staging_leftovers(base), [])
+
+    def test_blocked_builder_serves_only_completed_cache_to_serial_and_parallel_readers(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest, template = self._write_dest(root, self._success_cache_body())
+            base = root / "results"
+            ready = root / "builder.ready"
+            release = root / "builder.release"
+            (dest / "test" / "functional" / "create_cache.py").write_text(
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                "cachedir = next(\n"
+                "    arg.split('=', 1)[1]\n"
+                "    for arg in sys.argv\n"
+                "    if arg.startswith('--cachedir=')\n"
+                ")\n"
+                "node0 = Path(cachedir) / 'node0'\n"
+                "node0.mkdir(parents=True, exist_ok=True)\n"
+                "if (node0 / 'complete.txt').exists():\n"
+                "    sys.exit(0)\n"
+                "(node0 / 'partial.txt').write_text('partial', encoding='utf-8')\n"
+                "Path(os.environ['RUNNER_TEST_BUILDER_READY']).write_text(\n"
+                "    'ready\\n', encoding='utf-8')\n"
+                "release = Path(os.environ['RUNNER_TEST_BUILDER_RELEASE'])\n"
+                "deadline = time.monotonic() + 25\n"
+                "while time.monotonic() < deadline:\n"
+                "    if release.exists():\n"
+                "        break\n"
+                "    time.sleep(0.02)\n"
+                "else:\n"
+                "    sys.exit(9)\n"
+                "(node0 / 'partial.txt').unlink(missing_ok=True)\n"
+                "(node0 / 'complete.txt').write_text('complete\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            checker_body = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "cachedir = next(\n"
+                "    arg.split('=', 1)[1]\n"
+                "    for arg in sys.argv\n"
+                "    if arg.startswith('--cachedir=')\n"
+                ")\n"
+                "try:\n"
+                "    content = (\n"
+                "        Path(cachedir) / 'node0' / 'complete.txt'\n"
+                "    ).read_text(encoding='utf-8')\n"
+                "except OSError:\n"
+                "    sys.exit(9)\n"
+                "if content == 'complete\\n':\n"
+                "    sys.exit(0)\n"
+                "sys.exit(9)\n"
+            )
+            for test_name in ("alpha", "beta"):
+                (dest / "test" / "functional" / f"{test_name}.py").write_text(
+                    checker_body, encoding="utf-8"
+                )
+            procs: list[subprocess.Popen[str]] = []
+            handles: list[TextIO] = []
+
+            def _track(
+                proc: subprocess.Popen[str],
+                out_handle: TextIO,
+                err_handle: TextIO,
+            ) -> subprocess.Popen[str]:
+                procs.append(proc)
+                handles.append(out_handle)
+                handles.append(err_handle)
+                return proc
+
+            def _read_out(path: Path) -> str:
+                try:
+                    return path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    return ""
+
+            try:
+                builder = _track(
+                    *self._start_runner(
+                        dest,
+                        base,
+                        template,
+                        root / "builder.stdout.log",
+                        root / "builder.stderr.log",
+                        tests=("alpha", "beta"),
+                        jobs=2,
+                        timeout=30,
+                        env_extra={
+                            "RUNNER_TEST_BUILDER_READY": str(ready),
+                            "RUNNER_TEST_BUILDER_RELEASE": str(release),
+                        },
+                    )
+                )
+                self._wait_until(
+                    lambda: ready.exists() and builder.poll() is None,
+                    "builder ready handshake",
+                    timeout=15,
+                )
+                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertTrue(
+                    any(base.glob(".cache-build-*/cache/node0/partial.txt"))
+                )
+                short_proc = self._invoke(
+                    dest, base, template, tests=("alpha",), jobs=1, timeout=2
+                )
+                self.assertEqual(short_proc.returncode, 2)
+                self.assertFalse((base / "cache" / "node0").exists())
+                short_reports = self._reports(base)
+                self.assertEqual(len(short_reports), 1)
+                short_report_path = short_reports[0]
+                short_report_bytes = short_report_path.read_bytes()
+                short_report = self._load(short_report_path)
+                self.assertEqual(len(short_report["tests"]), 1)
+                short_record = short_report["tests"][0]
+                self.assertEqual(short_record["name"], "create_cache")
+                self.assertTrue(short_record["timeout"])
+                self.assertIsNone(short_record["exit_code"])
+                self.assertIn(
+                    "| create_cache | FAIL (timeout) |",
+                    (short_report_path.parent / "report.md").read_text(
+                        encoding="utf-8"
+                    ),
+                )
+                serial = _track(
+                    *self._start_runner(
+                        dest,
+                        base,
+                        template,
+                        root / "serial.stdout.log",
+                        root / "serial.stderr.log",
+                        tests=("alpha",),
+                        jobs=1,
+                        timeout=30,
+                    )
+                )
+                multi = _track(
+                    *self._start_runner(
+                        dest,
+                        base,
+                        template,
+                        root / "multi.stdout.log",
+                        root / "multi.stderr.log",
+                        tests=("alpha", "beta"),
+                        jobs=2,
+                        timeout=30,
+                    )
+                )
+                self._wait_until(
+                    lambda proc=serial, path=root / "serial.stdout.log": (
+                        proc.poll() is None and "tests=" in _read_out(path)
+                    ),
+                    "serial reader started",
+                    timeout=15,
+                )
+                self._wait_until(
+                    lambda proc=multi, path=root / "multi.stdout.log": (
+                        proc.poll() is None and "tests=" in _read_out(path)
+                    ),
+                    "multi reader started",
+                    timeout=15,
+                )
+                self.assertFalse((base / "cache" / "node0").exists())
+                release.write_text("go\n", encoding="utf-8")
+                builder_returncode = self._finish(builder, "builder")
+                serial_returncode = self._finish(serial, "serial reader")
+                multi_returncode = self._finish(multi, "multi reader")
+                self.assertEqual(
+                    builder_returncode,
+                    0,
+                    _read_out(root / "builder.stdout.log")
+                    + _read_out(root / "builder.stderr.log"),
+                )
+                self.assertEqual(
+                    serial_returncode,
+                    0,
+                    _read_out(root / "serial.stdout.log")
+                    + _read_out(root / "serial.stderr.log"),
+                )
+                self.assertEqual(
+                    multi_returncode,
+                    0,
+                    _read_out(root / "multi.stdout.log")
+                    + _read_out(root / "multi.stderr.log"),
+                )
+                self.assertEqual(
+                    (base / "cache" / "node0" / "complete.txt").read_text(
+                        encoding="utf-8"
+                    ),
+                    "complete\n",
+                )
+                self.assertEqual(self._staging_leftovers(base), [])
+                reports = self._reports(base)
+                self.assertEqual(len(reports), 4)
+                loaded = [self._load(path) for path in reports]
+                timeout_paths = [
+                    path
+                    for path, report in zip(reports, loaded)
+                    if any(record.get("timeout") for record in report["tests"])
+                ]
+                self.assertEqual(timeout_paths, [short_report_path])
+                for path, report in zip(reports, loaded):
+                    if path != short_report_path:
+                        self.assertEqual(report["status"], "PASS")
+                self.assertEqual(short_report_path.read_bytes(), short_report_bytes)
+            finally:
+                try:
+                    release.write_text("go\n", encoding="utf-8")
+                except OSError:
+                    pass
+                for proc in procs:
+                    self._stop_owned(proc)
+                for handle in handles:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":
