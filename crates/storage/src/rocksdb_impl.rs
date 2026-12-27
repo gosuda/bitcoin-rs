@@ -728,6 +728,13 @@ impl KvStore for RocksDbStore {
                 std::fs::remove_file(entry.path()).map_err(StorageError::Io)?;
             }
         }
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Sync) {
+            return Err(fault.strike());
+        }
+        let image_dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+            .map_err(StorageError::Io)?;
+        crate::checkpoint::fs::sync_dir(&image_dir).map_err(StorageError::Io)?;
         Ok(())
     }
 
@@ -1829,5 +1836,46 @@ mod tests {
         );
         assert_eq!(super::tmpfs_probe_parent(Path::new("/db")), Path::new("/"));
         assert!(rustix::fs::statfs(super::tmpfs_probe_parent(Path::new("chainstate"))).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_image_directory_sync_failure_propagates_after_log_removal()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path().join("db"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Coins, b"image-sync-key", b"committed");
+        store.write(batch)?;
+        store.arm_persist_fault(crate::PersistFault::FailSync);
+        let image = dir.path().join("image");
+        assert!(matches!(store.checkpoint(&image), Err(StorageError::Io(_))));
+        let names = std::fs::read_dir(&image)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.to_string_lossy().ends_with(".log"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_without_sync_fault_reopens_with_committed_rows()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path().join("db"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Coins, b"image-sync-key", b"committed");
+        store.write(batch)?;
+        let image = dir.path().join("image");
+        store.checkpoint(&image)?;
+        drop(store);
+        let reopened = RocksDbStore::open(&image)?;
+        assert_eq!(
+            reopened.get(ColumnFamily::Coins, b"image-sync-key")?,
+            Some(b"committed".to_vec())
+        );
+        Ok(())
     }
 }

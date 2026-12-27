@@ -405,3 +405,148 @@ fn cleanup_after_publication(root: &CheckpointRoot, current: Option<&str>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        CHECKPOINT_ROOT, COINSTATS_CODEC, COINSTATS_FILE, COINSTATS_MAGIC, COINSTATS_PAYLOAD_LEN,
+        COINSTATS_VERSION, CURRENT_FILE, CheckpointError, CheckpointManifestV1,
+        CheckpointRetention, CheckpointTipV1, CoinStatsArtifactV1, CurrentV1, HEADER_CODEC,
+        HEADERS_FILE, HeadersArtifactV1, MANIFEST_FORMAT, MANIFEST_VERSION, UTXO_CODEC,
+        UTXO_VERSION, UtxoArtifactV1, format::generation_name, fs::STAGED_STORE_DIR, network_name,
+    };
+    use crate::test_support::TestResult;
+    use crate::{ColumnFamily, KvStore as _, RocksDbStore};
+    use bitcoin_rs_consensus::primitives::hex::hex_encode;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn publish_fixture(
+        data_dir: &cap_std::fs::Dir,
+        data_path: &Path,
+        store: &RocksDbStore,
+    ) -> Result<super::super::CheckpointReference, CheckpointError> {
+        let stage =
+            super::begin_publication_at(data_dir, CHECKPOINT_ROOT, CheckpointRetention::Replace)?;
+        let coinstats = {
+            let coinstats_len = 820_usize;
+            let mut bytes = Vec::with_capacity(coinstats_len);
+            bytes.extend_from_slice(&COINSTATS_MAGIC);
+            bytes.extend_from_slice(&COINSTATS_VERSION.to_le_bytes());
+            bytes.extend_from_slice(&COINSTATS_PAYLOAD_LEN.to_le_bytes());
+            bytes.resize(coinstats_len, 0);
+            bytes
+        };
+        let ((), headers_digest) = stage.write_artifact(HEADERS_FILE, |writer| {
+            writer.write_all(b"headers")?;
+            Ok::<_, CheckpointError>(())
+        })?;
+        let ((), utxo_digest) = stage.write_artifact("utxo-snapshot.dat", |writer| {
+            writer.write_all(b"utxo")?;
+            Ok::<_, CheckpointError>(())
+        })?;
+        let ((), coinstats_digest) = stage.write_artifact(COINSTATS_FILE, |writer| {
+            writer.write_all(&coinstats)?;
+            Ok::<_, CheckpointError>(())
+        })?;
+        stage.checkpoint_store(data_path, CHECKPOINT_ROOT, store)?;
+        let engine = stage.staged_engine_digest()?;
+        let network = bitcoin_rs_consensus::primitives::Network::Regtest;
+        let manifest = CheckpointManifestV1 {
+            format: MANIFEST_FORMAT.to_owned(),
+            version: MANIFEST_VERSION,
+            generation: stage.generation(),
+            network: network_name(network).to_owned(),
+            network_magic: hex_encode(&network.magic()),
+            genesis_hash: network.genesis_block_hash().to_string_be(),
+            applied_tip: CheckpointTipV1 {
+                height: 0,
+                hash: "00".repeat(32),
+                chainwork: "00".repeat(32),
+                chain_tx_count: 0,
+            },
+            best_header_tip: CheckpointTipV1 {
+                height: 0,
+                hash: "00".repeat(32),
+                chainwork: "00".repeat(32),
+                chain_tx_count: 0,
+            },
+            headers: HeadersArtifactV1 {
+                file: HEADERS_FILE.to_owned(),
+                codec: HEADER_CODEC.to_owned(),
+                version: 1,
+                bytes: headers_digest.bytes,
+                sha256: hex_encode(&headers_digest.sha256),
+                header_count: 0,
+                best_chain_sha256: "00".repeat(32),
+                applied_chain_sha256: "00".repeat(32),
+            },
+            utxo: Some(UtxoArtifactV1 {
+                file: "utxo-snapshot.dat".to_owned(),
+                codec: UTXO_CODEC.to_owned(),
+                version: UTXO_VERSION,
+                bytes: utxo_digest.bytes,
+                sha256: hex_encode(&utxo_digest.sha256),
+                record_count: 0,
+                output_count: 0,
+                muhash_trailer_sha256: "00".repeat(32),
+            }),
+            coinstats: CoinStatsArtifactV1 {
+                file: COINSTATS_FILE.to_owned(),
+                codec: COINSTATS_CODEC.to_owned(),
+                version: COINSTATS_VERSION,
+                bytes: coinstats_digest.bytes,
+                sha256: hex_encode(&coinstats_digest.sha256),
+                height: 0,
+                total_amount: 0,
+                bogo_size: 0,
+                tx_count: 0,
+                utxo_count: 0,
+                muhash: "00".repeat(32),
+            },
+            engine: Some(engine),
+        };
+        super::commit_publication(stage, &manifest)
+    }
+
+    fn current_generation(data_path: &Path) -> TestResult<u64> {
+        let current: CurrentV1 = sonic_rs::from_slice(&std::fs::read(
+            data_path.join(CHECKPOINT_ROOT).join(CURRENT_FILE),
+        )?)?;
+        Ok(current.generation)
+    }
+
+    #[test]
+    fn image_directory_sync_failure_preserves_published_current() -> TestResult {
+        let dir = tempdir()?;
+        let data_path = dir.path();
+        let data = cap_std::fs::Dir::open_ambient_dir(data_path, cap_std::ambient_authority())?;
+        let store = RocksDbStore::open(data_path.join("db"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Coins, b"image-sync-key", b"committed");
+        store.write(batch)?;
+        let first = publish_fixture(&data, data_path, &store)?;
+        assert_eq!(current_generation(data_path)?, first.generation);
+        let stage =
+            super::begin_publication_at(&data, CHECKPOINT_ROOT, CheckpointRetention::Replace)?;
+        store.arm_persist_fault(crate::PersistFault::FailSync);
+        assert!(matches!(
+            stage.checkpoint_store(data_path, CHECKPOINT_ROOT, &store),
+            Err(CheckpointError::Storage(crate::StorageError::Io(_)))
+        ));
+        drop(stage);
+        assert_eq!(current_generation(data_path)?, first.generation);
+        let published = publish_fixture(&data, data_path, &store)?;
+        assert_eq!(current_generation(data_path)?, published.generation);
+        let image = data_path
+            .join(CHECKPOINT_ROOT)
+            .join(generation_name(published.generation))
+            .join(STAGED_STORE_DIR);
+        let reopened = RocksDbStore::open(&image)?;
+        assert_eq!(
+            reopened.get(ColumnFamily::Coins, b"image-sync-key")?,
+            Some(b"committed".to_vec())
+        );
+        Ok(())
+    }
+}
