@@ -1664,6 +1664,7 @@ mod stale_tip_routing_tests {
         Ok(())
     }
 
+    // P2P-07, SYNC-04
     #[test]
     fn saturated_announcement_retries_on_next_drain_without_new_inventory() -> TestResult {
         use bitcoin_rs_p2p::connection::SharedOutboundBudget;
@@ -1722,6 +1723,7 @@ mod stale_tip_routing_tests {
         assert!(rx.try_recv().is_err());
     }
 
+    // P2P-07
     #[test]
     fn known_only_announcement_under_saturation_never_sends_after_release() {
         use bitcoin_rs_p2p::connection::SharedOutboundBudget;
@@ -1760,6 +1762,7 @@ mod stale_tip_routing_tests {
         assert!(sync.block_announcements.lock().is_empty());
     }
 
+    // P2P-07, SYNC-04
     #[test]
     fn saturated_announcement_is_discarded_for_a_replaced_session() {
         use bitcoin_rs_p2p::connection::SharedOutboundBudget;
