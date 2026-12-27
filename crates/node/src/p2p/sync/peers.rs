@@ -11,7 +11,8 @@ use crate::p2p::download_window::SyncPeer;
 use crate::p2p::download_window::SyncPeerSelection;
 use crate::p2p::download_window::configure_request_mode;
 use crate::p2p::download_window::{
-    BlockDownloadPolicy, peer_can_serve_height, serves_requested_height, statically_fanout_eligible,
+    BlockDownloadPolicy, BodySourceVerdict, classify_body_source, peer_can_serve_height,
+    statically_fanout_eligible,
 };
 use bitcoin_rs_chain::chain::BlockTree;
 use bitcoin_rs_chain::chain::ChainError;
@@ -446,6 +447,10 @@ impl BlockSync {
             network: self.chain.network(),
             requested_height: required_height,
         };
+        let in_ibd = policy.ibd.is_active(
+            bitcoin_rs_consensus::primitives::unix_time_secs(),
+            policy.network,
+        );
         let mut candidates: Vec<FanoutCandidate> = Vec::new();
         for peer in &frontier.usable_peers {
             let Some(active_height) = peer.capability() else {
@@ -459,7 +464,10 @@ impl BlockSync {
                     source: peer.source,
                     best_known_height: i32::try_from(active_height).unwrap_or(i32::MAX),
                 },
-                serves_bodies: serves_requested_height(&peer.info, &policy),
+                serves_bodies: matches!(
+                    classify_body_source(&peer.info, Some(active_height), required_height, in_ibd),
+                    BodySourceVerdict::ServesBodies
+                ),
                 fanout_eligible: statically_fanout_eligible(&peer.info, &policy),
                 soft_blocked: false,
             });

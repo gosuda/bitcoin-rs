@@ -95,28 +95,42 @@ pub(crate) struct BlockDownloadPolicy {
 }
 
 pub(crate) fn serves_requested_height(peer: &PeerInfo, policy: &BlockDownloadPolicy) -> bool {
-    let network = ServiceFlags::NETWORK.to_u64();
-    let witness = ServiceFlags::WITNESS.to_u64();
-    if peer.services & witness == 0 {
-        return false;
-    }
-    if peer.services & network != 0 {
-        return true;
-    }
-    if peer.services & ServiceFlags::NETWORK_LIMITED.to_u64() == 0 {
-        return false;
-    }
-    if policy.ibd.is_active(
+    let in_ibd = policy.ibd.is_active(
         bitcoin_rs_consensus::primitives::unix_time_secs(),
         policy.network,
-    ) {
-        return false;
+    );
+    matches!(
+        requested_height_verdict(peer, policy.requested_height, in_ibd),
+        BodySourceVerdict::ServesBodies
+    )
+}
+
+fn requested_height_verdict(
+    peer: &PeerInfo,
+    requested_height: u32,
+    in_ibd: bool,
+) -> BodySourceVerdict {
+    if peer.services & ServiceFlags::WITNESS.to_u64() == 0 {
+        return BodySourceVerdict::Blocked(BodySourceBlocker::MissingWitnessService);
     }
-    u32::try_from(peer.best_known_height).is_ok_and(|demonstrated| {
+    if peer.services & ServiceFlags::NETWORK.to_u64() != 0 {
+        return BodySourceVerdict::ServesBodies;
+    }
+    if peer.services & NETWORK_LIMITED == 0 {
+        return BodySourceVerdict::Blocked(BodySourceBlocker::NoBlockService);
+    }
+    if in_ibd {
+        return BodySourceVerdict::Blocked(BodySourceBlocker::LimitedPeerInInitialBlockDownload);
+    }
+    if u32::try_from(peer.best_known_height).is_ok_and(|demonstrated| {
         demonstrated
-            .checked_sub(policy.requested_height)
+            .checked_sub(requested_height)
             .is_some_and(|left_tip| left_tip < NODE_NETWORK_LIMITED_MIN_BLOCKS)
-    })
+    }) {
+        BodySourceVerdict::ServesBodies
+    } else {
+        BodySourceVerdict::Blocked(BodySourceBlocker::LimitedPeerOutOfRange)
+    }
 }
 
 #[must_use]
@@ -160,6 +174,59 @@ pub(crate) fn peer_can_serve_height(
     !limited_only
         || peer_height - required_height
             < NODE_NETWORK_LIMITED_MIN_BLOCKS - NODE_NETWORK_LIMITED_RACE_BUFFER
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BodySourceBlocker {
+    HeightUnavailable,
+    HeightBelowRequired,
+    NoBlockService,
+    LimitedPeerOutOfRange,
+    LimitedPeerInInitialBlockDownload,
+    MissingWitnessService,
+    LocalCapacityExhausted,
+}
+
+impl BodySourceBlocker {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::HeightUnavailable => "height_unavailable",
+            Self::HeightBelowRequired => "height_below_required",
+            Self::NoBlockService => "no_block_service",
+            Self::LimitedPeerOutOfRange => "limited_peer_out_of_range",
+            Self::LimitedPeerInInitialBlockDownload => "limited_peer_in_initial_block_download",
+            Self::MissingWitnessService => "missing_witness_service",
+            Self::LocalCapacityExhausted => "local_capacity_exhausted",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BodySourceVerdict {
+    ServesBodies,
+    Blocked(BodySourceBlocker),
+}
+
+pub(crate) fn classify_body_source(
+    peer: &PeerInfo,
+    peer_height: Option<u32>,
+    required_height: u32,
+    in_ibd: bool,
+) -> BodySourceVerdict {
+    if !peer_advertises_block_service(peer) {
+        return BodySourceVerdict::Blocked(BodySourceBlocker::NoBlockService);
+    }
+    let Some(peer_height) = peer_height else {
+        return BodySourceVerdict::Blocked(BodySourceBlocker::HeightUnavailable);
+    };
+    if !peer_can_serve_height(peer, peer_height, required_height) {
+        return BodySourceVerdict::Blocked(if required_height > peer_height {
+            BodySourceBlocker::HeightBelowRequired
+        } else {
+            BodySourceBlocker::LimitedPeerOutOfRange
+        });
+    }
+    requested_height_verdict(peer, required_height, in_ibd)
 }
 
 pub(crate) fn configure_request_mode(
