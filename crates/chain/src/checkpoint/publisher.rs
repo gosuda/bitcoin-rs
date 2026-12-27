@@ -39,6 +39,8 @@ fn retire_full_revalidation_marker(data_dir: &std::path::Path) -> Result<(), Che
 
 #[cfg(test)]
 thread_local! {
+    static FENCE_ACQUIRED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static FENCE_RELEASED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     static DISCONNECT_RETIREMENT_GATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static FULL_MARKER_RETIREMENT_GATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -165,6 +167,8 @@ impl CheckpointPublisher {
         shutdown: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> core::result::Result<CheckpointWrite, CheckpointError> {
         let exclusive_apply = self.admission.pause();
+        #[cfg(test)]
+        FENCE_ACQUIRED.set(Some(std::time::Instant::now()));
         let _publication = self.admission.publication.lock();
         if self.admission.is_closed() {
             return Err(CheckpointError::ClosedForRecovery);
@@ -288,6 +292,8 @@ impl CheckpointPublisher {
         let _exclusive_apply =
             if marker.is_none() && matches!(retirement, DisconnectRetirement::Ordinary) {
                 drop(exclusive_apply);
+                #[cfg(test)]
+                FENCE_RELEASED.set(Some(std::time::Instant::now()));
                 None
             } else {
                 Some(exclusive_apply)
@@ -328,6 +334,11 @@ impl CheckpointPublisher {
             retire_full_revalidation_marker(&self.data_dir)?;
         }
         self.durable_tip_height.store(tip.height, Ordering::Release);
+        #[cfg(test)]
+        if let Some(guard) = _exclusive_apply {
+            drop(guard);
+            FENCE_RELEASED.set(Some(std::time::Instant::now()));
+        }
         Ok(CheckpointWrite::Published { reference })
     }
 }
@@ -876,6 +887,7 @@ mod tests {
         Ok(())
     }
 
+    // RCV-14, RCV-15, SYNC-04
     #[test]
     fn failed_disconnect_retirement_retains_both_markers_until_recovery_publication() -> TestResult
     {
@@ -997,9 +1009,7 @@ mod tests {
         assert_eq!(witness.block_hash, restored.applied_tip.hash.to_string_be());
 
         fail_retirement.store(false, Ordering::SeqCst);
-        // Reopen seam: a fresh chain handle over the same store carries a
-        // fresh admission, unlike the chain admission closed above.
-        let reopened_chain = crate::test_fixtures::handles_with_store(
+        let chain_with_fresh_admission = crate::test_fixtures::handles_with_store(
             Network::Regtest,
             Arc::new(UtxoSet::new()),
             Arc::clone(&fixture.store),
@@ -1007,7 +1017,7 @@ mod tests {
         let reopened_publisher = publisher_with_undo_store(
             base_publisher,
             Arc::clone(&failing_store),
-            Arc::clone(&reopened_chain.admission),
+            Arc::clone(&chain_with_fresh_admission.admission),
         )?;
         let recovered = reopened_publisher.publish_recovered()?;
         assert!(matches!(recovered, CheckpointWrite::Published { .. }));
@@ -1016,6 +1026,7 @@ mod tests {
         Ok(())
     }
 
+    // RCV-14, SYNC-03
     #[test]
     fn ordinary_publication_holds_the_fence_for_capture_but_not_for_the_digest() -> TestResult {
         let fixture = rocks_chain(1)?;
@@ -1036,6 +1047,7 @@ mod tests {
         Ok(())
     }
 
+    // RCV-14, RCV-15, SYNC-03
     #[test]
     fn marker_retiring_publication_holds_the_fence_for_capture_and_the_digest() -> TestResult {
         let fixture = rocks_chain(1)?;
@@ -1375,23 +1387,19 @@ mod tests {
     struct FinishedRun {
         started_at: std::time::Instant,
         publisher_elapsed: Duration,
+        fence: Option<(std::time::Instant, std::time::Instant)>,
         result: Result<CheckpointWrite, CheckpointError>,
         records: Vec<SyncRecord>,
     }
 
     struct Run {
-        publisher: std::thread::JoinHandle<(
-            std::time::Instant,
-            Duration,
-            Result<CheckpointWrite, CheckpointError>,
-        )>,
+        publisher: std::thread::JoinHandle<FinishedRun>,
         capture_rx: mpsc::Receiver<WaiterBoundary>,
         digest_rx: mpsc::Receiver<WaiterBoundary>,
         disconnect_rx: mpsc::Receiver<Boundary>,
         full_marker_rx: mpsc::Receiver<Boundary>,
         capture_release_tx: mpsc::Sender<()>,
         digest_release_tx: mpsc::Sender<()>,
-        records: Arc<parking_lot::Mutex<Vec<SyncRecord>>>,
     }
 
     impl Run {
@@ -1426,17 +1434,9 @@ mod tests {
         fn finish(self) -> TestResult<FinishedRun> {
             let _ = self.capture_release_tx.send(());
             let _ = self.digest_release_tx.send(());
-            let (started_at, publisher_elapsed, result) = self
-                .publisher
+            self.publisher
                 .join()
-                .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))?;
-            let records = std::mem::take(&mut *self.records.lock());
-            Ok(FinishedRun {
-                started_at,
-                publisher_elapsed,
-                result,
-                records,
-            })
+                .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))
         }
     }
 
@@ -1484,7 +1484,15 @@ mod tests {
             ));
             let started_at = std::time::Instant::now();
             let result = publisher.publish();
-            (started_at, started_at.elapsed(), result)
+            FinishedRun {
+                started_at,
+                publisher_elapsed: started_at.elapsed(),
+                fence: super::FENCE_ACQUIRED
+                    .take()
+                    .zip(super::FENCE_RELEASED.take()),
+                result,
+                records: std::mem::take(&mut *records.lock()),
+            }
         });
         Ok(Run {
             publisher: publisher_handle,
@@ -1494,7 +1502,6 @@ mod tests {
             full_marker_rx,
             capture_release_tx,
             digest_release_tx,
-            records,
         })
     }
 
@@ -1857,19 +1864,19 @@ mod tests {
         let capture_elapsed = digest_at.saturating_duration_since(capture_at);
         let digest_elapsed = disconnect_at.saturating_duration_since(digest_at);
         let retirement_elapsed = full_marker_at.saturating_duration_since(disconnect_at);
-        let sync_segment_elapsed = capture_at.saturating_duration_since(sync_record.stamp.at);
-        let hold_elapsed = sync_segment_elapsed
-            + capture_elapsed
-            + if fence_at_digest {
-                digest_elapsed
-            } else {
-                Duration::ZERO
-            }
-            + if fence_at_disconnect_retirement {
-                retirement_elapsed
-            } else {
-                Duration::ZERO
-            };
+        let (acquired_at, released_at) = finished
+            .fence
+            .ok_or(TestError::Missing("published apply fence interval"))?;
+        if acquired_at > sync_record.stamp.at
+            || released_at < capture_at
+            || (marker_present && released_at < full_marker_at)
+            || (!marker_present && released_at > digest_at)
+        {
+            return Err(TestError::Missing(
+                "apply fence release outside publication phase",
+            ));
+        }
+        let hold_elapsed = released_at.duration_since(acquired_at);
         Ok(MeasuredTrial {
             fence_at_sync: sync_record.fence_held,
             fence_at_flush_index: flush_record.fence_held,
@@ -1927,6 +1934,7 @@ mod tests {
         sum_squared_deviations / count
     }
 
+    // RCV-14, RCV-15, SYNC-03
     #[test]
     fn checkpoint_fence_hold_follows_virtual_capture_and_digest_boundaries() -> TestResult {
         let fixture = rocks_chain(1)?;
@@ -2036,6 +2044,7 @@ mod tests {
         assert!(!fixture.data_dir.join(FULL_REVALIDATION_MARKER).exists());
         Ok(())
     }
+    // RCV-14, RCV-15, SYNC-03
     #[test]
     #[ignore = "S10 matched timing measurement; run explicitly"]
     fn checkpoint_fence_timing_measurement() -> TestResult {
@@ -2116,7 +2125,7 @@ mod tests {
             );
         }
         println!(
-            "S10 measured phases: sync_call measures the flat-file block store sync and flush_index_call measures the RocksDB body index flush; capture_gate_to_digest_gate spans the capture gate to the digest gate over the real RocksDB store; digest_gate_to_disconnect_retirement includes the engine digest, manifest commit and witness write; waits are admission enter waits from attempt stamp to acquisition stamp for waiters spawned at the capture and digest gates; hold sums the sync-to-capture and capture segments plus the digest and retirement segments only when the fence is held at their start; pause_publication_mutex_wait spans publisher start to the sync stamp and includes pause, publication lock acquisition and pre-sync checks; no wall-time bound is asserted"
+            "S10 measured phases: sync_call measures the flat-file block store sync and flush_index_call measures the RocksDB body index flush; capture_gate_to_digest_gate spans the capture gate to the digest gate over the real RocksDB store; digest_gate_to_disconnect_retirement includes the engine digest, manifest commit and witness write; waits are admission enter waits from attempt stamp to acquisition stamp for waiters spawned at the capture and digest gates; hold measures exclusive apply acquisition through release, including full-marker removal and directory sync when retiring a marker; pause_publication_mutex_wait spans publisher start to the sync stamp and includes pause, publication lock acquisition and pre-sync checks; no wall-time bound is asserted"
         );
         Ok(())
     }
