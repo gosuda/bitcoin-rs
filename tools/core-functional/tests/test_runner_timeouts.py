@@ -215,7 +215,12 @@ class AttemptIsolationTests(unittest.TestCase):
             ")\n"
             "node0 = Path(cachedir) / 'node0'\n"
             "node0.mkdir(parents=True, exist_ok=True)\n"
-            "(node0 / 'complete.txt').write_text('complete\\n', encoding='utf-8')\n"
+            # Priming is locked, but cases from a prior attempt can already be reading.
+            "marker = node0 / 'complete.txt'\n"
+            "if marker.exists():\n"
+            "    sys.exit(0 if marker.read_bytes() == b'complete\\n' else 9)\n"
+            "with marker.open('xb') as stream:\n"
+            "    stream.write(b'complete\\n')\n"
         )
 
     @staticmethod
@@ -499,42 +504,58 @@ class AttemptIsolationTests(unittest.TestCase):
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            dest, template = self._write_dest(root, self._success_cache_body())
-            base = root / "results"
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                futures = [
-                    executor.submit(self._invoke, dest, base, template)
-                    for _ in range(2)
-                ]
-                procs = [future.result() for future in futures]
-            for proc in procs:
-                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-            self.assertTrue(
-                (base / "cache" / "node0" / "complete.txt").exists()
+            self._check_concurrent_attempts(Path(tmp) / "results")
+
+    def test_concurrent_attempts_reuse_warm_cache_without_rewriting_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "results"
+            marker = base / "cache" / "node0" / "complete.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_bytes(b"complete\n")
+            # Backdating exposes even a same-content rewrite on a coarse clock.
+            os.utime(marker, (1, 1))
+            original_mtime = marker.stat().st_mtime_ns
+            self._check_concurrent_attempts(base)
+            self.assertEqual(marker.stat().st_mtime_ns, original_mtime)
+
+    def _check_concurrent_attempts(self, base: Path) -> None:
+        dest, template = self._write_dest(base.parent, self._success_cache_body())
+        marker = base / "cache" / "node0" / "complete.txt"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(self._invoke, dest, base, template)
+                for _ in range(2)
+            ]
+            procs = [future.result() for future in futures]
+        reports = self._reports(base)
+        loaded = [self._load(path) for path in reports]
+        outcomes = [
+            [
+                (case["name"], case["status"], case["exit_code"], case["timeout"])
+                for case in report["tests"]
+            ]
+            for report in loaded
+        ]
+        complete = marker.is_file() and marker.read_bytes() == b"complete\n"
+        details = f"cache complete={complete}; (name, status, exit, timeout)={outcomes}"
+        for proc in procs:
+            self.assertEqual(proc.returncode, 0, details)
+        self.assertTrue(marker.exists(), details)
+        self.assertTrue(complete, details)
+        self.assertEqual(self._staging_leftovers(base), [])
+        self.assertEqual(len(reports), 2, details)
+        self.assertEqual(len({path.parent for path in reports}), 2)
+        attempt_ids = {report["attempt_id"] for report in loaded}
+        self.assertEqual(len(attempt_ids), 2)
+        for path, report in zip(reports, loaded):
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["totals"]["pass"], 2)
+            self.assertEqual(
+                Path(report["results_dir"]).resolve(), path.parent.resolve()
             )
             self.assertEqual(
-                (base / "cache" / "node0" / "complete.txt").read_text(
-                    encoding="utf-8"
-                ),
-                "complete\n",
+                report["shared_cache_dir"], str(base.resolve() / "cache")
             )
-            self.assertEqual(self._staging_leftovers(base), [])
-            reports = self._reports(base)
-            self.assertEqual(len(reports), 2)
-            self.assertEqual(len({path.parent for path in reports}), 2)
-            loaded = [self._load(path) for path in reports]
-            attempt_ids = {report["attempt_id"] for report in loaded}
-            self.assertEqual(len(attempt_ids), 2)
-            for path, report in zip(reports, loaded):
-                self.assertEqual(report["status"], "PASS")
-                self.assertEqual(report["totals"]["pass"], 2)
-                self.assertEqual(
-                    Path(report["results_dir"]).resolve(), path.parent.resolve()
-                )
-                self.assertEqual(
-                    report["shared_cache_dir"], str(base.resolve() / "cache")
-                )
 
     def test_failed_fresh_build_leaves_no_shared_node0_then_clean_attempt_succeeds(
         self,
@@ -564,7 +585,7 @@ class AttemptIsolationTests(unittest.TestCase):
             proc = self._invoke(
                 dest, base, template, tests=("alpha",), jobs=1, timeout=10
             )
-            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
             self.assertFalse((base / "cache" / "node0").exists())
             self.assertEqual(seed_path.read_bytes(), b"keep\n")
             self.assertEqual(self._staging_leftovers(base), [])
@@ -575,11 +596,16 @@ class AttemptIsolationTests(unittest.TestCase):
             failed = self._load(prior_path)
             self.assertEqual(len(failed["tests"]), 1)
             record = failed["tests"][0]
-            self.assertEqual(record["name"], "alpha")
+            self.assertEqual(record["name"], "create_cache")
             self.assertEqual(record["status"], "FAIL")
-            self.assertEqual(record["exit_code"], 9)
+            self.assertEqual(record["exit_code"], 3)
+            self.assertEqual(record["stderr_tail"], "cache boom")
             self.assertFalse(record["timeout"])
-            self.assertTrue((prior_path.parent / "private-cache").is_dir())
+            self.assertFalse((prior_path.parent / "private-cache").exists())
+            self.assertIn(
+                "| create_cache | FAIL |",
+                (prior_path.parent / "report.md").read_text(encoding="utf-8"),
+            )
 
             (dest / "test" / "functional" / "create_cache.py").write_text(
                 self._success_cache_body(), encoding="utf-8"
@@ -649,6 +675,32 @@ class AttemptIsolationTests(unittest.TestCase):
             self.assertFalse((base / "cache" / "node0").exists())
             self.assertEqual(self._staging_leftovers(base), [])
 
+    @staticmethod
+    def _write_clean_case(dest: Path) -> None:
+        (dest / "test" / "functional" / "clean.py").write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "class BitcoinTestFramework:\n"
+            "    setup_clean_chain = False\n"
+            "class CleanCase(BitcoinTestFramework):\n"
+            "    def set_test_params(self):\n"
+            "        self.num_nodes = 1\n"
+            "        self.setup_clean_chain = True\n"
+            "case = CleanCase()\n"
+            "case.set_test_params()\n"
+            "assert case.setup_clean_chain\n"
+            "Path(__file__).with_suffix('.ran').touch()\n"
+            "cachedir = next(\n"
+            "    arg.split('=', 1)[1]\n"
+            "    for arg in sys.argv\n"
+            "    if arg.startswith('--cachedir=')\n"
+            ")\n"
+            "if (Path(cachedir) / 'node0').exists():\n"
+            "    sys.exit(9)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
     def test_standalone_clean_chain_runs_when_cache_creation_fails(
         self,
     ) -> None:
@@ -656,19 +708,7 @@ class AttemptIsolationTests(unittest.TestCase):
             root = Path(tmp)
             dest, template = self._write_dest(root, self._success_cache_body())
             base = root / "results"
-            (dest / "test" / "functional" / "clean.py").write_text(
-                "import sys\n"
-                "from pathlib import Path\n"
-                "cachedir = next(\n"
-                "    arg.split('=', 1)[1]\n"
-                "    for arg in sys.argv\n"
-                "    if arg.startswith('--cachedir=')\n"
-                ")\n"
-                "if (Path(cachedir) / 'node0').exists():\n"
-                "    sys.exit(9)\n"
-                "sys.exit(0)\n",
-                encoding="utf-8",
-            )
+            self._write_clean_case(dest)
             (dest / "test" / "functional" / "create_cache.py").write_text(
                 "import sys\n"
                 "from pathlib import Path\n"
@@ -697,6 +737,7 @@ class AttemptIsolationTests(unittest.TestCase):
             self.assertEqual(len(report["tests"]), 1)
             record = report["tests"][0]
             self.assertEqual(record["name"], "clean")
+            self.assertTrue((dest / "test" / "functional" / "clean.ran").is_file())
             self.assertEqual(record["status"], "PASS")
             self.assertEqual(record["exit_code"], 0)
             self.assertFalse((base / "cache" / "node0").exists())
@@ -705,6 +746,101 @@ class AttemptIsolationTests(unittest.TestCase):
             private_cache = reports[0].parent / "private-cache"
             self.assertTrue(private_cache.is_dir())
             self.assertFalse((private_cache / "node0").exists())
+
+    def test_bad_cache_setup_blocks_even_a_clean_case_and_writes_both_reports(self) -> None:
+        for failure in ("cache file", "node0 loop", "missing builder", "no node0", "warm failure", "timeout"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dest, template = self._write_dest(root, "raise SystemExit(3)\n")
+                self._write_clean_case(dest)
+                functional = dest / "test" / "functional"
+                builder = functional / "create_cache.py"
+                base = root / "results"
+                cache = base / "cache"
+                base.mkdir()
+                if failure == "cache file":
+                    cache.write_bytes(b"not a directory")
+                elif failure == "node0 loop":
+                    cache.mkdir()
+                    (cache / "node0").symlink_to("node0")
+                elif failure == "missing builder":
+                    builder.unlink()
+                elif failure == "no node0":
+                    builder.write_text("raise SystemExit(0)\n", encoding="utf-8")
+                elif failure == "warm failure":
+                    (cache / "node0").mkdir(parents=True)
+                elif failure == "timeout":
+                    builder.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+                proc = self._invoke(dest, base, template, tests=("clean",), jobs=1, timeout=2)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertFalse((functional / "clean.ran").exists())
+                (path,) = base.glob("attempt-*/report.json")
+                report = self._load(path)
+                self.assertEqual(report["status"], "FAIL")
+                self.assertTrue(report["error"])
+                (record,) = report["tests"]
+                self.assertEqual(record["name"], "create_cache")
+                self.assertEqual(record["status"], "FAIL")
+                self.assertEqual(record["timeout"], failure == "timeout")
+                markdown = path.with_name("report.md").read_text(encoding="utf-8")
+                self.assertIn(report["error"], markdown)
+                self.assertIn("| create_cache | FAIL", markdown)
+                self.assertFalse((path.parent / "private-cache").exists())
+                if failure in ("cache file", "node0 loop"):
+                    self.assertIn(str(cache), report["error"])
+                    self.assertIsNone(record["exit_code"])
+                if failure == "warm failure":
+                    self.assertEqual(proc.returncode, 3)
+                if failure == "timeout":
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIn("FAIL (timeout)", markdown)
+
+    def test_failed_cold_builder_never_lets_cached_or_uncertain_cases_rebuild(self) -> None:
+        declarations = {
+            "cached": "self.setup_clean_chain = False",
+            "unknown": "self.num_nodes = 1",
+            "conditional": "if False:\n            self.setup_clean_chain = True",
+            "overridden": "self.setup_clean_chain = True\n        self.setup_clean_chain = False",
+            "dynamic": "self.setup_clean_chain = bool(0)",
+            "early return": "return\n        self.setup_clean_chain = True",
+            "indirect override": "self.setup_clean_chain = True\n        setattr(self, 'setup_clean_chain', False)",
+        }
+        for label, params in declarations.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dest, template = self._write_dest(root, "raise SystemExit(3)\n")
+                functional = dest / "test" / "functional"
+                (functional / "cached.py").write_text(
+                    "from pathlib import Path\n"
+                    "Path(__file__).with_suffix('.ran').touch()\n"
+                    "class BitcoinTestFramework:\n"
+                    "    setup_clean_chain = False\n"
+                    "class CachedCase(BitcoinTestFramework):\n"
+                    "    def set_test_params(self):\n"
+                    f"        {params}\n"
+                    "CachedCase().set_test_params()\n"
+                    + self._success_cache_body(),
+                    encoding="utf-8",
+                )
+                base = root / "results"
+                proc = self._invoke(dest, base, template, tests=("cached",), jobs=1)
+                self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
+                self.assertFalse((functional / "cached.ran").exists())
+                (path,) = base.glob("attempt-*/report.json")
+                report = self._load(path)
+                self.assertEqual(report["status"], "FAIL")
+                (record,) = report["tests"]
+                self.assertEqual(record["name"], "create_cache")
+                self.assertEqual(record["status"], "FAIL")
+                self.assertEqual(record["exit_code"], 3)
+                self.assertFalse(record["timeout"])
+                self.assertIn(
+                    "| create_cache | FAIL |",
+                    path.with_name("report.md").read_text(encoding="utf-8"),
+                )
+                self.assertFalse((path.parent / "private-cache").exists())
+                self.assertFalse((base / "cache" / "node0").exists())
 
     def test_cold_build_stages_inside_precreated_cache_and_publishes(
         self,

@@ -20,25 +20,23 @@ when node0 exists, while the runner itself never deletes or replaces
 shared-cache contents, so pre-existing seeds survive success, failure,
 and timeout. A failed or timed-out build removes only its private
 staging tree, so a bare partial node0 never enters the shared cache and
-existing cache data survives. A failed (not timed-out) prime in a
-single-test run with no shared node0 falls back to an empty private
-cache under the attempt directory, which clean-chain tests ignore and
-which cached-chain tests fail against themselves because the cached
-chain they expect is absent; timeouts and multi-test runs instead keep
-the create_cache gate, so no test runs after a timed-out prime or a
-failed prime with more than one test.
+existing cache data survives. Only a nonzero exit from a cold cache
+builder can allow one explicitly clean-chain test to run against an
+empty attempt-local cache. Timeouts, setup errors, and unknown or
+cached-chain cases keep the create_cache failure and run no tests.
 
 Each test runs as its own process-group leader and a timeout kills the whole
 group: a timed-out framework process leaves its node processes running
 (SIGTERM to the python parent never runs its cleanup), and those orphans hold
-RPC/p2p ports for the rest of the parallel run. Cancellation likewise
-stops and reaps only the owned child group, before any staging cleanup
-runs, and then re-raises KeyboardInterrupt.
+RPC/p2p ports for the rest of the parallel run. Interrupting cache creation
+stops the builder's process group and reaps the builder before staging
+cleanup. This does not cancel tests running in worker threads.
 
 Each invocation gets a new child under the results parent and only the cache is shared.
 """
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import datetime
@@ -48,6 +46,7 @@ import os
 import pathlib
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,6 +81,7 @@ class PrimeOutcome(NamedTuple):
     message: str
     stdout_tail: str | None = None
     stderr_tail: str | None = None
+    cold_build_failed: bool = False
 
 
 def parse_args() -> argparse.Namespace:
@@ -222,13 +222,28 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
     return outcome
 
 
+def _existing_cache(node0: pathlib.Path) -> bool:
+    try:
+        entry = node0.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(entry.st_mode):
+        entry = node0.stat()
+    if not stat.S_ISDIR(entry.st_mode):
+        raise NotADirectoryError(f"not a cache directory: {node0}")
+    return True
+
+
 def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
     """Publish a privately built node0 only on success, with the cache lock held."""
     cache_dir = pathlib.Path(args.cache_dir)
     shared_node0 = cache_dir / "node0"
-    preexisting = shared_node0.exists()
     cache_dir.mkdir(parents=True, exist_ok=True)
+    preexisting = _existing_cache(shared_node0)
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
+    builder = test_dir / "create_cache.py"
+    if not stat.S_ISREG(builder.stat().st_mode) or not os.access(builder, os.R_OK):
+        raise OSError(f"not a readable cache builder: {builder}")
     results_dir = pathlib.Path(args.results_dir).resolve()
     scratch = results_dir / "cache-create"
     if scratch.exists():
@@ -244,7 +259,7 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
         build_cache = cache_dir if staging_root is None else pathlib.Path(staging_root) / "cache"
         build_cache.mkdir(parents=True, exist_ok=True)
         command = [
-            sys.executable, str(test_dir / "create_cache.py"),
+            sys.executable, str(builder),
             f"--configfile={pathlib.Path(args.config).resolve()}",
             f"--tmpdir={scratch}",
             f"--cachedir={build_cache}",
@@ -255,7 +270,11 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
         if timed_out:
             return PrimeOutcome(PrimeStatus.TIMEOUT, exit_code, f"create_cache.py timed out after {args.timeout}s; aborting before any test run", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
         if exit_code != 0:
-            return PrimeOutcome(PrimeStatus.FAILED, exit_code, f"create_cache.py failed (exit {exit_code})", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+            return PrimeOutcome(
+                PrimeStatus.FAILED, exit_code, f"create_cache.py failed (exit {exit_code})",
+                stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+                cold_build_failed=not preexisting,
+            )
         if not (build_cache / "node0").is_dir():
             return PrimeOutcome(PrimeStatus.FAILED, None, "create_cache.py succeeded but did not produce node0; refusing to publish an incomplete shared cache", stdout_tail=stdout_tail, stderr_tail=stderr_tail)
         if staging_root is not None:
@@ -263,6 +282,62 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
             os.rename(build_cache / "node0", shared_node0)
         print(f"cache ready in {time.monotonic() - started:.1f}s", flush=True)
         return PrimeOutcome(PrimeStatus.SUCCESS, 0, "")
+
+
+def _clean_chain_parameter(test: ast.ClassDef) -> ast.Attribute | None:
+    methods = [
+        node for node in test.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "set_test_params"
+    ]
+    match methods:
+        case [ast.FunctionDef(decorator_list=[], args=ast.arguments(args=[ast.arg(arg="self")])) as params]:
+            statements = params.body
+        case _:
+            return None
+
+    declaration = None
+    for statement in statements:
+        match statement:
+            case ast.Assign(
+                targets=[ast.Attribute(value=ast.Name(id="self"), attr="setup_clean_chain") as target],
+                value=ast.Constant(value=True),
+            ):
+                declaration = target
+            case ast.Assign(
+                targets=[ast.Attribute(value=ast.Name(id="self"), attr=attr)],
+                value=ast.Constant(),
+            ) if not attr.startswith("__") and attr != "setup_clean_chain":
+                continue
+            case _:
+                return None
+    return declaration
+
+
+def _declares_clean_chain(script: pathlib.Path) -> bool:
+    try:
+        module = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
+    except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError):
+        return False
+
+    classes = [node for node in ast.walk(module) if isinstance(node, ast.ClassDef) and node.bases]
+    match classes:
+        case [ast.ClassDef(bases=[ast.Name(id="BitcoinTestFramework")], keywords=[], decorator_list=[]) as test] if test in module.body:
+            declaration = _clean_chain_parameter(test)
+        case _:
+            return False
+    if declaration is None:
+        return False
+    for node in ast.walk(module):
+        match node:
+            case ast.Attribute(attr="setup_clean_chain", ctx=ast.Store() | ast.Del()) if node is not declaration:
+                return False
+            case ast.Constant(value="setup_clean_chain") | ast.Name(id="set_test_params", ctx=ast.Store()):
+                return False
+            case ast.FunctionDef(name="setup_chain") | ast.Attribute(attr="set_test_params", ctx=ast.Store()):
+                return False
+            case ast.Call(func=ast.Attribute(attr="main", value=ast.Call(func=ast.Name(id=name)))) if name != test.name:
+                return False
+    return True
 
 
 def failure_record(name: str, duration_secs: float, outcome: PrimeOutcome) -> CaseResult:
@@ -336,6 +411,20 @@ def publish_report(args: argparse.Namespace, env: dict[str, str], records: list[
     return counts["FAIL"]
 
 
+def _case_cache(args: argparse.Namespace, outcome: PrimeOutcome) -> pathlib.Path | None:
+    if outcome.status is PrimeStatus.SUCCESS:
+        return args.cache_dir
+    if not outcome.cold_build_failed or len(args.tests) != 1:
+        return None
+    script = pathlib.Path(args.dest) / "test" / "functional" / f"{args.tests[0]}.py"
+    if not _declares_clean_chain(script):
+        return None
+    private_cache = pathlib.Path(args.results_dir) / "private-cache"
+    private_cache.mkdir()
+    print(f"cache priming failed; using private cache for clean-chain test: {private_cache}", flush=True)
+    return private_cache
+
+
 def main() -> int:
     args = parse_args()
     started = time.monotonic()
@@ -372,23 +461,15 @@ def main() -> int:
 
     cache_started = time.monotonic()
     outcome = prime_cache(args, env)
-    effective_cache_dir = args.cache_dir
-    if outcome.status is not PrimeStatus.SUCCESS:
-        if (
-            outcome.status is PrimeStatus.FAILED
-            and len(args.tests) == 1
-            and not (pathlib.Path(args.cache_dir) / "node0").exists()
-        ):
-            effective_cache_dir = results_dir / "private-cache"
-            effective_cache_dir.mkdir(parents=True, exist_ok=True)
-            print(
-                f"cache priming failed; using private cache for single test: {effective_cache_dir}",
-                flush=True,
-            )
-        else:
-            record = failure_record("create_cache", time.monotonic() - cache_started, outcome)
-            publish_report(args, env, [record], started, error=outcome.message)
-            return 2 if outcome.status is PrimeStatus.TIMEOUT else (outcome.exit_code if outcome.exit_code else 1)
+    try:
+        effective_cache_dir = _case_cache(args, outcome)
+    except OSError as exc:
+        outcome = outcome._replace(message=f"{outcome.message}; private cache setup failed: {exc}")
+        effective_cache_dir = None
+    if effective_cache_dir is None:
+        record = failure_record("create_cache", time.monotonic() - cache_started, outcome)
+        publish_report(args, env, [record], started, error=outcome.message)
+        return 2 if outcome.status is PrimeStatus.TIMEOUT else (outcome.exit_code or 1)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = {pool.submit(run_one, test, args, env, effective_cache_dir): test for test in args.tests}
