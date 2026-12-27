@@ -1731,6 +1731,7 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-04
     #[test]
     fn expiring_another_owner_preserves_healthy_ownership_and_staged_successor() -> TestResult {
         struct Snapshot {
@@ -1741,6 +1742,9 @@ mod tests {
             successor_requests: usize,
             healthy_connected: bool,
             healthy_cooling_down: bool,
+            tail_requested_from_owner: bool,
+            tail_owner_is_other: bool,
+            tail_owner_is_live_replacement: bool,
         }
         let run = |expire_other: bool| -> Result<Snapshot, TestError> {
             let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(3)?;
@@ -1794,11 +1798,13 @@ mod tests {
             sync.drain_inbound_blocks();
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(2));
             sync.tick();
-            let mut after_resume = drain_getdata_items(&healthy_rx);
-            after_resume.extend(drain_getdata_items(&other_rx));
-            after_resume.extend(drain_getdata_items(&spare_rx));
-            let successor_requests = after_resume
+            let healthy_items = drain_getdata_items(&healthy_rx);
+            let other_items = drain_getdata_items(&other_rx);
+            let spare_items = drain_getdata_items(&spare_rx);
+            let successor_requests = healthy_items
                 .iter()
+                .chain(other_items.iter())
+                .chain(spare_items.iter())
                 .filter(|item| {
                     **item
                         == Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(
@@ -1806,17 +1812,30 @@ mod tests {
                         ))
                 })
                 .count();
+            let tail_inv = Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(
+                *blocks[2].block_hash().as_bytes(),
+            ));
             let owner2 = sync.scheduler.lock().window.pending_owner(&hash(2));
-            let deliver_source = match owner2 {
-                Some(owner) => owner,
-                None => {
-                    assert_eq!(
-                        sync.fetch_block_from_peer(hash(2), spare.connection_id().get()),
-                        Ok(())
-                    );
-                    spare
+            let tail_requested_from_owner = match owner2 {
+                Some(owner) if owner == healthy => healthy_items
+                    .iter()
+                    .filter(|item| **item == tail_inv)
+                    .count(),
+                Some(owner) if owner == spare => {
+                    spare_items.iter().filter(|item| **item == tail_inv).count()
                 }
-            };
+                Some(owner) if owner == other => {
+                    other_items.iter().filter(|item| **item == tail_inv).count()
+                }
+                _ => 0,
+            } > 0;
+            let tail_owner_is_other = owner2 == Some(other);
+            let tail_owner_is_live_replacement = owner2.is_some_and(|owner| {
+                (owner == healthy || owner == spare) && peers.is_current(owner)
+            });
+            let deliver_source = owner2.ok_or(
+                "the scheduler must reassign the abandoned hash to a live peer before delivery",
+            )?;
             let mut tail = bitcoin_rs_p2p::InboundBlock::from_local(blocks[2].clone());
             tail.source = Some(deliver_source);
             blocks_tx.send(tail)?;
@@ -1835,6 +1854,9 @@ mod tests {
                     .lock()
                     .window
                     .peer_in_staller_cooldown(healthy, Instant::now()),
+                tail_requested_from_owner,
+                tail_owner_is_other,
+                tail_owner_is_live_replacement,
             })
         };
         let control = run(false)?;
@@ -1847,6 +1869,10 @@ mod tests {
         assert!(control.tip_hash.is_some());
         assert_eq!(control.successor_requests, 0);
         assert_eq!(expired.successor_requests, 0);
+        assert!(control.tail_owner_is_other && !expired.tail_owner_is_other);
+        assert!(!control.tail_owner_is_live_replacement);
+        assert!(expired.tail_owner_is_live_replacement);
+        assert!(!control.tail_requested_from_owner && expired.tail_requested_from_owner);
         assert!(control.healthy_connected && expired.healthy_connected);
         assert!(!control.healthy_cooling_down && !expired.healthy_cooling_down);
         Ok(())
