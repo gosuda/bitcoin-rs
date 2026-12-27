@@ -2326,6 +2326,89 @@ mod tests {
     }
 
     #[test]
+    fn gettxout_and_getutxos_checkmempool_agree_on_a_stable_generation() {
+        use bitcoin_rs_consensus::primitives::{Amount, Script, TxOut};
+        let ctx = Arc::new(Context::new());
+        let txid = bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[0x42; 32]));
+        let mut changes = bitcoin_rs_storage::utxo::contract::BlockChanges::default();
+        changes.add(bitcoin_rs_storage::utxo::contract::UtxoAdd::new(
+            OutPoint::new(txid, 0),
+            TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            },
+            false,
+            0,
+        ));
+        ctx.populate_fixture_coins(&changes)
+            .expect("fund fixture coin");
+        let a = tip_snapshot(10, 0xaa, 100);
+        ctx.chain.applied_tip.store(Some(Arc::clone(&a)));
+        let rpc =
+            crate::handlers::tx::gettxout(&ctx, &sonic_rs::json!([txid.to_string(), 0_u64, true]))
+                .expect("rpc gettxout");
+        assert!(
+            !rpc.is_null(),
+            "rpc must report the funded coin, got {rpc:?}"
+        );
+        assert_eq!(rpc.get("confirmations"), Some(&sonic_rs::json!(11)));
+        assert_eq!(
+            rpc.get("bestblock"),
+            Some(&sonic_rs::json!(a.hash.to_string()))
+        );
+        let rpc_plain =
+            crate::handlers::tx::gettxout(&ctx, &sonic_rs::json!([txid.to_string(), 0_u64, false]))
+                .expect("rpc plain gettxout");
+        assert_eq!(rpc_plain, rpc);
+        let response = route(
+            &ctx,
+            &format!("/rest/getutxos/checkmempool/{txid}-0.json"),
+            "",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        let value: Value = sonic_rs::from_slice(&response.body).expect("getutxos JSON");
+        assert_eq!(value.get("chainHeight").and_then(Value::as_u64), Some(10));
+        assert_eq!(
+            value.get("chaintipHash").and_then(Value::as_str),
+            Some(a.hash.to_string_be().as_str())
+        );
+        assert_eq!(value.get("bitmap").and_then(Value::as_str), Some("1"));
+        let utxos = value
+            .get("utxos")
+            .and_then(Value::as_array)
+            .expect("utxos array");
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(
+            utxos[0].get("value"),
+            rpc.get("value"),
+            "REST and RPC must agree on the stable coin value"
+        );
+        let unknown = bitcoin_rs_consensus::primitives::Txid(Hash256::from_le_bytes(&[0x99; 32]));
+        let rpc_unknown = crate::handlers::tx::gettxout(
+            &ctx,
+            &sonic_rs::json!([unknown.to_string(), 0_u64, true]),
+        )
+        .expect("rpc unknown");
+        assert!(rpc_unknown.is_null());
+        let response = route(
+            &ctx,
+            &format!("/rest/getutxos/checkmempool/{unknown}-0.json"),
+            "",
+            true,
+        );
+        assert_eq!(response.status, 200);
+        let value: Value = sonic_rs::from_slice(&response.body).expect("getutxos JSON");
+        assert_eq!(value.get("bitmap").and_then(Value::as_str), Some("0"));
+        assert!(
+            value
+                .get("utxos")
+                .and_then(Value::as_array)
+                .is_some_and(|coins| coins.is_empty())
+        );
+    }
+
+    #[test]
     fn spenttxouts_genesis_json_ends_with_core_newline() {
         let ctx = Arc::new(Context::new());
         let hash = ctx.chain.chain_network.genesis_block_hash();
