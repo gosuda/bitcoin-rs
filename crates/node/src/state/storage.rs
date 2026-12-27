@@ -425,11 +425,19 @@ impl<S: KvStore> NodePruneService<S> {
                 let applied_tip_height =
                     tip.ok_or_else(|| PruneServiceError::failed("applied tip is unavailable"))?;
                 let height = match selection {
-                    PruneSelection::Manual(requested_height) => self
-                        .heights
-                        .lock()
-                        .requested
-                        .map_or(requested_height, |standing| standing.max(requested_height)),
+                    PruneSelection::Manual(requested_height) => {
+                        let published = self.heights.lock().requested;
+                        let stored = bitcoin_rs_storage::pruning::load_pruneheight(&*self.store)
+                            .map_err(|error| PruneServiceError::failed(error.to_string()))?;
+                        if stored > published {
+                            self.retention
+                                .reclaim_pruned_flat_block_files(&*self.store, &self.block_files)
+                                .map_err(|error| PruneServiceError::failed(error.to_string()))?;
+                        }
+                        published
+                            .max(stored)
+                            .map_or(requested_height, |standing| standing.max(requested_height))
+                    }
                     PruneSelection::Automatic(selected_height) => selected_height,
                 };
                 let durable_tip_height = self.durable_tip_height.load(Ordering::Acquire);
@@ -696,6 +704,70 @@ mod prune {
                 .is_none(),
             "automatic pass must still prune over-target bodies past a stuck orphan"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lower_manual_retry_recovers_an_unpublished_request_and_its_rotated_file()
+    -> Result<(), TestError> {
+        use bitcoin_rs_storage::ColumnFamily::UtxoMeta;
+        use bitcoin_rs_storage::pruning::BLOCK_DATA_CF;
+
+        let dir = tempfile::tempdir()?;
+        let authority = prune_authority(dir.path())?;
+        let data_dir = dir.path().join("node");
+        std::fs::create_dir_all(data_dir.join("chainstate"))?;
+        let store = Arc::new(bitcoin_rs_storage::RocksDbStore::open_with_cache(
+            data_dir.join("chainstate"),
+            0,
+        )?);
+        let blocks = data_dir.join("blocks");
+        std::fs::create_dir_all(&blocks)?;
+        let rotated = blocks.join("blk00000.dat");
+        let current = blocks.join("blk00001.dat");
+        std::fs::write(&rotated, b"pruned-flat-file")?;
+        std::fs::write(&current, b"")?;
+        let block_files = Arc::new(FlatFileBlockStore::open(&data_dir)?);
+        let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::new());
+        let service = NodePruneService::new(
+            Arc::clone(&store),
+            block_files,
+            authority.chainstate(),
+            Arc::new(AtomicU32::new(400)),
+            Arc::clone(&retention),
+        )?;
+
+        let file_key = bitcoin_rs_storage::block_file_max_height_key(0);
+        {
+            let barrier = authority.stable_read();
+            let _transition = barrier.lock();
+            let mut unpublished_prune = store.new_batch();
+            unpublished_prune.put(UtxoMeta, b"node:pruneheight", &100_u32.to_be_bytes());
+            unpublished_prune.put(UtxoMeta, b"node:prune_executed", &91_u32.to_be_bytes());
+            unpublished_prune.put(
+                BLOCK_DATA_CF,
+                &file_key,
+                &bitcoin_rs_storage::encode_block_file_max_height(90),
+            );
+            store.write(unpublished_prune)?;
+        }
+        assert_eq!(service.status().pruneheight, None);
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(rotated.try_exists()?);
+
+        for lower in [50, 20] {
+            let result = service
+                .prune_to_height(lower)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            assert_eq!(result.pruneheight, 100);
+            assert_eq!(service.status().pruneheight, Some(100));
+            assert_eq!(load_pruneheight(&*store)?, Some(100));
+            assert_eq!(retention.pruned_below(), 91);
+            assert_eq!(ExecutedFrontier::reconstruct(&*store)?.height(), 91);
+            assert!(!rotated.try_exists()?);
+            assert!(store.get(BLOCK_DATA_CF, &file_key)?.is_none());
+            assert!(current.try_exists()?);
+        }
         Ok(())
     }
 

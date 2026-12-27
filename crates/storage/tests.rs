@@ -5254,6 +5254,64 @@ mod prune_then_reorg {
         Ok(())
     }
 
+    #[test]
+    fn startup_reclaim_keeps_rotated_history_when_flush_fails() -> TestResult {
+        use bitcoin_rs_storage::block_body::{BlockBodyStore as _, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::pruning::PruneError;
+
+        let RotatedPruneFixture {
+            store,
+            _data_dir: data_dir,
+            block_files,
+            ..
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        let metadata_key = block_file_max_height_key(0);
+        let retention = Arc::new(RetentionRegistry::new());
+        store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+        assert!(matches!(
+            prune_at(&store, &block_files, &retention, 11),
+            Err(PruneError::Storage(StorageError::InvalidOperation(
+                "injected post-apply durability failure"
+            )))
+        ));
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+
+        store.arm_flush_failure();
+        assert!(matches!(
+            reclaim_pruned_flat_block_files(&*store, &block_files),
+            Err(PruneError::Storage(StorageError::InvalidOperation(
+                "injected flush failure"
+            )))
+        ));
+        assert!(rotated_path.is_file());
+        assert_eq!(
+            store
+                .get(BLOCK_DATA_CF, &metadata_key)?
+                .as_deref()
+                .and_then(decode_block_file_max_height),
+            Some(10)
+        );
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(retention.acquire(10).is_err());
+
+        drop(block_files);
+        store.lose_unsynced_writes();
+        assert_eq!(load_executed_frontier(&*store)?, None);
+        let reopened = Arc::new(FlatFileBlockStore::open(data_dir.path())?);
+        reclaim_pruned_flat_block_files(&*store, &reopened)?;
+        let indexed = IndexedBlockBodyStore::new(store, reopened);
+        assert_eq!(
+            indexed.load_block_body(10, fake_hash(10))?.as_deref(),
+            Some(b"rotated-body-10".as_slice())
+        );
+        Ok(())
+    }
+
     // ARCH-08, SYNC-07
     #[test]
     fn confirmed_and_barrier_resolved_prunes_reclaim_the_rotated_file() -> TestResult {
