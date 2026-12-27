@@ -446,7 +446,7 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
 
 
 def generated_utc() -> str:
-    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
 def main() -> int:
