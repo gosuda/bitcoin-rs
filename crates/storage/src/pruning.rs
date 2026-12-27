@@ -1,3 +1,4 @@
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use core::mem::size_of;
@@ -333,7 +334,8 @@ pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
         }
         file_numbers.push(file_number);
     }
-    let mut retained_file_numbers = Vec::new();
+    file_numbers.sort_unstable();
+    let mut retained_file_numbers = BTreeSet::new();
     if !file_numbers.is_empty() {
         for row in store.iter_prefix(
             block_pruner::BLOCK_DATA_CF,
@@ -351,10 +353,8 @@ pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
                     "invalid persisted block body position at height {height}"
                 ))
             })?;
-            if file_numbers.contains(&position.file_no)
-                && !retained_file_numbers.contains(&position.file_no)
-            {
-                retained_file_numbers.push(position.file_no);
+            if file_numbers.binary_search(&position.file_no).is_ok() {
+                retained_file_numbers.insert(position.file_no);
             }
         }
     }
