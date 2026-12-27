@@ -1940,7 +1940,7 @@ mod tests {
             valid_key.clone(),
             encode_sealed_gen(&SealedGen {
                 gen_id: 7,
-                coverage: Coverage::new(2, 1, [3; 32]),
+                coverage: Coverage::new(3, 1, [3; 32]),
                 next_ordinal: 9,
             })
             .to_vec(),

@@ -991,22 +991,39 @@ mod tests {
 
         let valid_store = MemoryKvStore::new();
         let mut batch = valid_store.new_batch();
-        batch.put(
-            ColumnFamily::IdxMeta,
-            &sealed_gen_key(capability, 7),
-            &valid,
-        );
+        let accepted = [
+            valid_sealed,
+            SealedGen {
+                gen_id: 8,
+                coverage: Coverage::new(2, 1, [3; 32]),
+                next_ordinal: 9,
+            },
+            SealedGen {
+                gen_id: 9,
+                coverage: Coverage::new(u32::MAX, u32::MAX - 1, [4; 32]),
+                next_ordinal: u32::MAX,
+            },
+            SealedGen {
+                gen_id: 10,
+                coverage: Coverage::new(u32::MAX, u32::MAX, [5; 32]),
+                next_ordinal: u32::MAX,
+            },
+        ];
+        for sealed in &accepted {
+            batch.put(
+                ColumnFamily::IdxMeta,
+                &sealed_gen_key(capability, sealed.gen_id),
+                &encode_sealed_gen(sealed),
+            );
+        }
         valid_store.write_durable(batch)?;
         let snapshot = valid_store.snapshot()?;
-        assert_eq!(
-            sealed_generations(snapshot.as_ref(), capability)?,
-            vec![valid_sealed]
-        );
+        assert_eq!(sealed_generations(snapshot.as_ref(), capability)?, accepted);
         drop(snapshot);
 
         let inverted = encode_sealed_gen(&SealedGen {
             gen_id: 7,
-            coverage: Coverage::new(2, 1, [3; 32]),
+            coverage: Coverage::new(3, 1, [3; 32]),
             next_ordinal: 9,
         })
         .to_vec();
@@ -2423,6 +2440,10 @@ impl Coverage {
         }
     }
 
+    fn has_height_gap(&self) -> bool {
+        self.first_height > self.last_height.saturating_add(1)
+    }
+
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 40] {
         let mut out = [0u8; 40];
@@ -2561,7 +2582,7 @@ fn decode_sealed_gen(gen_id: u64, bytes: &[u8]) -> Option<SealedGen> {
         return None;
     }
     let coverage = Coverage::from_bytes(&bytes[..40])?;
-    if coverage.first_height > coverage.last_height {
+    if coverage.has_height_gap() {
         return None;
     }
     Some(SealedGen {
@@ -2577,10 +2598,6 @@ fn sealed_gen_record_error(what: &str) -> crate::IndexError {
     )))
 }
 
-/// Decode a sealed generation record.
-///
-/// Both the recovery listing and the query reader use it, and
-/// short, overlong, or height-inverted records refuse before coverage is trusted.
 pub(crate) fn decode_sealed_gen_record(
     key_suffix: &[u8],
     bytes: &[u8],

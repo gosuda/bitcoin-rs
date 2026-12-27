@@ -3046,6 +3046,107 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    // PRJ-05, IDX-07
+    #[test]
+    fn empty_tx_lookup_import_preserves_the_ordinal_frontier_for_catch_up()
+    -> Result<(), crate::portable::TestError> {
+        use crate::portable::{
+            IndexBundleError, ManifestArtifactTarget, SpillBudget, TxLookupArtifactBuilder,
+            attach_tx_lookup_artifact,
+        };
+        use bitcoin_rs_consensus::primitives::Network;
+
+        let scratch = tempfile::tempdir()?;
+        let store = Arc::new(MemoryKvStore::new());
+        let receiver = parking_lot::RwLock::new(IndexWriter::open(Arc::clone(&store), 1)?);
+        let (blocks, coins) = frontier_chain(3);
+        let base = IndexWatermark {
+            height: 1,
+            hash: *blocks[1].block_hash().as_bytes(),
+        };
+        let header = |block: &Block| -> Result<[u8; 80], &'static str> {
+            consensus_bytes(&block.header)
+                .try_into()
+                .map_err(|_| "fixture header")
+        };
+        let headers = [header(&blocks[0])?, header(&blocks[1])?];
+        let artifact_path = scratch.path().join("empty-tx-lookup.dat");
+        let artifact = TxLookupArtifactBuilder::new(scratch.path())?.finish(
+            Network::Regtest,
+            base,
+            &artifact_path,
+        )?;
+        let mut target = ManifestArtifactTarget {
+            artifact_path,
+            base_height: base.height,
+            base_hash: base.hash,
+            floor: 3,
+            network: Network::Regtest,
+            index_format: crate::index_format_version(),
+            sha256: artifact.sha256,
+            size_bytes: artifact.bytes,
+            chain_tx_count: 2,
+        };
+        let attach = |target: &ManifestArtifactTarget| {
+            attach_tx_lookup_artifact(
+                &receiver,
+                target,
+                &[&headers[0], &headers[1]],
+                scratch.path(),
+                &SpillBudget::new(u64::MAX),
+            )
+        };
+        let metadata = |family| {
+            store
+                .iter_prefix(family, &[])?
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let index_before = metadata(ColumnFamily::IdxMeta)?;
+        let chain_before = metadata(ColumnFamily::UtxoMeta)?;
+        assert!(matches!(
+            attach(&target),
+            Err(IndexBundleError::Index(IndexError::Storage(
+                StorageError::IncompatibleData(_)
+            )))
+        ));
+        assert_eq!(metadata(ColumnFamily::IdxMeta)?, index_before);
+        assert_eq!(metadata(ColumnFamily::UtxoMeta)?, chain_before);
+
+        target.floor = 2;
+        assert_eq!(attach(&target)?, 0);
+        let mut writer = receiver.into_inner();
+        let capability = IndexCapability::TxLookup;
+        let sealed = crate::segment::sealed_generations(store.snapshot()?.as_ref(), capability)?;
+        let [generation] = sealed.as_slice() else {
+            return Err("one imported generation".into());
+        };
+        assert_eq!(generation.coverage, Coverage::new(2, 1, base.hash));
+        assert_eq!(generation.next_ordinal, 2);
+        {
+            let snapshot = writer.snapshot()?;
+            assert_eq!(snapshot.capability_watermark(capability)?, Some(base));
+            assert_eq!(snapshot.capability_floor(capability)?, 2);
+            let page = snapshot.tx_lookup_page(None, FRONTIER_LIMIT)?;
+            assert!(page.complete && page.rows.is_empty());
+        }
+        let tip = commit_frontier_block(
+            &mut writer,
+            IndexCapabilities::TX_LOOKUP,
+            2,
+            &blocks[2],
+            &coins,
+        )?;
+        assert_eq!(writer.watermarks()?.tx_lookup, Some(tip));
+        assert_eq!(writer.tail_for(Some(tip))?.next_ordinal, 3);
+        let rows = writer
+            .snapshot()?
+            .transaction_rows(&blocks[2].txs[0].txid(), FRONTIER_LIMIT)?;
+        assert!(rows.complete);
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0].row.height(), 2);
+        Ok(())
+    }
+
     // PRJ-05, REO-02, IDX-07
     #[test]
     fn filter_artifact_restart_preserves_transaction_ordinal_frontier()
@@ -4219,6 +4320,7 @@ mod planned_tail_bytes_tests {
     // PRJ-05
     #[test]
     fn planned_tail_bytes_covers_appended_bytes() -> Result<(), crate::portable::TestError> {
+        const FIRST_FIVE_BYTE_POSTING_DELTA: u32 = 1 << 28;
         let mut blocks = shapes();
         blocks.push(heavy_block());
         for (shape, block) in blocks.iter().enumerate() {
@@ -4270,8 +4372,7 @@ mod planned_tail_bytes_tests {
                     continue;
                 }
                 let mut state = TailWriterState::new();
-                // 2^28 is the smallest ordinal whose uvarint posting delta is five bytes wide, keeping the widest-posting byte coverage reachable under the checked allocator.
-                state.next_ordinal = 1 << 28;
+                state.next_ordinal = FIRST_FIVE_BYTE_POSTING_DELTA;
                 let fresh = appended_family_bytes(block, &prepared, &mut state)?;
                 assert_covers(planned, fresh, &context);
                 assert_eq!(

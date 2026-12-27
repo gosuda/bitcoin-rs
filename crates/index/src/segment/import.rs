@@ -50,6 +50,12 @@ pub(crate) fn tx_lookup_seal(
     count: u64,
     ordinal_base: u32,
 ) -> Result<StreamedSeal, IndexError> {
+    let coverage = Coverage::new(floor, base_height, base_hash);
+    if coverage.has_height_gap() {
+        return Err(IndexError::Storage(StorageError::IncompatibleData(
+            "transaction coverage starts more than one block past the base".to_owned(),
+        )));
+    }
     let count32 = u32::try_from(count).map_err(|_| {
         IndexError::Storage(StorageError::IncompatibleData(
             "restored segment exceeds u32 ordinals".to_owned(),
@@ -61,7 +67,7 @@ pub(crate) fn tx_lookup_seal(
         ))
     })?;
     Ok(StreamedSeal {
-        coverage: Coverage::new(floor, base_height, base_hash),
+        coverage,
         next_ordinal,
         records: count,
     })
@@ -651,6 +657,16 @@ mod tests {
     #[test]
     fn tx_lookup_seal_refuses_ordinals_past_the_last_representable_one() {
         use super::tx_lookup_seal;
+        assert_eq!(
+            tx_lookup_seal(u32::MAX, u32::MAX - 1, [0; 32], 0, u32::MAX)
+                .map(|seal| (seal.records, seal.next_ordinal))
+                .ok(),
+            Some((0, u32::MAX))
+        );
+        assert!(matches!(
+            tx_lookup_seal(0, 0, [0; 32], u64::from(u32::MAX) + 1, 0),
+            Err(IndexError::Storage(StorageError::IncompatibleData(_)))
+        ));
 
         assert_eq!(
             tx_lookup_seal(0, 0, [0; 32], 1, u32::MAX - 1)
