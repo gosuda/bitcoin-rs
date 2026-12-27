@@ -2510,6 +2510,476 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    struct AmbiguousPublicationStore {
+        inner: RocksDbStore,
+        slot: parking_lot::Mutex<AmbiguousPublicationSlot>,
+    }
+
+    const COALESCE_SOURCES: usize = 16;
+
+    #[derive(Default)]
+    struct AmbiguousPublicationSlot {
+        fault: Option<PersistFault>,
+        ownership: Option<CoalesceOwnership>,
+    }
+
+    impl KvStore for AmbiguousPublicationStore {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<bitcoin_rs_storage::KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<bitcoin_rs_storage::PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> bitcoin_rs_storage::BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn write(&self, batch: bitcoin_rs_storage::BufferedWriteBatch) -> Result<(), StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable(
+            &self,
+            batch: bitcoin_rs_storage::BufferedWriteBatch,
+        ) -> Result<(), StorageError> {
+            self.inner.write_durable(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[bitcoin_rs_storage::WriteCondition<'_>],
+            batch: bitcoin_rs_storage::BufferedWriteBatch,
+        ) -> Result<bool, StorageError> {
+            let Some(fault) = self.slot.lock().fault else {
+                return self.inner.write_durable_if(conditions, batch);
+            };
+            let ops = batch.into_ops();
+            let mut publication = false;
+            let mut replacement = None;
+            for op in &ops {
+                match op {
+                    bitcoin_rs_storage::BatchOp::Put {
+                        cf: ColumnFamily::IdxMeta,
+                        key,
+                        value,
+                    } => {
+                        if key.starts_with(b"retire/") {
+                            publication = true;
+                        }
+                        if key.as_slice() == crate::segment::SEAL_NEXT_GEN_KEY {
+                            replacement = <[u8; 8]>::try_from(value.as_ref())
+                                .ok()
+                                .and_then(|bytes| u64::from_le_bytes(bytes).checked_sub(1));
+                        }
+                    }
+                    bitcoin_rs_storage::BatchOp::Delete {
+                        cf: ColumnFamily::IdxMeta,
+                        key,
+                    } if key.starts_with(b"retire/") => {
+                        publication = true;
+                    }
+                    _ => {}
+                }
+            }
+            let mut rebuilt = bitcoin_rs_storage::BufferedWriteBatch::default();
+            for op in ops {
+                match op {
+                    bitcoin_rs_storage::BatchOp::Put { cf, key, value } => {
+                        rebuilt.put_value(cf, &key, value);
+                    }
+                    bitcoin_rs_storage::BatchOp::Delete { cf, key } => {
+                        rebuilt.delete(cf, &key);
+                    }
+                    bitcoin_rs_storage::BatchOp::DeleteRange { cf, start, end } => {
+                        rebuilt.delete_range(cf, &start, &end);
+                    }
+                }
+            }
+            if publication {
+                let ownership =
+                    CoalesceOwnership::capture(self.inner.snapshot()?.as_ref(), fault, replacement)
+                        .map_err(|error| StorageError::Backend(error.to_string()))?;
+                let mut slot = self.slot.lock();
+                slot.fault = None;
+                slot.ownership = Some(ownership);
+                drop(slot);
+                self.inner.arm_persist_fault(fault);
+            }
+            self.inner.write_durable_if(conditions, rebuilt)
+        }
+
+        fn flush(&self) -> Result<(), StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(&self) -> Result<Box<dyn bitcoin_rs_storage::KvSnapshot + '_>, StorageError> {
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<bitcoin_rs_storage::Bytes>>, StorageError> {
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &std::path::Path,
+        ) -> Result<u64, StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(&self, dir: &std::path::Path) -> Result<(), StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FrontierOracle {
+        history: Vec<(u32, [u8; 32], u32, u32, u8)>,
+        spends: Vec<Vec<(u32, Vec<(u32, u32)>)>>,
+        filters: Vec<Option<crate::BasicFilter>>,
+    }
+
+    fn frontier_oracle(
+        snapshot: &dyn crate::TxIndexSnapshot,
+        blocks: &[Block],
+    ) -> Result<FrontierOracle, crate::portable::TestError> {
+        let history_page = snapshot.funding_rows(
+            ScriptHash::from_script_bytes(&FIXTURE_SPENT_SCRIPT),
+            FRONTIER_LIMIT,
+        )?;
+        assert!(history_page.complete);
+        let mut history = Vec::new();
+        for row in &history_page.rows {
+            for occurrence in crate::types::ScriptHistoryOccurrence::decode_all(&row.value)
+                .ok_or("fixture script occurrences decode")?
+            {
+                history.push((
+                    row.row.height(),
+                    occurrence.txid,
+                    occurrence.position.offset(),
+                    occurrence.position.byte_len(),
+                    occurrence.flags,
+                ));
+            }
+        }
+        history.sort_unstable();
+        let mut spends = Vec::new();
+        for block in blocks {
+            let outpoint = OutPoint::new(block.txs[0].txid(), 0);
+            let answer = snapshot.spending_rows(&outpoint, FRONTIER_LIMIT)?;
+            assert!(answer.complete);
+            let mut rows = Vec::new();
+            for row in &answer.rows {
+                let positions = crate::types::TxPositionValue::decode(&row.value)
+                    .ok_or("spender positions must decode")?;
+                rows.push((
+                    row.row.height(),
+                    positions
+                        .iter()
+                        .map(|position| (position.offset(), position.byte_len()))
+                        .collect(),
+                ));
+            }
+            spends.push(rows);
+        }
+        let mut filters = Vec::new();
+        for (height, block) in blocks.iter().enumerate() {
+            filters.push(
+                snapshot.compact_filter(u32::try_from(height)?, block.block_hash().as_bytes())?,
+            );
+        }
+        Ok(FrontierOracle {
+            history,
+            spends,
+            filters,
+        })
+    }
+
+    fn sealed_sequence<S: KvStore>(
+        store: &S,
+    ) -> Result<Vec<SealedGen>, crate::portable::TestError> {
+        let snapshot = store.snapshot()?;
+        Ok(crate::segment::sealed_generations(
+            snapshot.as_ref(),
+            IndexCapability::TxLookup,
+        )?)
+    }
+
+    const COALESCE_FAMILIES: [ColumnFamily; 6] = [
+        ColumnFamily::TxDir,
+        ColumnFamily::ScriptDict,
+        ColumnFamily::ScriptPost,
+        ColumnFamily::SpendDir,
+        ColumnFamily::ScriptStats,
+        ColumnFamily::Filters,
+    ];
+
+    fn generation_rows(
+        snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+        gen_id: u64,
+    ) -> Result<Vec<StoredRow>, StorageError> {
+        let mut rows = Vec::new();
+        for family in COALESCE_FAMILIES {
+            for entry in snapshot.iter_prefix(family, &gen_id.to_be_bytes())? {
+                let (key, value) = entry?;
+                rows.push(StoredRow { family, key, value });
+            }
+        }
+        Ok(rows)
+    }
+
+    struct CoalesceOwnership {
+        sealed: Vec<SealedGen>,
+        rows: Vec<(u64, Vec<StoredRow>)>,
+        tail_height: u32,
+        next_gen_id: u64,
+    }
+
+    impl CoalesceOwnership {
+        fn capture(
+            snapshot: &dyn bitcoin_rs_storage::KvSnapshot,
+            fault: PersistFault,
+            replacement: Option<u64>,
+        ) -> Result<Self, IndexError> {
+            let state = crate::segment::tail::load_without_filter_head(snapshot)?;
+            let sources = &state.sealed;
+            assert_eq!(sources.len(), COALESCE_SOURCES);
+            for pair in sources.windows(2) {
+                assert_eq!(
+                    pair[0].coverage.last_height + 1,
+                    pair[1].coverage.first_height
+                );
+            }
+            let first = sources[0].coverage.first_height;
+            let last = sources[COALESCE_SOURCES - 1];
+            let tail_height = last.coverage.last_height + 1;
+            assert_eq!(state.first_height(), Some(tail_height));
+            assert_eq!(state.tail_blocks(), 1);
+            let candidate = state.next_gen_id;
+            assert_eq!(replacement, Some(candidate));
+            let persisted = fault == PersistFault::FailSync;
+            let mut rows = Vec::with_capacity(COALESCE_SOURCES + 1);
+            for source in sources {
+                let original = generation_rows(snapshot, source.gen_id)?;
+                assert!(original.iter().any(|row| row.family == ColumnFamily::TxDir));
+                rows.push((source.gen_id, if persisted { Vec::new() } else { original }));
+            }
+            let staged = generation_rows(snapshot, candidate)?;
+            for family in COALESCE_FAMILIES {
+                assert!(staged.iter().any(|row| row.family == family), "{family:?}");
+            }
+            rows.push((candidate, if persisted { staged } else { Vec::new() }));
+            let sealed = if persisted {
+                vec![SealedGen {
+                    gen_id: candidate,
+                    coverage: Coverage::new(
+                        first,
+                        last.coverage.last_height,
+                        last.coverage.last_hash,
+                    ),
+                    next_ordinal: last.next_ordinal,
+                }]
+            } else {
+                assert_eq!(fault, PersistFault::FailApply);
+                state.sealed
+            };
+            Ok(Self {
+                sealed,
+                rows,
+                tail_height,
+                next_gen_id: candidate + u64::from(persisted),
+            })
+        }
+
+        fn assert_durable<S: KvStore>(
+            &self,
+            writer: &IndexWriter<S>,
+            blocks: &[Block],
+            prior: &FrontierOracle,
+        ) -> Result<(), crate::portable::TestError> {
+            let snapshot = writer.indexer.store.snapshot()?;
+            for cap in IndexCapabilities::ALL
+                .without(IndexCapability::ScriptLive)
+                .iter()
+            {
+                assert_eq!(
+                    crate::segment::sealed_generations(snapshot.as_ref(), cap)?,
+                    self.sealed,
+                    "{cap:?} must publish exactly the surviving generations"
+                );
+            }
+            let state = crate::segment::tail::load_without_filter_head(snapshot.as_ref())?;
+            assert_eq!(state.next_gen_id, self.next_gen_id);
+            assert_eq!(state.first_height(), Some(self.tail_height));
+            assert_eq!(state.tail_blocks(), 1);
+            for (id, rows) in &self.rows {
+                assert_eq!(
+                    &generation_rows(snapshot.as_ref(), *id)?,
+                    rows,
+                    "generation {id}"
+                );
+            }
+            let present = usize::try_from(self.tail_height)? + 1;
+            let tip = fixture_mark(blocks, present)?;
+            let marks = writer.watermarks()?;
+            assert_eq!(marks.tx_lookup, tip);
+            assert_eq!(marks.script_history, tip);
+            assert_eq!(marks.compact_filters, tip);
+            assert_eq!(marks.script_live, tip);
+            assert_eq!(
+                &frontier_oracle(writer.snapshot()?.as_ref(), blocks)?,
+                prior
+            );
+            assert_frontier_queries(writer, blocks, present)
+        }
+    }
+
+    // IDX-10, PRJ-05, REO-04
+    #[test]
+    fn ambiguous_coalesce_publication_recovers_from_durable_ownership()
+    -> Result<(), crate::portable::TestError> {
+        let _scaled = crate::segment::tail::ScaledBlockBounds::install(3, 1);
+        let (blocks, coins) = frontier_chain(36);
+        let caps = IndexCapabilities::ALL;
+
+        let control_dir = tempfile::tempdir()?;
+        let control_scratch = tempfile::tempdir()?;
+        let control_store = Arc::new(RocksDbStore::open(control_dir.path())?);
+        let mut control_writer = IndexWriter::open(Arc::clone(&control_store), 1)?
+            .with_seal_scratch(control_scratch.path().to_path_buf());
+        for (height, block) in blocks.iter().enumerate() {
+            commit_frontier_block(
+                &mut control_writer,
+                caps,
+                u32::try_from(height)?,
+                block,
+                &coins,
+            )?;
+        }
+        let control_oracle = frontier_oracle(control_writer.snapshot()?.as_ref(), &blocks)?;
+        drop(control_writer);
+        drop(control_store);
+
+        for fault in [PersistFault::FailApply, PersistFault::FailSync] {
+            let data = tempfile::tempdir()?;
+            let scratch = tempfile::tempdir()?;
+            let store = Arc::new(AmbiguousPublicationStore {
+                inner: RocksDbStore::open(data.path())?,
+                slot: parking_lot::Mutex::new(AmbiguousPublicationSlot::default()),
+            });
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)?
+                .with_seal_scratch(scratch.path().to_path_buf());
+            let reader = crate::Indexer::new(Arc::clone(&store));
+            let mut trigger = None;
+            for (height, block) in blocks.iter().enumerate() {
+                let sealed = sealed_sequence(store.as_ref())?;
+                let prior = if sealed.len() + 1 == COALESCE_SOURCES {
+                    store.slot.lock().fault = Some(fault);
+                    let snapshot = reader.snapshot()?;
+                    let answers = frontier_oracle(snapshot.as_ref(), &blocks)?;
+                    Some((snapshot, answers))
+                } else {
+                    None
+                };
+                let committed =
+                    commit_frontier_block(&mut writer, caps, u32::try_from(height)?, block, &coins);
+                if let Err(error) = committed {
+                    assert!(
+                        matches!(
+                            error,
+                            crate::portable::TestError::Index(IndexError::Storage(
+                                StorageError::Io(_)
+                            ))
+                        ),
+                        "publication fault must surface as a storage error: {error:?}"
+                    );
+                    let (snapshot, answers) = prior.ok_or("expected the final warm seal")?;
+                    assert_eq!(frontier_oracle(snapshot.as_ref(), &blocks)?, answers);
+                    trigger = Some((height, answers));
+                    break;
+                }
+            }
+            let (trigger_height, pre_oracle) =
+                trigger.ok_or("coalesce publication fault must fire within the fixture")?;
+            let ownership = store
+                .slot
+                .lock()
+                .ownership
+                .take()
+                .ok_or("the final publication batch must be intercepted")?;
+            assert_eq!(usize::try_from(ownership.tail_height)? + 1, trigger_height);
+            ownership.assert_durable(&writer, &blocks, &pre_oracle)?;
+            drop(reader);
+            drop(writer);
+            drop(store);
+
+            for generation in [2_u64, 3] {
+                let reopened_store = Arc::new(RocksDbStore::open(data.path())?);
+                let mut reopened = IndexWriter::open(Arc::clone(&reopened_store), generation)?
+                    .with_seal_scratch(scratch.path().to_path_buf());
+                ownership.assert_durable(&reopened, &blocks, &pre_oracle)?;
+                if generation == 3 {
+                    for height in trigger_height..blocks.len() {
+                        commit_frontier_block(
+                            &mut reopened,
+                            caps,
+                            u32::try_from(height)?,
+                            &blocks[height],
+                            &coins,
+                        )?;
+                    }
+                    assert_eq!(
+                        frontier_oracle(reopened.snapshot()?.as_ref(), &blocks)?,
+                        control_oracle,
+                        "finishing the chain must match the clean build"
+                    );
+                    assert_frontier_queries(&reopened, &blocks, blocks.len())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn fixture_mark(
         blocks: &[Block],
         count: usize,
