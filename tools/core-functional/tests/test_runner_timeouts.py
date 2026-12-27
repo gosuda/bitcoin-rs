@@ -215,7 +215,6 @@ class AttemptIsolationTests(unittest.TestCase):
             ")\n"
             "node0 = Path(cachedir) / 'node0'\n"
             "node0.mkdir(parents=True, exist_ok=True)\n"
-            # Priming is locked, but cases from a prior attempt can already be reading.
             "marker = node0 / 'complete.txt'\n"
             "if marker.exists():\n"
             "    sys.exit(0 if marker.read_bytes() == b'complete\\n' else 9)\n"
@@ -512,7 +511,6 @@ class AttemptIsolationTests(unittest.TestCase):
             marker = base / "cache" / "node0" / "complete.txt"
             marker.parent.mkdir(parents=True)
             marker.write_bytes(b"complete\n")
-            # Backdating exposes even a same-content rewrite on a coarse clock.
             os.utime(marker, (1, 1))
             original_mtime = marker.stat().st_mtime_ns
             self._check_concurrent_attempts(base)
@@ -676,7 +674,7 @@ class AttemptIsolationTests(unittest.TestCase):
             self.assertEqual(self._staging_leftovers(base), [])
 
     @staticmethod
-    def _write_clean_case(dest: Path) -> None:
+    def _write_clean_case(dest: Path, extra_params: str = "") -> None:
         (dest / "test" / "functional" / "clean.py").write_text(
             "import sys\n"
             "from pathlib import Path\n"
@@ -686,6 +684,7 @@ class AttemptIsolationTests(unittest.TestCase):
             "    def set_test_params(self):\n"
             "        self.num_nodes = 1\n"
             "        self.setup_clean_chain = True\n"
+            f"{extra_params}"
             "case = CleanCase()\n"
             "case.set_test_params()\n"
             "assert case.setup_clean_chain\n"
@@ -746,6 +745,49 @@ class AttemptIsolationTests(unittest.TestCase):
             private_cache = reports[0].parent / "private-cache"
             self.assertTrue(private_cache.is_dir())
             self.assertFalse((private_cache / "node0").exists())
+
+    def test_failed_cold_builder_allows_nested_literal_clean_params(self) -> None:
+        for args in ("[[]]", "[['-txindex=1']]", "({'flags': ['-txindex=1']},)"):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dest, template = self._write_dest(root, "raise SystemExit(3)\n")
+                self._write_clean_case(
+                    dest,
+                    f"        self.extra_args = {args}\n"
+                    "        self.uses_wallet = None\n",
+                )
+                base = root / "results"
+                proc = self._invoke(dest, base, template, tests=("clean",), jobs=1)
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                self.assertTrue((dest / "test" / "functional" / "clean.ran").is_file())
+                (path,) = self._reports(base)
+                (record,) = self._load(path)["tests"]
+                self.assertEqual(record["name"], "clean")
+                self.assertEqual(record["status"], "PASS")
+                self.assertTrue((path.parent / "private-cache").is_dir())
+                self.assertFalse((base / "cache" / "node0").exists())
+
+    def test_failed_cold_builder_blocks_nonliteral_clean_params(self) -> None:
+        for args in ("[[str(1)]]", "[[]] if True else []", "({**{}},)", "{[]: 1}"):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dest, template = self._write_dest(root, "raise SystemExit(3)\n")
+                self._write_clean_case(
+                    dest,
+                    f"        self.extra_args = {args}\n"
+                    "        self.uses_wallet = None\n",
+                )
+                base = root / "results"
+                proc = self._invoke(dest, base, template, tests=("clean",), jobs=1)
+                self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
+                self.assertFalse((dest / "test" / "functional" / "clean.ran").exists())
+                (path,) = self._reports(base)
+                (record,) = self._load(path)["tests"]
+                self.assertEqual(record["name"], "create_cache")
+                self.assertEqual(record["status"], "FAIL")
+                self.assertEqual(record["exit_code"], 3)
+                self.assertFalse((path.parent / "private-cache").exists())
+                self.assertFalse((base / "cache" / "node0").exists())
 
     def test_bad_cache_setup_blocks_even_a_clean_case_and_writes_both_reports(self) -> None:
         for failure in ("cache file", "node0 loop", "missing builder", "no node0", "warm failure", "timeout"):

@@ -284,6 +284,23 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
         return PrimeOutcome(PrimeStatus.SUCCESS, 0, "")
 
 
+def _is_parameter_literal(value: ast.expr, *, dict_key: bool = False) -> bool:
+    match value:
+        case ast.Constant():
+            return True
+        case ast.Tuple(elts=items):
+            return all(_is_parameter_literal(item, dict_key=dict_key) for item in items)
+        case ast.List(elts=items) if not dict_key:
+            return all(_is_parameter_literal(item) for item in items)
+        case ast.Dict(keys=keys, values=values) if not dict_key:
+            return all(
+                key is not None and _is_parameter_literal(key, dict_key=True)
+                for key in keys
+            ) and all(_is_parameter_literal(item) for item in values)
+        case _:
+            return False
+
+
 def _clean_chain_parameter(test: ast.ClassDef) -> ast.Attribute | None:
     methods = [
         node for node in test.body
@@ -305,8 +322,8 @@ def _clean_chain_parameter(test: ast.ClassDef) -> ast.Attribute | None:
                 declaration = target
             case ast.Assign(
                 targets=[ast.Attribute(value=ast.Name(id="self"), attr=attr)],
-                value=ast.Constant(),
-            ) if not attr.startswith("__") and attr != "setup_clean_chain":
+                value=value,
+            ) if not attr.startswith("__") and attr != "setup_clean_chain" and _is_parameter_literal(value):
                 continue
             case _:
                 return None

@@ -859,9 +859,12 @@ builder exited nonzero without timing out, a single test that explicitly
 starts with a clean chain can run with an empty `<attempt>/private-cache`.
 The runner reads the test source without executing it. It recognizes a
 single `BitcoinTestFramework` subclass with a simple `set_test_params`
-method that assigns literal values directly to `self`, including one
-unconditional `self.setup_clean_chain = True`. Cached-chain tests and
-tests the runner cannot classify never run after a failed build.
+method that assigns `self.setup_clean_chain = True` exactly once and
+unconditionally. Other direct assignments to `self` may use constants or
+nested list, tuple, and dictionary literals, such as `self.extra_args = [[]]`.
+Calls, computed values, and control flow in that method rule out the
+fallback. Cached-chain tests and tests the runner cannot classify never
+run after a failed build.
 
 ## Pieces
 
