@@ -206,19 +206,6 @@ unique_volume_name() {
   fail "no unused volume name for prefix $prefix"
 }
 
-free_ports() {
-  python3 -c '
-import socket
-a = socket.socket()
-b = socket.socket()
-a.bind(("127.0.0.1", 0))
-b.bind(("127.0.0.1", 0))
-print(a.getsockname()[1], b.getsockname()[1])
-a.close()
-b.close()
-'
-}
-
 random_secret() {
   od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
 }
@@ -284,20 +271,24 @@ lint_stage() {
 }
 
 compose_stage() {
-  local rpc_port p2p_port ports password cid out started elapsed marker original_digest
+  local rpc_port password cid out started elapsed marker original_digest
   image="$1"
+  rpc_target="$(sed -n 's/^NODE_RPC_PORT=//p' deploy/compose/.env.example)"
   dir="$(mktemp -d)"
   restore_volume=
   project="$(unique_volume_name "bitcoin-rs-check-$$" _data)"
-  ports="$(free_ports)"
-  read -r rpc_port p2p_port <<<"$ports"
-  case "$rpc_port" in ''|*[!0-9]*) fail "unexpected free RPC port: $rpc_port" ;; esac
-  case "$p2p_port" in ''|*[!0-9]*) fail "unexpected free P2P port: $p2p_port" ;; esac
   password="$(random_secret)"
   cp -R deploy/compose/. "$dir/"
   dc() {
-    NODE_IMAGE="$image" docker compose --project-directory "$dir" -p "$project" \
+    NODE_RPC_HOST_PORT=0 NODE_P2P_HOST_PORT=0 NODE_RPC_PORT="$rpc_target" NODE_IMAGE="$image" \
+      docker compose --project-directory "$dir" -p "$project" \
       -f "$dir/compose.yaml" "$@"
+  }
+  read_rpc_port() {
+    local binding
+    binding="$(dc "$@" port bitcoin-rs "$rpc_target")"
+    [[ "$binding" =~ ^127\.0\.0\.1:([1-9][0-9]*)$ ]] || fail "RPC is published on $binding"
+    rpc_port="${BASH_REMATCH[1]}"
   }
   compose_rpc() {
     curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --user "operator:${password}" \
@@ -321,9 +312,7 @@ compose_stage() {
   trap 'cleanup_compose $?' EXIT
 
   step "compose: a missing password stops docker compose"
-  sed -e "s/^NODE_RPC_PORT=.*/NODE_RPC_PORT=${rpc_port}/" \
-    -e "s/^NODE_P2P_PORT=.*/NODE_P2P_PORT=${p2p_port}/" \
-    deploy/compose/.env.example >"$dir/.env"
+  cp deploy/compose/.env.example "$dir/.env"
   if dc config --quiet >/dev/null 2>&1; then
     fail "docker compose accepted an empty BITCOIN_RS_RPC_PASSWORD"
   fi
@@ -340,8 +329,7 @@ compose_stage() {
   wait_healthy "$cid" 0
 
   step "compose: RPC answers on loopback only"
-  [ "$(dc port bitcoin-rs "$rpc_port")" = "127.0.0.1:${rpc_port}" ] ||
-    fail "RPC is published on $(dc port bitcoin-rs "$rpc_port")"
+  read_rpc_port
   out="$(compose_rpc "$(rpc_request getblockcount)")"
   case "$out" in *'"result":0'*) ;; *) fail "unexpected getblockcount answer: $out" ;; esac
   marker="$(mine_chain_marker compose_rpc)"
@@ -360,6 +348,7 @@ compose_stage() {
   cid="$(dc ps --quiet bitcoin-rs)"
   [ -n "$cid" ] || fail "no container ID after clean start"
   wait_healthy "$cid" 0
+  read_rpc_port
   require_marker_match "$marker" "$(capture_chain_marker compose_rpc)" "compose after clean stop/start"
 
   step "compose: down keeps the data volume"
@@ -389,6 +378,7 @@ EOF
   cid="$(dc -f "$dir/compose.restore.yaml" ps --quiet bitcoin-rs)"
   [ -n "$cid" ] || fail "no container ID after archive restore"
   wait_healthy "$cid" 0
+  read_rpc_port -f "$dir/compose.restore.yaml"
   require_marker_match "$marker" "$(capture_chain_marker compose_rpc)" "compose after archive restore"
   dc -f "$dir/compose.restore.yaml" down
   [ "$(volume_digest "${project}_data")" = "$original_digest" ] || fail "original volume digest changed during archive restore: $original_digest"

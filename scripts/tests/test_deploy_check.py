@@ -106,6 +106,11 @@ case "$cmd" in
         n=$((n + 1))
         printf '%s' "$n" >"$FAKE_STATE/counter"
         printf 'cid-%s' "$n" >"$FAKE_STATE/current_cid"
+        if [ "${NODE_RPC_HOST_PORT:-}" = 0 ] && [ "${NODE_P2P_HOST_PORT:-}" = 0 ]; then
+          printf '%s' "$((42000 + n))" >"$FAKE_STATE/rpc_port"
+        else
+          sed -n 's/^NODE_RPC_PORT=//p' "$projdir/.env" >"$FAKE_STATE/rpc_port"
+        fi
         vol="$FAKE_STATE/volumes/${restore:-${project}_data}"
         stage=mine
         if [ -n "$restore" ]; then
@@ -141,7 +146,8 @@ case "$cmd" in
         ;;
       port)
         port=$(sed -n 's/^NODE_RPC_PORT=//p' "$projdir/.env" | head -n 1)
-        printf '127.0.0.1:%s\n' "$port"
+        [ "$2" = "$port" ] || exit 1
+        printf '127.0.0.1:%s\n' "$(cat "$FAKE_STATE/rpc_port")"
         ;;
       logs)
         printf 'bitcoin-rs node booting\nbitcoin-rs node exited cleanly\nrestored chainstate checkpoint\n'
@@ -297,6 +303,7 @@ esac
 
 CURL_STUB = r"""#!/usr/bin/env bash
 printf 'curl %s\n' "$*" >>"$FAKE_STATE/calls.log"
+[[ "${!#}" == "http://127.0.0.1:$(cat "$FAKE_STATE/rpc_port")/" ]] || exit 1
 payload=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -522,6 +529,8 @@ class DeployCheckTest(unittest.TestCase):
         calls = self.calls_log()
         self.assertIn("cid-2", calls)
         self.assertIn("cid-3", calls)
+        for port in (42001, 42002, 42003):
+            self.assertIn(f"http://127.0.0.1:{port}/", calls)
         create = re.search(r"docker volume create .* (\S+_restore-\S+)", calls)
         if create is None:
             self.fail(f"no restore volume created:\n{calls}")
