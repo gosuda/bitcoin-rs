@@ -8,8 +8,9 @@ use super::telemetry::metric_count;
 use crate::p2p::download_window::BlockDownloadPolicy;
 use crate::p2p::download_window::RefusalFilter;
 use crate::p2p::download_window::SyncPeer;
-use crate::p2p::download_window::statically_fanout_eligible;
-use crate::p2p::download_window::{peer_can_serve_height, servable_floor, serves_requested_height};
+use crate::p2p::download_window::{
+    BodySourceVerdict, classify_body_source, servable_floor, serves_requested_height,
+};
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin_rs_consensus::primitives::Hash256;
@@ -481,37 +482,12 @@ impl BlockSync {
         if self.scheduler.lock().window.pending_owner(&front_hash) != Some(owner) {
             return None;
         }
-        let sessions = self.peer_table.usable_peers();
-        let tree = self.chain.block_tree();
-        let active_tip = self.chain.chain_tip()?.tip_id;
-        let active_front_height = tree.active_height_of(active_tip, front_hash)?;
-        let policy = BlockDownloadPolicy {
-            ibd: Arc::clone(&self.ibd),
-            network: self.chain.network(),
-            requested_height: active_front_height,
-        };
-        let mut eligible = SmallVec::<[PeerSource; 8]>::new();
-        for session in sessions {
-            let Some(peer) = session.info else {
-                continue;
-            };
-            let source = session.lease.source(session.endpoint);
-            let active_height = if session.demonstrated_tips.is_empty() {
-                u32::try_from(peer.best_known_height).ok()
-            } else {
-                active_demonstrated_height(&tree, active_tip, &session.demonstrated_tips)
-            };
-            let capability = body_capability(peer.best_known_height, active_height);
-            if source == owner || !statically_fanout_eligible(&peer, &policy) {
-                continue;
-            }
-            if capability
-                .is_some_and(|height| peer_can_serve_height(&peer, height, active_front_height))
-            {
-                eligible.push(source);
-            }
-        }
-        drop(tree);
+        let eligible = cold_front_candidates(
+            &self.chain,
+            self.peer_table.usable_peers(),
+            (owner, front_hash),
+            || self.in_initial_block_download(),
+        )?;
         let candidates: SmallVec<[PeerSource; 8]> = {
             let scheduler = self.scheduler.lock();
             let window = &scheduler.window;
@@ -555,6 +531,41 @@ impl BlockSync {
         None
     }
 }
+
+fn cold_front_candidates(
+    chain: &crate::sync::SyncEndpoint,
+    sessions: Vec<bitcoin_rs_p2p::PeerSession>,
+    (owner, front_hash): (PeerSource, Hash256),
+    in_initial_block_download: impl FnOnce() -> bool,
+) -> Option<SmallVec<[PeerSource; 8]>> {
+    let in_ibd = in_initial_block_download();
+    let tree = chain.block_tree();
+    let active_tip = chain.chain_tip()?.tip_id;
+    let active_front_height = tree.active_height_of(active_tip, front_hash)?;
+    let mut eligible = SmallVec::new();
+    for session in sessions {
+        let Some(peer) = session.info else {
+            continue;
+        };
+        let source = session.lease.source(session.endpoint);
+        if source == owner || peer.inbound {
+            continue;
+        }
+        let active_height = if session.demonstrated_tips.is_empty() {
+            u32::try_from(peer.best_known_height).ok()
+        } else {
+            active_demonstrated_height(&tree, active_tip, &session.demonstrated_tips)
+        };
+        let capability = body_capability(peer.best_known_height, active_height);
+        if classify_body_source(&peer, capability, active_front_height, in_ibd)
+            == BodySourceVerdict::ServesBodies
+        {
+            eligible.push(source);
+        }
+    }
+    Some(eligible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::BODY_UNAVAILABLE_RETRY;
@@ -614,6 +625,63 @@ mod tests {
             nodes.push((inserted, header));
         }
         (tree, nodes)
+    }
+
+    // P2P-05, P2P-09, SYNC-06
+    #[test]
+    fn cold_front_candidates_check_ibd_without_holding_the_tree() -> crate::test_support::TestResult
+    {
+        use crate::p2p::sync::{
+            syncing_ibd_latch, test_support::synced_ibd_latch,
+            tests::sync_with_header_chain_and_ibd,
+        };
+        use bitcoin::p2p::ServiceFlags;
+        use bitcoin_rs_p2p::test_support::{
+            connect_peer, current_source, synthetic_peer, test_addr as peer_addr,
+        };
+
+        for (ibd, allow_limited) in [(syncing_ibd_latch(), false), (synced_ibd_latch(), true)] {
+            let (sync, peers, tree, _, expected) = sync_with_header_chain_and_ibd(1, ibd)?;
+            let owner_addr = peer_addr(18_920, 0)?;
+            let full_addr = peer_addr(18_920, 1)?;
+            let limited_addr = peer_addr(18_920, 2)?;
+            let _owner_receiver = connect_peer(&peers, synthetic_peer(owner_addr, 1));
+            let _full_receiver = connect_peer(&peers, synthetic_peer(full_addr, 1));
+            let mut limited_info = synthetic_peer(limited_addr, 1);
+            limited_info.services =
+                ServiceFlags::WITNESS.to_u64() | ServiceFlags::NETWORK_LIMITED.to_u64();
+            let _limited_receiver = connect_peer(&peers, limited_info);
+            let owner = current_source(&peers, owner_addr);
+            let full = current_source(&peers, full_addr);
+            let limited = current_source(&peers, limited_addr);
+            let candidates = super::cold_front_candidates(
+                &sync.chain,
+                peers.usable_peers(),
+                (owner, expected[0].0),
+                || {
+                    assert!(
+                        tree.try_write().is_some(),
+                        "IBD must be read before the hedge acquires the block tree"
+                    );
+                    sync.in_initial_block_download()
+                },
+            )
+            .ok_or("missing active front")?;
+            assert!(
+                !candidates.contains(&owner),
+                "owner must not be a cold-front hedge candidate"
+            );
+            assert!(
+                candidates.contains(&full),
+                "full peer must be a cold-front hedge candidate"
+            );
+            assert_eq!(
+                candidates.contains(&limited),
+                allow_limited,
+                "limited peer eligibility must follow the IBD state"
+            );
+        }
+        Ok(())
     }
 
     fn scheduler_with_owner_pending(

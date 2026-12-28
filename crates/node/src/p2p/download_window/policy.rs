@@ -95,10 +95,12 @@ pub(crate) struct BlockDownloadPolicy {
 }
 
 pub(crate) fn serves_requested_height(peer: &PeerInfo, policy: &BlockDownloadPolicy) -> bool {
-    let in_ibd = policy.ibd.is_active(
-        bitcoin_rs_consensus::primitives::unix_time_secs(),
-        policy.network,
-    );
+    let in_ibd = || {
+        policy.ibd.is_active(
+            bitcoin_rs_consensus::primitives::unix_time_secs(),
+            policy.network,
+        )
+    };
     matches!(
         requested_height_verdict(peer, policy.requested_height, in_ibd),
         BodySourceVerdict::ServesBodies
@@ -108,7 +110,7 @@ pub(crate) fn serves_requested_height(peer: &PeerInfo, policy: &BlockDownloadPol
 fn requested_height_verdict(
     peer: &PeerInfo,
     requested_height: u32,
-    in_ibd: bool,
+    in_ibd: impl FnOnce() -> bool,
 ) -> BodySourceVerdict {
     if peer.services & ServiceFlags::WITNESS.to_u64() == 0 {
         return BodySourceVerdict::Blocked(BodySourceBlocker::MissingWitnessService);
@@ -119,7 +121,7 @@ fn requested_height_verdict(
     if peer.services & NETWORK_LIMITED == 0 {
         return BodySourceVerdict::Blocked(BodySourceBlocker::NoBlockService);
     }
-    if in_ibd {
+    if in_ibd() {
         return BodySourceVerdict::Blocked(BodySourceBlocker::LimitedPeerInInitialBlockDownload);
     }
     if u32::try_from(peer.best_known_height).is_ok_and(|demonstrated| {
@@ -226,7 +228,7 @@ pub(crate) fn classify_body_source(
             BodySourceBlocker::LimitedPeerOutOfRange
         });
     }
-    requested_height_verdict(peer, required_height, in_ibd)
+    requested_height_verdict(peer, required_height, || in_ibd)
 }
 
 pub(crate) fn configure_request_mode(
