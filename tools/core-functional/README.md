@@ -829,10 +829,27 @@ tools/core-functional/run.sh --jobs 8 --timeout 600 --results-dir target/core-fu
 tools/core-functional/run.sh --list                  # list candidate tests
 ```
 
-Results land in `target/core-functional/results/<timestamp>/`:
-`report.md` (human table), `report.json` (machine record incl. Core tag +
-commit, node binary path, per-test exit codes and failure log tails), plus
-per-test `tmp/` datadirs retained for debugging.
+Pass bare test names or names with one `.py` suffix, not paths. The runner
+rejects duplicate names, aliases of the same file, and empty or ambiguous
+names before building the cache or starting a case.
+
+Results land in `target/core-functional/results/<timestamp>-<id>/`:
+`report.md` (human table), `report.json` (machine record including Core tag
+and commit, node binary digest, client patches, exit codes and failure log
+tails), plus per-test `tmp/` datadirs retained for debugging. Reusing
+`--results-dir` moves the previous reports, config, case directories and
+cache setup logs into `previous-<id>/` before preflight. The chain cache
+stays in place. A cache setup failure writes an unqualified report with no
+executed cases. Concurrent writers to the same directory are rejected.
+
+**Exit zero does not mean `qualified: true`.** The wrapper always requires
+the full `tests/clean-candidates.txt` list, even for an explicit subset.
+Qualification needs the pinned Core identity, a node binary digest, a pass
+for every required case and no failures among additional cases. In this
+configuration `example_test` skips because `ENABLE_WALLET=false`;
+`interface_usdt_net` and `interface_usdt_validation` skip because
+`ENABLE_USDT_TRACEPOINTS=false`. All three remain required, so even a
+full run with no failures cannot currently qualify.
 
 ## Pieces
 

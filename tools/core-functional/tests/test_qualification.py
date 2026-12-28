@@ -36,6 +36,7 @@ class QualificationTests(unittest.TestCase):
         (self.tests / "test_framework").mkdir(parents=True)
         for name in ("create_cache", "alpha", "beta", "skipped", "failed"):
             (self.tests / f"{name}.py").write_text(CASE, encoding="utf-8")
+        (self.tests / "rpc_getchaintips.py").write_text(CASE, encoding="utf-8")
         self.binary = Path(sys.executable).resolve()
         self.env = {
             "BITCOIN_RS_BIN": str(self.binary),
@@ -116,32 +117,130 @@ class QualificationTests(unittest.TestCase):
         self.assertFalse(self.report["qualified"])
         self.assert_no_children()
 
+    def wrap(self, *tests: str, jobs: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "bash", str(ROOT / "run.sh"),
+                "--dest", str(self.dest),
+                "--results-dir", str(self.results),
+                "--jobs", str(jobs), "--timeout", "5", *tests,
+            ],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_wrapper_subset_cannot_qualify_the_clean_list(self) -> None:
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs):
+                wrapped = self.wrap("rpc_getchaintips.py", "alpha", jobs=jobs)
+                self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
+                node = self.dest / "bin" / "bitcoind"
+                self.assertTrue(node.is_symlink())
+                self.assertTrue(node.samefile(ROOT / "bin" / "bitcoind-wrapper"))
+                report = json.loads((self.results / "report.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["totals"]["pass"], 2)
+                self.assertFalse(report["qualified"])
+                coverage = report["qualification"]
+                self.assertEqual(coverage["passed"], ["rpc_getchaintips"])
+                for name in ("feature_help", "example_test", "interface_usdt_net", "interface_usdt_validation"):
+                    self.assertIn(name, coverage["missing"])
+                self.assertEqual((self.results / "cache-create" / "started").is_file(), jobs == 2)
+
+    def test_aliases_and_ambiguous_names_never_launch_children(self) -> None:
+        (self.tests / "alias.py").symlink_to("alpha.py")
+        (self.tests / "linked.py").hardlink_to(self.tests / "alpha.py")
+        for name in ("./alpha", "test_framework/../alpha", r".\alpha", "", ".py", ".", "..",
+                     " alpha", "alpha ", "alpha.py.py", "alias", "linked"):
+            with self.subTest(name=name):
+                self.assertEqual(self.invoke("alpha", name), 2)
+                self.assertFalse(self.report["qualified"])
+                self.assert_no_children()
+                wrapped = self.wrap("alpha", name, jobs=2)
+                self.assertEqual(wrapped.returncode, 2, wrapped.stderr)
+                self.assertFalse((self.dest / "bin" / "bitcoind").is_symlink())
+                self.assert_no_children()
+
+    def test_invalid_required_name_prevents_cache_and_cases(self) -> None:
+        for name in ("./alpha", r"folder\alpha", ".py", "alpha.py.py", "alpha.py"):
+            with self.subTest(name=name):
+                self.assertEqual(self.invoke("alpha", "beta", required=("alpha", name)), 2)
+                self.assertFalse(self.report["qualified"])
+                self.assert_no_children()
+
+    def test_missing_binary_digest_cannot_qualify_passing_cases(self) -> None:
+        del self.env["BITCOIN_RS_BIN"]
+        self.assertEqual(self.invoke("alpha"), 0)
+        self.assertIsNone(self.report["bitcoin_rs_bin_sha256"])
+        self.assertEqual(self.report["qualification"]["passed"], ["alpha"])
+        self.assertEqual(self.report["qualification"]["coverage"], "complete")
+        self.assertFalse(self.report["qualified"])
+        self.assertFalse(self.report["qualification"]["qualified"])
+
+    def test_failure_outside_required_list_prevents_qualification(self) -> None:
+        self.assertEqual(self.invoke("alpha", "failed", required=("alpha",)), 1)
+        self.assertEqual(self.report["qualification"]["passed"], ["alpha"])
+        self.assertEqual(self.report["qualification"]["failed"], ["failed"])
+        self.assertFalse(self.report["qualified"])
+        self.assertFalse(self.report["qualification"]["qualified"])
+
+    def test_cache_failure_replaces_current_success_and_preserves_previous_evidence(self) -> None:
+        self.assertEqual(self.invoke("alpha", "beta"), 0)
+        self.assertTrue(self.report["qualified"])
+        prior = {name: (self.results / name).read_bytes() for name in
+                 ("report.json", "report.md", "tmp/alpha.stdout.log", "cache-create/started")}
+        (self.tests / "create_cache.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+        self.assertEqual(self.invoke("alpha", "beta"), 3)
+        self.assertFalse(self.report["qualified"])
+        self.assertEqual(self.report["tests"], [])
+        self.assertEqual(self.report["qualification"]["missing"], ["alpha", "beta"])
+        self.assertIn("create_cache.py", " ".join(self.report["errors"]))
+        self.assertIn("qualified: False", (self.results / "report.md").read_text(encoding="utf-8"))
+        self.assertFalse((self.results / "tmp").exists())
+        previous, = self.results.glob("previous-*")
+        for name, contents in prior.items():
+            self.assertEqual((previous / name).read_bytes(), contents)
+        self.assertEqual(self.invoke("beta", jobs=1), 0)
+        self.assertTrue(self.report["qualified"])
+        self.assertEqual((previous / "report.json").read_bytes(), prior["report.json"])
+
+    def test_concurrent_wrapper_cannot_replace_an_active_attempt(self) -> None:
+        nested = [
+            "bash", str(ROOT / "run.sh"), "--dest", str(self.dest),
+            "--results-dir", str(self.results), "--jobs", "1", "beta",
+        ]
+        (self.tests / "overlap.py").write_text(
+            "import subprocess\n"
+            f"result = subprocess.run({nested!r}, timeout=4, capture_output=True, check=False)\n"
+            "print(result.returncode)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.invoke("overlap"), 0)
+        self.assertTrue(self.report["qualified"])
+        self.assertEqual(self.report["tests"][0]["stdout_tail"], "2")
+        self.assertFalse((self.results / "tmp" / "beta").exists())
+
+    def test_wrapper_preflight_failure_does_not_leave_a_previous_success_current(self) -> None:
+        self.assertEqual(self.invoke("alpha"), 0)
+        self.assertTrue(self.report["qualified"])
+        del self.env["BITCOIN_RS_BIN"]
+        wrapped = self.wrap("alpha", jobs=1)
+        self.assertEqual(wrapped.returncode, 2, wrapped.stderr)
+        report = json.loads((self.results / "report.json").read_text(encoding="utf-8"))
+        self.assertFalse(report["qualified"])
+        self.assertEqual(report["tests"], [])
+        self.assert_no_children()
+
     def test_normalized_duplicates_rejected_by_runner_and_wrapper(self) -> None:
         for jobs in (1, 2):
             with self.subTest(jobs=jobs):
                 self.assertEqual(self.invoke("alpha", "alpha.py", jobs=jobs), 2)
                 self.assertIn("duplicate", " ".join(self.report["errors"]))
                 self.assertFalse(self.report["qualified"])
-                wrapped = subprocess.run(
-                    [
-                        "bash",
-                        str(ROOT / "run.sh"),
-                        "--dest",
-                        str(self.dest),
-                        "--results-dir",
-                        str(self.results),
-                        "--jobs",
-                        str(jobs),
-                        "alpha.py",
-                        "alpha",
-                    ],
-                    cwd=self.root,
-                    env=self.env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    check=False,
-                )
+                wrapped = self.wrap("alpha.py", "alpha", jobs=jobs)
                 self.assertEqual(wrapped.returncode, 2, wrapped.stderr)
                 self.assertIn("duplicate", wrapped.stderr)
                 self.assertFalse((self.dest / "bin" / "bitcoind").is_symlink())

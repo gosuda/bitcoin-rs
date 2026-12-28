@@ -26,14 +26,16 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
-import shutil
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import TypedDict
 
@@ -60,6 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-core-tag", default=EXPECTED_CORE_TAG)
     parser.add_argument("--expected-core-commit", default=EXPECTED_CORE_COMMIT)
     parser.add_argument("--required-file", default=None)
+    parser.add_argument("--wrapper", action="store_true")
     return parser.parse_args()
 
 
@@ -68,7 +71,10 @@ class QualificationError(ValueError):
 
 
 def normalize_test_name(name: str) -> str:
-    return name.strip().removesuffix(".py")
+    stem = name.removesuffix(".py")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", stem):
+        raise QualificationError(f"invalid test name: {name!r}")
+    return stem
 
 
 def duplicate_test_names(names: list[str]) -> list[str]:
@@ -81,24 +87,58 @@ def duplicate_test_names(names: list[str]) -> list[str]:
     return list(duplicates)
 
 
-def load_required_tests(path: pathlib.Path | str | None, selection) -> list[str]:
+def load_required_tests(path: pathlib.Path | str | None, selection: list[str]) -> list[str]:
     if path is None:
         return list(selection)
     try:
         text = pathlib.Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise QualificationError(f"cannot read required tests file {path}: {exc}") from exc
-    required: list[str] = []
-    seen: set[str] = set()
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        name = normalize_test_name(stripped)
-        if name and name not in seen:
-            seen.add(name)
-            required.append(name)
+    required = [
+        normalize_test_name(line) for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not required:
+        raise QualificationError(f"no required tests in {path}")
+    duplicates = duplicate_test_names(required)
+    if duplicates:
+        raise QualificationError(f"duplicate required tests: {', '.join(duplicates)}")
     return required
+
+
+def validate_selection(functional: pathlib.Path, tests: list[str]) -> None:
+    duplicates = duplicate_test_names(tests)
+    if duplicates:
+        raise QualificationError(f"duplicate test names after normalization: {', '.join(duplicates)}")
+    scripts: dict[tuple[int, int], str] = {}
+    for name in tests:
+        script = functional / f"{name}.py"
+        if script.is_symlink() or not script.is_file():
+            raise QualificationError(f"expected a regular test file in {functional}: {name}")
+        info = script.stat()
+        key = (info.st_dev, info.st_ino)
+        if key in scripts:
+            raise QualificationError(f"duplicate test file: {scripts[key]}, {name}")
+        scripts[key] = name
+
+
+def prepare_wrapper(dest: pathlib.Path, env: dict[str, str]) -> None:
+    binary = env.get("BITCOIN_RS_BIN")
+    if not binary:
+        raise QualificationError("BITCOIN_RS_BIN is not set; export the path to the bitcoin-rs binary")
+    if not pathlib.Path(binary).is_file() or not os.access(binary, os.X_OK):
+        raise QualificationError(f"BITCOIN_RS_BIN={binary} is not executable")
+    if not (dest / "test" / "functional" / "test_framework").is_dir():
+        raise QualificationError(f"{dest} has no extracted Core tests; run fetch-core-tests.sh --dest {dest}")
+    link = dest / "bin" / "bitcoind"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.exists() and not link.is_symlink():
+        raise QualificationError(f"refusing to replace non-symlink {link}")
+    with tempfile.TemporaryDirectory(dir=link.parent) as scratch:
+        staged = pathlib.Path(scratch) / "bitcoind"
+        staged.symlink_to(pathlib.Path(__file__).resolve().with_name("bitcoind-wrapper"))
+        staged.replace(link)
+    env["BITCOIND"] = str(link)
 
 
 def load_provenance(dest: pathlib.Path | str) -> dict[str, str]:
@@ -279,6 +319,7 @@ def write_report(results_dir, report_fields, tests, totals):
         f"- skipped: {_format(qualification.get('skipped'))}",
         f"- missing: {_format(qualification.get('missing'))}",
         f"- failed: {_format(qualification.get('failed'))}",
+        f"- errors: {_format(report_fields.get('errors'))}",
         "",
         "| test | status | duration (s) |",
         "|------|--------|--------------|",
@@ -334,8 +375,6 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str]) -> CaseRes
     script = test_dir / f"{test}.py"
     results_dir = pathlib.Path(args.results_dir).resolve()
     tmpdir = results_dir / "tmp" / test
-    if tmpdir.exists():
-        shutil.rmtree(tmpdir)  # framework requires a nonexistent --tmpdir
     command = [
         sys.executable, str(script),
         f"--configfile={pathlib.Path(args.config).resolve()}",
@@ -396,8 +435,6 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> int:
     test_dir = pathlib.Path(args.dest).resolve() / "test" / "functional"
     results_dir = pathlib.Path(args.results_dir).resolve()
     scratch = results_dir / "cache-create"
-    if scratch.exists():
-        shutil.rmtree(scratch)  # framework requires a nonexistent --tmpdir
     command = [
         sys.executable, str(test_dir / "create_cache.py"),
         f"--configfile={pathlib.Path(args.config).resolve()}",
@@ -451,91 +488,38 @@ def generated_utc() -> str:
 
 def main() -> int:
     args = parse_args()
-    args.tests = [normalize_test_name(test) for test in args.tests]
     results_dir = pathlib.Path(args.results_dir).resolve()
     results_dir.mkdir(parents=True, exist_ok=True)
-    config_path = results_dir / "config.ini"
-    render_config(args.template, pathlib.Path(args.dest).resolve(), config_path)
-
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(pathlib.Path(__file__).resolve().parent.parent / "shim")]
-        + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-
-    started = time.monotonic()
-    patches = client_patch_status(env)
-    bin_path = env.get("BITCOIN_RS_BIN")
-    bin_sha256 = None
-    identity_reasons = []
-    if bin_path:
+    directory = os.open(results_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
         try:
-            bin_sha256 = sha256_file(bin_path)
-        except OSError:
-            identity_reasons.append(f"bitcoin-rs binary digest unavailable: {bin_path}")
-    else:
-        identity_reasons.append("BITCOIN_RS_BIN is not set; binary digest unavailable")
-    provenance: dict[str, str] = {}
-    errors: list[str] = []
-    try:
-        required = load_required_tests(args.required_file, args.tests)
-    except QualificationError as exc:
-        errors.append(str(exc))
-        required = list(args.tests)
-    try:
-        provenance = load_provenance(args.dest)
-        validate_provenance(provenance, args.expected_core_tag, args.expected_core_commit)
-    except QualificationError as exc:
-        errors.append(str(exc))
-    duplicates = duplicate_test_names(args.tests)
-    if duplicates:
-        errors.append(
-            f"duplicate test names after normalization: {', '.join(str(name) for name in duplicates)}"
-        )
-    if errors:
-        qualification = assess_qualification(
-            required, [], identity_ok=False, identity_reasons=[*errors, *identity_reasons]
-        )
-        report_fields = {
-            "generated_utc": generated_utc(),
-            "core_tag": provenance.get("core_tag"),
-            "core_commit": provenance.get("core_commit"),
-            "core_source_repo": provenance.get("source_repo"),
-            "dest": str(args.dest),
-            "bitcoin_rs_bin": bin_path,
-            "bitcoin_rs_bin_sha256": bin_sha256,
-            "client_patches": patches["active"],
-            "disabled_client_patches": patches["disabled"],
-            "config": str(config_path),
-            "jobs": args.jobs,
-            "timeout_secs": args.timeout,
-            "wall_secs": round(time.monotonic() - started, 1),
-            "qualified": qualification["qualified"],
-            "qualification": qualification,
-            "errors": errors,
-        }
-        write_report(
-            results_dir,
-            report_fields,
-            [],
-            {"pass": 0, "skip": 0, "fail": 0, "total": 0},
-        )
-        print(f"runner: unqualified run: {'; '.join(errors)}", file=sys.stderr)
-        return 2
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"runner: results directory in use: {results_dir}", file=sys.stderr)
+            return 2
 
-    print(f"results dir : {results_dir}")
-    print(f"core tests  : {args.dest}")
-    print(f"node binary : {env.get('BITCOIN_RS_BIN', '<unset>')}")
-    print(f"wrapper     : {env.get('BITCOIND', '<unset>')}")
-    print(f"tests={len(args.tests)} jobs={args.jobs} timeout={args.timeout}s", flush=True)
+        reports = ("report.json", "report.md")
+        outputs = ("config.ini", "tmp", "cache-create", "cache-create-logs")
+        artifacts = [
+            results_dir / name for name in (*reports, *outputs)
+            if (results_dir / name).is_symlink() or (results_dir / name).exists()
+        ]
+        if artifacts:
+            if artifacts[0].name not in reports:
+                print(f"runner: unreported artifacts in {results_dir}; choose a fresh directory", file=sys.stderr)
+                return 2
+            previous = pathlib.Path(tempfile.mkdtemp(prefix="previous-", dir=results_dir))
+            for artifact in artifacts:
+                artifact.rename(previous / artifact.name)
+        return run_campaign(args, results_dir)
+    finally:
+        os.close(directory)
 
-    if len(args.tests) > 1 and args.jobs > 1:
-        code = prime_cache(args, env)
-        if code:
-            return code
 
+def run_cases(args: argparse.Namespace, env: dict[str, str]) -> list[CaseResult]:
+    records: list[CaseResult] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(run_one, test, args, env): test for test in args.tests}
-        records = []
+        futures = [pool.submit(run_one, test, args, env) for test in args.tests]
         for future in concurrent.futures.as_completed(futures):
             record = future.result()
             records.append(record)
@@ -544,10 +528,88 @@ def main() -> int:
             print(f"[{marker}] {record['name']:<55} {record['status']}{note} "
                   f"({record['duration_secs']}s)", flush=True)
     records.sort(key=lambda record: record["name"])
+    return records
 
-    totals = {status: sum(1 for r in records if r["status"] == status)
-              for status in ("PASS", "SKIP", "FAIL")}
-    qualification = assess_qualification(required, records, identity_ok=not identity_reasons, identity_reasons=identity_reasons)
+
+def binary_identity(binary: str | None) -> tuple[str | None, list[str]]:
+    if not binary or not pathlib.Path(binary).is_file():
+        return None, [f"binary digest unavailable: BITCOIN_RS_BIN={binary or '<unset>'}"]
+    try:
+        return sha256_file(binary), []
+    except OSError as exc:
+        return None, [f"bitcoin-rs binary digest unavailable: {exc}"]
+
+
+def execute_selection(
+    args: argparse.Namespace, env: dict[str, str], results_dir: pathlib.Path
+) -> tuple[int, list[CaseResult], list[str]]:
+    print(f"results dir : {results_dir}")
+    print(f"core tests  : {args.dest}")
+    print(f"node binary : {env.get('BITCOIN_RS_BIN', '<unset>')}")
+    print(f"wrapper     : {env.get('BITCOIND', '<unset>')}")
+    print(f"tests={len(args.tests)} jobs={args.jobs} timeout={args.timeout}s", flush=True)
+    if len(args.tests) > 1 and args.jobs > 1:
+        try:
+            code = prime_cache(args, env)
+        except OSError as exc:
+            return 2, [], [f"cannot launch create_cache.py: {exc}"]
+        if code:
+            return code, [], [f"create_cache.py failed (exit {code})"]
+    records = run_cases(args, env)
+    code = 1 if any(record["status"] == "FAIL" for record in records) else 0
+    return code, records, []
+
+
+def run_campaign(args: argparse.Namespace, results_dir: pathlib.Path) -> int:
+    started = time.monotonic()
+    config_path = results_dir / "config.ini"
+    dest = pathlib.Path(args.dest).resolve()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(pathlib.Path(__file__).resolve().parent.parent / "shim")]
+        + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    patches = client_patch_status(env)
+    errors: list[str] = []
+    if args.jobs < 1 or args.timeout < 1:
+        errors.append("jobs and timeout must be positive")
+    try:
+        args.tests = [normalize_test_name(test) for test in args.tests]
+        validate_selection(dest / "test" / "functional", args.tests)
+    except (QualificationError, OSError) as exc:
+        errors.append(str(exc))
+    try:
+        required = load_required_tests(args.required_file, args.tests)
+    except QualificationError as exc:
+        errors.append(str(exc))
+        required = []
+    provenance: dict[str, str] = {}
+    try:
+        provenance = load_provenance(dest)
+        validate_provenance(provenance, args.expected_core_tag, args.expected_core_commit)
+    except QualificationError as exc:
+        errors.append(str(exc))
+    if not errors:
+        try:
+            if args.wrapper:
+                prepare_wrapper(dest, env)
+            render_config(args.template, dest, config_path)
+        except (QualificationError, OSError, UnicodeDecodeError) as exc:
+            errors.append(str(exc))
+
+    bin_path = env.get("BITCOIN_RS_BIN")
+    bin_sha256, identity_reasons = binary_identity(bin_path)
+    if errors:
+        code = 2
+        records: list[CaseResult] = []
+    else:
+        code, records, errors = execute_selection(args, env, results_dir)
+    if errors:
+        print(f"runner: unqualified run: {'; '.join(errors)}", file=sys.stderr)
+
+    qualification = assess_qualification(
+        required, records, identity_ok=not errors and not identity_reasons,
+        identity_reasons=[*errors, *identity_reasons],
+    )
     report_fields = {
         "generated_utc": generated_utc(),
         "core_tag": provenance.get("core_tag"),
@@ -564,13 +626,12 @@ def main() -> int:
         "wall_secs": round(time.monotonic() - started, 1),
         "qualified": qualification["qualified"],
         "qualification": qualification,
-        "errors": [],
+        "errors": errors,
     }
-    write_report(results_dir, report_fields, records, {"pass": totals["PASS"], "skip": totals["SKIP"], "fail": totals["FAIL"], "total": len(records)})
-
+    write_report(results_dir, report_fields, records, {})
     print(f"\nreport: {results_dir / 'report.md'}")
     print(f"        {results_dir / 'report.json'}")
-    return 1 if totals["FAIL"] else 0
+    return code
 
 
 if __name__ == "__main__":
