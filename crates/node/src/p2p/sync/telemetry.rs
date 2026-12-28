@@ -1,10 +1,5 @@
 use super::{BlockSync, SyncFrontier};
 
-/// Progress heights for sync telemetry.
-///
-/// `connected_height` is the in-memory frontier tip and
-/// `applied_height` is the durable height. `header_height` is the
-/// highest header height observed by the frontier.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SyncProgressHeights {
     pub connected_height: u32,
