@@ -18,7 +18,6 @@ use bitcoin_rs_p2p::Message;
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::dispatch::{BlockFetchError, BlockFetcher};
 use smallvec::SmallVec;
-use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use std::vec::Vec;
@@ -364,9 +363,9 @@ impl BlockSync {
 
         let info = self.peer_table.info_of_source(source)?;
         let policy = BlockDownloadPolicy {
-            ibd: Arc::clone(&self.ibd),
-            network: self.chain.network(),
+            in_ibd: self.in_initial_block_download(),
             requested_height: required.height,
+            active_height: Some(peer_best_height),
         };
         if !serves_requested_height(&info, &policy) {
             return None;
@@ -680,6 +679,75 @@ mod tests {
                 allow_limited,
                 "limited peer eligibility must follow the IBD state"
             );
+        }
+        Ok(())
+    }
+
+    // P2P-09, SYNC-06
+    #[test]
+    fn active_branch_proof_supplies_limited_height_to_hedges_and_requests()
+    -> crate::test_support::TestResult {
+        use crate::p2p::sync::{
+            syncing_ibd_latch, test_support::synced_ibd_latch,
+            tests::sync_with_header_chain_and_ibd,
+        };
+        use bitcoin::hashes::Hash;
+        use bitcoin::p2p::ServiceFlags;
+        use bitcoin::p2p::message_blockdata::Inventory;
+        use bitcoin_rs_p2p::Message;
+        use bitcoin_rs_p2p::test_support::{
+            connect_peer, current_source, synthetic_peer, test_addr as peer_addr,
+        };
+
+        for (ibd, allow_limited) in [(syncing_ibd_latch(), false), (synced_ibd_latch(), true)] {
+            let (sync, peers, _tree, _, expected) = sync_with_header_chain_and_ibd(4, ibd)?;
+            let owner_addr = peer_addr(18_924, 0)?;
+            let limited_addr = peer_addr(18_924, 1)?;
+            let _owner_receiver = connect_peer(&peers, synthetic_peer(owner_addr, 4));
+            let mut limited_info = synthetic_peer(limited_addr, 0);
+            limited_info.services =
+                ServiceFlags::WITNESS.to_u64() | ServiceFlags::NETWORK_LIMITED.to_u64();
+            let limited_receiver = connect_peer(&peers, limited_info);
+            let owner = current_source(&peers, owner_addr);
+            let limited = current_source(&peers, limited_addr);
+
+            let candidates = || {
+                super::cold_front_candidates(
+                    &sync.chain,
+                    peers.usable_peers(),
+                    (owner, expected[0].0),
+                    || sync.in_initial_block_download(),
+                )
+                .ok_or("missing active front")
+            };
+            assert!(!candidates()?.contains(&limited));
+            peers.set_demonstrated_tips(limited, vec![expected[3].0]);
+            let eligible = candidates()?;
+            assert!(!eligible.contains(&owner));
+            assert_eq!(eligible.contains(&limited), allow_limited);
+            assert!(peers.disconnect_source(owner));
+            sync.tick();
+            let request = limited_receiver
+                .try_iter()
+                .find_map(|message| match message {
+                    Message::GetData(items) => Some(items),
+                    _ => None,
+                });
+            if !allow_limited {
+                assert!(
+                    request.is_none(),
+                    "initial download must exclude limited peers"
+                );
+                continue;
+            }
+            let items = request.ok_or("no request after proving the active tip")?;
+            assert_eq!(items.len(), expected.len());
+            for (item, wanted) in items.iter().zip(&expected) {
+                let Inventory::WitnessBlock(hash) = item else {
+                    panic!("expected witness block request")
+                };
+                assert_eq!(hash.as_byte_array(), wanted.0.as_byte_array());
+            }
         }
         Ok(())
     }

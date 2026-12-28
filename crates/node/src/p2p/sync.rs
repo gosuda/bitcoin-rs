@@ -17296,9 +17296,12 @@ mod tests {
 
         fn policy(ibd: Arc<InitialBlockDownload>, requested_height: u32) -> BlockDownloadPolicy {
             BlockDownloadPolicy {
-                ibd,
+                in_ibd: ibd.is_active(
+                    bitcoin_rs_consensus::primitives::unix_time_secs(),
+                    Network::Regtest,
+                ),
                 requested_height,
-                network: Network::Regtest,
+                active_height: None,
             }
         }
 

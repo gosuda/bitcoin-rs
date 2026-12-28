@@ -22,7 +22,6 @@ use bitcoin_rs_p2p::PeerInfo;
 use bitcoin_rs_p2p::PeerRemote;
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::peer_info::PeerRole;
-use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use std::vec::Vec;
@@ -442,15 +441,7 @@ impl BlockSync {
             },
             |body| body.height,
         );
-        let policy = BlockDownloadPolicy {
-            ibd: Arc::clone(&self.ibd),
-            network: self.chain.network(),
-            requested_height: required_height,
-        };
-        let in_ibd = policy.ibd.is_active(
-            bitcoin_rs_consensus::primitives::unix_time_secs(),
-            policy.network,
-        );
+        let in_ibd = frontier.in_ibd;
         let mut candidates: Vec<FanoutCandidate> = Vec::new();
         for peer in &frontier.usable_peers {
             let Some(active_height) = peer.capability() else {
@@ -459,6 +450,11 @@ impl BlockSync {
             if !peer_can_serve_height(&peer.info, active_height, required_height) {
                 continue;
             }
+            let policy = BlockDownloadPolicy {
+                in_ibd,
+                requested_height: required_height,
+                active_height: peer.active_height,
+            };
             candidates.push(FanoutCandidate {
                 peer: SyncPeer {
                     source: peer.source,
