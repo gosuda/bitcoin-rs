@@ -221,9 +221,6 @@ fn route_block_part(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
     let Some(format) = format else {
         return format_not_found(available_formats());
     };
-    if format == "json" {
-        return bad_request(format!("Invalid output format: .{format}"));
-    }
     let (start, end) = match parse_block_part_bounds(query) {
         Ok(range) => range,
         Err(response) => return response,
@@ -248,7 +245,7 @@ fn route_block_part(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
             "text/plain",
             format!("{}\n", part.to_lower_hex_string()).into_bytes(),
         ),
-        _ => bad_request(format!("Invalid output format: .{format}")),
+        _ => bad_request("JSON output is not supported for this request type"),
     }
 }
 
@@ -1264,6 +1261,7 @@ mod tests {
         for (path, query) in [
             (format!("/rest/block/{hash}.json"), ""),
             (format!("/rest/blockpart/{hash}.hex"), "offset=0&size=1"),
+            (format!("/rest/blockpart/{hash}.json"), "offset=0&size=1"),
         ] {
             let response = route(&ctx, &path, query, true);
             assert_eq!(response.status, 503, "{path}?{query}");
@@ -1360,6 +1358,10 @@ mod tests {
                 (format!("/rest/block/{}.bin", genesis.block_hash()), ""),
                 (
                     format!("/rest/blockpart/{}.hex", genesis.block_hash()),
+                    "offset=0&size=1",
+                ),
+                (
+                    format!("/rest/blockpart/{}.json", genesis.block_hash()),
                     "offset=0&size=1",
                 ),
             ] {
@@ -1986,22 +1988,36 @@ mod tests {
         let json_path = format!("/rest/blockpart/{hash}.json");
         let response = route(&ctx, &json_path, "offset=20&size=300", true);
         assert_eq!(response.status, 400, "{json_path}");
+        assert_eq!(
+            response.body, b"JSON output is not supported for this request type",
+            "{json_path}"
+        );
+
+        let response = route(&ctx, &json_path, &format!("offset={body_len}&size=1"), true);
+        assert_eq!(response.status, 400, "{json_path}");
+        assert_eq!(
+            response.body, b"Offset or size is out of range",
+            "{json_path}"
+        );
 
         const UNKNOWN_HASH: &str =
             "0000000000000000000000000000000000000000000000000000000000000001";
-        for format in ["bin", "hex"] {
+        for format in ["bin", "hex", "json"] {
             let path = format!("/rest/blockpart/{UNKNOWN_HASH}.{format}");
             let response = route(&ctx, &path, "offset=20&size=300", true);
             assert_eq!(response.status, 404, "{path}");
+            assert_eq!(
+                response.body,
+                format!("{UNKNOWN_HASH} not found").as_bytes(),
+                "{path}"
+            );
+            let missing = route(&ctx, &path, "", true);
+            assert_eq!(missing.status, 400, "{path}");
+            assert_eq!(
+                missing.body, b"Missing or invalid \"offset\" or \"size\" parameter",
+                "{path}"
+            );
         }
-
-        let unknown_path = format!("/rest/blockpart/{UNKNOWN_HASH}.bin");
-        let response = route(&ctx, &unknown_path, "", true);
-        assert_eq!(response.status, 400, "{unknown_path}");
-
-        let unknown_json_path = format!("/rest/blockpart/{UNKNOWN_HASH}.json");
-        let response = route(&ctx, &unknown_json_path, "offset=20&size=300", true);
-        assert_eq!(response.status, 400, "{unknown_json_path}");
     }
 
     #[test]
