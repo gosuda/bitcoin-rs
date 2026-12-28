@@ -25,6 +25,10 @@ pub(crate) mod authority;
 pub mod ledger;
 #[cfg(feature = "pool-sv2")]
 mod sv2;
+
+#[cfg(test)]
+type WorkerRefresh = Box<dyn Fn(Instant, &bitcoin_rs_wire::mining::pool::Installed) + Send + Sync>;
+
 pub(crate) struct PoolService {
     config: crate::config::PoolConfig,
     accounting: Option<Arc<PoolAccounting>>,
@@ -34,6 +38,8 @@ pub(crate) struct PoolService {
     generation: Arc<crate::mining::MiningGenerationSignal>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    worker_refresh: Option<WorkerRefresh>,
     abandoned: Arc<AtomicBool>,
     v1_listener: Option<std::net::TcpListener>,
     v1: Option<Server>,
@@ -199,6 +205,8 @@ impl PoolService {
             generation: state.mining_generation_signal(),
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
+            #[cfg(test)]
+            worker_refresh: None,
             abandoned: Arc::new(AtomicBool::new(false)),
             v1_listener: None,
             v1: None,
@@ -300,6 +308,8 @@ impl PoolService {
         let accounting = self.accounting.clone();
         let generation = Arc::clone(&self.generation);
         let cancel = self.cancel.reader();
+        #[cfg(test)]
+        let worker_refresh = self.worker_refresh.take();
         self.worker = Some(
             std::thread::Builder::new()
                 .name("pool-reconcile".into())
@@ -307,7 +317,11 @@ impl PoolService {
                     let _guard = attach_worker(&generation, &cancel);
                     while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
                         match core.refresh(None, Vec::new()) {
-                            Ok(_) => {
+                            Ok(_refreshed) => {
+                                #[cfg(test)]
+                                if let Some(observe) = &worker_refresh {
+                                    observe(Instant::now(), &_refreshed.installed);
+                                }
                                 if std::mem::take(&mut refused_by_quarantine) {
                                     log::info!("pool template refresh resumed after the consensus quarantine cleared");
                                 }
@@ -1586,6 +1600,233 @@ mod tests {
         drop(service);
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
         Ok(())
+    }
+
+    mod refresh_observation {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use bitcoin_rs_chain::chain::{TipSnapshot, regtest_fixture};
+        use bitcoin_rs_consensus::primitives::{
+            BlockImage, Hash256, LockTime, Network, OutPoint, Sequence, Txid,
+        };
+        use bitcoin_rs_mempool::{AdmissionOrigin, MempoolEntry, MutationResult};
+        use bitcoin_rs_wire::mining::pool::{Extranonce, Installed, Job};
+        use bitcoin_rs_wire::mining::{MempoolSequenceWake, MiningControl};
+        use parking_lot::{Condvar, Mutex};
+
+        use super::{TestError, TestResult, enabled_pool_config};
+
+        const WAIT: Duration = Duration::from_secs(5);
+
+        #[derive(Default)]
+        struct Observations {
+            tip: Option<(Instant, Hash256)>,
+            membership_changes: usize,
+            pre_tip_refreshes: usize,
+            post_tip_refreshes: usize,
+            old_jobs: usize,
+            tip_jobs: usize,
+            first_tip_job: Option<(Instant, Arc<Job>)>,
+        }
+
+        struct Probe {
+            coordinator: Arc<crate::MiningCoordinator>,
+            genesis: Hash256,
+            expected: Hash256,
+            observations: Mutex<Observations>,
+            refreshed: Condvar,
+        }
+
+        impl Probe {
+            fn record_refresh(&self, at: Instant, installed: &Installed) {
+                let mut log = self.observations.lock();
+                if log.tip.is_some_and(|(published, _)| published <= at) {
+                    log.post_tip_refreshes += 1;
+                } else {
+                    log.pre_tip_refreshes += 1;
+                }
+                let parent = Hash256::from(installed.job.previous_block_hash());
+                if parent == self.expected {
+                    if installed.fresh {
+                        log.tip_jobs += 1;
+                        log.first_tip_job
+                            .get_or_insert_with(|| (at, Arc::clone(&installed.job)));
+                    }
+                } else {
+                    assert_eq!(parent, self.genesis);
+                    log.old_jobs += usize::from(installed.fresh);
+                }
+                self.refreshed.notify_one();
+            }
+
+            fn wait_until(
+                &self,
+                ready: impl Fn(&Observations) -> bool,
+                missing: &'static str,
+            ) -> TestResult {
+                let deadline = Instant::now() + WAIT;
+                let mut log = self.observations.lock();
+                while !ready(&log) {
+                    if Instant::now() >= deadline {
+                        return Err(TestError::Timeout(missing));
+                    }
+                    self.refreshed.wait_until(&mut log, deadline);
+                }
+                Ok(())
+            }
+        }
+
+        impl MempoolSequenceWake for Probe {
+            fn publish_generation_from(&self, sequence: u64) {
+                self.observations.lock().membership_changes += 1;
+                self.coordinator.publish_generation_from(sequence);
+            }
+
+            fn stage_tip(&self, tip: &TipSnapshot, block: &BlockImage) {
+                self.coordinator.stage_tip(tip, block);
+            }
+
+            fn publish_block_generation(&self, hash: Hash256, removals: &MutationResult) {
+                let published = Instant::now();
+                self.observations.lock().tip = Some((published, hash));
+                self.coordinator.publish_block_generation(hash, removals);
+            }
+        }
+
+        #[test]
+        fn pool_worker_builds_usable_tip_jobs_with_and_without_membership_churn() -> TestResult {
+            for (case, cycles) in [("quiet", 0), ("churn", 8)] {
+                let directory = tempfile::tempdir()?;
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let config = enabled_pool_config(
+                    directory.path().join("node"),
+                    &directory.path().join("pool"),
+                    listener.local_addr()?.port(),
+                )?;
+                let state = crate::state::NodeState::open(config, None)?;
+                let genesis =
+                    state.apply_block(&BlockImage::from_local(Network::Regtest.genesis_block()))?;
+                let block = BlockImage::from_local(regtest_fixture::mined_regtest_child_at(
+                    genesis.hash.into(),
+                    1,
+                )?);
+                let expected = Hash256::from(block.block_hash());
+                let coordinator = Arc::new(crate::MiningCoordinator::new(
+                    state.mempool_reader(),
+                    state.chainstate(),
+                    state.mining_block_memory(),
+                    state.stable_read(),
+                    state.chain_followers(),
+                    state.config().mining.payout_script.clone(),
+                    state.config().mining.coinbase_reserve,
+                ));
+                let probe = Arc::new(Probe {
+                    coordinator: Arc::clone(&coordinator),
+                    genesis: genesis.hash,
+                    expected,
+                    observations: Mutex::default(),
+                    refreshed: Condvar::new(),
+                });
+                let control: Arc<dyn MiningControl> = coordinator;
+                let wake: Arc<dyn MempoolSequenceWake> = probe.clone();
+                let signal = state.mining_generation_signal();
+                signal.attach(&control);
+                signal.attach_sequence_wake(&wake);
+                let mut service = super::super::PoolService::prepare(&state, &control)?
+                    .ok_or(TestError::Missing("enabled pool service"))?;
+                service.test_install_v1_listener(listener);
+                let observer = Arc::clone(&probe);
+                service.worker_refresh = Some(Box::new(move |at, installed| {
+                    observer.record_refresh(at, installed);
+                }));
+                service.start()?;
+                probe.wait_until(
+                    |log| log.pre_tip_refreshes > 0,
+                    "pool worker did not refresh genesis",
+                )?;
+                let initial = service
+                    .core
+                    .current_job()
+                    .ok_or(TestError::Missing("genesis job"))?;
+                assert_eq!(Hash256::from(initial.previous_block_hash()), genesis.hash);
+
+                let gateway = state.mempool_gateway();
+                let mut tx = regtest_fixture::coinbase(1);
+                tx.inputs[0].previous_output =
+                    OutPoint::new(Txid::from(Hash256::from_le_bytes(&[7; 32])), 0);
+                tx.inputs[0].sequence = Sequence::from_consensus(0);
+                tx.lock_time = LockTime::from_consensus(100);
+                let vsize = u32::try_from(tx.vsize())?;
+                let nonfinal_entry = MempoolEntry::new(Arc::new(tx), vsize, 1_000, 1, 0, 0);
+                let churn = || -> TestResult {
+                    for _ in 0..cycles {
+                        let added =
+                            gateway.insert_entry(AdmissionOrigin::Rpc, nonfinal_entry.clone())?;
+                        assert_eq!(added.changes.len(), 1);
+                        let removed = gateway.clear(AdmissionOrigin::Rpc)?;
+                        assert_eq!(removed.changes.len(), 1);
+                    }
+                    Ok(())
+                };
+
+                churn()?;
+                let tip = state.apply_block(&block)?;
+                churn()?;
+                probe.wait_until(
+                    |log| log.first_tip_job.is_some(),
+                    "no fresh pool job on the new tip",
+                )?;
+                service.shutdown(Instant::now() + WAIT)?;
+
+                let active = service
+                    .core
+                    .current_job()
+                    .ok_or(TestError::Missing("active job after tip publication"))?;
+                assert_eq!(Hash256::from(active.previous_block_hash()), expected);
+                let log = probe.observations.lock();
+                let (published, parent) = log.tip.ok_or(TestError::Missing("tip publication"))?;
+                let (usable, job) = log
+                    .first_tip_job
+                    .as_ref()
+                    .ok_or(TestError::Missing("first fresh job on the new tip"))?;
+                assert_eq!(parent, expected);
+                assert_eq!(tip.hash, parent);
+                assert_ne!(job.id(), initial.id());
+                assert_eq!(job.height(), tip.height + 1);
+                let header = job
+                    .header(
+                        Extranonce {
+                            session: &[0; 4],
+                            rolled: &[0; 4],
+                        },
+                        job.ntime(),
+                        job.version(),
+                        0,
+                    )
+                    .map_err(|_| {
+                        TestError::ExpectationFailed("advertised job cannot build a header")
+                    })?;
+                assert_eq!(Hash256::from(header.prev_blockhash), parent);
+                assert_eq!(log.membership_changes, 4 * cycles);
+                assert!(
+                    log.tip_jobs > 0,
+                    "no fresh job on the published tip in {case}"
+                );
+                let latency = usable.saturating_duration_since(published);
+                eprintln!(
+                    "A12 case={case} membership_changes={} pre_tip_worker_refreshes={} post_tip_worker_refreshes={} worker_old_parent_job_builds={} worker_new_parent_job_builds={} job_ready_before_publication={} tip_to_first_usable_job_us={}",
+                    log.membership_changes,
+                    log.pre_tip_refreshes,
+                    log.post_tip_refreshes,
+                    log.old_jobs,
+                    log.tip_jobs,
+                    *usable < published,
+                    latency.as_micros()
+                );
+            }
+            Ok(())
+        }
     }
 
     // POOL-09, API-11
