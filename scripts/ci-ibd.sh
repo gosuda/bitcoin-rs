@@ -59,10 +59,39 @@ def read_report(path: Path) -> dict[str, object]:
     return document
 
 
-def require_rows(report: dict[str, object], key: str) -> None:
+def require_rows(report: dict[str, object], key: str) -> list[dict[str, object]]:
     rows = report.get(key)
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         raise ValueError(f"{key} must be a non-empty array of objects")
+    return rows
+
+
+def require_timing(row: dict[str, object], metric: str) -> None:
+    summary = row.get("summary")
+    timing = summary.get(metric) if isinstance(summary, dict) else None
+    if (not isinstance(timing, dict)
+            or type(timing.get("n")) is not int or timing["n"] <= 0
+            or type(timing.get("p50")) is not int or timing["p50"] < 0):
+        raise ValueError(f"invalid workload summary.{metric}")
+
+
+def require_window(row: dict[str, object]) -> None:
+    scenario = row.get("scenario")
+    if (row.get("schema") != "bitcoin-rs-window-attribution-v1"
+            or row.get("arm") != "control"
+            or not isinstance(scenario, str) or not scenario.strip()):
+        raise ValueError("invalid window attribution workload")
+    require_timing(row, "wall_ns")
+
+
+def require_replay(row: dict[str, object]) -> None:
+    if row.get("mode") not in ("local-no-index", "local-indexed", "scheduler-replay"):
+        raise ValueError("invalid workload mode")
+    corpus = row.get("corpus")
+    corpus_id = corpus.get("id") if isinstance(corpus, dict) else None
+    if not isinstance(corpus_id, str) or not corpus_id.strip():
+        raise ValueError("missing workload corpus.id")
+    require_timing(row, "tip_wall_ns")
 
 
 def validate_baseline(path: Path) -> None:
@@ -101,7 +130,13 @@ def validate_result(path: Path) -> None:
         report = harness
     if report.get("schema") != "ibd-harness-result-v1":
         raise ValueError("expected a harness result")
-    require_rows(report, "workloads")
+    validate_row = require_window if path.name == "smoke-window.json" else require_replay
+    for row in require_rows(report, "workloads"):
+        identity = row.get("identity")
+        digest = identity.get("binary_sha256") if isinstance(identity, dict) else None
+        if not isinstance(digest, str) or not digest.strip():
+            raise ValueError("missing workload identity.binary_sha256")
+        validate_row(row)
 
 
 baseline = sys.argv[1] == "baseline"

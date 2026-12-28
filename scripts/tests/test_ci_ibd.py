@@ -52,6 +52,13 @@ elif "--output" in sys.argv:
     path = output("--output")
     path.parent.mkdir(parents=True, exist_ok=True)
     candidate = json.loads(Path("candidate.json").read_text(encoding="utf-8"))
+    if path.name == "smoke-window.json":
+        candidate["harness_result"]["workloads"] = [{
+            "schema": "bitcoin-rs-window-attribution-v1",
+            "arm": "control", "scenario": "steady",
+            "identity": candidate["harness_result"]["workloads"][0]["identity"],
+            "summary": {"wall_ns": {"n": 1, "p50": 500}},
+        }]
     publish(candidate if sys.argv[1] == "run" else candidate["harness_result"], path)
     paths = [path]
 else:
@@ -165,6 +172,22 @@ class IbdStageTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(name, result.stderr)
                 self.assertEqual((self.output / name).read_text(encoding="utf-8"), payload)
+
+    def test_incomplete_workload_rows_fail_without_comparison(self) -> None:
+        for stage, name in (("smoke", "smoke.json"), ("smoke", "smoke-window.json"),
+                            ("measure", "measure.json")):
+            with self.subTest(name=name):
+                campaign = _sample_report()
+                harness = campaign["harness_result"]
+                if name == "smoke-window.json":
+                    harness["workloads"] = [{"schema": "bitcoin-rs-window-attribution-v1",
+                                             "arm": "control", "scenario": "steady"}]
+                else:
+                    harness["workloads"].append({})
+                payload = json.dumps(campaign if stage == "measure" else harness)
+                result = self.stage(stage, CORRUPT=name, PAYLOAD=payload)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(name, result.stderr)
 
     def test_changed_workload_fails_before_any_ratio(self) -> None:
         changed = _sample_report(corpus_id="other-corpus", tip_p50=400_000_000)

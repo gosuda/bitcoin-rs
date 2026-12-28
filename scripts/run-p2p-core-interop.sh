@@ -125,7 +125,7 @@ if [[ -z "${WORKDIR}" ]]; then
   WORKDIR=$(mktemp -d /tmp/p2p-core-interop.XXXXXX)
 fi
 VERDICT=(python3 "$(dirname -- "${BASH_SOURCE[0]}")/core-interop-verdict.py")
-if [[ -z "${EVIDENCE}" && "${KEEP}" -eq 1 ]]; then
+if [[ -z "${EVIDENCE}" ]]; then
   EVIDENCE="${WORKDIR}/evidence.json"
 fi
 
@@ -436,10 +436,8 @@ trap 'interrupt 129' HUP
 trap 'interrupt 130' INT
 trap 'interrupt 143' TERM
 
-if [[ -n "${EVIDENCE}" ]]; then
-  mkdir -p -- "$(dirname -- "${EVIDENCE}")"
-  "${VERDICT[@]}" --evidence="${EVIDENCE}" --prepare
-fi
+mkdir -p -- "$(dirname -- "${EVIDENCE}")"
+"${VERDICT[@]}" --evidence="${EVIDENCE}" --prepare
 
 echo "==> workdir: ${WORKDIR}"
 echo "==> core p2p: ${CORE_P2P_PORT} rpc: ${CORE_RPC_PORT}; bitcoin-rs p2p: ${RS_P2P_PORT} rpc: ${RS_RPC_PORT}"
@@ -887,12 +885,6 @@ RECONSTRUCTIONS=$(count_marker "p2p compact block reconstructed")
 GETBLOCKTXN_RECOVERIES=$(count_marker "p2p compact reconstruction missing")
 FULL_BLOCK_FALLBACKS=$(count_marker "p2p compact reconstruction fallback")
 echo "==> compact batches: ${COMPACT_BATCHES}, reconstructed: ${RECONSTRUCTIONS}, getblocktxn: ${GETBLOCKTXN_RECOVERIES}, fallbacks: ${FULL_BLOCK_FALLBACKS}"
-
-if [[ -z "${EVIDENCE}" ]]; then
-  EVIDENCE_DIR=$(mktemp -d /tmp/p2p-core-evidence.XXXXXX)
-  EVIDENCE="${EVIDENCE_DIR}/evidence.json"
-  "${VERDICT[@]}" --evidence="${EVIDENCE}" --prepare
-fi
 
 python3 - "${EVIDENCE}" "${EVIDENCE_SCHEMA}" "${CORE_SUBVERSION}" \
   "${INITIAL_SYNC_HEIGHT}" "${CATCHUP_FROM}" "${CATCHUP_TO}" "${RS_HEIGHT}" \
