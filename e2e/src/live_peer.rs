@@ -240,6 +240,18 @@ impl LivePeer {
         Ok(())
     }
 
+    /// While deliberately withholding bodies, allow a peer to disconnect between frames.
+    pub fn pump_while_stalled(
+        &mut self,
+        dur: Duration,
+        serve: &mut dyn FnMut(&mut Self, &[Inventory]) -> Result<()>,
+    ) -> Result<()> {
+        match self.pump(dur, serve) {
+            Err(error) if self.dropped && self.pending.is_boundary_disconnect(&error) => Ok(()),
+            result => result,
+        }
+    }
+
     pub fn pump_until(
         &mut self,
         poll_for: Duration,

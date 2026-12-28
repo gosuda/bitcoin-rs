@@ -124,6 +124,89 @@ mod tests {
         Ok(())
     }
 
+    fn loopback() -> Result<(LivePeer, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let remote = TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(2))?;
+        remote.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let (stream, _) = listener.accept()?;
+        let peer = LivePeer {
+            stream,
+            journal: tempfile::tempfile()?,
+            journal_broken: false,
+            name: "loopback".to_owned(),
+            t0: Instant::now(),
+            blocks: Default::default(),
+            headers: Vec::new(),
+            getdata_seen: Vec::new(),
+            inventory_seen: Vec::new(),
+            fee_filter_sat_per_kvb: Vec::new(),
+            getheaders_at: Vec::new(),
+            stripped_served: 0,
+            dropped: false,
+            pending: FrameBuffer::default(),
+        };
+        Ok((peer, remote))
+    }
+
+    #[test]
+    fn only_stalled_pump_accepts_boundary_eof_and_keeps_requests() -> Result<()> {
+        let hash = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).block_hash();
+        let request = NetworkMessage::GetData(vec![Inventory::WitnessBlock(hash)]);
+        let frame = serialize(&RawNetworkMessage::new(Magic::REGTEST, request));
+        for stalled in [false, true] {
+            let (mut peer, mut remote) = loopback()?;
+            remote.write_all(&frame)?;
+            remote.shutdown(Shutdown::Write)?;
+            let dur = Duration::from_secs(2);
+            if stalled {
+                peer.pump_while_stalled(dur, &mut |_, _| Ok(()))?;
+            } else {
+                let result = peer.pump(dur, &mut |_, _| Ok(()));
+                assert!(
+                    matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+                );
+            }
+            assert!(peer.dropped);
+            assert_eq!(peer.requests_for(&hash), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_pump_rejects_partial_and_malformed_frames() -> Result<()> {
+        let mut frame = serialize(&RawNetworkMessage::new(
+            Magic::REGTEST,
+            NetworkMessage::Ping(7),
+        ));
+        for len in [1, frame.len() - 1, frame.len()] {
+            let (mut peer, mut remote) = loopback()?;
+            if len == frame.len() {
+                frame[20] ^= 1;
+            }
+            remote.write_all(&frame[..len])?;
+            remote.shutdown(Shutdown::Write)?;
+            let result = peer.pump_while_stalled(Duration::from_secs(2), &mut |_, _| Ok(()));
+            assert!(
+                matches!(result, Err(Error::Protocol(_))),
+                "length {len}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_pump_propagates_a_reset_while_serving() -> Result<()> {
+        let (mut peer, mut remote) = loopback()?;
+        let request =
+            NetworkMessage::GetData(vec![Inventory::Block(bitcoin::BlockHash::all_zeros())]);
+        remote.write_all(&serialize(&RawNetworkMessage::new(Magic::REGTEST, request)))?;
+        let result = peer.pump_while_stalled(Duration::from_secs(2), &mut |_, _| {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+        });
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionReset));
+        Ok(())
+    }
+
     // SYNC-04
     #[test]
     fn pump_propagates_the_first_required_response_error() -> Result<()> {
@@ -138,44 +221,28 @@ mod tests {
             ),
             (NetworkMessage::Ping(42), "pong"),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            let mut remote =
-                TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(2))?;
-            remote.set_write_timeout(Some(Duration::from_secs(2)))?;
-            let (stream, _) = listener.accept()?;
-            stream.shutdown(Shutdown::Write)?;
-            let mut peer = LivePeer {
-                stream,
-                journal: tempfile::tempfile()?,
-                journal_broken: false,
-                name: "loopback".to_owned(),
-                t0: Instant::now(),
-                blocks: [(hash, block.clone())].into(),
-                headers: Vec::new(),
-                getdata_seen: Vec::new(),
-                inventory_seen: Vec::new(),
-                fee_filter_sat_per_kvb: Vec::new(),
-                getheaders_at: Vec::new(),
-                stripped_served: 0,
-                dropped: false,
-                pending: FrameBuffer::default(),
-            };
-            remote.write_all(&serialize(&RawNetworkMessage::new(Magic::REGTEST, request)))?;
-            let result = peer.pump(Duration::from_secs(2), &mut |peer, items| {
-                for item in items {
-                    peer.serve_item(item, Instant::now() + Duration::from_secs(1))?;
-                }
-                Ok(())
-            });
-            let Err(Error::Io(e)) = result else {
-                panic!("lost {response} failure: {result:?}")
-            };
-            assert!(
-                e.to_string()
-                    .contains(&format!("loopback: send {response}:")),
-                "{e}"
-            );
-            assert_ne!(e.kind(), io::ErrorKind::TimedOut);
+            let frame = serialize(&RawNetworkMessage::new(Magic::REGTEST, request));
+            for pump in [LivePeer::pump, LivePeer::pump_while_stalled] {
+                let (mut peer, mut remote) = loopback()?;
+                peer.stream.shutdown(Shutdown::Write)?;
+                peer.offer_bodies(std::slice::from_ref(&block));
+                remote.write_all(&frame)?;
+                let result = pump(&mut peer, Duration::from_secs(2), &mut |peer, items| {
+                    for item in items {
+                        peer.serve_item(item, Instant::now() + Duration::from_secs(1))?;
+                    }
+                    Ok(())
+                });
+                let Err(Error::Io(e)) = result else {
+                    panic!("lost {response} failure: {result:?}")
+                };
+                assert!(
+                    e.to_string()
+                        .contains(&format!("loopback: send {response}:")),
+                    "{e}"
+                );
+                assert_ne!(e.kind(), io::ErrorKind::TimedOut);
+            }
         }
         Ok(())
     }

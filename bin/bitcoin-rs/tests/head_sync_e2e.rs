@@ -164,7 +164,7 @@ fn pending_reorg_keeps_staged_winner_then_switches() -> Result<(), Error> {
     );
 
     let hold_start = Instant::now();
-    peer.pump(Duration::from_millis(2400), &mut |_, _| Ok(()))?;
+    peer.pump_while_stalled(Duration::from_millis(2400), &mut |_, _| Ok(()))?;
     let held_ms = hold_start.elapsed().as_millis();
 
     let b3_requests = peer.requests_for(&served);
@@ -187,7 +187,7 @@ fn pending_reorg_keeps_staged_winner_then_switches() -> Result<(), Error> {
     }
 
     if peer.dropped {
-        eprintln!("[E2E] peer was disconnected during the hold (stall conviction); reconnecting");
+        eprintln!("[E2E] peer was disconnected while withholding B1,B2; reconnecting");
         let mut fresh = LivePeer::connect(&node, "t3b")?;
         fresh.offer_chain(&branch_a);
         fresh.offer_chain(&branch_b);
@@ -196,7 +196,7 @@ fn pending_reorg_keeps_staged_winner_then_switches() -> Result<(), Error> {
             NetworkMessage::Headers(headers),
             Instant::now() + Duration::from_secs(10),
         )?;
-        fresh.getdata_seen = peer.getdata_seen.clone();
+        fresh.getdata_seen = peer.getdata_seen;
         peer = fresh;
     }
     let serve_deadline = Instant::now() + Duration::from_secs(10);
@@ -324,7 +324,7 @@ fn collect_window_requests_serving_only(
 ) -> Result<(), Error> {
     let end = Instant::now() + dur;
     while Instant::now() < end && !peer.dropped {
-        peer.pump(Duration::from_millis(300), &mut |peer, items| {
+        peer.pump_while_stalled(Duration::from_millis(300), &mut |peer, items| {
             serve_blocks(peer, items, |item| {
                 matches!(
                     item,
