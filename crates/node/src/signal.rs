@@ -171,15 +171,30 @@ mod tests {
             return Ok(());
         }
 
+        #[cfg(unix)]
+        let next_socket_pair_fds = || -> std::io::Result<_> {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::net::UnixStream;
+
+            let (a, b) = UnixStream::pair()?;
+            let mut slots = [a.as_raw_fd(), b.as_raw_fd()];
+            slots.sort_unstable();
+            Ok(slots)
+        };
+        #[cfg(unix)]
+        let fds_before_install = next_socket_pair_fds()?;
+
         testing::fail_next_spawn();
-        let failed_forwards = Arc::new(AtomicUsize::new(0));
-        let failed_clone = Arc::clone(&failed_forwards);
-        let failed = ShutdownHandler::install(move || {
-            failed_clone.fetch_add(1, Ordering::SeqCst);
-        });
+        let failed = ShutdownHandler::install(|| {});
         assert!(
-            failed.is_err(),
+            matches!(failed, Err(error) if error.kind() == std::io::ErrorKind::Other),
             "injected spawn failure must make install return an error"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            next_socket_pair_fds()?,
+            fds_before_install,
+            "failed install must release both signal wakeup socket descriptors before retry"
         );
 
         let forwarded = Arc::new(AtomicUsize::new(0));
@@ -209,11 +224,6 @@ mod tests {
             forwarded.load(Ordering::SeqCst),
             1,
             "the retry must forward exactly one signal"
-        );
-        assert_eq!(
-            failed_forwards.load(Ordering::SeqCst),
-            0,
-            "the failed install must leave no forwarder behind"
         );
         Ok(())
     }
