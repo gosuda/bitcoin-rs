@@ -1157,6 +1157,9 @@ pub(crate) fn finalizepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value,
     let Ok(mut psbt) = bitcoin::psbt::Psbt::deserialize(&decoded) else {
         return Err(RpcError::InvalidParams("invalid base64 PSBT"));
     };
+    if !psbt::consistent_prevouts(&psbt) {
+        return Err(RpcError::InvalidParams("inconsistent PSBT previous output"));
+    }
     let secp = bitcoin::secp256k1::Secp256k1::verification_only();
     let _incomplete = psbt.finalize_mut(&secp);
     let finalized_tx = if psbt.inputs.is_empty() {
@@ -1218,8 +1221,16 @@ pub(crate) fn combinepsbt(_ctx: &Arc<Context>, params: &Value) -> Result<Value, 
                 .map_err(|()| RpcError::InvalidParams("invalid base64 PSBT"))?,
         )
         .map_err(|_| RpcError::InvalidParams("invalid base64 PSBT"))?;
+        let conflicting = psbt::conflicting_split_prevouts(&psbt, &other);
         psbt.combine(other)
             .map_err(|err| RpcError::Internal(format!("combine failed: {err}")))?;
+        if conflicting {
+            return Err(RpcError::InvalidParams("inconsistent PSBT previous output"));
+        }
+    }
+
+    if !psbt::consistent_prevouts(&psbt) {
+        return Err(RpcError::InvalidParams("inconsistent PSBT previous output"));
     }
 
     typed_to_sonic(&v31::CombinePsbt(crate::base64::encode(&psbt.serialize())))
