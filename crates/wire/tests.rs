@@ -5258,6 +5258,7 @@ mod policy_contract {
         })))
     }
 
+    // API-02, SYNC-05
     #[test]
     fn default_gettxout_waits_for_the_open_epoch_and_reads_its_committed_coin()
     -> Result<(), crate::support::TestError> {

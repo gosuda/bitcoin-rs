@@ -3626,6 +3626,7 @@ mod gettxout_via_utxo_tests {
             "a moved generation must answer a retryable error, got {result:?}"
         );
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_mempool_aware_rejects_a_generation_move_after_the_pool_check_on_the_chain_path() {
         let ctx = Arc::new(Context::new());
@@ -3664,6 +3665,7 @@ mod gettxout_via_utxo_tests {
             "settled aware gettxout must answer null for the spent coin, got {settled:?}"
         );
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_mempool_aware_rejects_a_generation_move_after_the_pool_check_on_the_pooled_path() {
         use bitcoin_rs_mempool::MempoolEntry;
@@ -3722,6 +3724,7 @@ mod gettxout_via_utxo_tests {
         assert_eq!(settled.get("value"), before.get("value"));
         assert_eq!(settled.get("script_pubkey"), before.get("script_pubkey"));
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_mempool_aware_rejects_a_generation_move_after_the_pool_check_on_the_spent_path() {
         use bitcoin_rs_mempool::MempoolEntry;
@@ -3785,6 +3788,7 @@ mod gettxout_via_utxo_tests {
             .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
         assert_eq!(plain, settled);
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_plain_read_still_works_while_the_pool_generation_is_odd() {
         let ctx = Arc::new(Context::new());
@@ -3809,6 +3813,7 @@ mod gettxout_via_utxo_tests {
             .unwrap_or_else(|err| panic!("stable gettxout: {err:?}"));
         assert_eq!(aware_stable, plain);
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_pooled_invalid_index_falls_through_to_chain_then_rejects_move_after_spend() {
         use bitcoin_rs_mempool::MempoolEntry;
@@ -3877,6 +3882,7 @@ mod gettxout_via_utxo_tests {
             "plain gettxout must answer null for the spent coin, got {plain:?}"
         );
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_pooled_invalid_index_true_absence_rejects_a_generation_move() {
         use bitcoin_rs_mempool::MempoolEntry;
@@ -3943,6 +3949,7 @@ mod gettxout_via_utxo_tests {
             "plain gettxout must answer null for the absent coin, got {plain:?}"
         );
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_true_absence_rejects_a_generation_move() {
         let ctx = Arc::new(Context::new());
@@ -3980,6 +3987,7 @@ mod gettxout_via_utxo_tests {
             "plain gettxout must answer null for the absent coin, got {plain:?}"
         );
     }
+    // API-02, SYNC-05
     #[test]
     fn gettxout_mempool_aware_rejects_an_odd_generation_at_entry_on_early_paths() {
         use bitcoin_rs_mempool::MempoolEntry;

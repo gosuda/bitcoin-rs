@@ -2325,6 +2325,7 @@ mod tests {
         );
     }
 
+    // API-02, API-03, SYNC-05
     #[test]
     fn gettxout_and_getutxos_checkmempool_agree_on_a_stable_generation() {
         use bitcoin_rs_consensus::primitives::{Amount, Script, TxOut};
