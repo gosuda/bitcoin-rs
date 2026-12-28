@@ -105,7 +105,9 @@ pub enum IndexError {
     InvalidSealMarker,
     #[error("tail undo log at height {height} is corrupt")]
     CorruptTailLog { height: u32 },
-    #[error("undecodable tail posting in generation {gen_id} for script {script_id}")]
+    #[error(
+        "cannot seal generation {gen_id}: undecodable tail posting for tail script {script_id}"
+    )]
     CorruptTailPosting { gen_id: u64, script_id: u32 },
     #[error("sealing a tail segment needs a scratch directory under the node datadir")]
     SealScratchUnset,

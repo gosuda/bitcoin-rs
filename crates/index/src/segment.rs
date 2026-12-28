@@ -322,6 +322,11 @@ mod tests {
             crate::IndexCapabilities::ALL,
             scratch.path(),
         );
+        assert!(result.as_ref().is_err_and(|error| {
+            let diagnostic = error.to_string();
+            diagnostic.contains("cannot seal generation 1:")
+                && diagnostic.contains(&format!("tail script {script_id}"))
+        }));
         assert!(matches!(
             result,
             Err(crate::IndexError::CorruptTailPosting {
