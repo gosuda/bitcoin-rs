@@ -6820,6 +6820,122 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-03, SYNC-04
+        #[test]
+        fn branch_switch_retries_after_refused_epoch_close_without_new_announcements() -> TestResult
+        {
+            let mut control = None;
+            for refusals in 0..=1 {
+                let dir = tempfile::tempdir()?;
+                let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+                config.data_dir = dir.path().join("node");
+                config.p2p.listen.clear();
+                let state = crate::state::NodeState::open(config, None)?;
+                let chain = state.chainstate();
+                let sync = state.sync();
+                let genesis = Network::Regtest.genesis_block();
+                let root = genesis.block_hash();
+                state.apply_block(&BlockImage::from_local(genesis))?;
+                let durable = || -> Result<_, TestError> {
+                    let head = state.durable_head().load()?.ok_or("missing durable tip")?;
+                    Ok((head.height, head.tip, head.commit_id))
+                };
+                let published = || {
+                    chain
+                        .applied_tip_snapshot()
+                        .map(|tip| (tip.height, tip.hash))
+                };
+                let initial = durable()?;
+                let start = state
+                    .mempool_gateway()
+                    .stable_generation()
+                    .ok_or("initial generation")?;
+                let mut parent = root;
+                let mut main = Vec::new();
+                for height in 1..=3 {
+                    let block = regtest_fixture::mined_regtest_child_at(parent, height)?;
+                    parent = block.block_hash();
+                    main.push(block);
+                }
+                chain.admit_headers(&main.iter().map(|block| block.header).collect::<Vec<_>>())?;
+                for block in &main[..2] {
+                    stage_body(&sync, block);
+                }
+                assert_eq!(sync.apply_buffered_blocks(None), (2, 0));
+                assert_eq!(durable()?, initial);
+                let mut parent = root;
+                let mut fork = Vec::new();
+                for height in 1..=4 {
+                    let block = regtest_fixture::mined_regtest_child_at_time(
+                        parent,
+                        Network::Regtest.genesis_block().header.time + 10 + height,
+                        height,
+                    )?;
+                    parent = block.block_hash();
+                    fork.push(block);
+                }
+                assert!(matches!(
+                    sync.chain
+                        .admit_headers(&fork.iter().map(|block| block.header).collect::<Vec<_>>()),
+                    HeaderAdmission::Accepted { .. }
+                ));
+                for block in &fork {
+                    stage_body(&sync, block);
+                }
+                assert!(sync.outweighed_branch_target().is_some());
+                if refusals == 1 {
+                    sync.chain
+                        .refuse_next_close
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    sync.tick();
+                    assert!(
+                        !sync
+                            .chain
+                            .refuse_next_close
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    );
+                    assert_eq!(durable()?, initial);
+                    assert_eq!(published(), Some((0, root.into())));
+                    let open = sync.open_epoch.lock();
+                    assert!(
+                        open.blocks.iter().map(|block| block.hash).eq(main[..2]
+                            .iter()
+                            .map(|block| Hash256::from(block.block_hash())))
+                    );
+                    drop(open);
+                    let scheduler = sync.scheduler.lock();
+                    for block in &fork {
+                        assert!(scheduler.stager.contains(&block.block_hash().0));
+                    }
+                }
+                sync.tick();
+                let switched = durable()?;
+                assert_eq!((switched.0, switched.1), (4, Hash256::from(parent)));
+                assert_eq!(published(), Some((4, Hash256::from(parent))));
+                assert!(sync.open_epoch.lock().blocks.is_empty());
+                let finished = state.mempool_gateway().stable_generation();
+                assert_eq!(
+                    finished,
+                    Some(start + 4),
+                    "one epoch settlement and one branch switch"
+                );
+                if let Some(clean) = control {
+                    assert_eq!(switched, clean);
+                } else {
+                    control = Some(switched);
+                }
+                sync.tick();
+                assert_eq!(durable()?, switched);
+                assert_eq!(state.mempool_gateway().stable_generation(), finished);
+                let scheduler = sync.scheduler.lock();
+                assert_eq!(scheduler.stager.received_len(), 0);
+                assert_eq!(scheduler.stager.received_bytes(), 0);
+                assert_eq!(scheduler.window.pending_len(), 0);
+                assert_eq!(scheduler.window.pending_bytes(), 0);
+            }
+            Ok(())
+        }
+
         #[test]
         fn fatal_settlement_halts_further_apply_attempts() -> TestResult {
             let (mut tree, blocks) = mined_chain(1, 0)?;

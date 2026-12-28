@@ -1030,6 +1030,212 @@ mod tests {
         Ok(())
     }
 
+    use crate::state::NodeState;
+    use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
+    use std::path::Path;
+
+    const RECOVERY_DIR: &str = "BITCOIN_RS_CONNECT_RECOVERY_DIR";
+    const RECOVERY_FAULT: &str = "BITCOIN_RS_CONNECT_RECOVERY_FAULT";
+    const FAILURE_OBSERVED: i32 = 42;
+
+    fn recovery_config(data_dir: &Path) -> crate::NodeConfig {
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.data_dir = data_dir.to_owned();
+        config.p2p.listen.clear();
+        config
+    }
+
+    fn assert_recovery_prefix(
+        state: &NodeState,
+        height: u32,
+        hash: Hash256,
+    ) -> Result<u64, TestError> {
+        let tip = state
+            .chainstate()
+            .applied_tip_snapshot()
+            .ok_or(TestError::Missing("published tip"))?;
+        assert_eq!((tip.height, tip.hash), (height, hash));
+        let durable = state
+            .durable_head()
+            .load()?
+            .ok_or(TestError::Missing("durable head"))?;
+        assert_eq!((durable.height, durable.tip), (height, hash));
+        Ok(durable.commit_id)
+    }
+
+    struct RefuseChildCommit(Hash256);
+
+    impl bitcoin_rs_storage::commit::CommitFault for RefuseChildCommit {
+        fn before_commit(
+            &self,
+            prefix: &bitcoin_rs_storage::commit::AcceptedPrefix,
+        ) -> Result<(), bitcoin_rs_storage::CommitError> {
+            assert_eq!((prefix.next_head.height, prefix.next_head.tip), (1, self.0));
+            Err(bitcoin_rs_storage::CommitError::Storage(
+                bitcoin_rs_storage::StorageError::Io(std::io::ErrorKind::Interrupted.into()),
+            ))
+        }
+    }
+
+    #[test]
+    #[ignore = "spawned explicitly by the connect recovery tests"]
+    fn connect_failure_subprocess_worker() -> Result<(), TestError> {
+        let data_dir = std::env::var_os(RECOVERY_DIR)
+            .ok_or(TestError::Missing("connect recovery directory"))?;
+        let state = NodeState::open(recovery_config(Path::new(&data_dir)), None)?;
+        let genesis = Network::Regtest.genesis_block().block_hash();
+        let parent_id = assert_recovery_prefix(&state, 0, genesis.into())?;
+        let first = mined_regtest_child_at(genesis, 1)?;
+        let first_hash = first.block_hash();
+        let image = BlockImage::from_local(first);
+        match std::env::var(RECOVERY_FAULT).as_deref() {
+            Ok("settlement") => {
+                let inactive_generation = state
+                    .mempool_gateway()
+                    .stable_generation()
+                    .ok_or(TestError::Missing("initial stable generation"))?
+                    + 3;
+                let followers =
+                    settlement_breaking_followers(state.mempool_gateway(), inactive_generation);
+                match followers.apply_connect(&state.chainstate(), &image) {
+                    Err(ConnectMutationError::CommittedButSettlementFailed {
+                        outcome,
+                        source: bitcoin_rs_chain::ApplyError::Shutdown,
+                    }) => {
+                        assert_eq!((outcome.height, outcome.hash), (1, first_hash.into()));
+                        assert_eq!(outcome.commit_id, parent_id + 1);
+                    }
+                    other => panic!("committed block must retain its outcome: {other:?}"),
+                }
+                assert!(state.chainstate().is_closed_for_recovery());
+                let next = BlockImage::from_local(mined_regtest_child_at(first_hash, 2)?);
+                for block in [&image, &next] {
+                    assert!(matches!(
+                        state.apply_block(block),
+                        Err(ConnectMutationError::NotCommitted(
+                            bitcoin_rs_chain::ApplyError::Shutdown
+                        ))
+                    ));
+                }
+                assert_eq!(
+                    assert_recovery_prefix(&state, 1, first_hash.into())?,
+                    parent_id + 1
+                );
+            }
+            Ok("commit") => {
+                state
+                    .chainstate()
+                    .set_commit_fault(Arc::new(RefuseChildCommit(first_hash.into())));
+                match state.apply_block(&image) {
+                    Err(ConnectMutationError::NotCommitted(
+                        bitcoin_rs_chain::ApplyError::DurableHeadCommit(
+                            bitcoin_rs_storage::StorageError::Io(error),
+                        ),
+                    )) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    other => panic!("durable commit refusal must not retain an outcome: {other:?}"),
+                }
+                assert_eq!(
+                    assert_recovery_prefix(&state, 0, genesis.into())?,
+                    parent_id
+                );
+            }
+            _ => return Err(TestError::Missing("connect recovery fault")),
+        }
+        std::process::exit(FAILURE_OBSERVED);
+    }
+
+    fn restart_after_connect_failure(
+        data_dir: &Path,
+        fault: &str,
+    ) -> Result<(NodeState, u64), TestError> {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let config = recovery_config(data_dir);
+        let parent_id = {
+            let state = NodeState::open(config.clone(), None)?;
+            let genesis = Network::Regtest.genesis_block();
+            let hash = genesis.block_hash();
+            state.apply_block(&BlockImage::from_local(genesis))?;
+            assert_recovery_prefix(&state, 0, hash.into())?
+        };
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "chain_effects::tests::connect_failure_subprocess_worker",
+                "--nocapture",
+            ])
+            .env(RECOVERY_DIR, data_dir)
+            .env(RECOVERY_FAULT, fault)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                assert_eq!(status.code(), Some(FAILURE_OBSERVED), "{fault}: {status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                let _ = child.wait()?;
+                return Err(TestError::Timeout("connect recovery child"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let reopened = NodeState::open(config, None)?;
+        assert!(!reopened.chainstate().is_closed_for_recovery());
+        Ok((reopened, parent_id))
+    }
+
+    // EVT-02, SYNC-02, SYNC-05
+    #[test]
+    fn committed_settlement_failure_survives_reopen_and_next_block_extends_it()
+    -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let (reopened, parent_id) =
+            restart_after_connect_failure(&dir.path().join("node"), "settlement")?;
+        let first = mined_regtest_child_at(Network::Regtest.genesis_block().block_hash(), 1)?;
+        assert_eq!(
+            assert_recovery_prefix(&reopened, 1, first.block_hash().into())?,
+            parent_id + 1,
+            "the committed block must survive restart exactly once"
+        );
+        let next = mined_regtest_child_at(first.block_hash(), 2)?;
+        let next_hash = Hash256::from(next.block_hash());
+        let extended = reopened.apply_block(&BlockImage::from_local(next))?;
+        assert_eq!((extended.height, extended.hash), (2, next_hash));
+        assert_eq!(
+            assert_recovery_prefix(&reopened, 2, next_hash)?,
+            parent_id + 2
+        );
+        Ok(())
+    }
+
+    // EVT-02, SYNC-02, SYNC-05
+    #[test]
+    fn durable_commit_failure_reopens_at_parent_and_block_still_applies() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let (reopened, parent_id) =
+            restart_after_connect_failure(&dir.path().join("node"), "commit")?;
+        let genesis = Network::Regtest.genesis_block().block_hash();
+        assert_eq!(
+            assert_recovery_prefix(&reopened, 0, genesis.into())?,
+            parent_id,
+            "failure before commit must reopen at the parent"
+        );
+        let first = mined_regtest_child_at(genesis, 1)?;
+        let first_hash = Hash256::from(first.block_hash());
+        let applied = reopened.apply_block(&BlockImage::from_local(first))?;
+        assert_eq!((applied.height, applied.hash), (1, first_hash));
+        assert_eq!(
+            assert_recovery_prefix(&reopened, 1, first_hash)?,
+            parent_id + 1
+        );
+        Ok(())
+    }
+
     use bitcoin_rs_mempool::{BodyInterest, MempoolEntry, MempoolObserver, MutationEnvelope};
 
     fn flood_tx(thread: u8, index: u32) -> Tx {
