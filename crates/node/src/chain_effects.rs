@@ -1173,7 +1173,8 @@ mod tests {
             .spawn()?;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if let Some(status) = child.try_wait()? {
+            let status = child.try_wait()?;
+            if let Some(status) = status {
                 assert_eq!(status.code(), Some(FAILURE_OBSERVED), "{fault}: {status}");
                 break;
             }
