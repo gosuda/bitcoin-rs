@@ -18,7 +18,6 @@
 #                      by the wrapper after translation
 #
 # Exit codes: 0 no failures, 1 at least one FAIL, 2 usage/environment error.
-# Note: cache setup failures propagate their nonzero exit status.
 
 set -euo pipefail
 
@@ -38,7 +37,7 @@ while [[ $# -gt 0 ]]; do
         --results-dir) RESULTS_DIR="$2"; shift 2 ;;
         --dest) DEST="$2"; shift 2 ;;
         --list) sed '/^#/d;/^$/d' "${SCRIPT_DIR}/tests/clean-candidates.txt"; exit 0 ;;
-        -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '1d; /^#/!q; p' "${BASH_SOURCE[0]}"; exit 0 ;;
         -*) echo "run.sh: unknown option: $1" >&2; exit 2 ;;
         *) TESTS+=("$1"); shift ;;
     esac

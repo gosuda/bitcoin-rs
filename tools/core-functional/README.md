@@ -839,8 +839,9 @@ and commit, node binary digest, client patches, exit codes and failure log
 tails), plus per-test `tmp/` datadirs retained for debugging. Reusing
 `--results-dir` moves the previous reports, config, case directories and
 cache setup logs into `previous-<id>/` before preflight. The chain cache
-stays in place. A cache setup failure writes an unqualified report with no
-executed cases. Concurrent writers to the same directory are rejected.
+stays in place. If cache setup fails, the runner returns its nonzero exit
+status and writes an unqualified report with no executed cases. Concurrent
+writers to the same directory are rejected.
 
 **Exit zero does not mean `qualified: true`.** The wrapper always requires
 the full `tests/clean-candidates.txt` list, even for an explicit subset.
