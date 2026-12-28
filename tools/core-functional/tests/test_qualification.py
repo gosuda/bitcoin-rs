@@ -22,7 +22,7 @@ work.mkdir()
 name = Path(__file__).stem
 (work / 'started').write_text(name, encoding='utf-8')
 print(name)
-raise SystemExit({'skipped': 77, 'failed': 1}.get(name, 0))
+raise SystemExit({'skipped': 77, 'failed': 1, 'example_test': 77, 'interface_usdt_net': 77, 'interface_usdt_validation': 77}.get(name, 0))
 """
 
 
@@ -146,9 +146,30 @@ class QualificationTests(unittest.TestCase):
                 self.assertFalse(report["qualified"])
                 coverage = report["qualification"]
                 self.assertEqual(coverage["passed"], ["rpc_getchaintips"])
-                for name in ("feature_help", "example_test", "interface_usdt_net", "interface_usdt_validation"):
-                    self.assertIn(name, coverage["missing"])
+                self.assertIn("feature_help", coverage["missing"])
+                for name in ("example_test", "interface_usdt_net", "interface_usdt_validation"):
+                    self.assertNotIn(name, coverage["required"])
                 self.assertEqual((self.results / "cache-create" / "started").is_file(), jobs == 2)
+
+    def test_wrapper_full_clean_list_can_qualify_when_framework_skips_are_excluded(self) -> None:
+        candidates = [
+            line.strip() for line in (ROOT / "tests" / "clean-candidates.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        for name in candidates:
+            path = self.tests / name
+            if not path.exists():
+                path.write_text(CASE, encoding="utf-8")
+        wrapped = self.wrap(jobs=8)
+        self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
+        report = json.loads((self.results / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["totals"]["skip"], 3)
+        coverage = report["qualification"]
+        for name in ("example_test", "interface_usdt_net", "interface_usdt_validation"):
+            self.assertNotIn(name, coverage["required"])
+        self.assertEqual(coverage["coverage"], "complete")
+        self.assertTrue(report["qualified"])
+        self.assertTrue(coverage["qualified"])
 
     def test_aliases_and_ambiguous_names_never_launch_children(self) -> None:
         (self.tests / "alias.py").symlink_to("alpha.py")

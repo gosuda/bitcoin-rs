@@ -844,13 +844,13 @@ status and writes an unqualified report with no executed cases. Concurrent
 writers to the same directory are rejected.
 
 **Exit zero does not mean `qualified: true`.** The wrapper always requires
-the full `tests/clean-candidates.txt` list, even for an explicit subset.
+the `tests/required-candidates.txt` list, even for an explicit subset.
 Qualification needs the pinned Core identity, a node binary digest, a pass
-for every required case and no failures among additional cases. In this
-configuration `example_test` skips because `ENABLE_WALLET=false`;
-`interface_usdt_net` and `interface_usdt_validation` skip because
-`ENABLE_USDT_TRACEPOINTS=false`. All three remain required, so even a
-full run with no failures cannot currently qualify.
+for every required case and no failures among additional cases. That required
+list leaves out the three candidates this configuration cannot execute:
+`example_test` skips because `ENABLE_WALLET=false`, and the two USDT interface
+tests skip because `ENABLE_USDT_TRACEPOINTS=false`. They remain selected and
+recorded as framework skips, but they do not make qualification impossible.
 
 ## Pieces
 
@@ -862,6 +862,7 @@ full run with no failures cannot currently qualify.
 | `shim/sitecustomize.py` | PYTHONPATH startup hook; every patch is an explicitly recorded bitcoin-rs deviation (see the file header); every patch carries a disable env var. Three patches remain active: (1) monkeypatches `test_framework.wallet.MiniWallet.generate` to mine via the implemented `generatetoaddress` RPC instead of the unimplemented `generatetodescriptor` (ADDRESS_OP_TRUE mode only; other modes keep upstream behavior and fail loudly); (2) no-ops the one framework-plumbing RPC the node still lacks, `setmocktime` (no candidate test calls it itself; NG-3); (3) strips exactly the `stop(wait=0)` teardown form (Core's hidden wait argument; the node's stop takes none - non-zero waits still fail honestly; NG-4). Two run-1 patches were deleted once the node closed their gaps and run 2 + direct probes verified the closures: the client-side params-rewrite for `"params":{}` and `generatetoaddress` named-object forms (NG-1, closed by `862068637`) and the `syncwithvalidationinterfacequeue` no-op (NG-2, same commit). No Core code is copied; the patches preserve upstream post-conditions where they apply. |
 | `run.sh` + `tools/core-functional/bin/runner.py` | Runner: per-test `python3 <test>.py --configfile <rendered config.ini> --tmpdir <results>/tmp/<test> --cachedir <results>/cache` with the shim on `PYTHONPATH`, cwd `= <dest>/test/functional`. Before the parallel pool starts, runs the extracted tree's `create_cache.py` once, serially, against the shared cachedir (Core's own `test_runner.py` pattern) so parallel jobs never race to build the cache; the framework skips mining when the cache node dir already exists, so pre-seeded caches are reused. Each test runs as its own process group; a timeout kills the whole group so node processes a timed-out test spawned cannot linger and hold ports. Classifies 0=PASS, 77=SKIP, else=FAIL (timeout tracked separately). Fails fast (exit 2, before running anything) when `BITCOIN_RS_BIN` is unset/missing. Records per-test exit code, duration, framework-log tail, and captured stdout/stderr tails in `report.json` (a relative `--results-dir` is resolved, since tests run with a different cwd). |
 | `tests/clean-candidates.txt` | The 46 tests selected by static RPC-dependency analysis at derivation time: an upper bound on candidates, not pass claims. |
+| `tests/required-candidates.txt` | The 43 candidates qualification requires, with the reason for each configuration-skipped exclusion recorded at the top. |
 | `tests/wrapper_smoke.py` | Wrapper regression guard: covers the translation table, cookie/datadir layout (including the mainnet default and `bitcoin-rs-data` redirect), drop logging, and error paths. |
 | `tests/shim_smoke.py` | Shim regression guard: covers every disable-switch contract exercised locally, currently the wallet-generation shim switch. |
 | `tests/triage_summary.py` | Scratch aid: one line per non-PASS test with the innermost exception from its `test_framework.log`. |

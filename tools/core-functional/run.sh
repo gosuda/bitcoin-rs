@@ -62,4 +62,4 @@ exec python3 "${SCRIPT_DIR}/bin/runner.py" \
     --results-dir "${RESULTS_DIR}" \
     --jobs "${JOBS}" \
     --timeout "${TIMEOUT}" \
-    --required-file "${SCRIPT_DIR}/tests/clean-candidates.txt"
+    --required-file "${SCRIPT_DIR}/tests/required-candidates.txt"
