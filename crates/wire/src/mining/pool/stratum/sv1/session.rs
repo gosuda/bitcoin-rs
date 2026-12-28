@@ -1049,11 +1049,21 @@ impl Drop for Server {
 mod tests {
     use super::*;
     use crate::mining::pool::stratum::sv1::{Password, StaticAccountResolver};
-    use crate::mining::pool::{ExtranonceLayout, JobBookConfig};
-    use crate::mining::{CoinbaseBudget, FakeMiningControl};
+    use crate::mining::pool::{
+        AcceptedShare, BlockReceipt, Extranonce, ExtranonceLayout, FoundBlock, JobBookConfig,
+        LedgerUnavailable, RecordOutcome, ShareLedger,
+    };
+    use crate::mining::{
+        Candidate, CandidateContext, CoinbaseBudget, CoinbaseReserve, FakeMiningControl,
+        MiningControlError, assemble_candidate,
+    };
+    use bitcoin_rs_chain::chain::compact_is_met_by;
+    use bitcoin_rs_consensus::primitives::{CompactTarget, Hash256, Network};
+    use bitcoin_rs_mempool::{Mempool, MempoolLimits};
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     const WAIT: Duration = Duration::from_secs(3);
@@ -1062,12 +1072,8 @@ mod tests {
         ServerConfig::new(DifficultyPolicy::new("1", "1", "1").expect("policy"))
     }
 
-    fn server(
-        config: ServerConfig,
-        accounts: Arc<dyn AccountResolver>,
-        observer: Observer,
-    ) -> Server {
-        let book = JobBookConfig {
+    fn book_config() -> JobBookConfig {
+        JobBookConfig {
             budget: CoinbaseBudget {
                 additional_size: 100,
                 additional_sigops: 0,
@@ -1079,7 +1085,15 @@ mod tests {
             max_jobs: 4,
             max_sessions: 32,
             max_shares_per_job: 16,
-        };
+        }
+    }
+
+    fn server(
+        config: ServerConfig,
+        accounts: Arc<dyn AccountResolver>,
+        observer: Observer,
+    ) -> Server {
+        let book = book_config();
         let mut script = vec![0, 20];
         script.extend_from_slice(&[1; 20]);
         let pool = PoolCore::solo(book, Arc::new(FakeMiningControl::default()), script)
@@ -1109,18 +1123,76 @@ mod tests {
         line
     }
 
+    #[derive(Default)]
+    struct GatedLedger {
+        open: AtomicBool,
+        shares: Mutex<Vec<BlockHash>>,
+        blocks: Mutex<Vec<BlockHash>>,
+    }
+
+    impl ShareLedger for GatedLedger {
+        fn record_share(
+            &self,
+            _worker: &WorkerIdentity,
+            share: &AcceptedShare,
+        ) -> Result<RecordOutcome, LedgerUnavailable> {
+            locked(&self.shares).push(share.hash);
+            Ok(RecordOutcome::Recorded)
+        }
+
+        fn record_block(
+            &self,
+            _worker: &WorkerIdentity,
+            block: &FoundBlock,
+            _submission: &Result<BlockReceipt, MiningControlError>,
+        ) -> Result<(), LedgerUnavailable> {
+            if !self.open.load(Ordering::Acquire) {
+                return Err(LedgerUnavailable);
+            }
+            locked(&self.blocks).push(block.share.hash);
+            Ok(())
+        }
+    }
+
+    fn regtest_candidate() -> Arc<Candidate> {
+        let context = CandidateContext {
+            previous_block_hash: Hash256::from_le_bytes(&[0x33; 32]),
+            height: 100,
+            version: 0x2000_0000,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            min_time: 1_700_000_001,
+            current_time: 1_700_000_600,
+            locktime_cutoff: 1_700_000_000,
+            staged_parent_mtp: 1_700_000_000,
+            coinbase_reserve: CoinbaseReserve::EXACT,
+            network: Network::Regtest,
+            csv_active: true,
+            segwit_active: true,
+            max_weight: 4_000_000,
+            max_size: 4_000_000,
+            max_sigops: 80_000,
+        };
+        let mempool = Mempool::new(MempoolLimits::default());
+        Arc::new(assemble_candidate(&context, &mempool, &[0x51]).expect("regtest candidate"))
+    }
+
     // POOL-05
     #[test]
     fn stale_share_reply_waits_for_the_durable_record() {
-        use crate::mining::pool::core::tests::{GatedLedger, block_nonce, gated_pool};
         use crate::mining::{BlockValidationResult, STALE_PARENT_REASON};
-        use std::sync::atomic::Ordering;
 
         let control = Arc::new(FakeMiningControl::default());
         *control.submit.lock() = BlockValidationResult::Rejected(STALE_PARENT_REASON.into());
         let ledger = Arc::new(GatedLedger::default());
-        let pool = gated_pool(Arc::clone(&control), Arc::clone(&ledger)).expect("pooled job");
-        let job = pool.current_job().expect("installed job");
+        let pool = Arc::new(
+            PoolCore::new(book_config(), control.clone(), ledger.clone())
+                .expect("pooled job")
+                .with_ledger_retry(1, Duration::ZERO),
+        );
+        let job = pool
+            .install(regtest_candidate(), Vec::new())
+            .expect("installed job")
+            .job;
         let cancel = LatchWriter::new();
         let shared = Arc::new(Shared {
             config: config(),
@@ -1153,8 +1225,19 @@ mod tests {
             .expect("subscription")
             .session
             .extranonce_prefix();
-        let (first, hash) = block_nonce(&job, prefix, 0);
-        let (next, _) = block_nonce(&job, prefix, first + 1);
+        let extranonce = Extranonce {
+            session: prefix,
+            rolled: &[0; 4],
+        };
+        let mut winners = (0..512).filter_map(|nonce| {
+            let header = job
+                .header(extranonce, job.ntime(), job.version(), nonce)
+                .expect("block header");
+            let hash = header.compute_hash();
+            compact_is_met_by(job.bits(), Hash256::from(hash)).then_some((nonce, hash))
+        });
+        let (first, hash) = winners.next().expect("first block nonce");
+        let (next, _) = winners.next().expect("second block nonce");
         let submit = |id: u32, nonce: u32| {
             format!(
                 r#"{{"id":{id},"method":"mining.submit","params":["42.rig","{:08x}","00000000","{:08x}","{nonce:08x}"]}}"#,

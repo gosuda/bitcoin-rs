@@ -854,7 +854,7 @@ impl PoolCore {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     use crate::mining::{FakeMiningControl, TemplateId};
     use bitcoin_rs_consensus::primitives::{
@@ -1119,10 +1119,10 @@ pub(super) mod tests {
     }
 
     #[derive(Default)]
-    pub(in crate::mining::pool) struct GatedLedger {
-        pub(in crate::mining::pool) open: AtomicBool,
-        pub(in crate::mining::pool) shares: Mutex<Vec<BlockHash>>,
-        pub(in crate::mining::pool) blocks: Mutex<Vec<BlockHash>>,
+    struct GatedLedger {
+        open: AtomicBool,
+        shares: Mutex<Vec<BlockHash>>,
+        blocks: Mutex<Vec<BlockHash>>,
     }
 
     impl ShareLedger for GatedLedger {
@@ -1149,7 +1149,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::mining::pool) fn gated_pool(
+    fn gated_pool(
         control: Arc<FakeMiningControl>,
         ledger: Arc<GatedLedger>,
     ) -> Result<Arc<PoolCore>, JobError> {
@@ -1161,11 +1161,7 @@ pub(super) mod tests {
         Ok(Arc::new(pool))
     }
 
-    pub(in crate::mining::pool) fn block_nonce(
-        job: &Job,
-        prefix: &[u8],
-        start: u32,
-    ) -> (u32, BlockHash) {
+    fn block_nonce(job: &Job, prefix: &[u8], start: u32) -> (u32, BlockHash) {
         use crate::mining::pool::Extranonce;
         use bitcoin_rs_chain::chain::compact_is_met_by;
 

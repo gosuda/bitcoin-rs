@@ -85,7 +85,12 @@ fn settle_one_deferred(
         BlockStatus::Rejected if entry.submission.receipt().is_stale_parent() => {
             connection.reject_block(&entry.submission, ERROR_CODE_SUBMIT_SHARES_STALE_SHARE)
         }
-        BlockStatus::Rejected => return None,
+        BlockStatus::Rejected => {
+            connection
+                .session_mut()
+                .resume_block_timeout(&entry.submission);
+            return None;
+        }
         BlockStatus::Undetermined => return Some(entry),
     };
     reply.err().map(|_| entry)
@@ -815,26 +820,28 @@ fn handle_block_found(
         submission.map_err(|source| RunError::PoolSv2BlockSubmissionFailed { source })?;
     let queued = matches!(record, BlockRecordOutcome::Queued);
     let status = submission.receipt().status();
-    if queued && submission.receipt().is_stale_parent() {
-        deferred.push_back(DeferredBlock {
-            submission,
-            recovery: None,
-        });
-        return Ok(());
-    }
-    if status == BlockStatus::Undetermined || (queued && status == BlockStatus::Applied) {
-        let charge = charge.ok_or(if queued {
-            RunError::PoolSv2QueuedReservationMissing
-        } else {
-            RunError::PoolSv2DurableReservationMissing
-        })?;
-        deferred.push_back(DeferredBlock {
-            submission,
-            recovery: Some(BlockRecovery {
+    let needs_recovery =
+        status == BlockStatus::Undetermined || (queued && status == BlockStatus::Applied);
+    if needs_recovery || (queued && submission.receipt().is_stale_parent()) {
+        let recovery = if needs_recovery {
+            let missing = if queued {
+                RunError::PoolSv2QueuedReservationMissing
+            } else {
+                RunError::PoolSv2DurableReservationMissing
+            };
+            let charge = charge.ok_or(missing)?;
+            Some(BlockRecovery {
                 pending,
                 attempts: 0,
                 _charge: charge,
-            }),
+            })
+        } else {
+            None
+        };
+        connection.session_mut().defer_block(&submission);
+        deferred.push_back(DeferredBlock {
+            submission,
+            recovery,
         });
         return Ok(());
     }
@@ -1679,9 +1686,10 @@ mod tests {
         let mut host = Host::new()?;
         let channel = host.open_channel()?;
         let job = Arc::clone(&host.job);
-        let winner = block_nonces(&job, &channel.prefix, 1)?
-            .pop()
-            .ok_or(FixtureError::NonceSpace(1))?;
+        let winners = block_nonces(&job, &channel.prefix, 2)?;
+        let &[winner, control_nonce] = winners.as_slice() else {
+            return Err(FixtureError::NonceSpace(2));
+        };
         let hash = header_hash(&job, &channel.prefix, winner)?;
         *host.control.submit.lock() = BlockValidationResult::Rejected(STALE_PARENT_REASON.into());
         host.ledger.ledger_store().arm_fail_plan(FailPlan {
@@ -1695,6 +1703,29 @@ mod tests {
         assert_eq!(host.ledger.pending_block_records(), 1);
         assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
         assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_ERROR));
+
+        let nonce = share_nonce(&job, &channel.prefix)?;
+        let block = host.miner.submit(&channel, 2, &job, control_nonce)?;
+        let share = host.miner.submit(&channel, 3, &job, nonce)?;
+        host.core
+            .with_job_book(|book| host.connection.feed(&block, book))?;
+        host.core
+            .with_job_book(|book| host.connection.feed(&share, book))?;
+        let Some(super::Event::BlockFound(unowned)) = host.connection.poll_event() else {
+            return Err(FixtureError::Missing("unowned block"));
+        };
+        let Some(super::Event::ShareAccepted(share)) = host.connection.poll_event() else {
+            return Err(FixtureError::Missing("unowned share"));
+        };
+        assert_eq!(host.connection.session().pending_acks(), 3);
+        let aged = Instant::now() + Limits::DEFAULT.pending_ack_timeout + Duration::from_secs(1);
+        let expired = host
+            .core
+            .with_job_book(|book| host.connection.session_mut().expire_tickets(book, aged));
+        assert_eq!(expired.len(), 2);
+        assert!(expired.contains(&unowned.ticket()));
+        assert!(expired.contains(&share.ticket));
+        assert_eq!(host.connection.session().pending_acks(), 1);
 
         let entry = host
             .deferred
@@ -1728,14 +1759,18 @@ mod tests {
         );
         assert!(host.deferred.is_empty());
         let mut frames = host.miner.open(&host.connection.take_transmit())?;
-        assert_eq!(share_error(&mut frames)?, (1, "stale-share".to_owned()));
+        let mut frame = take(&mut frames, MESSAGE_TYPE_SUBMIT_SHARES_ERROR)?;
+        let error: SubmitSharesError =
+            binary_sv2::from_bytes(&mut frame.payload).map_err(sv2("share error decode"))?;
+        assert_eq!(error.channel_id, channel.id);
+        assert_eq!(error.sequence_number, 1);
+        assert_eq!(error.error_code.as_utf8_or_hex(), "stale-share");
         assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_ERROR));
         assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
         assert_eq!(host.connection.session().pending_acks(), 0);
         assert_eq!(host.node_submissions(), 1);
 
-        let nonce = share_nonce(&job, &channel.prefix)?;
-        let frames = host.submit(&channel, 2, &job, nonce)?;
+        let frames = host.submit(&channel, 4, &job, nonce)?;
         assert!(has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
         assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_ERROR));
         Ok(())
