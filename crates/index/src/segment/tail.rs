@@ -1601,7 +1601,7 @@ mod tests {
         KvIter, KvSnapshot, KvStore, MemoryKvStore, PrefixScan, PrefixScanLimit, StorageError,
     };
 
-    // I04, PRJ-05, PRJ-07
+    // PRJ-05, PRJ-07
     #[expect(clippy::expect_used)]
     #[test]
     fn tail_append_refuses_new_ordinals_past_the_last_representable_one()

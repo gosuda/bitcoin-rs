@@ -1272,7 +1272,7 @@ mod tests {
     const POOL_BYTES: u64 = 16 * 1024;
     const POOL_SLACK_BYTES: u64 = 4096;
 
-    // I04, PRJ-09
+    // PRJ-09
     #[test]
     fn bulk_stream_refuses_ordinals_past_the_last_representable_one() {
         let scratch = tempfile::tempdir().unwrap();

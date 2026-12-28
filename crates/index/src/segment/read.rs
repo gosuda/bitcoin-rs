@@ -1890,7 +1890,7 @@ mod tests {
             .collect()
     }
 
-    // I03, PRJ-05
+    // PRJ-05
     #[test]
     fn read_scopes_refuses_malformed_sealed_generation_records()
     -> Result<(), crate::portable::TestError> {

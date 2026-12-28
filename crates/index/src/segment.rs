@@ -969,7 +969,7 @@ mod tests {
         );
     }
 
-    // I03, PRJ-05
+    // PRJ-05
     #[test]
     fn sealed_generation_listing_refuses_short_overlong_and_key_truncated_records()
     -> Result<(), crate::portable::TestError> {
@@ -2440,7 +2440,7 @@ impl Coverage {
         }
     }
 
-    fn has_height_gap(&self) -> bool {
+    pub(crate) fn has_height_gap(&self) -> bool {
         self.first_height > self.last_height.saturating_add(1)
     }
 

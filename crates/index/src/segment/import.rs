@@ -653,7 +653,7 @@ mod tests {
         key
     }
 
-    // I04, PRJ-09
+    // PRJ-09
     #[test]
     fn tx_lookup_seal_refuses_ordinals_past_the_last_representable_one() {
         use super::tx_lookup_seal;
