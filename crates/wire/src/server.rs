@@ -261,11 +261,14 @@ impl RpcServer {
             surface,
             |listener| {
                 #[cfg(any(test, feature = "test-seam"))]
-                if let Some(failure) = ACCEPT_FAILURES.lock().remove(&listener.local_addr()?) {
-                    if failure.observed.try_send(()).is_err() {
-                        log::debug!("accept failure observer disconnected");
+                {
+                    let failure = ACCEPT_FAILURES.lock().remove(&listener.local_addr()?);
+                    if let Some(failure) = failure {
+                        if failure.observed.try_send(()).is_err() {
+                            log::debug!("accept failure observer disconnected");
+                        }
+                        return Err(io::Error::new(failure.kind, "injected accept failure"));
                     }
-                    return Err(io::Error::new(failure.kind, "injected accept failure"));
                 }
                 listener.accept()
             },
@@ -325,8 +328,7 @@ impl RpcServer {
         connections: Arc<ConnectionTracker>,
         started: Option<crossbeam_channel::Sender<()>>,
     ) -> io::Result<()> {
-        let stop = (surface != RpcSurface::Public || started.is_none())
-            .then(|| RpcStop(Arc::clone(&self.handler)));
+        let stop = RpcStop(Arc::clone(&self.handler));
         let handler_clone = Arc::clone(&self.handler);
         let _handler_guard = shutdown.on_cancel(move || {
             handler_clone.stop();
@@ -5748,24 +5750,79 @@ mod tests {
 
     // EMB-01
     #[test]
-    fn public_accept_failure_keeps_shared_handler_active() -> io::Result<()> {
+    fn public_accept_failure_joins_idle_worker_and_releases_port_before_shutdown() -> io::Result<()>
+    {
+        const WAIT: Duration = Duration::from_secs(5);
         let server = accept_test_server()?;
-        let handler = Arc::clone(&server.handler);
+        let addr = server.local_addr()?;
         let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let connections = Arc::new(ConnectionTracker::default());
+        let observed = Arc::clone(&connections);
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
-        let result = server.serve_accept_loop_with_connections(
-            &shutdown.reader(),
-            RpcSurface::Public,
-            |_| Err(io::ErrorKind::InvalidInput.into()),
-            Arc::new(ConnectionTracker::default()),
-            Some(started_tx),
-        );
-        assert_eq!(started_rx.try_recv(), Ok(()));
+        let (fail_next_accept, worker_parked) = crossbeam_channel::bounded(0);
+        let (returned_tx, returned_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new().spawn(move || {
+            let mut accepted = false;
+            let result = server.serve_accept_loop_with_connections(
+                &reader,
+                RpcSurface::Public,
+                |listener| {
+                    if accepted {
+                        worker_parked
+                            .recv_timeout(WAIT)
+                            .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    let connection = listener.accept()?;
+                    accepted = true;
+                    Ok(connection)
+                },
+                observed,
+                Some(started_tx),
+            );
+            returned_tx.try_send(result).map_err(io::Error::other)
+        })?;
+
+        let exchange = (|| -> io::Result<_> {
+            started_rx.recv_timeout(WAIT).map_err(io::Error::other)?;
+            let mut client = TcpStream::connect_timeout(&addr, WAIT)?;
+            client.set_read_timeout(Some(WAIT))?;
+            client.set_write_timeout(Some(WAIT))?;
+            client.write_all(
+                b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )?;
+            let mut response = String::new();
+            client.read_to_string(&mut response)?;
+            drop(client);
+            if !connections.wait_for_drain(Instant::now() + WAIT)
+                || connections.live_count() != 0
+                || connections.idle_threads() != 1
+            {
+                return Err(io::Error::other("public connection worker did not park"));
+            }
+            fail_next_accept
+                .send_timeout((), WAIT)
+                .map_err(io::Error::other)?;
+            let result = returned_rx.recv_timeout(WAIT).map_err(|error| {
+                io::Error::other(format!(
+                    "public listener did not return before shutdown: {error}"
+                ))
+            })?;
+            let _rebound = TcpListener::bind(addr)?;
+            Ok((response, result, shutdown.reader().is_triggered()))
+        })();
+        drop(fail_next_accept);
+        shutdown.trigger();
+        await_rpc_worker(handle, &shutdown)?;
+        let (response, result, was_shutdown) = exchange?;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(!was_shutdown);
         assert_eq!(
-            result.expect_err("listener failure").kind(),
+            result.expect_err("terminal accept failure").kind(),
             io::ErrorKind::InvalidInput
         );
-        assert!(!handler.is_stopping());
+        assert_eq!(connections.retained_threads(), 0);
         Ok(())
     }
 

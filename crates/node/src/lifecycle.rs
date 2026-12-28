@@ -1441,7 +1441,7 @@ fn start_rpc_listeners(
             )
             .into());
         }
-        log::info!("{surface:?} rpc listener ready at {address}");
+        tracing::info!(addr = %address, ?surface, "rpc listener bound");
     }
     state.rpc_listeners_started();
     Ok(())
