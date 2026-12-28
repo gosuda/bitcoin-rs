@@ -59,7 +59,7 @@ scripts/install-bitcoind.sh --print-path && cargo build --locked -p bitcoin-rs -
 scripts/run-p2p-core-interop.sh --bitcoind-command "$(scripts/install-bitcoind.sh --print-path)" --bitcoin-rs-command target/quickstart/bitcoin-rs --workdir target/core-differential/run --evidence target/core-differential/evidence.json
 P2P_CORE_INTEROP_EVIDENCE=target/core-differential/evidence.json cargo test --locked -p bitcoin-rs-p2p --test suite core_interop_live:: -- --ignored
 ```
-Artifacts: CI retains `target/core-differential/*.log`, `evidence.json` in `core-differential-<run_attempt>` for 7 days.
+Artifacts: CI keeps `core-differential-<run_attempt>` for 14 days. It includes the available `build-ids.txt`, `evidence.json`, and `evidence.json.verdict.json` from `target/core-differential/<run_id>-<run_attempt>/` and the top-level node logs from `target/core-differential/run/`, even if the run fails before writing `evidence.json`.
 
 ## 2. Live Core block and transaction acceptance differential
 Tier: in-tree live-reference differential (in-repo `ProcessNode` drives both public RPCs; unmodified pinned Core is the behavioral oracle), not external-consumer verification. Contract: [core-differential](contracts/core-differential.md) (`CORE-04`). Owners: `e2e/tests/acceptance.rs`, `e2e::differential`, `ProcessNode`. Verifies identical accept/reject on regtest for coinbase-only blocks, bad merkle roots, multiple coinbases, short scriptSig, and excessive values. Also covers BIP34 height mismatches, MTP boundaries, mature/immature spends, duplicate inputs, overspends, and relative locktimes (`submitblock`, `testmempoolaccept`). Broader fuzzing/rule coverage is not implemented.

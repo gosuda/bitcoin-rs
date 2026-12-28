@@ -130,6 +130,11 @@ jobs:
             ${{ env.CORE_REPORT }}/build-ids.txt
             ${{ env.CORE_REPORT }}/evidence.json
             ${{ env.CORE_REPORT }}/evidence.json.verdict.json
+            target/core-differential/run/bitcoind.log
+            target/core-differential/run/bitcoin-rs.log
+            target/core-differential/run/bitcoin-rs-v2.log
+            target/core-differential/run/bitcoin-rs-v1.log
+            target/core-differential/run/bitcoin-rs-inbound.log
           if-no-files-found: error
           retention-days: 14
 
