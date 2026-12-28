@@ -908,10 +908,8 @@ mod tests {
         let hash = Hash256::from(child.block_hash());
         fixture.chain.undo_store.arm_disconnect(1, hash)?;
         fixture.chain.undo_store.complete_disconnect(1, hash)?;
-        std::fs::write(
-            fixture.data_dir.join(FULL_REVALIDATION_MARKER),
-            b"required\n",
-        )?;
+        let full_marker = fixture.data_dir.join(FULL_REVALIDATION_MARKER);
+        std::fs::write(&full_marker, b"required\n")?;
 
         let base_publisher = fixture
             .chain
@@ -976,22 +974,31 @@ mod tests {
         let publish_outcome = publisher_thread
             .join()
             .map_err(|_| TestError::WorkerPanicked("checkpoint thread panicked"))?;
-        assert!(matches!(publish_outcome, Err(CheckpointError::Store(_))));
         closer
             .join()
             .map_err(|_| TestError::WorkerPanicked("recovery closure thread panicked"))?;
         assert!(fixture.chain.is_closed_for_recovery());
 
-        let marker = fixture
-            .chain
-            .undo_store
-            .load_disconnect_marker()?
-            .ok_or(TestError::Missing("retained disconnect marker"))?;
-        assert_eq!(
-            marker.phase,
-            bitcoin_rs_storage::DisconnectPhase::RolledBack
-        );
-        assert!(fixture.data_dir.join(FULL_REVALIDATION_MARKER).exists());
+        let assert_retirement_failed =
+            |outcome: Result<CheckpointWrite, CheckpointError>| -> TestResult {
+                assert!(matches!(
+                    outcome,
+                    Err(CheckpointError::Store(
+                        bitcoin_rs_storage::checkpoint::CheckpointError::Invalid(reason)
+                    )) if reason.contains("injected disconnect retirement failure")
+                ));
+                assert_eq!(
+                    fixture.chain.undo_store.load_disconnect_marker()?,
+                    Some(bitcoin_rs_storage::DisconnectMarker {
+                        hash,
+                        height: 1,
+                        phase: bitcoin_rs_storage::DisconnectPhase::RolledBack,
+                    })
+                );
+                assert_eq!(std::fs::read(&full_marker)?, b"required\n");
+                Ok(())
+            };
+        assert_retirement_failed(publish_outcome)?;
         assert!(fixture.data_dir.join("applied-tip-witness.json").exists());
 
         let config = crate::checkpoint::headers::HeaderCheckpointConfig {
@@ -1019,7 +1026,6 @@ mod tests {
         assert_eq!(witness.height, restored.applied_tip.height);
         assert_eq!(witness.block_hash, restored.applied_tip.hash.to_string_be());
 
-        fail_retirement.store(false, Ordering::SeqCst);
         let chain_with_fresh_admission = crate::test_fixtures::handles_with_store(
             Network::Regtest,
             Arc::new(UtxoSet::new()),
@@ -1030,10 +1036,13 @@ mod tests {
             Arc::clone(&failing_store),
             Arc::clone(&chain_with_fresh_admission.admission),
         )?;
+        assert_retirement_failed(reopened_publisher.publish_recovered())?;
+
+        fail_retirement.store(false, Ordering::SeqCst);
         let recovered = reopened_publisher.publish_recovered()?;
         assert!(matches!(recovered, CheckpointWrite::Published { .. }));
         assert!(fixture.chain.undo_store.load_disconnect_marker()?.is_none());
-        assert!(!fixture.data_dir.join(FULL_REVALIDATION_MARKER).exists());
+        assert!(!full_marker.exists());
         Ok(())
     }
 
