@@ -648,7 +648,8 @@ impl BlockSync {
     pub(super) fn observe_frontier(&self, chain: ChainFrontier, now: Instant) -> SyncFrontier {
         let sessions = self.peer_table.usable_peers();
         let mut usable_peers = Vec::with_capacity(sessions.len());
-        {
+        let in_ibd = self.in_initial_block_download();
+        let scheduler = {
             let tree = self.chain.block_tree();
             let active_tip = chain.chain_tip.as_ref().map(|tip| tip.tip_id);
             for session in sessions {
@@ -675,9 +676,16 @@ impl BlockSync {
                     connected_at: session.lease.connected_at(),
                 });
             }
-        }
-        let in_ibd = self.in_initial_block_download();
-        let scheduler = self.scheduler.lock();
+            let mut scheduler = self.scheduler.lock();
+            if !chain.closed_for_recovery
+                && let (Some(tip), Some(required)) =
+                    (chain.chain_tip.as_deref(), chain.next_required)
+            {
+                let SchedulerState { window, stager, .. } = &mut *scheduler;
+                window.retarget_request_branch(stager, tip, required.height, &tree, now);
+            }
+            scheduler
+        };
         let body_state = chain.next_required.map(|required| {
             if scheduler.stager.contains(&required.hash) {
                 BodyState::Staged
@@ -8674,17 +8682,33 @@ mod tests {
             chain_tip.store(Some(Arc::new(winning_tip)));
             let now = Instant::now();
             let frontier = sync.observe_frontier(sync.observe_chain_frontier(), now);
+            assert_eq!(frontier.body_state, Some(super::super::BodyState::Unowned));
+            assert!(frontier.has_request_capacity);
+            let plan = frontier.plan();
+            assert!(plan.schedule_bodies);
+            assert_eq!(plan.no_progress, None);
+            assert_eq!(plan.body_source_blocker, None);
             let (selection, _) = sync.sync_peer_selection(&frontier, now);
             let scheduler = sync.scheduler.lock();
             assert_eq!(
                 scheduler.window.pending_len(),
                 0,
-                "peer selection must purge the losing branch before measuring capacity"
+                "the frontier must purge the losing branch before measuring capacity"
             );
             drop(scheduler);
             assert!(
                 !selection.request_peers.is_empty(),
                 "freed capacity must leave a request peer this tick, not wait out the pending timeout"
+            );
+            let selected = selection.request_peers[0].source;
+            assert!(
+                sync.send_getdata_for_pending_blocks(selected, 100, &frontier.chain)
+                    .sent
+            );
+            let hash = Hash256::from(winning_header.compute_hash());
+            assert_eq!(
+                sync.scheduler.lock().window.pending_owner(&hash),
+                Some(source)
             );
             Ok(())
         }

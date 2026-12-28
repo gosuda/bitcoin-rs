@@ -481,10 +481,6 @@ impl BlockSync {
         candidates: &mut [FanoutCandidate],
         now: Instant,
     ) -> (usize, bool, Option<SyncPeer>) {
-        let tree = (!frontier.chain.closed_for_recovery
-            && frontier.chain.chain_tip.is_some()
-            && frontier.chain.next_required.is_some())
-        .then(|| self.chain.block_tree());
         let mut scheduler = self.scheduler.lock();
         let SchedulerState {
             window,
@@ -492,15 +488,6 @@ impl BlockSync {
             body_unavailable,
             ..
         } = &mut *scheduler;
-        if !frontier.chain.closed_for_recovery
-            && let (Some(tree), Some(chain_tip), Some(required)) = (
-                tree.as_deref(),
-                frontier.chain.chain_tip.as_ref(),
-                frontier.chain.next_required.as_ref(),
-            )
-        {
-            window.retarget_request_branch(stager, chain_tip, required.height, tree, now);
-        }
         let required_hash = frontier.chain.next_required.map(|body| body.hash);
         for candidate in &mut *candidates {
             candidate.soft_blocked = window.peer_has_expired_pending(candidate.peer.source, now)
