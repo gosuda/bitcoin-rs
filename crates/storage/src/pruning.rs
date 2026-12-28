@@ -1,3 +1,4 @@
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use bitcoin_rs_consensus::primitives::chain_constants::CORE_REORG_SAFETY_MARGIN;
 use core::mem::size_of;
@@ -403,6 +404,31 @@ fn pruned_file_numbers<S: crate::KvStore>(
         }
         file_numbers.push(file_number);
     }
+    file_numbers.sort_unstable();
+    let mut retained_file_numbers = BTreeSet::new();
+    if !file_numbers.is_empty() {
+        for row in store.iter_prefix(
+            block_pruner::BLOCK_DATA_CF,
+            block_pruner::BLOCK_BODY_PREFIX_BYTES,
+        )? {
+            let (key, value) = row?;
+            let Some((height, _hash)) = decode_block_body_locator(&key) else {
+                continue;
+            };
+            if height < frontier.height() {
+                continue;
+            }
+            let position = crate::BlockFilePosition::decode(&value).ok_or_else(|| {
+                StorageError::IncompatibleData(format!(
+                    "invalid persisted block body position at height {height}"
+                ))
+            })?;
+            if file_numbers.binary_search(&position.file_no).is_ok() {
+                retained_file_numbers.insert(position.file_no);
+            }
+        }
+    }
+    file_numbers.retain(|file_number| !retained_file_numbers.contains(file_number));
     Ok(file_numbers)
 }
 

@@ -103,6 +103,7 @@ Proof: The production interface exposes no mutation capability to consumers. Que
 
 - Transaction-cache pruning MUST NOT remove transactions from a block above the reorg-retention floor of the durable checkpoint. A requested prune height becomes eligible only after durability is published through `CORE_REORG_SAFETY_MARGIN`. This protects reconsideration of disconnected transactions during reorg handling.
 - The retention registry keeps rows at or above the lowest active lease floor. The retention registry marks rows below every floor as prunable. Pruning passes MUST write the executed frontier in the same atomic batch as row deletions.
+- A flat block file MUST stay stored until a successful durability barrier confirms the batch that pruned it. Readback after a failed barrier is not confirmation. A file that contains a retained block locator MUST NOT be removed.
 
 ### `ARCH-09`: Authoritative owners and read-only capability boundaries
 

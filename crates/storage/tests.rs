@@ -5596,6 +5596,39 @@ mod prune_then_reorg {
         Ok(())
     }
 
+    // ARCH-08, SYNC-07
+    #[test]
+    fn uncertain_reclaim_keeps_a_file_with_a_retained_locator() -> TestResult {
+        let RotatedPruneFixture {
+            store,
+            _data_dir,
+            block_files,
+            old_rows,
+            ..
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        let retention = Arc::new(RetentionRegistry::new());
+        store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+        assert!(prune_at(&store, &block_files, &retention, 11).is_err());
+
+        let mut restore = store.new_batch();
+        restore.put(
+            BLOCK_DATA_CF,
+            &block_body_key(11, fake_hash(11)),
+            &old_rows[0].2.encode(),
+        );
+        store.write(restore)?;
+
+        retention.reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(
+            rotated_path.exists(),
+            "a retained locator must keep its flat block file"
+        );
+        assert!(row_stored(&store, &block_file_max_height_key(0))?);
+        Ok(())
+    }
+
     #[test]
     fn ambiguous_durability_releases_the_claim_when_nothing_applied() -> TestResult {
         let (store, _data_dir, block_files) = memory_store_with_block_files()?;

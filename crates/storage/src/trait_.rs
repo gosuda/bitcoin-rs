@@ -212,10 +212,11 @@ pub trait KvStore: Send + Sync + 'static {
         self.write(batch)
     }
 
-    /// `Ok` means the batch and preceding applied writes were synced before
-    /// returning. An `Err` leaves durability uncertain even when readback
-    /// shows the batch applied, so callers must confirm via a later barrier
-    /// or restart before acting irreversibly on the visible rows.
+    /// For a persistent implementation, `Ok` means the batch and preceding
+    /// applied writes were synced before returning. An `Err` leaves durability
+    /// uncertain even when readback shows the batch applied, so callers must
+    /// confirm via a later barrier or restart before acting irreversibly on
+    /// the visible rows. Volatile implementations do not survive power loss.
     fn write_durable(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
         self.write_deferred(batch)?;
         self.flush()
@@ -227,10 +228,11 @@ pub trait KvStore: Send + Sync + 'static {
         batch: BufferedWriteBatch,
     ) -> Result<bool, StorageError>;
 
-    /// `Ok` is a durability barrier meaning every write applied before the
-    /// call survives power loss; `Err` means durability is unconfirmed and
-    /// visible rows must not be trusted for irreversible actions such as
-    /// file removal.
+    /// For a persistent implementation, `Ok` is a durability barrier meaning
+    /// every write applied before the call survives power loss; `Err` means
+    /// durability is unconfirmed and visible rows must not be trusted for
+    /// irreversible actions such as file removal. Volatile implementations
+    /// do not survive power loss.
     fn flush(&self) -> Result<(), StorageError>;
 
     fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError>;
