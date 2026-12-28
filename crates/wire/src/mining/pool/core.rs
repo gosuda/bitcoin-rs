@@ -1274,13 +1274,13 @@ mod tests {
         assert_eq!(*locked(&ledger.recorded), [first.hash, second.hash]);
     }
 
-    // POOL-09
+    // POOL-03
     #[test]
     fn in_flight_share_counts_against_the_item_limit_until_its_write_is_final() {
         paused_share_blocks_new_reservation(2, usize::MAX);
     }
 
-    // POOL-09
+    // POOL-03
     #[test]
     fn in_flight_share_counts_against_the_byte_limit_until_its_write_is_final() {
         paused_share_blocks_new_reservation(usize::MAX, 4_000_768);
