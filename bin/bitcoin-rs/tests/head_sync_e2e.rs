@@ -12,6 +12,20 @@ use bitcoin_rs_e2e::live_peer::LivePeer;
 use bitcoin_rs_e2e::live_peer::pump_until_tip;
 use bitcoin_rs_e2e::{Error, Kind, ProcessNode};
 
+fn serve_blocks(
+    peer: &mut LivePeer,
+    items: &[Inventory],
+    wants: impl Fn(&Inventory) -> bool,
+) -> Result<(), Error> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for item in items {
+        if wants(item) {
+            peer.serve_item(item, deadline)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn announced_tip_fetches_witness_block_and_applies_segwit_chain() -> Result<(), Error> {
     let mut node = ProcessNode::spawn(Kind::BitcoinRs)?;
@@ -50,11 +64,8 @@ fn announced_tip_fetches_witness_block_and_applies_segwit_chain() -> Result<(), 
     let collect_end = Instant::now() + Duration::from_secs(15);
     while Instant::now() < collect_end && !peer.dropped && !tip_requested_witness(&peer) {
         peer.pump(Duration::from_millis(300), &mut |peer, items| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for item in items {
-                let _ = peer.serve_item(item, deadline);
-            }
-        });
+            serve_blocks(peer, items, |_| true)
+        })?;
     }
     assert!(
         tip_requested_witness(&peer),
@@ -139,10 +150,11 @@ fn pending_reorg_keeps_staged_winner_then_switches() -> Result<(), Error> {
     let b_hashes: Vec<bitcoin::BlockHash> =
         branch_b.iter().map(bitcoin::Block::block_hash).collect();
 
+    let deadline = Instant::now() + Duration::from_secs(10);
     peer.announce_headers(&branch_b, deadline)?;
 
     let served = b_hashes[2];
-    collect_window_requests_serving_only(&mut peer, served, Duration::from_secs(3));
+    collect_window_requests_serving_only(&mut peer, served, Duration::from_secs(3))?;
     assert!(
         peer.requests_for(&served) > 0,
         "window never requested the B3 body"
@@ -152,7 +164,7 @@ fn pending_reorg_keeps_staged_winner_then_switches() -> Result<(), Error> {
     );
 
     let hold_start = Instant::now();
-    peer.pump(Duration::from_millis(2400), &mut |_, _| {});
+    peer.pump(Duration::from_millis(2400), &mut |_, _| Ok(()))?;
     let held_ms = hold_start.elapsed().as_millis();
 
     let b3_requests = peer.requests_for(&served);
@@ -235,19 +247,16 @@ fn untracked_delivery_of_tree_known_block_converges() -> Result<(), Error> {
     let collect_end = Instant::now() + Duration::from_secs(15);
     while Instant::now() < collect_end && !peer.dropped && !served_all_but_tip {
         peer.pump(Duration::from_millis(300), &mut |peer, items| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for item in items {
-                let hash = match item {
+            serve_blocks(peer, items, |item| {
+                matches!(
+                    item,
                     Inventory::WitnessBlock(h)
-                    | Inventory::CompactBlock(h)
-                    | Inventory::Block(h) => Some(*h),
-                    _ => None,
-                };
-                if hash.is_some_and(|h| h != tip_hash) {
-                    let _ = peer.serve_item(item, deadline);
-                }
-            }
-        });
+                        | Inventory::CompactBlock(h)
+                        | Inventory::Block(h)
+                        if *h != tip_hash
+                )
+            })
+        })?;
         served_all_but_tip = chain[..4]
             .iter()
             .all(|b| peer.requests_for(&b.block_hash()) > 0);
@@ -268,12 +277,13 @@ fn untracked_delivery_of_tree_known_block_converges() -> Result<(), Error> {
     let mut hedge = LivePeer::connect(&node, "t4-hedge")?;
     drop(peer);
     std::thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(10);
     hedge.send(NetworkMessage::Block(chain[4].clone()), deadline)?;
     eprintln!(
         "[E2E] peer 1 dropped; pushed tree-known block {tip_hash} from second peer (untracked)"
     );
 
-    hedge.pump(Duration::from_millis(100), &mut |_, _| {});
+    hedge.pump(Duration::from_millis(100), &mut |_, _| Ok(()))?;
     assert!(
         wait_for(Duration::from_secs(30), &mut || {
             block_count(&mut node).is_ok_and(|c| c == 5)
@@ -286,11 +296,8 @@ fn untracked_delivery_of_tree_known_block_converges() -> Result<(), Error> {
     eprintln!("[E2E] untracked h5 body applied; tip={tip_hash}, count=5");
 
     hedge.pump(Duration::from_secs(4), &mut |peer, items| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for item in items {
-            let _ = peer.serve_item(item, deadline);
-        }
-    });
+        serve_blocks(peer, items, |_| true)
+    })?;
     for block in &chain[..4] {
         let reasks = hedge.requests_for(&block.block_hash());
         assert!(
@@ -314,22 +321,20 @@ fn collect_window_requests_serving_only(
     peer: &mut LivePeer,
     served: bitcoin::BlockHash,
     dur: Duration,
-) {
+) -> Result<(), Error> {
     let end = Instant::now() + dur;
     while Instant::now() < end && !peer.dropped {
         peer.pump(Duration::from_millis(300), &mut |peer, items| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for item in items {
-                let wants = match item {
+            serve_blocks(peer, items, |item| {
+                matches!(
+                    item,
                     Inventory::WitnessBlock(h)
-                    | Inventory::CompactBlock(h)
-                    | Inventory::Block(h) => *h == served,
-                    _ => false,
-                };
-                if wants {
-                    let _ = peer.serve_item(item, deadline);
-                }
-            }
-        });
+                        | Inventory::CompactBlock(h)
+                        | Inventory::Block(h)
+                        if *h == served
+                )
+            })
+        })?;
     }
+    Ok(())
 }

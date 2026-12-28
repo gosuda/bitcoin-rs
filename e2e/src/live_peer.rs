@@ -1,23 +1,27 @@
+mod outgoing;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::net::TcpStream;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bitcoin::block::Header as BlockHeader;
-use bitcoin::consensus::serialize;
 use bitcoin::hashes::Hash as _;
+use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::Address;
-use bitcoin::p2p::message::{NetworkMessage, RawNetworkMessage};
+use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::p2p::message_network::VersionMessage;
-use bitcoin::p2p::{Magic, ServiceFlags};
 use bitcoin::{Block, Witness};
 use sonic_rs::json;
 
 use crate::error::{Error, Result};
 use crate::node::ProcessNode;
 use crate::process_peer::{FrameBuffer, decode_frame, is_soft_recv_error, read_frame};
+
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct GetdataSeen {
@@ -30,6 +34,7 @@ pub struct LivePeer {
     stream: TcpStream,
     journal: File,
     journal_broken: bool,
+    name: String,
     t0: Instant,
     pub blocks: BTreeMap<bitcoin::BlockHash, Block>,
     pub headers: Vec<BlockHeader>,
@@ -65,6 +70,7 @@ impl LivePeer {
             stream,
             journal,
             journal_broken: false,
+            name: name.to_owned(),
             t0: Instant::now(),
             blocks: BTreeMap::new(),
             headers: Vec::new(),
@@ -152,17 +158,12 @@ impl LivePeer {
     }
 
     pub fn send(&mut self, message: NetworkMessage, deadline: Instant) -> Result<()> {
-        let cmd = message.cmd().to_owned();
-        let frame = serialize(&RawNetworkMessage::new(Magic::REGTEST, message));
-        self.stream
-            .set_write_timeout(Some(
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::from_secs(1)),
-            ))
-            .map_err(Error::Io)?;
-        self.stream.write_all(&frame).map_err(Error::Io)?;
-        self.log("send", &cmd);
+        let cmd = message.cmd();
+        outgoing::write_message(&self.name, message, deadline, |bytes, remaining| {
+            self.stream.set_write_timeout(Some(remaining))?;
+            self.stream.write(bytes)
+        })?;
+        self.log("send", cmd);
         Ok(())
     }
 
@@ -223,8 +224,30 @@ impl LivePeer {
         self.send(NetworkMessage::Block(body), deadline)
     }
 
-    pub fn pump(&mut self, dur: Duration, serve: &mut dyn FnMut(&mut Self, &[Inventory])) {
-        let end = Instant::now() + dur;
+    pub fn pump(
+        &mut self,
+        dur: Duration,
+        serve: &mut dyn FnMut(&mut Self, &[Inventory]) -> Result<()>,
+    ) -> Result<()> {
+        self.pump_until(
+            dur,
+            Instant::now() + dur + RESPONSE_TIMEOUT,
+            |peer, items| {
+                serve(peer, items)?;
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn pump_until(
+        &mut self,
+        poll_for: Duration,
+        deadline: Instant,
+        mut serve: impl FnMut(&mut Self, &[Inventory]) -> Result<ControlFlow<()>>,
+    ) -> Result<bool> {
+        let end = deadline.min(Instant::now() + poll_for);
+        let reply_deadline = || deadline.min(Instant::now() + RESPONSE_TIMEOUT);
         while Instant::now() < end && !self.dropped {
             match self.recv(end) {
                 Ok(NetworkMessage::GetData(items)) => {
@@ -234,8 +257,9 @@ impl LivePeer {
                     };
                     self.log("getdata", &format!("{:?}", seen.items));
                     self.getdata_seen.push(seen);
-                    let items = items.clone();
-                    serve(self, &items);
+                    if serve(self, &items)?.is_break() {
+                        return Ok(true);
+                    }
                 }
                 Ok(NetworkMessage::Inv(items)) => self.inventory_seen.extend(items),
                 Ok(NetworkMessage::FeeFilter(rate)) => self.fee_filter_sat_per_kvb.push(rate),
@@ -247,16 +271,17 @@ impl LivePeer {
                         "getheaders",
                         &format!("replying with {} header(s)", reply.len()),
                     );
-                    let _ = self.send(NetworkMessage::Headers(reply), end);
+                    self.send(NetworkMessage::Headers(reply), reply_deadline())?;
                 }
                 Ok(NetworkMessage::Ping(nonce)) => {
-                    let _ = self.send(NetworkMessage::Pong(nonce), end);
+                    self.send(NetworkMessage::Pong(nonce), reply_deadline())?;
                 }
                 Ok(_) => {}
                 Err(error) if is_soft_recv_error(&error) => {}
-                Err(_) => break,
+                Err(error) => return Err(error),
             }
         }
+        Ok(false)
     }
 
     #[must_use]
@@ -352,11 +377,11 @@ pub fn pump_until_tip(
         if Instant::now() >= deadline || peer.dropped {
             return Ok(false);
         }
-        peer.pump(Duration::from_millis(400), &mut |peer, items| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+        peer.pump_until(Duration::from_millis(400), deadline, |peer, items| {
             for item in items {
-                let _ = peer.serve_item(item, deadline);
+                peer.serve_item(item, deadline.min(Instant::now() + RESPONSE_TIMEOUT))?;
             }
-        });
+            Ok(ControlFlow::Continue(()))
+        })?;
     }
 }

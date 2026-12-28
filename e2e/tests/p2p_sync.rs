@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use bitcoin_rs_e2e::helpers::spawn_synced_pair;
-use bitcoin_rs_e2e::{Error, Kind, ProcessNode, Result, ValueExt};
+use bitcoin_rs_e2e::helpers::{funding_address, mine_bare_blocks, spawn_synced_pair};
+use bitcoin_rs_e2e::{Error, Kind, ProcessNode, Result, SpawnOptions, ValueExt};
 use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _, Value, json};
 
 fn wait_for_peers(node: &mut ProcessNode, label: &'static str, want: u64) -> Result<()> {
@@ -182,6 +182,179 @@ fn connectivity_control_drops_and_restores_the_peer() -> Result<()> {
         Value::new()
     );
     wait_for_peers(&mut node, "network on", 1)?;
+    node.stop()?;
+    core.stop()
+}
+
+fn follow_core_tip(
+    node: &mut ProcessNode,
+    core: &mut ProcessNode,
+    operation: &'static str,
+    (height, hash): (u64, &str),
+) -> Result<()> {
+    let addr = core.p2p_addr.to_string();
+    node.rpc("addnode", &json!([addr, "onetry"]))?;
+    node.wait_for_detail(operation, Duration::from_secs(60), |node, detail| {
+        let info = node.rpc("getblockchaininfo", &json!([]))?;
+        let blocks = info.u64_field("blocks")?;
+        let headers = info.u64_field("headers")?;
+        let tip = info.str_field("bestblockhash")?;
+        if blocks == height && tip == hash {
+            let reference = core.rpc("getblockchaininfo", &json!([]))?;
+            assert_eq!(
+                reference.u64_field("blocks")?,
+                height,
+                "{operation}: Core height"
+            );
+            assert_eq!(
+                reference.str_field("bestblockhash")?,
+                hash,
+                "{operation}: Core tip"
+            );
+            return Ok(Some(()));
+        }
+
+        let peers = node.rpc("getpeerinfo", &json!([]))?;
+        let peer = peers.as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["addr"].as_str() == Some(addr.as_str()))
+        });
+        let received = peer.and_then(|row| row.get("bytesrecv_per_msg"));
+        let stage = if blocks == height {
+            "same height, wrong branch"
+        } else if headers >= height {
+            "winning height known, waiting for durable head"
+        } else if peer.is_none() {
+            "waiting for Core connection"
+        } else if received
+            .is_some_and(|msgs| msgs.get("headers").is_some() || msgs.get("inv").is_some())
+        {
+            "announcement received, waiting for winning headers"
+        } else {
+            "connected, waiting for announcement"
+        };
+        *detail = format!(
+            "{stage}: peer={addr}, received={received:?}, headers={headers}, \
+             applied={blocks}:{tip}, expected={height}:{hash}"
+        );
+        Ok(None)
+    })
+}
+
+const FILTER_INDEX: &str = "basic block filter index";
+
+fn split_and_rejoin(
+    core_filter: &str,
+    node_filter: &str,
+) -> Result<(ProcessNode, ProcessNode, Value)> {
+    let mut core = ProcessNode::spawn_with(
+        Kind::Core,
+        &SpawnOptions {
+            extra_args: &[core_filter],
+            ..SpawnOptions::default()
+        },
+    )?;
+    core.rpc("setmocktime", &json!([0]))?;
+    let mut node = ProcessNode::spawn_with(
+        Kind::BitcoinRs,
+        &SpawnOptions {
+            extra_args: &[node_filter],
+            ..SpawnOptions::default()
+        },
+    )?;
+
+    let address = funding_address()?.to_string();
+    let common = core.rpc("generatetoaddress", &json!([1, address]))?;
+    let ancestor = common[0].as_str().expect("Core mined the common ancestor");
+    follow_core_tip(&mut node, &mut core, "common ancestor", (1, ancestor))?;
+    assert_eq!(node.rpc("setnetworkactive", &json!([false]))?, json!(false));
+    node.wait_for_detail("split", Duration::from_secs(20), |node, detail| {
+        let local = node.rpc("getconnectioncount", &json!([]))?;
+        let remote = core.rpc("getconnectioncount", &json!([]))?;
+        *detail = format!("waiting for disconnect: bitcoin-rs={local}, Core={remote}");
+        Ok((local.as_u64() == Some(0) && remote.as_u64() == Some(0)).then_some(()))
+    })?;
+
+    let losing = mine_bare_blocks(&mut node, 10)?;
+    let mined = core.rpc("generatetoaddress", &json!([20, address]))?;
+    let winning = mined.as_array().expect("Core mining hashes");
+    assert_eq!(winning.len(), 20);
+    assert_ne!(
+        winning[0],
+        losing[0].as_str(),
+        "branches must diverge at height 2"
+    );
+    let winner = winning[19].as_str().expect("Core winning hash");
+    assert_eq!(node.rpc("getblockcount", &json!([]))?, json!(11));
+    assert_eq!(
+        node.rpc("getbestblockhash", &json!([]))?,
+        losing[9].as_str()
+    );
+    assert_eq!(core.rpc("getblockcount", &json!([]))?, json!(21));
+    assert_eq!(core.rpc("getbestblockhash", &json!([]))?, winner);
+
+    assert_eq!(node.rpc("setnetworkactive", &json!([true]))?, json!(true));
+    follow_core_tip(&mut node, &mut core, "rejoin", (21, winner))?;
+
+    Ok((core, node, mined))
+}
+
+#[test]
+fn split_rejoin_adopts_core_winner_and_indexes_its_basic_filters() -> Result<()> {
+    let (mut core, mut node, mined) =
+        split_and_rejoin("-blockfilterindex=1", "--blockfilterindex=true")?;
+    let winning = mined.as_array().expect("Core mining hashes");
+    let winner = winning[19].as_str().expect("Core winning hash");
+    for (label, participant) in [
+        ("bitcoin-rs filter watermark", &mut node),
+        ("Core filter watermark", &mut core),
+    ] {
+        participant.wait_for_detail(label, Duration::from_secs(60), |peer, detail| {
+            let info = peer.rpc("getindexinfo", &json!([FILTER_INDEX]))?;
+            let tip = peer.rpc("getbestblockhash", &json!([]))?;
+            *detail = format!("applied={tip}, expected=21:{winner}, index={info}");
+            let ready = info.get(FILTER_INDEX).is_some_and(|row| {
+                row["synced"].as_bool() == Some(true)
+                    && row["best_block_height"].as_u64() == Some(21)
+            });
+            Ok((ready && tip == winner).then_some(()))
+        })?;
+    }
+    for hash in winning.iter() {
+        let params = json!([hash, "basic"]);
+        let expected = core.rpc("getblockfilter", &params)?;
+        let actual = node.rpc("getblockfilter", &params)?;
+        for field in ["filter", "header"] {
+            assert_eq!(
+                actual.str_field(field)?,
+                expected.str_field(field)?,
+                "{field} for {hash}"
+            );
+        }
+    }
+    node.stop()?;
+    core.stop()
+}
+
+#[test]
+fn split_rejoin_adopts_core_winner_without_enabling_filters() -> Result<()> {
+    let (mut core, mut node, mined) =
+        split_and_rejoin("-blockfilterindex=0", "--blockfilterindex=false")?;
+    let winner = mined[19].as_str().expect("Core winning hash");
+    for (label, participant) in [("bitcoin-rs", &mut node), ("Core", &mut core)] {
+        assert_eq!(
+            participant.rpc("getindexinfo", &json!([FILTER_INDEX]))?,
+            json!({}),
+            "{label}"
+        );
+        let error = participant
+            .rpc("getblockfilter", &json!([winner, "basic"]))
+            .expect_err("disabled index must not serve a filter");
+        assert!(
+            matches!(error, Error::Rpc { code: -1, .. }),
+            "{label}: {error}"
+        );
+    }
     node.stop()?;
     core.stop()
 }

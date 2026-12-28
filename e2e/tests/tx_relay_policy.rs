@@ -56,7 +56,7 @@ fn scenario(kind: Kind) -> Result<()> {
             ));
         }
         for peer in &mut peers {
-            peer.pump(Duration::from_millis(20), &mut |_, _| {});
+            peer.pump(Duration::from_millis(20), &mut |_, _| Ok(()))?;
         }
     }
     let low = signed_spend(first, &first_output, 1_000, bitcoin::Sequence::MAX)?;
@@ -68,7 +68,7 @@ fn scenario(kind: Kind) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(90);
     while !(seen(&peers[0], &high_id) && seen(&peers[1], &high_id) && seen(&peers[1], &low_id)) {
         for peer in &mut peers {
-            peer.pump(Duration::from_millis(20), &mut |_, _| {});
+            peer.pump(Duration::from_millis(20), &mut |_, _| Ok(()))?;
         }
         if Instant::now() >= deadline {
             return Err(Error::Assertion(
@@ -86,7 +86,7 @@ fn scenario(kind: Kind) -> Result<()> {
             break;
         }
         for peer in &mut peers {
-            peer.pump(Duration::from_millis(20), &mut |_, _| {});
+            peer.pump(Duration::from_millis(20), &mut |_, _| Ok(()))?;
             assert!(!peer.dropped, "relay observation peer disconnected");
         }
     }

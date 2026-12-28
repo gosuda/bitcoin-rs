@@ -12,20 +12,41 @@ use bitcoin_rs_e2e::live_peer::LivePeer;
 use bitcoin_rs_e2e::live_peer::pump_until_tip;
 use bitcoin_rs_e2e::{Error, Kind, ProcessNode};
 
-fn pump_until_request(peer: &mut LivePeer, want: bitcoin::BlockHash, dur: Duration) -> bool {
+fn send_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(10)
+}
+
+fn wait_for_probe(peer: &mut LivePeer, prior: usize, budget: Duration) -> Result<bool, Error> {
+    let end = Instant::now() + budget;
+    while peer.getheaders_at.len() <= prior && !peer.dropped {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        peer.pump(left.min(Duration::from_millis(100)), &mut |_, _| Ok(()))?;
+    }
+    Ok(peer.getheaders_at.len() > prior)
+}
+
+fn pump_until_request(
+    peer: &mut LivePeer,
+    want: bitcoin::BlockHash,
+    dur: Duration,
+) -> Result<bool, Error> {
     let end = Instant::now() + dur;
     while Instant::now() < end && !peer.dropped {
         if peer.requests_for(&want) > 0 {
-            return true;
+            return Ok(true);
         }
         peer.pump(Duration::from_millis(300), &mut |peer, items| {
-            let deadline = Instant::now() + Duration::from_secs(5);
             for item in items {
-                let _ = peer.serve_item(item, deadline);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                peer.serve_item(item, deadline.min(end))?;
             }
-        });
+            Ok(())
+        })?;
     }
-    peer.requests_for(&want) > 0
+    Ok(peer.requests_for(&want) > 0)
 }
 
 #[test]
@@ -48,9 +69,7 @@ fn announced_live_head_applies_and_continues() -> Result<(), Error> {
     let h3 = chain[2].block_hash();
     let h6 = chain[5].block_hash();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    peer.announce_headers(&chain[..3], deadline)?;
+    peer.announce_headers(&chain[..3], send_deadline())?;
     assert!(
         pump_until_tip(
             &mut peer,
@@ -69,10 +88,13 @@ fn announced_live_head_applies_and_continues() -> Result<(), Error> {
     for (height, block) in chain.iter().enumerate().skip(3) {
         let hash = block.block_hash();
         peer.headers = chain[..=height].iter().map(|b| b.header).collect();
-        peer.send(NetworkMessage::Inv(vec![Inventory::Block(hash)]), deadline)?;
+        peer.send(
+            NetworkMessage::Inv(vec![Inventory::Block(hash)]),
+            send_deadline(),
+        )?;
         eprintln!("[E2E] announced h{} via inv ({hash})", height + 1);
         assert!(
-            pump_until_request(&mut peer, hash, Duration::from_secs(15)),
+            pump_until_request(&mut peer, hash, Duration::from_secs(15))?,
             "node never requested announced body {hash}"
         );
         assert_eq!(
@@ -143,7 +165,7 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     peer.offer_bodies(&chain);
     peer.headers = Vec::new();
 
-    peer.pump(Duration::from_millis(1500), &mut |_, _| {});
+    peer.pump(Duration::from_millis(1500), &mut |_, _| Ok(()))?;
     assert_eq!(
         peer.getheaders_at.len(),
         1,
@@ -155,14 +177,13 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
 
     let h4 = chain[3].block_hash();
     let h5 = chain[4].block_hash();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    peer.send(NetworkMessage::Inv(vec![Inventory::Block(h4)]), deadline)?;
+    peer.send(
+        NetworkMessage::Inv(vec![Inventory::Block(h4)]),
+        send_deadline(),
+    )?;
     eprintln!("[E2E] announced h4 alone ({h4}); h1..h3 unknown to node");
 
-    let announced = wait_for(Duration::from_secs(8), &mut || {
-        peer.pump(Duration::from_millis(100), &mut |_, _| {});
-        peer.getheaders_at.len() > ready_probes
-    });
+    let announced = wait_for_probe(&mut peer, ready_probes, Duration::from_secs(8))?;
     assert!(
         announced,
         "the inv announcement never led to a getheaders probe (announcement route broken)"
@@ -179,18 +200,15 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     );
     eprintln!("[E2E] announcement probed for headers; h4 body not requested");
 
-    peer.pump(Duration::from_millis(1200), &mut |_, _| {});
+    peer.pump(Duration::from_millis(1200), &mut |_, _| Ok(()))?;
     let announcement_probes = peer.getheaders_at.len();
 
     let body = peer.blocks.get(&h4).cloned().expect("offered block");
-    peer.send(NetworkMessage::Block(body), deadline)?;
+    peer.send(NetworkMessage::Block(body), send_deadline())?;
     let served_ms = peer.at_ms();
     eprintln!("[E2E] delivered h4 body at {served_ms}ms; waiting for recovery getheaders");
 
-    let recovery_ok = wait_for(Duration::from_secs(6), &mut || {
-        peer.pump(Duration::from_millis(100), &mut |_, _| {});
-        peer.getheaders_at.len() > announcement_probes
-    });
+    let recovery_ok = wait_for_probe(&mut peer, announcement_probes, Duration::from_secs(6))?;
     assert!(
         recovery_ok,
         "no getheaders arrived after h4 body delivery (recovery path never fired); \
@@ -204,7 +222,7 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
 
     let pre_headers_requests = peer.requests_for(&h4);
     peer.headers = chain[..4].iter().map(|b| b.header).collect();
-    peer.announce_headers(&chain[..4], deadline)?;
+    peer.announce_headers(&chain[..4], send_deadline())?;
     eprintln!("[E2E] sent headers h1..h4; expecting window getdata for h1..h3 only");
 
     assert!(
@@ -245,9 +263,12 @@ fn missing_parent_delivery_recovers_via_getheaders() -> Result<(), Error> {
     }
 
     peer.headers = chain[..5].iter().map(|b| b.header).collect();
-    peer.send(NetworkMessage::Inv(vec![Inventory::Block(h5)]), deadline)?;
+    peer.send(
+        NetworkMessage::Inv(vec![Inventory::Block(h5)]),
+        send_deadline(),
+    )?;
     assert!(
-        pump_until_request(&mut peer, h5, Duration::from_secs(15)),
+        pump_until_request(&mut peer, h5, Duration::from_secs(15))?,
         "node never requested h5 after recovery"
     );
     assert!(
