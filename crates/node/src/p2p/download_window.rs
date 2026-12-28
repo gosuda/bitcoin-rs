@@ -8992,7 +8992,7 @@ mod tests {
         }
 
         #[test]
-        fn confirmed_local_pause_does_not_reduce_peer_rate_but_real_delay_does() {
+        fn current_accounting_charges_a_local_read_pause_as_peer_delay() {
             use Accounting::{Current, ExcludeConfirmedPause};
             use Delay::{LocalReadPause, PeerDelivery};
 
@@ -9026,7 +9026,7 @@ mod tests {
             assert_eq!(late.final_tip, baseline.final_tip);
         }
 
-        // D11, SYNC-03, SYNC-04
+        // SYNC-03, SYNC-04
         #[test]
         fn production_window_samples_model_horizon_and_combined_count_limit() {
             let budget = super::super::default_sync_budget(Network::Regtest);
@@ -9110,7 +9110,7 @@ mod tests {
             script.report_window("D11 drained");
         }
 
-        // D11, SYNC-03, SYNC-04
+        // SYNC-03, SYNC-04
         #[test]
         fn production_count_window_hits_byte_ceiling_with_large_blocks() {
             let production = super::super::default_sync_budget(Network::Regtest);
