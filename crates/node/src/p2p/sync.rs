@@ -733,14 +733,12 @@ impl BlockSync {
             connected_height,
             header_height,
         } = self.progress_heights(frontier);
-        tracing::debug!(
-            applied_height,
-            connected_height,
-            header_height,
-            %reason,
-            peers = frontier.usable_peers.len(),
-            ?body_source_blocker,
-            "block sync: no apply-frontier progress possible this tick"
+        log::debug!(
+            "block sync: no apply-frontier progress possible this tick: \
+             applied_height={applied_height} connected_height={connected_height} \
+             header_height={header_height} reason={reason} peers={} \
+             body_source_blocker={body_source_blocker:?}",
+            frontier.usable_peers.len()
         );
     }
 }
@@ -6789,54 +6787,53 @@ mod tests {
             Ok(())
         }
 
-        #[derive(Debug, Default, PartialEq, Eq)]
-        struct StallReport {
-            no_usable_peers: bool,
-            peers: Option<u64>,
-            connected_height: Option<u64>,
-            applied_height: Option<u64>,
-            header_height: Option<u64>,
-        }
-
-        impl tracing::field::Visit for StallReport {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                if field.name() == "reason" {
-                    self.no_usable_peers = format!("{value:?}") == "no_usable_peers";
+        struct StallReports(Mutex<Vec<String>>);
+        impl log::Log for StallReports {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() == log::Level::Debug
+                    && metadata.target() == "bitcoin_rs_node::p2p::sync"
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    let text = record.args().to_string();
+                    if text.starts_with("block sync: no apply-frontier progress possible this tick")
+                    {
+                        self.0.lock().push(text);
+                    }
                 }
             }
-
-            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-                match field.name() {
-                    "peers" => self.peers = Some(value),
-                    "connected_height" => self.connected_height = Some(value),
-                    "applied_height" => self.applied_height = Some(value),
-                    "header_height" => self.header_height = Some(value),
-                    _ => {}
-                }
-            }
+            fn flush(&self) {}
         }
 
-        #[derive(Clone, Default)]
-        struct StallReports(Arc<Mutex<Vec<StallReport>>>);
-
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StallReports {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                let mut report = StallReport::default();
-                event.record(&mut report);
-                if report.no_usable_peers {
-                    self.0.lock().push(report);
-                }
-            }
-        }
-
+        // SYNC-01, SYNC-05
         #[test]
-        fn no_peer_trace_reports_durable_height_until_epoch_close() -> TestResult {
-            use tracing_subscriber::layer::SubscriberExt;
-
+        fn stall_log_reports_durable_height_until_epoch_close() -> TestResult {
+            const CHILD: &str = "BITCOIN_RS_STALL_LOG_CHILD";
+            let Some(proof) = std::env::var_os(CHILD) else {
+                let dir = tempfile::tempdir()?;
+                let proof = dir.path().join("checked");
+                let (_, test) = concat!(
+                    module_path!(),
+                    "::stall_log_reports_durable_height_until_epoch_close"
+                )
+                .split_once("::")
+                .ok_or("missing test module path")?;
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", test])
+                    .env(CHILD, &proof)
+                    .output()?;
+                assert!(
+                    output.status.success() && proof.is_file(),
+                    "stall log child: {}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Ok(());
+            };
+            static REPORTS: StallReports = StallReports(Mutex::new(Vec::new()));
+            assert!(log::set_logger(&REPORTS).is_ok());
+            log::set_max_level(log::LevelFilter::Debug);
             let (tree, blocks) = mined_chain(3, 1)?;
             let SyncHarness {
                 mut sync,
@@ -6851,30 +6848,37 @@ mod tests {
                 inbound_blocks_tx.send(bitcoin_rs_p2p::InboundBlock::from_local(block))?;
             }
 
-            let reports = StallReports::default();
-            let subscriber = tracing_subscriber::Registry::default().with(reports.clone());
-            tracing::subscriber::with_default(subscriber, || {
-                let check_tick = |durable: u32| {
-                    sync.tick();
-                    assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(3));
-                    assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(durable));
-                    let mut events = reports.0.lock();
-                    assert_eq!(
-                        events.as_slice(),
-                        &[StallReport {
-                            no_usable_peers: true,
-                            peers: Some(0),
-                            connected_height: Some(3),
-                            applied_height: Some(u64::from(durable)),
-                            header_height: Some(4),
-                        }]
-                    );
-                    events.clear();
-                };
-                check_tick(0);
-                sync.close_epoch_now("test commit");
-                check_tick(3);
-            });
+            let check_tick = |durable: u32, reason: &str, peers: &str, blocker: &str| {
+                sync.tick();
+                assert_eq!(sync.chain.connected_tip().map(|tip| tip.height), Some(3));
+                assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(durable));
+                let mut events = REPORTS.0.lock();
+                assert_eq!(events.len(), 1);
+                let message = events.remove(0);
+                drop(events);
+                let fields: HashMap<_, _> = message
+                    .split_whitespace()
+                    .filter_map(|field| field.split_once('='))
+                    .collect();
+                assert_eq!(fields["reason"], reason);
+                assert_eq!(fields["peers"], peers);
+                assert_eq!(fields["body_source_blocker"], blocker);
+                assert_eq!(fields["connected_height"], "3");
+                assert_eq!(fields["applied_height"], durable.to_string());
+                assert_eq!(fields["header_height"], "4");
+            };
+            check_tick(0, "no_usable_peers", "0", "None");
+            sync.close_epoch_now("test commit");
+            check_tick(3, "no_usable_peers", "0", "None");
+
+            let addr = test_addr(9771, 0)?;
+            let _rx = connect_peer(&sync.peer_table, synthetic_peer(addr, 3));
+            check_tick(3, "no_capable_peer", "1", "Some(HeightBelowRequired)");
+
+            let (at_tip, ..) = sync_with_mined_chain(0)?;
+            at_tip.tick();
+            assert!(REPORTS.0.lock().is_empty());
+            std::fs::File::create_new(proof)?;
             Ok(())
         }
 
