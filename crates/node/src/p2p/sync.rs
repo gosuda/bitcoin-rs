@@ -480,7 +480,7 @@ impl BlockSync {
         let chain = self.observe_chain_frontier();
         self.reconcile_window_recovery(&chain, now);
         self.reconcile_peer_sessions();
-        let mut frontier = self.observe_frontier(chain.clone(), now);
+        let mut frontier = self.scheduling_frontier(chain.clone(), now);
         let peers_changed = self.sweep_chain_sync(&frontier, now);
         self.follow_tip_progress(&frontier, now);
         if peers_changed {
@@ -645,11 +645,23 @@ impl BlockSync {
         }
     }
 
+    fn scheduling_frontier(&self, chain: ChainFrontier, now: Instant) -> SyncFrontier {
+        if !chain.closed_for_recovery
+            && let (Some(tip), Some(required)) = (chain.chain_tip.as_deref(), chain.next_required)
+        {
+            let tree = self.chain.block_tree();
+            let mut scheduler = self.scheduler.lock();
+            let SchedulerState { window, stager, .. } = &mut *scheduler;
+            window.retarget_request_branch(stager, tip, required.height, &tree, now);
+        }
+        self.observe_frontier(chain, now)
+    }
+
     pub(super) fn observe_frontier(&self, chain: ChainFrontier, now: Instant) -> SyncFrontier {
         let sessions = self.peer_table.usable_peers();
         let mut usable_peers = Vec::with_capacity(sessions.len());
         let in_ibd = self.in_initial_block_download();
-        let scheduler = {
+        {
             let tree = self.chain.block_tree();
             let active_tip = chain.chain_tip.as_ref().map(|tip| tip.tip_id);
             for session in sessions {
@@ -676,16 +688,8 @@ impl BlockSync {
                     connected_at: session.lease.connected_at(),
                 });
             }
-            let mut scheduler = self.scheduler.lock();
-            if !chain.closed_for_recovery
-                && let (Some(tip), Some(required)) =
-                    (chain.chain_tip.as_deref(), chain.next_required)
-            {
-                let SchedulerState { window, stager, .. } = &mut *scheduler;
-                window.retarget_request_branch(stager, tip, required.height, &tree, now);
-            }
-            scheduler
-        };
+        }
+        let scheduler = self.scheduler.lock();
         let body_state = chain.next_required.map(|required| {
             if scheduler.stager.contains(&required.hash) {
                 BodyState::Staged
@@ -8462,6 +8466,73 @@ mod tests {
             })
         }
 
+        fn stale_progress_keeps_downloads(
+            select_parent: fn(&super::super::ChainFrontier) -> Option<&TipSnapshot>,
+        ) -> TestResult {
+            let (tree, _) = mined_chain(1, 0)?;
+            let SyncHarness {
+                sync,
+                peers,
+                block_tree,
+                ..
+            } = SyncHarness::new(tree);
+            sync.chain.bootstrap_genesis();
+            let addr = test_addr(9771, 0)?;
+            let rx = connect_peer(&peers, synthetic_peer(addr, 100));
+            let source = current_source(&peers, addr);
+            let now = Instant::now();
+            let captured = sync.observe_chain_frontier();
+            assert_eq!(captured.next_required.map(|body| body.height), Some(1));
+            let parent = select_parent(&captured).ok_or("missing branch parent")?;
+            let pending = regtest_fixture::mined_block_with_prev_hash(
+                BlockHash::from(parent.hash),
+                101,
+                vec![regtest_fixture::coinbase(101)],
+            )
+            .or_fail("regtest fixture block");
+            let staged = regtest_fixture::mined_block_with_prev_hash(
+                pending.block_hash(),
+                102,
+                vec![regtest_fixture::coinbase(102)],
+            )
+            .or_fail("regtest fixture block");
+            {
+                let mut tree = block_tree.write();
+                let id =
+                    tree.insert_node(Some(parent.tip_id), pending.header, NodeStatus::HeaderValid)?;
+                tree.insert_node(Some(id), staged.header, NodeStatus::HeaderValid)?;
+            }
+
+            sync.tick();
+            let requests = witness_block_inventory(next_getdata(&rx)?)?;
+            assert!(requests.ends_with(&[pending.block_hash(), staged.block_hash()]));
+            let pending_hash = Hash256::from(pending.block_hash());
+            let staged_hash = Hash256::from(staged.block_hash());
+            let mut delivery = vec![bitcoin_rs_p2p::InboundBlock::from_local(staged)];
+            assert_eq!(sync.buffer_received_block_chunk(&mut delivery, None), 1);
+            let assert_live = || {
+                let scheduler = sync.scheduler.lock();
+                assert_eq!(scheduler.window.pending_owner(&pending_hash), Some(source));
+                assert!(scheduler.stager.contains(&staged_hash));
+            };
+            assert_live();
+            let _ = sync.observe_frontier(captured, now);
+            assert_live();
+            Ok(())
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn stale_progress_preserves_requests_and_staged_bodies_after_extension() -> TestResult {
+            stale_progress_keeps_downloads(|chain| chain.chain_tip.as_deref())
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn stale_progress_preserves_requests_and_staged_bodies_after_fork() -> TestResult {
+            stale_progress_keeps_downloads(|chain| chain.applied_tip.as_deref())
+        }
+
         #[test]
         fn retargeting_pending_requests_drops_losing_branch_hashes() -> TestResult {
             let TwoBranches {
@@ -8681,7 +8752,7 @@ mod tests {
 
             chain_tip.store(Some(Arc::new(winning_tip)));
             let now = Instant::now();
-            let frontier = sync.observe_frontier(sync.observe_chain_frontier(), now);
+            let frontier = sync.scheduling_frontier(sync.observe_chain_frontier(), now);
             assert_eq!(frontier.body_state, Some(super::super::BodyState::Unowned));
             assert!(frontier.has_request_capacity);
             let plan = frontier.plan();
@@ -8693,7 +8764,7 @@ mod tests {
             assert_eq!(
                 scheduler.window.pending_len(),
                 0,
-                "the frontier must purge the losing branch before measuring capacity"
+                "the writer must purge the losing branch before measuring capacity"
             );
             drop(scheduler);
             assert!(
