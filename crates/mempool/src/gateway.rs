@@ -3338,6 +3338,7 @@ mod tests {
         }
     }
 
+    // MPS-04
     #[test]
     fn nested_second_gateway_drain_restores_outer_reentrant_status()
     -> Result<(), crate::test_error::TestError> {
