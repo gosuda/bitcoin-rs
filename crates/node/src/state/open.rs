@@ -917,6 +917,7 @@ impl NodeState {
             snapshots,
             block_announce_rx: Mutex::new(Some(block_announce_rx)),
             shutdown,
+            rpc_listeners_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             _p2p_shutdown_guard: p2p_shutdown_guard,
             block_memory,
             mining_block_memory,

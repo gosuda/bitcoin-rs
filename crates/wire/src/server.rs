@@ -72,6 +72,20 @@ const CONNECTION_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const LISTENER_TOKEN: mio::Token = mio::Token(0);
 const WAKER_TOKEN: mio::Token = mio::Token(1);
 
+#[cfg(any(test, feature = "test-seam"))]
+static REGISTRATION_FAILURES: Mutex<std::collections::BTreeSet<SocketAddr>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(test, feature = "test-seam"))]
+struct AcceptFailure {
+    kind: io::ErrorKind,
+    observed: crossbeam_channel::Sender<()>,
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+static ACCEPT_FAILURES: Mutex<std::collections::BTreeMap<SocketAddr, AcceptFailure>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 const PUBLIC_ESPLORA_METHODS: &[&str] = &["GET", "POST", "OPTIONS"];
 
 const PUBLIC_ESPLORA_HEADERS: &[&str] = &["Content-Type"];
@@ -236,6 +250,47 @@ impl RpcServer {
         self.serve_accept_loop(&shutdown.into(), surface, mio::net::TcpListener::accept)
     }
 
+    pub fn serve_surface_with_startup_acknowledgement(
+        self,
+        shutdown: impl Into<bitcoin_rs_consensus::latch::LatchReader>,
+        surface: RpcSurface,
+        started: crossbeam_channel::Sender<()>,
+    ) -> io::Result<()> {
+        self.serve_accept_loop_with_connections(
+            &shutdown.into(),
+            surface,
+            |listener| {
+                #[cfg(any(test, feature = "test-seam"))]
+                if let Some(failure) = ACCEPT_FAILURES.lock().remove(&listener.local_addr()?) {
+                    if failure.observed.try_send(()).is_err() {
+                        log::debug!("accept failure observer disconnected");
+                    }
+                    return Err(io::Error::new(failure.kind, "injected accept failure"));
+                }
+                listener.accept()
+            },
+            Arc::new(ConnectionTracker::default()),
+            Some(started),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn inject_poll_registration_failure_at(address: SocketAddr) {
+        REGISTRATION_FAILURES.lock().insert(address);
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn inject_accept_failure_at(
+        address: SocketAddr,
+        kind: io::ErrorKind,
+    ) -> crossbeam_channel::Receiver<()> {
+        let (observed, receiver) = crossbeam_channel::bounded(1);
+        ACCEPT_FAILURES
+            .lock()
+            .insert(address, AcceptFailure { kind, observed });
+        receiver
+    }
+
     fn serve_accept_loop(
         self,
         shutdown: &bitcoin_rs_consensus::latch::LatchReader,
@@ -247,6 +302,7 @@ impl RpcServer {
             surface,
             accept,
             Arc::new(ConnectionTracker::default()),
+            None,
         )
     }
 
@@ -258,7 +314,7 @@ impl RpcServer {
         accept: impl FnMut(&mio::net::TcpListener) -> io::Result<(mio::net::TcpStream, SocketAddr)>,
         connections: Arc<ConnectionTracker>,
     ) -> io::Result<()> {
-        self.serve_accept_loop_with_connections(shutdown, surface, accept, connections)
+        self.serve_accept_loop_with_connections(shutdown, surface, accept, connections, None)
     }
 
     fn serve_accept_loop_with_connections(
@@ -267,8 +323,10 @@ impl RpcServer {
         surface: RpcSurface,
         mut accept: impl FnMut(&mio::net::TcpListener) -> io::Result<(mio::net::TcpStream, SocketAddr)>,
         connections: Arc<ConnectionTracker>,
+        started: Option<crossbeam_channel::Sender<()>>,
     ) -> io::Result<()> {
-        let stop = RpcStop(Arc::clone(&self.handler));
+        let stop = (surface != RpcSurface::Public || started.is_none())
+            .then(|| RpcStop(Arc::clone(&self.handler)));
         let handler_clone = Arc::clone(&self.handler);
         let _handler_guard = shutdown.on_cancel(move || {
             handler_clone.stop();
@@ -279,6 +337,10 @@ impl RpcServer {
         let listener = self.listener.try_clone()?;
         listener.set_nonblocking(true)?;
         let mut listener = mio::net::TcpListener::from_std(listener);
+        #[cfg(any(test, feature = "test-seam"))]
+        if REGISTRATION_FAILURES.lock().remove(&listener.local_addr()?) {
+            return Err(io::Error::other("injected poll registration failure"));
+        }
         readiness
             .registry()
             .register(&mut listener, LISTENER_TOKEN, mio::Interest::READABLE)?;
@@ -298,6 +360,20 @@ impl RpcServer {
             shutdown: shutdown.clone(),
             surface,
         };
+        if let Some(started) = started {
+            crossbeam_channel::select_biased! {
+                recv(shutdown.closed()) -> _ => return Ok(()),
+                send(started, ()) -> result => result.map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "rpc startup receiver disconnected")
+                })?,
+                default(Duration::from_secs(5)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "rpc startup acknowledgement timed out",
+                    ));
+                }
+            }
+        }
         let mut outcome = Ok(());
         while !shutdown.is_triggered() {
             match accept(&listener) {
@@ -5667,6 +5743,170 @@ mod tests {
             assert_eq!(result.expect_err("fatal listener error").kind(), kind);
             assert_eq!(attempts, 1);
         }
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn public_accept_failure_keeps_shared_handler_active() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let handler = Arc::clone(&server.handler);
+        let shutdown = LatchWriter::new();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let result = server.serve_accept_loop_with_connections(
+            &shutdown.reader(),
+            RpcSurface::Public,
+            |_| Err(io::ErrorKind::InvalidInput.into()),
+            Arc::new(ConnectionTracker::default()),
+            Some(started_tx),
+        );
+        assert_eq!(started_rx.try_recv(), Ok(()));
+        assert_eq!(
+            result.expect_err("listener failure").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!handler.is_stopping());
+        Ok(())
+    }
+
+    fn await_rpc_worker(
+        handle: thread::JoinHandle<io::Result<()>>,
+        shutdown: &LatchWriter,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                shutdown.trigger();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "rpc worker did not exit",
+                ));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle
+            .join()
+            .map_err(|_| io::Error::other("rpc worker panicked"))?
+    }
+
+    fn request_without_auth(addr: SocketAddr) -> io::Result<String> {
+        let timeout = Duration::from_secs(5);
+        let mut client = TcpStream::connect_timeout(&addr, timeout)?;
+        client.set_read_timeout(Some(timeout))?;
+        client.set_write_timeout(Some(timeout))?;
+        client.write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )?;
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    // EMB-01
+    #[test]
+    fn startup_acknowledgement_follows_registration_and_then_serves() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let addr = server.local_addr()?;
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new().spawn(move || {
+            server.serve_surface_with_startup_acknowledgement(
+                reader,
+                RpcSurface::Shared,
+                started_tx,
+            )
+        })?;
+        let response = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)
+            .and_then(|()| request_without_auth(addr));
+        shutdown.trigger();
+        await_rpc_worker(handle, &shutdown)?;
+        let response = response?;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn cancelled_listener_never_acknowledges_startup() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let shutdown = LatchWriter::new();
+        shutdown.trigger();
+        let (started, acknowledgement) = crossbeam_channel::bounded(1);
+        server.serve_surface_with_startup_acknowledgement(
+            shutdown.reader(),
+            RpcSurface::Shared,
+            started,
+        )?;
+        assert_eq!(
+            acknowledgement.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn registration_failure_withholds_startup_acknowledgement() -> io::Result<()> {
+        let server = accept_test_server()?;
+        RpcServer::inject_poll_registration_failure_at(server.local_addr()?);
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new().spawn(move || {
+            server.serve_surface_with_startup_acknowledgement(
+                reader,
+                RpcSurface::Shared,
+                started_tx,
+            )
+        })?;
+        let acknowledgement = started_rx.recv_timeout(Duration::from_secs(5));
+        shutdown.trigger();
+        let result = await_rpc_worker(handle, &shutdown);
+        assert_eq!(
+            acknowledgement,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        let error = result.expect_err("registration failure must be returned");
+        assert!(
+            error
+                .to_string()
+                .contains("injected poll registration failure"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn terminal_accept_error_after_first_request_is_returned() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let addr = server.local_addr()?;
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let armed = Arc::new(AtomicBool::new(false));
+        let arm_for_worker = Arc::clone(&armed);
+        let handle = thread::Builder::new().spawn(move || {
+            server.serve_accept_loop(&reader, RpcSurface::Shared, move |listener| {
+                if arm_for_worker.swap(false, Ordering::AcqRel) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "injected terminal accept failure",
+                    ));
+                }
+                listener.accept()
+            })
+        })?;
+        let response = request_without_auth(addr);
+        armed.store(true, Ordering::Release);
+        let _probe = TcpStream::connect_timeout(&addr, Duration::from_secs(5));
+        let result = await_rpc_worker(handle, &shutdown);
+        let response = response?;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        let error = result.expect_err("terminal accept error must be returned");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
 
