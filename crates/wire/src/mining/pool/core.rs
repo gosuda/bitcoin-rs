@@ -175,11 +175,18 @@ pub(super) enum SubmitFailure {
     OutboxFull,
 }
 
+pub(super) enum CreditVerdict {
+    Accepted {
+        hash: BlockHash,
+        class: ShareClass,
+        block: Option<BlockOutcome>,
+    },
+    StaleParent,
+}
+
 pub(super) struct Credited {
-    pub(super) hash: BlockHash,
-    pub(super) class: ShareClass,
     pub(super) completion: Arc<Completion>,
-    pub(super) block: Option<BlockOutcome>,
+    pub(super) verdict: CreditVerdict,
 }
 
 #[derive(Default)]
@@ -693,10 +700,12 @@ impl PoolCore {
                     }
                 };
                 return Ok(Credited {
-                    hash: outcome.share().hash,
-                    class: outcome.share().class,
                     completion: Arc::clone(completion),
-                    block,
+                    verdict: CreditVerdict::Accepted {
+                        hash: outcome.share().hash,
+                        class: outcome.share().class,
+                        block,
+                    },
                 });
             }
         };
@@ -769,10 +778,12 @@ impl PoolCore {
             }
         }
         Ok(Credited {
-            hash,
-            class: ShareClass::Share,
             completion,
-            block: None,
+            verdict: CreditVerdict::Accepted {
+                hash,
+                class: ShareClass::Share,
+                block: None,
+            },
         })
     }
 
@@ -823,23 +834,27 @@ impl PoolCore {
             completion.record();
         }
 
-        let block_outcome = block_outcome?;
-
-        if share_settled {
-            return Err(SubmitFailure::Duplicate);
-        }
-
+        let verdict = match block_outcome {
+            Err(SubmitFailure::Share(ShareError::Stale { .. })) if !completion.is_complete() => {
+                CreditVerdict::StaleParent
+            }
+            Err(failure) => return Err(failure),
+            Ok(_) if share_settled => return Err(SubmitFailure::Duplicate),
+            Ok(outcome) => CreditVerdict::Accepted {
+                hash,
+                class: ShareClass::Block,
+                block: Some(outcome),
+            },
+        };
         Ok(Credited {
-            hash,
-            class: ShareClass::Block,
             completion,
-            block: Some(block_outcome),
+            verdict,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::mining::{FakeMiningControl, TemplateId};
     use bitcoin_rs_consensus::primitives::{
@@ -1078,10 +1093,18 @@ mod tests {
             let accepted = pool
                 .submit(&worker, &request, &target)
                 .unwrap_or_else(|_| panic!("solo {class:?} needs no ledger capacity"));
-            assert_eq!(accepted.class, class);
+            let CreditVerdict::Accepted {
+                class: credited_class,
+                block,
+                ..
+            } = accepted.verdict
+            else {
+                panic!("solo submission unexpectedly stale");
+            };
+            assert_eq!(credited_class, class);
             assert!(accepted.completion.is_complete());
             assert_eq!(
-                accepted.block,
+                block,
                 (class == ShareClass::Block).then_some(BlockOutcome::Applied)
             );
             assert_eq!(pool.pending_ledger_writes(), 0);
@@ -1092,6 +1115,140 @@ mod tests {
             assert_eq!(pool.current_job().is_some(), class == ShareClass::Share);
         }
         assert_eq!(control.submit_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[derive(Default)]
+    pub(in crate::mining::pool) struct GatedLedger {
+        pub(in crate::mining::pool) open: AtomicBool,
+        pub(in crate::mining::pool) shares: Mutex<Vec<BlockHash>>,
+        pub(in crate::mining::pool) blocks: Mutex<Vec<BlockHash>>,
+    }
+
+    impl ShareLedger for GatedLedger {
+        fn record_share(
+            &self,
+            _worker: &WorkerIdentity,
+            share: &AcceptedShare,
+        ) -> Result<RecordOutcome, LedgerUnavailable> {
+            locked(&self.shares).push(share.hash);
+            Ok(RecordOutcome::Recorded)
+        }
+
+        fn record_block(
+            &self,
+            _worker: &WorkerIdentity,
+            block: &FoundBlock,
+            _submission: &Result<BlockReceipt, MiningControlError>,
+        ) -> Result<(), LedgerUnavailable> {
+            if !self.open.load(Ordering::Acquire) {
+                return Err(LedgerUnavailable);
+            }
+            locked(&self.blocks).push(block.share.hash);
+            Ok(())
+        }
+    }
+
+    pub(in crate::mining::pool) fn gated_pool(
+        control: Arc<FakeMiningControl>,
+        ledger: Arc<GatedLedger>,
+    ) -> Result<Arc<PoolCore>, JobError> {
+        let pool =
+            PoolCore::new(book_config(), control, ledger)?.with_ledger_retry(1, Duration::ZERO);
+        let mut template = candidate();
+        template.bits = CompactTarget::from_consensus(0x207f_ffff);
+        pool.install(Arc::new(template), Vec::new())?;
+        Ok(Arc::new(pool))
+    }
+
+    pub(in crate::mining::pool) fn block_nonce(
+        job: &Job,
+        prefix: &[u8],
+        start: u32,
+    ) -> (u32, BlockHash) {
+        use crate::mining::pool::Extranonce;
+        use bitcoin_rs_chain::chain::compact_is_met_by;
+
+        let extranonce = Extranonce {
+            session: prefix,
+            rolled: &[0; 4],
+        };
+        (start..start + 512)
+            .find_map(|nonce| {
+                let header = job
+                    .header(extranonce, job.ntime(), job.version(), nonce)
+                    .unwrap_or_else(|error| panic!("construct block header: {error}"));
+                let hash = header.compute_hash();
+                compact_is_met_by(job.bits(), Hash256::from(hash)).then_some((nonce, hash))
+            })
+            .unwrap_or_else(|| panic!("missing deterministic block nonce"))
+    }
+
+    fn settle_gated_rejection(
+        reason: &'static str,
+    ) -> Result<(CreditVerdict, BlockHash), JobError> {
+        use crate::mining::BlockValidationResult;
+
+        let control = Arc::new(FakeMiningControl::default());
+        *control.submit.lock() = BlockValidationResult::Rejected(reason.into());
+        let ledger = Arc::new(GatedLedger::default());
+        let pool = gated_pool(control, Arc::clone(&ledger))?;
+        let lease = pool
+            .open_lease()
+            .unwrap_or_else(|error| panic!("open session: {error}"));
+        let job = pool
+            .current_job()
+            .unwrap_or_else(|| panic!("installed job"));
+        let (nonce, hash) = block_nonce(&job, lease.session.extranonce_prefix(), 0);
+        let request = ShareRequest {
+            session: lease.session.id(),
+            job: job.id(),
+            rolled: &[0; 4],
+            ntime: job.ntime(),
+            nonce,
+            version: job.version(),
+        };
+        let worker = WorkerIdentity {
+            account: "42".to_owned(),
+            worker: "rig".to_owned(),
+        };
+        let target = ShareTarget::from_le_bytes([0xff; 32])?;
+        let credit = pool
+            .submit(&worker, &request, &target)
+            .unwrap_or_else(|_| panic!("block verdict escaped before the round was recorded"));
+        assert!(!credit.completion.is_complete());
+        assert_eq!(*locked(&ledger.shares), [hash]);
+        assert!(locked(&ledger.blocks).is_empty());
+        ledger.open.store(true, Ordering::Release);
+        pool.drain_outbox();
+        assert!(credit.completion.is_complete());
+        assert!(!credit.completion.is_rejected());
+        assert_eq!(*locked(&ledger.shares), [hash]);
+        assert_eq!(*locked(&ledger.blocks), [hash]);
+        assert_eq!(pool.pending_ledger_writes(), 0);
+        Ok((credit.verdict, hash))
+    }
+
+    // POOL-05
+    #[test]
+    fn stale_parent_verdict_waits_for_durable_accounting() -> Result<(), JobError> {
+        let (verdict, _) = settle_gated_rejection(crate::mining::STALE_PARENT_REASON)?;
+        assert!(matches!(verdict, CreditVerdict::StaleParent));
+        Ok(())
+    }
+
+    // POOL-05
+    #[test]
+    fn non_stale_block_rejection_is_not_carried_as_stale() -> Result<(), JobError> {
+        let (verdict, hash) = settle_gated_rejection("bad-blk-time")?;
+        assert!(matches!(
+            verdict,
+            CreditVerdict::Accepted {
+                hash: credited_hash,
+                class: ShareClass::Block,
+                block: Some(BlockOutcome::Rejected),
+            } if credited_hash == hash
+        ));
         Ok(())
     }
 
