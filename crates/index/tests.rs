@@ -12045,6 +12045,11 @@ mod segment_recovery {
         Ok(rows)
     }
 
+    fn reopen_store(dir: &TempDir, store: RocksDbStore) -> Result<RocksDbStore, TestError> {
+        drop(store);
+        Ok(RocksDbStore::open(dir.path())?)
+    }
+
     fn interrupted_seal_store(fault: SealFault) -> Result<(TempDir, RocksDbStore), TestError> {
         let blocks = one_spend_generation();
         let (dir, store) = tail_only_store(&blocks)?;
@@ -12082,7 +12087,7 @@ mod segment_recovery {
     #[test]
     fn no_seal_markers_reopen_twice_without_changes() -> Result<(), TestError> {
         let blocks = one_spend_generation();
-        let (_dir, store) = tail_only_store(&blocks)?;
+        let (dir, store) = tail_only_store(&blocks)?;
         {
             let snapshot = store.snapshot()?;
             assert!(
@@ -12097,7 +12102,19 @@ mod segment_recovery {
             );
         }
         let before = store_dump(&store)?;
+        let store = reopen_store(&dir, store)?;
         recover_segments(&store)?;
+        assert_eq!(
+            store_dump(&store)?,
+            before,
+            "first recovery changed stored rows"
+        );
+        let store = reopen_store(&dir, store)?;
+        assert_eq!(
+            store_dump(&store)?,
+            before,
+            "stored rows changed across reopen"
+        );
         recover_segments(&store)?;
         assert_eq!(
             store_dump(&store)?,
@@ -12111,7 +12128,7 @@ mod segment_recovery {
     #[test]
     fn staging_alone_rolls_back_and_second_reopen_is_noop() -> Result<(), TestError> {
         for fault in [SealFault::AfterStaging, SealFault::AfterIngest] {
-            let (_dir, store) = interrupted_seal_store(fault)?;
+            let (dir, store) = interrupted_seal_store(fault)?;
             {
                 let snapshot = store.snapshot()?;
                 assert!(
@@ -12125,6 +12142,7 @@ mod segment_recovery {
                     "committed marker must be absent before recovery"
                 );
             }
+            let store = reopen_store(&dir, store)?;
             recover_segments(&store)?;
             for cf in SEGMENT_CFS {
                 assert_eq!(
@@ -12151,6 +12169,12 @@ mod segment_recovery {
                 );
             }
             let before = store_dump(&store)?;
+            let store = reopen_store(&dir, store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "staging rollback must persist before the next recovery"
+            );
             recover_segments(&store)?;
             assert_eq!(
                 store_dump(&store)?,
@@ -12165,13 +12189,14 @@ mod segment_recovery {
     #[test]
     fn matching_committed_pair_completes_and_second_reopen_is_noop() -> Result<(), TestError> {
         for fault in [SealFault::AfterCommitted, SealFault::AfterPublish] {
-            let (_dir, store) = interrupted_seal_store(fault)?;
+            let (dir, store) = interrupted_seal_store(fault)?;
             let staging = required_marker(&store, STAGING_KEY)?;
             let committed = required_marker(&store, COMMITTED_KEY)?;
             assert_eq!(
                 staging, committed,
                 "staging and committed markers must match before recovery"
             );
+            let store = reopen_store(&dir, store)?;
             recover_segments(&store)?;
             for cf in SEGMENT_CFS {
                 assert_eq!(
@@ -12207,6 +12232,12 @@ mod segment_recovery {
                 );
             }
             let before = store_dump(&store)?;
+            let store = reopen_store(&dir, store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "committed publication must persist before the next recovery"
+            );
             recover_segments(&store)?;
             assert_eq!(
                 store_dump(&store)?,
