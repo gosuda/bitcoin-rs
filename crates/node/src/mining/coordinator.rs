@@ -394,29 +394,31 @@ impl MiningService {
         live
     }
 
+    fn check_template_request(
+        &self,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
+    ) -> Result<(), MiningControlError> {
+        if cancel.is_some_and(|cancel| cancel.is_triggered()) {
+            return Err(MiningControlError::Unavailable(CompactString::from(
+                "request cancelled",
+            )));
+        }
+        if self.shutdown.is_triggered() {
+            return Err(MiningControlError::Unavailable(CompactString::from(
+                "node is shutting down",
+            )));
+        }
+        Ok(())
+    }
+
     fn wait_for_generation_change(
         &self,
         waited: GenerationKey,
         cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<GenerationKey, MiningControlError> {
-        let _cancel_guard = cancel.map(|cancel| {
-            let wake = Arc::clone(&self.wake);
-            cancel.on_cancel(move || {
-                wake.notify_all();
-            })
-        });
         let mut state = self.state.lock();
         loop {
-            if cancel.is_some_and(|cancel| cancel.is_triggered()) {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "request cancelled",
-                )));
-            }
-            if self.shutdown.is_triggered() {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "node is shutting down",
-                )));
-            }
+            self.check_template_request(cancel)?;
             let live = self.ensure_published(&mut state);
             if !live.matches_template(waited) {
                 return Ok(live);
@@ -447,6 +449,12 @@ impl MiningService {
         coinbase_budget: Option<CoinbaseBudget>,
         cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<BlockTemplate, MiningControlError> {
+        let _cancel_guard = cancel.map(|cancel| {
+            let wake = Arc::clone(&self.wake);
+            cancel.on_cancel(move || {
+                wake.notify_all();
+            })
+        });
         let waited = if let Some(long_poll_id) = long_poll_id {
             let waited = parse_long_poll_id(long_poll_id).ok_or_else(|| {
                 MiningControlError::InvalidRequest(CompactString::from("longpollid is malformed"))
@@ -463,7 +471,7 @@ impl MiningService {
             None
         };
         for _ in 0..CANDIDATE_GENERATION_RETRIES {
-            let candidate = self.live_candidate(coinbase_budget)?;
+            let candidate = self.live_candidate(coinbase_budget, cancel)?;
             let Some(tip) = self.applied_tip.applied_tip() else {
                 return Err(MiningControlError::Unavailable(CompactString::from(
                     "applied tip is not available",
@@ -539,21 +547,18 @@ impl MiningService {
     fn live_candidate(
         &self,
         budget: Option<CoinbaseBudget>,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<Arc<Candidate>, MiningControlError> {
         let mut last_race = None;
         for _attempt in 0..CANDIDATE_GENERATION_RETRIES {
-            if self.shutdown.is_triggered() {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "node is shutting down",
-                )));
-            }
+            self.check_template_request(cancel)?;
             let generation = {
                 let mut state = self.state.lock();
                 self.ensure_published(&mut state)
             };
             let served = match budget {
-                None => self.candidate_for_key(generation),
-                Some(budget) => self.budgeted_candidate(generation, budget),
+                None => self.candidate_for_key(generation, cancel),
+                Some(budget) => self.budgeted_candidate(generation, budget, cancel),
             };
             match served {
                 Ok(candidate) => {
@@ -707,13 +712,10 @@ impl MiningService {
         &self,
         flight: &Arc<InFlight>,
         state: &mut parking_lot::MutexGuard<'_, CoordinatorState>,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<Arc<Candidate>, MiningControlError> {
         loop {
-            if self.shutdown.is_triggered() {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "node is shutting down",
-                )));
-            }
+            self.check_template_request(cancel)?;
             if let Some(result) = flight.result.get() {
                 return result.clone();
             }
@@ -736,7 +738,11 @@ impl MiningService {
         }
     }
 
-    fn candidate_for_key(&self, key: GenerationKey) -> Result<Arc<Candidate>, MiningControlError> {
+    fn candidate_for_key(
+        &self,
+        key: GenerationKey,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
+    ) -> Result<Arc<Candidate>, MiningControlError> {
         let cache_key = CandidateKey::ordinary(key);
         let mut state = self.state.lock();
         if self.live_generation_key() != key {
@@ -747,7 +753,7 @@ impl MiningService {
         }
         if let Some(flight) = state.in_flight.as_ref().filter(|flight| flight.key == key) {
             let flight = Arc::clone(flight);
-            return self.await_flight(&flight, &mut state);
+            return self.await_flight(&flight, &mut state, cancel);
         }
 
         let flight = Arc::new(InFlight {
@@ -856,18 +862,15 @@ impl MiningService {
         &self,
         generation: GenerationKey,
         budget: CoinbaseBudget,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<Arc<Candidate>, MiningControlError> {
         let key = CandidateKey {
             generation,
             budget: Some(budget),
         };
         let flight_id = loop {
-            if self.shutdown.is_triggered() {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "node is shutting down",
-                )));
-            }
-            if let Some(candidate) = self.reusable_candidate(key, budget)? {
+            self.check_template_request(cancel)?;
+            if let Some(candidate) = self.reusable_candidate(key, budget, cancel)? {
                 return Ok(candidate);
             }
             let mut state = self.state.lock();
@@ -912,6 +915,7 @@ impl MiningService {
         &self,
         key: CandidateKey,
         budget: CoinbaseBudget,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<Option<Arc<Candidate>>, MiningControlError> {
         let ordinary_key = CandidateKey::ordinary(key.generation);
         let (exact, ordinary, in_flight) = {
@@ -931,7 +935,7 @@ impl MiningService {
         let ordinary = match ordinary {
             Some(ordinary) => Some(ordinary),
             None if in_flight || self.preparation_installable(key.generation.tip_hash) => {
-                Some(self.candidate_for_key(key.generation)?)
+                Some(self.candidate_for_key(key.generation, cancel)?)
             }
             None => None,
         };
@@ -2081,15 +2085,13 @@ mod tests {
             ) -> Result<Option<SelectedBody>, MiningControlError> {
                 if budget.is_none() {
                     self.ordinary_calls.fetch_add(1, Ordering::SeqCst);
-                    return self
-                        .inner
-                        .select_template(expected_sequences, context, payout, budget);
+                } else {
+                    self.budgeted_calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        !self.panic_next.swap(false, Ordering::SeqCst),
+                        "adversarial assembler panic inside the budgeted selection"
+                    );
                 }
-                self.budgeted_calls.fetch_add(1, Ordering::SeqCst);
-                assert!(
-                    !self.panic_next.swap(false, Ordering::SeqCst),
-                    "adversarial assembler panic inside the budgeted selection"
-                );
                 let selected =
                     self.inner
                         .select_template(expected_sequences, context, payout, budget);
@@ -2162,7 +2164,7 @@ mod tests {
             budget: CoinbaseBudget,
         ) -> JoinHandle<Result<Arc<Candidate>, MiningControlError>> {
             let worker = Arc::clone(service);
-            std::thread::spawn(move || worker.budgeted_candidate(generation, budget))
+            std::thread::spawn(move || worker.budgeted_candidate(generation, budget, None))
         }
 
         fn wait_until_held(pool: &BudgetGate) {
@@ -2170,10 +2172,96 @@ mod tests {
             while !pool.entered.load(Ordering::SeqCst) {
                 assert!(
                     Instant::now() < deadline,
-                    "no assembler reached the gated budgeted selection"
+                    "no assembler reached the gated selection"
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+
+        // API-11, SYNC-03, SYNC-05
+        #[test]
+        fn cancelled_ordinary_follower_detaches_while_producer_and_peer_receive_same_template()
+        -> TestResult {
+            use bitcoin_rs_consensus::latch::LatchWriter;
+
+            struct ReleaseWorkers<'a> {
+                pool: &'a BudgetGate,
+                shutdown: LatchWriter,
+            }
+            impl Drop for ReleaseWorkers<'_> {
+                fn drop(&mut self) {
+                    self.pool.release.store(true, Ordering::SeqCst);
+                    self.shutdown.trigger();
+                }
+            }
+
+            for budget in [None, Some(FITS)] {
+                let (service, pool, _, shutdown) = gated_service();
+                let initial = service.get_block_template(None, None)?.candidate;
+                assert_eq!(initial.mempool_sequence, 5);
+                let id = Some(initial.template_id.as_str());
+                let cancel = LatchWriter::new();
+                let peer = LatchWriter::new();
+                pool.hold.store(true, Ordering::SeqCst);
+
+                std::thread::scope(|scope| -> TestResult {
+                    let _release_workers = ReleaseWorkers {
+                        pool: &pool,
+                        shutdown,
+                    };
+                    let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
+                    let producer = scope.spawn(|| service.get_block_template(id, None));
+                    wait_until(
+                        deadline,
+                        || service.parked_long_poll_waiters() == 1,
+                        "producer never parked on the initial generation",
+                    );
+                    pool.inner.set(6, 2);
+                    service.publish_generation();
+                    wait_until_held(&pool);
+
+                    let leaving = scope.spawn(|| {
+                        service.get_block_template_cancel(id, budget, Some(&cancel.reader()))
+                    });
+                    let staying = scope.spawn(|| {
+                        service.get_block_template_cancel(id, None, Some(&peer.reader()))
+                    });
+                    wait_until(
+                        deadline,
+                        || service.state.lock().ordinary_waiters == 2,
+                        "both requests must join the held ordinary assembly",
+                    );
+                    cancel.trigger();
+                    wait_until(
+                        deadline,
+                        || leaving.is_finished(),
+                        "cancelled follower did not exit before release",
+                    );
+                    assert!(matches!(
+                        leaving.join().map_err(|_| TestError::ThreadPanicked)?,
+                        Err(MiningControlError::Unavailable(message)) if message.as_str() == "request cancelled"
+                    ));
+                    assert!(!producer.is_finished());
+                    assert!(!staying.is_finished());
+                    assert_eq!(service.state.lock().ordinary_waiters, 1);
+
+                    pool.release.store(true, Ordering::SeqCst);
+                    wait_until(
+                        deadline,
+                        || producer.is_finished() && staying.is_finished(),
+                        "the producer and peer must finish after release",
+                    );
+                    let produced = producer.join().map_err(|_| TestError::ThreadPanicked)??;
+                    let joined = staying.join().map_err(|_| TestError::ThreadPanicked)??;
+                    assert_eq!(produced.candidate.mempool_sequence, 6);
+                    assert!(Arc::ptr_eq(&produced.candidate, &joined.candidate));
+                    assert_eq!(service.state.lock().ordinary_waiters, 0);
+                    assert_eq!(pool.ordinary_calls.load(Ordering::SeqCst), 2);
+                    assert_eq!(pool.budgeted_calls(), 0);
+                    Ok(())
+                })?;
+            }
+            Ok(())
         }
 
         #[test]
@@ -2236,7 +2324,8 @@ mod tests {
             wait_until_held(&pool);
 
             let waiter_service = Arc::clone(&service);
-            let waiter = std::thread::spawn(move || waiter_service.live_candidate(Some(BUDGET_B)));
+            let waiter =
+                std::thread::spawn(move || waiter_service.live_candidate(Some(BUDGET_B), None));
             let deadline = Instant::now() + WAKE_PROOF_TIMEOUT;
             while service.budgeted_waiters() == 0 {
                 assert!(
@@ -2356,7 +2445,7 @@ mod tests {
                 );
             }
 
-            let fresh = service.live_candidate(Some(BUDGET_A))?;
+            let fresh = service.live_candidate(Some(BUDGET_A), None)?;
             assert_eq!(fresh.mempool_sequence, 6);
             fresh.admits(BUDGET_A)?;
             assert_eq!(pool.budgeted_calls(), 2);
@@ -2405,7 +2494,7 @@ mod tests {
                 service.state.lock().budgeted.is_none(),
                 "unwinding must release the slot"
             );
-            let served = service.budgeted_candidate(generation, BUDGET_A)?;
+            let served = service.budgeted_candidate(generation, BUDGET_A, None)?;
             served.admits(BUDGET_A)?;
             assert_eq!(pool.budgeted_calls(), 2);
             Ok(())
@@ -2649,7 +2738,7 @@ mod tests {
             let stale = service.live_generation_key();
             source.pool.lock().prioritise(low, 100_000)?;
             assert!(matches!(
-                service.candidate_for_key(stale),
+                service.candidate_for_key(stale, None),
                 Err(MiningControlError::Unavailable(_))
             ));
             assert!(
@@ -4491,7 +4580,7 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let installed = service
-            .candidate_for_key(key)
+            .candidate_for_key(key, None)
             .unwrap_or_else(|error| panic!("a matching receipt must install: {error}"));
         assert_eq!(installed.template_id, key.template_id());
         let cached = service
@@ -4555,7 +4644,7 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let served = service
-            .candidate_for_key(key)
+            .candidate_for_key(key, None)
             .unwrap_or_else(|error| panic!("the refusal must fall back to lazy assembly: {error}"));
         assert!(
             !Arc::ptr_eq(&prepared, &served),
@@ -4599,7 +4688,7 @@ mod tests {
             fee_delta_sequence: 9,
         };
         let served = service
-            .candidate_for_key(key)
+            .candidate_for_key(key, None)
             .unwrap_or_else(|error| panic!("the refusal must fall back to lazy assembly: {error}"));
         assert_eq!(
             served.template_id,
@@ -4636,7 +4725,7 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let waiter_service = Arc::clone(&service);
-        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
+        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key, None));
         wait_until_parked(&service);
         assert!(
             !waiter.is_finished(),
@@ -4689,7 +4778,7 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let waiter_service = Arc::clone(&service);
-        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
+        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key, None));
         wait_until_parked(&service);
         assert!(
             !waiter.is_finished(),
@@ -4743,7 +4832,7 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let waiter_service = Arc::clone(&service);
-        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
+        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key, None));
         wait_until_parked(&service);
         assert!(
             !waiter.is_finished(),
@@ -4796,7 +4885,7 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let waiter_service = Arc::clone(&service);
-        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key));
+        let waiter = std::thread::spawn(move || waiter_service.candidate_for_key(key, None));
         wait_until_parked(&service);
         assert_eq!(
             pool.live_calls.load(Ordering::Relaxed),
@@ -4848,7 +4937,8 @@ mod tests {
             fee_delta_sequence: 2,
         };
         let foreground_service = Arc::clone(&service);
-        let foreground = std::thread::spawn(move || foreground_service.candidate_for_key(key));
+        let foreground =
+            std::thread::spawn(move || foreground_service.candidate_for_key(key, None));
         wait_until_parked(&service);
         assert_eq!(
             pool.live_calls.load(Ordering::Relaxed),
@@ -4903,7 +4993,7 @@ mod tests {
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let foreground_service = Arc::clone(&service);
         let foreground = std::thread::spawn(move || {
-            let _ = result_tx.send(foreground_service.candidate_for_key(key));
+            let _ = result_tx.send(foreground_service.candidate_for_key(key, None));
         });
         let Ok(outcome) = result_rx.recv_timeout(WAKE_PROOF_TIMEOUT) else {
             shutdown.trigger();
@@ -4968,7 +5058,7 @@ mod tests {
             fee_delta_sequence: 3,
         };
         let installed = service
-            .candidate_for_key(key)
+            .candidate_for_key(key, None)
             .unwrap_or_else(|error| panic!("a matching nonempty receipt must install: {error}"));
         assert!(
             Arc::ptr_eq(&installed, &candidate),
@@ -5044,7 +5134,7 @@ mod tests {
             mempool_sequence: 1,
             fee_delta_sequence: 0,
         };
-        let candidate = service.candidate_for_key(key_epoch_1);
+        let candidate = service.candidate_for_key(key_epoch_1, None);
         assert!(candidate.is_ok());
         let Ok(candidate) = candidate else {
             panic!("a settled generation must produce a candidate");
@@ -5063,14 +5153,14 @@ mod tests {
             mempool_sequence: 2,
             fee_delta_sequence: 0,
         };
-        let unsettled_candidate = service.candidate_for_key(key_epoch_2);
+        let unsettled_candidate = service.candidate_for_key(key_epoch_2, None);
         assert!(matches!(
             &unsettled_candidate,
             Err(e) if e.is_template_generation_race()
         ));
 
         pool.set_settled_commit(2);
-        let settled_candidate = service.candidate_for_key(key_epoch_2);
+        let settled_candidate = service.candidate_for_key(key_epoch_2, None);
         assert!(settled_candidate.is_ok());
         let Ok(settled_candidate) = settled_candidate else {
             panic!("a newly settled generation must produce a candidate");
