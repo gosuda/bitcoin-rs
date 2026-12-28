@@ -10,8 +10,9 @@ use bitcoin_rs_wire::mining::MiningControl;
 use bitcoin_rs_wire::mining::pool::ledger::MinerId;
 use bitcoin_rs_wire::mining::pool::stratum::sv1::{ConnectionLimiter, ConnectionPermit};
 use bitcoin_rs_wire::mining::pool::stratum::sv2::{
-    AdmitError, AuthorityKeypair, BlockSubmission, Connection, ERROR_CODE_SHARE_NOT_RECORDED,
-    ERROR_CODE_SUBMIT_SHARES_STALE_SHARE, Event, Limits, MAX_FEED_LEN, PendingBlock, ServerConfig,
+    AdmitError, AuthorityKeypair, BlockSubmission, Connection, ERROR_CODE_POOL_BUSY,
+    ERROR_CODE_SHARE_NOT_RECORDED, ERROR_CODE_SUBMIT_SHARES_STALE_SHARE, Event, Limits,
+    MAX_FEED_LEN, PendingBlock, ServerConfig,
 };
 use bitcoin_rs_wire::mining::pool::{BlockStatus, PoolCore, RecordOutcome, ShareTarget};
 use crossbeam_channel::{Receiver, Sender};
@@ -72,13 +73,10 @@ fn settle_one_deferred(
         && recovery.attempts < DEFERRED_RESUBMIT_ATTEMPTS
     {
         recovery.attempts += 1;
-        let Ok(fresh) = recovery.pending.submit(control) else {
-            return Some(entry);
-        };
-        if fresh.receipt().status() == BlockStatus::Applied {
+        entry.submission = recovery.pending.submit(control).unwrap_or(entry.submission);
+        if entry.submission.receipt().status() == BlockStatus::Applied {
             core.invalidate_active();
         }
-        entry.submission = fresh;
     }
     let reply = match entry.submission.receipt().status() {
         BlockStatus::Applied => connection.confirm_block(&entry.submission),
@@ -91,7 +89,16 @@ fn settle_one_deferred(
                 .resume_block_timeout(&entry.submission);
             return None;
         }
-        BlockStatus::Undetermined => return Some(entry),
+        BlockStatus::Undetermined => {
+            if entry
+                .recovery
+                .as_ref()
+                .is_none_or(|recovery| recovery.attempts < DEFERRED_RESUBMIT_ATTEMPTS)
+            {
+                return Some(entry);
+            }
+            connection.reject_block(&entry.submission, ERROR_CODE_POOL_BUSY)
+        }
     };
     reply.err().map(|_| entry)
 }
@@ -1014,8 +1021,8 @@ mod tests {
         MAX_NTIME_FORWARD_SECS, PoolCore, ShareLedger, ShareTarget,
     };
     use bitcoin_rs_wire::mining::{
-        Candidate, CandidateContext, CoinbaseBudget, FakeMiningControl, MiningControl,
-        assemble_candidate,
+        BlockValidationResult, Candidate, CandidateContext, CoinbaseBudget, FakeMiningControl,
+        MiningControl, MiningControlError, assemble_candidate,
     };
     use codec_sv2::{
         Decoded, Decrypted, Handshake, InitiatorSent, MessageFrame, NoiseDecoder, NoiseEncoder,
@@ -1624,6 +1631,108 @@ mod tests {
         );
         let confirmed = host.miner.open(&host.connection.take_transmit())?;
         assert!(has(&confirmed, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
+        Ok(())
+    }
+
+    fn exercise_last_retry(
+        last_result: Result<BlockValidationResult, MiningControlError>,
+    ) -> Result<Vec<Frame>, FixtureError> {
+        let mut host = Host::new()?;
+        let channel = host.open_channel()?;
+        let job = Arc::clone(&host.job);
+        let winner = block_nonces(&job, &channel.prefix, 1)?
+            .pop()
+            .ok_or(FixtureError::NonceSpace(1))?;
+        *host.control.submit.lock() = BlockValidationResult::Inconclusive;
+        let pending = host.submit(&channel, 1, &job, winner)?;
+        assert!(!has(&pending, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
+        assert!(!has(&pending, MESSAGE_TYPE_SUBMIT_SHARES_ERROR));
+        let hash = header_hash(&job, &channel.prefix, winner)?;
+        assert!(host.ledger.found_block_recorded(hash)?);
+        assert_eq!(host.node_submissions(), 1);
+        assert_eq!(host.connection.session().pending_acks(), 1);
+
+        let mut other_permits = Vec::with_capacity(7);
+        for _ in 0..7 {
+            other_permits.push(
+                host.ledger
+                    .try_reserve_block_slot()
+                    .ok_or(FixtureError::Missing("available block record slot"))?,
+            );
+        }
+        assert!(host.ledger.try_reserve_block_slot().is_none());
+        let mut entry = host
+            .deferred
+            .pop_front()
+            .ok_or(FixtureError::Missing("retained waiter"))?;
+        let settle = |host: &mut Host, entry| {
+            super::settle_one_deferred(
+                entry,
+                &host.ledger,
+                host.control.as_ref(),
+                &mut host.connection,
+                &host.core,
+            )
+        };
+        for retry in 1..=4 {
+            entry = settle(&mut host, entry)
+                .ok_or(FixtureError::Missing("waiter before final retry"))?;
+            assert_eq!(host.node_submissions(), 1 + retry);
+            assert_eq!(host.connection.session().pending_acks(), 1);
+            assert!(host.connection.take_transmit().is_empty());
+            assert!(host.ledger.try_reserve_block_slot().is_none());
+        }
+        match last_result {
+            Ok(result) => *host.control.submit.lock() = result,
+            Err(error) => *host.control.fail.lock() = Some(error),
+        }
+        assert!(
+            settle(&mut host, entry).is_none(),
+            "retry five must retire the waiter"
+        );
+        assert!(host.deferred.is_empty());
+        assert_eq!(host.node_submissions(), 6);
+        assert_eq!(host.connection.session().pending_acks(), 0);
+        assert!(host.connection.session().is_open());
+        assert_eq!(host.connection.session().channel_count(), 1);
+        assert!(host.ledger.found_block_recorded(hash)?);
+        let _released = host
+            .ledger
+            .try_reserve_block_slot()
+            .ok_or(FixtureError::Missing("released recovery slot"))?;
+        assert!(host.ledger.try_reserve_block_slot().is_none());
+        host.miner.open(&host.connection.take_transmit())
+    }
+
+    // POOL-05
+    #[test]
+    fn undetermined_sv2_block_ends_after_retry_budget_without_success_or_waiter() -> TestResult {
+        for outcome in [
+            Ok(BlockValidationResult::Inconclusive),
+            Err(MiningControlError::InvalidRequest(
+                "submission refused".into(),
+            )),
+        ] {
+            let mut frames = exercise_last_retry(outcome)?;
+            assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS));
+            assert_eq!(share_error(&mut frames)?, (1, "pool-busy".to_owned()));
+            assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_ERROR));
+        }
+        Ok(())
+    }
+
+    // POOL-05
+    #[test]
+    fn undetermined_sv2_block_accepted_on_last_retry_confirms_exactly_once() -> TestResult {
+        let frames = exercise_last_retry(Ok(BlockValidationResult::Accepted))?;
+        assert!(!has(&frames, MESSAGE_TYPE_SUBMIT_SHARES_ERROR));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.msg_type == MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS)
+                .count(),
+            1
+        );
         Ok(())
     }
 
