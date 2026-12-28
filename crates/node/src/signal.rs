@@ -33,8 +33,16 @@ impl ShutdownHandler {
         })
     }
 
-    pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
+    pub(crate) fn request_shutdown(&self) {
         self.handle.close();
+    }
+
+    pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
+        self.request_shutdown();
+        self.join(deadline)
+    }
+
+    pub(crate) fn join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
         match self.thread.take() {
             Some(thread) => {
                 #[cfg(test)]
@@ -54,7 +62,9 @@ impl ShutdownHandler {
 
 impl Drop for ShutdownHandler {
     fn drop(&mut self) {
-        let _ = self.close_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET);
+        if self.thread.is_some() {
+            let _ = self.close_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET);
+        }
     }
 }
 

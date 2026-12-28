@@ -297,6 +297,7 @@ dependencies = [
  "log",
  "metrics",
  "metrics-exporter-prometheus",
+ "mio",
  "parking_lot 0.13.0",
  "quanta 0.13.0",
  "rayon",

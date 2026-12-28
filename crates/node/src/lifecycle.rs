@@ -539,6 +539,12 @@ impl NodeServices {
         self.teardown_started = true;
         let teardown_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
         let mut first_error = TeardownErrors::default();
+        if let Some(handler) = &mut self.signal_handler {
+            handler.request_shutdown();
+        }
+        if let Some((_, stop)) = &self.shutdown_forwarder {
+            stop.trigger();
+        }
         if let Some(state) = state.as_ref() {
             state.request_shutdown();
             state.p2p().shutdown();
@@ -552,7 +558,7 @@ impl NodeServices {
         if let Some(mut pool) = self.pool.take() {
             if producers_quiescent {
                 if let Err(error) = pool.shutdown(teardown_deadline) {
-                    record_teardown_error(&mut first_error, error);
+                    first_error.record("pool", error);
                 }
             } else {
                 pool.terminate_on_producer_timeout();
@@ -731,7 +737,7 @@ impl NodeServices {
                 JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("rpc listener exited cleanly"),
                 JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "rpc listener exited with i/o error");
-                    record_teardown_error(first_error, error.into());
+                    first_error.record("rpc listener", error.into());
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("rpc listener panicked");
@@ -875,8 +881,7 @@ impl NodeServices {
                 }
             }
         }
-        if let Some((handle, stop)) = self.shutdown_forwarder.take() {
-            stop.trigger();
+        if let Some((handle, _)) = self.shutdown_forwarder.take() {
             match join_with_deadline(handle, deadline, "shutdown forwarder") {
                 JoinOutcome::Joined(Ok(())) => {
                     tracing::info!("shutdown forwarder exited cleanly");
@@ -896,7 +901,7 @@ impl NodeServices {
             }
         }
         if let Some(mut handler) = self.signal_handler.take() {
-            if let Err(error) = handler.close_and_join(deadline) {
+            if let Err(error) = handler.join(deadline) {
                 tracing::error!(%error, "signal forwarding thread did not shut down cleanly");
                 record_teardown_error(first_error, error);
             }
@@ -1013,20 +1018,23 @@ fn teardown_stage(error: &RunError) -> &'static str {
         RunError::P2pJoin(bitcoin_rs_p2p::P2pJoinError::BootstrapPanic) => "p2p bootstrap worker",
         RunError::P2pJoin(bitcoin_rs_p2p::P2pJoinError::OutboundPanic) => "p2p outbound drain",
         RunError::P2pJoin(_) => "p2p listener",
-        #[cfg(feature = "pool")]
-        RunError::PoolShutdownDeadlineExceeded => "pool",
-        RunError::Io(_) => "I/O",
         _ => "teardown",
     }
 }
 
 fn record_teardown_error(slot: &mut TeardownErrors, error: RunError) {
-    if slot.first.is_none() {
-        slot.first = Some(error);
-    } else if slot.secondary.len() < MAX_SECONDARY_TEARDOWN_ERRORS {
-        slot.secondary.push(teardown_stage(&error));
-    } else {
-        slot.dropped_secondary += 1;
+    slot.record(teardown_stage(&error), error);
+}
+
+impl TeardownErrors {
+    fn record(&mut self, stage: &'static str, error: RunError) {
+        if self.first.is_none() {
+            self.first = Some(error);
+        } else if self.secondary.len() < MAX_SECONDARY_TEARDOWN_ERRORS {
+            self.secondary.push(stage);
+        } else {
+            self.dropped_secondary += 1;
+        }
     }
 }
 
@@ -3115,6 +3123,102 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn overdue_rpc_connection_allows_clean_shutdown_with_live_forwarder() -> Result<(), TestError> {
+        struct HeldLogging {
+            entered: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+        }
+
+        impl LoggingControl for HeldLogging {
+            fn logging(
+                &self,
+                _include: &[&str],
+                _exclude: &[&str],
+            ) -> Result<
+                std::collections::BTreeMap<&'static str, bool>,
+                bitcoin_rs_wire::context::LoggingError,
+            > {
+                use bitcoin_rs_wire::context::LoggingError;
+
+                self.entered
+                    .try_send(())
+                    .map_err(|_| LoggingError::Unavailable)?;
+                self.release
+                    .recv_timeout(WITNESS_BOUND)
+                    .map_err(|_| LoggingError::Unavailable)?;
+                Ok(std::collections::BTreeMap::new())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path());
+        config.persist_mempool = true;
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (entered_tx, entered_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(0);
+        let node = start_node_with_logging(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+            Some(Arc::new(HeldLogging {
+                entered: entered_tx,
+                release: release_rx,
+            })),
+        )?;
+        let services = node
+            .services
+            .as_ref()
+            .ok_or(TestError::Missing("node services"))?;
+        let stop = services
+            .shutdown_forwarder
+            .as_ref()
+            .ok_or(TestError::Missing("shutdown forwarder"))?
+            .1
+            .reader();
+        let address = services
+            .rpc_address(RpcSurface::Shared)
+            .ok_or(TestError::Missing("RPC listener"))?;
+        let mut socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
+        socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"logging","params":[]}"#;
+        write_authenticated_head(&mut socket, body.len())?;
+        socket.write_all(body.as_bytes())?;
+        entered_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("RPC did not enter the logging control"))?;
+
+        inject_before_index_shutdown(move || {
+            assert!(
+                stop.is_triggered(),
+                "forwarder still active after producer joins"
+            );
+        });
+        let result = node.shutdown_blocking();
+        release_tx
+            .send_timeout((), SOCKET_TIMEOUT)
+            .map_err(|_| TestError::ExpectationFailed("RPC connection did not outlive shutdown"))?;
+        result?;
+        assert!(matches!(
+            shutdown_tx.try_send(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(()))
+        ));
+        assert!(
+            dir.path()
+                .join("chainstate-checkpoints")
+                .join("CURRENT")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join(bitcoin_rs_mempool::snapshot::FILE_NAME)
+                .is_file()
+        );
+        let _ = read_response(&mut socket)?;
+        Ok(())
+    }
+
     // EMB-09
     #[test]
     fn producer_and_core_joins_share_one_absolute_teardown_deadline() -> Result<(), TestError> {
@@ -3599,6 +3703,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn teardown_summary_names_rpc_io_and_pool_failures() -> Result<(), TestError> {
+        if !enter_teardown_log_child("teardown_summary_names_rpc_io_and_pool_failures")? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("node");
+        #[cfg(feature = "pool")]
+        let config = pool_startup_shutdown::pooled_config(
+            &data_dir,
+            &std::net::TcpListener::bind("127.0.0.1:0")?,
+        )?;
+        #[cfg(not(feature = "pool"))]
+        let config = isolated_config(&data_dir);
+        let mut state = NodeState::open(config, None)?;
+        let mut services = NodeServices::default();
+        services.event_loop = Some(thread::spawn(|| panic!("injected event loop panic")));
+        #[cfg(feature = "pool")]
+        {
+            let control: Arc<dyn MiningControl> =
+                Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+            let mut pool = crate::pool::PoolService::prepare(&state, &control)?
+                .ok_or(TestError::Missing("pool service"))?;
+            pool.test_install_worker(thread::spawn(|| panic!("injected reconciliation panic")));
+            services.pool = Some(pool);
+        }
+        services.rpc_threads.push(thread::spawn(|| {
+            Err(io::Error::other("injected listener I/O failure"))
+        }));
+
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        assert!(
+            matches!(result, Err(RunError::EventLoopPanicked)),
+            "{result:?}"
+        );
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        #[cfg(feature = "pool")]
+        let expected = r#"secondary_errors=["pool", "rpc listener"]"#;
+        #[cfg(not(feature = "pool"))]
+        let expected = r#"secondary_errors=["rpc listener"]"#;
+        assert!(records[0].contains(expected), "record: {}", records[0]);
+        Ok(())
+    }
+
     // EMB-01
     #[test]
     fn successful_teardown_emits_no_failure_summary() -> Result<(), TestError> {
@@ -3828,7 +3977,7 @@ mod tests {
             }
         }
 
-        fn pooled_config(
+        pub(super) fn pooled_config(
             data_dir: &Path,
             pool_listener: &std::net::TcpListener,
         ) -> Result<NodeConfig, TestError> {
