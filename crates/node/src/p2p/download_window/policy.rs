@@ -186,6 +186,7 @@ pub(crate) enum BodySourceBlocker {
     LimitedPeerOutOfRange,
     LimitedPeerInInitialBlockDownload,
     MissingWitnessService,
+    BodyUnavailable,
     LocalCapacityExhausted,
 }
 
@@ -198,6 +199,7 @@ impl BodySourceBlocker {
             Self::LimitedPeerOutOfRange => "limited_peer_out_of_range",
             Self::LimitedPeerInInitialBlockDownload => "limited_peer_in_initial_block_download",
             Self::MissingWitnessService => "missing_witness_service",
+            Self::BodyUnavailable => "body_unavailable",
             Self::LocalCapacityExhausted => "local_capacity_exhausted",
         }
     }

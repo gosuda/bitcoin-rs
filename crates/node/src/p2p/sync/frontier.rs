@@ -42,6 +42,7 @@ pub(crate) struct UsablePeer {
     pub headers_horizon: Option<u32>,
     pub role: bitcoin_rs_p2p::peer_info::PeerRole,
     pub manual: bool,
+    pub refuses_required_body: bool,
     pub connected_at: Instant,
 }
 
@@ -196,11 +197,16 @@ impl SyncFrontier {
     fn body_source_blocker(&self, height: u32) -> Option<BodySourceBlocker> {
         let mut highest_capability = None;
         let mut strongest_blocker = None;
+        let mut refused = false;
         for peer in &self.usable_peers {
             let capability = peer.capability();
             let BodySourceVerdict::Blocked(blocker) =
                 classify_body_source(&peer.info, capability, height, self.in_ibd)
             else {
+                if peer.refuses_required_body {
+                    refused = true;
+                    continue;
+                }
                 return (!self.has_request_capacity)
                     .then_some(BodySourceBlocker::LocalCapacityExhausted);
             };
@@ -209,7 +215,11 @@ impl SyncFrontier {
                 strongest_blocker = Some(blocker);
             }
         }
-        strongest_blocker
+        if refused {
+            Some(BodySourceBlocker::BodyUnavailable)
+        } else {
+            strongest_blocker
+        }
     }
 
     fn at_tip(&self) -> bool {
@@ -278,6 +288,7 @@ mod tests {
             headers_horizon: None,
             role: bitcoin_rs_p2p::peer_info::PeerRole::FullRelay,
             manual: false,
+            refuses_required_body: false,
             connected_at: Instant::now(),
         }
     }

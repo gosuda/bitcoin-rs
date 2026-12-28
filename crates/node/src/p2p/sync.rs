@@ -685,6 +685,7 @@ impl BlockSync {
                     headers_horizon: session.headers_horizon,
                     role: session.lease.role(),
                     manual: session.lease.is_manual(),
+                    refuses_required_body: false,
                     connected_at: session.lease.connected_at(),
                 });
             }
@@ -692,12 +693,20 @@ impl BlockSync {
         let scheduler = self.scheduler.lock();
         let body_state = chain.next_required.map(|required| {
             if scheduler.stager.contains(&required.hash) {
-                BodyState::Staged
-            } else if let Some(owner) = scheduler.window.pending_owner(&required.hash) {
-                BodyState::InFlight(owner)
-            } else {
-                BodyState::Unowned
+                return BodyState::Staged;
             }
+            let owner = scheduler.window.pending_owner(&required.hash);
+            if !chain.closed_for_recovery
+                && owner.is_none_or(|source| !usable_peers.iter().any(|peer| peer.source == source))
+            {
+                for peer in &mut usable_peers {
+                    peer.refuses_required_body =
+                        scheduler
+                            .body_unavailable
+                            .refuses(peer.source, required.hash, now);
+                }
+            }
+            owner.map_or(BodyState::Unowned, BodyState::InFlight)
         });
         let header_request = scheduler.header_request();
         let has_request_capacity = scheduler.window.has_request_capacity(&scheduler.stager);
@@ -2850,6 +2859,7 @@ mod tests {
             headers_horizon: None,
             role: bitcoin_rs_p2p::peer_info::PeerRole::FullRelay,
             manual: false,
+            refuses_required_body: false,
             connected_at: Instant::now(),
         };
         let no_service_usable = usable_of(no_service, no_service_info);
@@ -13412,6 +13422,7 @@ mod tests {
                 headers_horizon: None,
                 role,
                 manual: false,
+                refuses_required_body: false,
                 connected_at: at,
             }
         }
@@ -14768,6 +14779,7 @@ mod tests {
                 headers_horizon: None,
                 role: bitcoin_rs_p2p::peer_info::PeerRole::FullRelay,
                 manual: false,
+                refuses_required_body: false,
                 connected_at: Instant::now(),
             }
         }
@@ -14856,7 +14868,7 @@ mod tests {
             );
         }
 
-        // D06
+        // P2P-09
         #[test]
         fn unowned_frontier_with_limited_peer_in_ibd_reports_ibd_blocker() {
             let mut peer = usable(9001, 286, None);
@@ -14878,7 +14890,7 @@ mod tests {
             assert_eq!(plan.header_action, HeaderAction::Extend);
         }
 
-        // D06
+        // P2P-09
         #[test]
         fn unowned_frontier_with_full_peer_clears_the_ibd_blocker() {
             let mut peer = usable(9001, 286, None);
@@ -14896,7 +14908,7 @@ mod tests {
             assert_eq!(plan.body_source_blocker, None);
         }
 
-        // D06
+        // SYNC-04
         #[test]
         fn unowned_frontier_with_full_local_queue_reports_capacity_exhausted() {
             let peer = usable(9001, 100, None);
@@ -14918,7 +14930,7 @@ mod tests {
             );
         }
 
-        // D06
+        // P2P-09
         #[test]
         fn unowned_frontier_with_no_block_service_peer_reports_service_blocker() {
             let mut peer = usable(9001, 100, None);
@@ -17470,7 +17482,7 @@ mod tests {
             Ok(())
         }
 
-        // D06
+        // P2P-09, SYNC-06
         #[test]
         fn limited_peer_in_ibd_reports_one_no_eligible_source_observation() -> TestResult {
             let recorder = TestRecorder::default();
@@ -17521,7 +17533,7 @@ mod tests {
             })
         }
 
-        // D06
+        // SYNC-04, SYNC-06
         #[test]
         fn full_local_queue_reports_capacity_exhausted_instead_of_no_eligible_source() -> TestResult
         {
@@ -19337,6 +19349,101 @@ mod tests {
             vec![fixture.inventory(0, false)]
         );
         assert_eq!(fixture.alternate_getdata(), Vec::<Inventory>::new());
+        Ok(())
+    }
+
+    // SYNC-04, SYNC-06
+    #[test]
+    fn frontier_refusal_tracks_only_the_required_hash_and_current_session_until_retry() -> TestResult
+    {
+        use super::{BodySourceBlocker, NoProgressReason};
+
+        let fixture = NotFoundFixture::owner_only(one_request_peer_budget())?;
+        let sync = &fixture.sync;
+        sync.chain.bootstrap_genesis();
+        let source = current_source(&fixture.peers, fixture.owner);
+        let chain = sync.observe_chain_frontier();
+        let observe = |at| sync.observe_frontier(chain.clone(), at).plan();
+
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(1), source.connection_id().get()),
+            Ok(())
+        );
+        assert!(sync.block_not_found(source, &[fixture.inventory(1, false)]));
+        assert_eq!(observe(Instant::now()).body_source_blocker, None);
+
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(0), source.connection_id().get()),
+            Ok(())
+        );
+        assert!(sync.block_not_found(source, &[fixture.inventory(0, false)]));
+        let now = Instant::now();
+        let refused = observe(now);
+        assert!(refused.schedule_bodies);
+        assert_eq!(refused.no_progress, Some(NoProgressReason::NoCapablePeer));
+        assert_eq!(
+            refused.body_source_blocker,
+            Some(BodySourceBlocker::BodyUnavailable)
+        );
+        let expired = observe(now + BODY_UNAVAILABLE_RETRY);
+        assert_eq!(expired.no_progress, None);
+        assert_eq!(expired.body_source_blocker, None);
+
+        let _replacement = connect_peer(&fixture.peers, synthetic_peer(fixture.owner, 200));
+        assert_ne!(current_source(&fixture.peers, fixture.owner), source);
+        let replaced = observe(now);
+        assert_eq!(replaced.no_progress, None);
+        assert_eq!(replaced.body_source_blocker, None);
+        Ok(())
+    }
+
+    // SYNC-04, SYNC-06
+    #[test]
+    fn frontier_refusal_precedes_local_saturation_until_an_alternate_can_serve() -> TestResult {
+        use super::{BodySourceBlocker, NoProgressReason};
+
+        let fixture = NotFoundFixture::owner_only(one_request_peer_budget())?;
+        let sync = &fixture.sync;
+        let source = current_source(&fixture.peers, fixture.owner);
+        sync.tick();
+        assert!(sync.block_not_found(source, &[fixture.inventory(0, true)]));
+        assert_eq!(
+            sync.fetch_block_from_peer(fixture.hash(1), source.connection_id().get()),
+            Ok(())
+        );
+        let now = Instant::now();
+        let chain = sync.observe_chain_frontier();
+        let saturated = sync.observe_frontier(chain.clone(), now);
+        assert!(!saturated.has_request_capacity);
+        let plan = saturated.plan();
+        assert_eq!(plan.no_progress, Some(NoProgressReason::NoCapablePeer));
+        assert_eq!(
+            plan.body_source_blocker,
+            Some(BodySourceBlocker::BodyUnavailable)
+        );
+        let recorder = TestRecorder::default();
+        metrics::with_local_recorder(&recorder, || sync.tick());
+        assert_eq!(
+            recorder
+                .snapshot()
+                .get("node.sync.no_eligible_source_ticks{reason=body_unavailable}"),
+            Some(&TestMetric::Counter(1))
+        );
+
+        let _alternate = connect_peer(&fixture.peers, synthetic_peer(fixture.alternate, 100));
+        let full = sync.observe_frontier(chain.clone(), now).plan();
+        assert_eq!(
+            full.no_progress,
+            Some(NoProgressReason::LocalCapacityExhausted)
+        );
+        assert_eq!(
+            full.body_source_blocker,
+            Some(BodySourceBlocker::LocalCapacityExhausted)
+        );
+        assert!(sync.block_dropped_locally(source, &fixture.inventory(1, false)));
+        let ready = sync.observe_frontier(chain, now).plan();
+        assert_eq!(ready.no_progress, None);
+        assert_eq!(ready.body_source_blocker, None);
         Ok(())
     }
 

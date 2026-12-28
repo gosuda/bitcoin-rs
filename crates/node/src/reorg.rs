@@ -72,23 +72,10 @@ impl DisconnectedTxCollector {
     }
 }
 
-fn metric_value(value: usize) -> f64 {
-    f64::from(u32::try_from(value).unwrap_or(u32::MAX))
-}
-
 fn publish_reorg_recovery_summary(summary: ReorgRecoverySummary) {
     metrics::counter!("node.sync.reorg_recovery_summaries").increment(1);
-    metrics::gauge!("node.sync.reorg_disconnected_tx_bytes")
-        .set(metric_value(summary.collected_bytes));
-    metrics::gauge!("node.sync.reorg_disconnected_tx_candidates")
-        .set(metric_value(summary.candidate_count));
-    metrics::gauge!("node.sync.reorg_disconnected_tx_committed")
-        .set(metric_value(summary.committed_count));
-    metrics::gauge!("node.sync.reorg_disconnected_tx_truncated").set(if summary.truncated {
-        1.0
-    } else {
-        0.0
-    });
+    metrics::counter!("node.sync.reorg_recovery_truncated_total")
+        .increment(u64::from(summary.truncated));
     if summary.truncated {
         log::warn!(
             "reorg transaction recovery truncated: collected_bytes={} candidates={} committed={}",
@@ -474,11 +461,12 @@ mod tests {
         let tip = mined_regtest_child_at(fork.block_hash(), 2)?;
         let winning_hash = tip.block_hash().0;
 
-        for (old, limit, bytes, candidates, expected, truncated) in [
-            (&old, exact, exact, 2, &accepted[..], 0),
-            (&old, exact - 1, first.total_size(), 1, &accepted[..1], 1),
-            (&old_with_conflict, exact, exact, 2, &accepted[..1], 0),
-        ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        for (switches, (old, limit, bytes, candidates, expected, truncated)) in (1_usize..).zip([
+            (&old, exact, exact, 2, &accepted[..], false),
+            (&old, exact - 1, first.total_size(), 1, &accepted[..1], true),
+            (&old_with_conflict, exact, exact, 2, &accepted[..1], false),
+        ]) {
             let (state, _dir) =
                 open_recovery_node(&genesis, &[&first, &shared, &second, &confirmed])?;
             let chain = state.chainstate();
@@ -505,7 +493,6 @@ mod tests {
             let mut connected = |_| {};
             let mut observer = NodeReorgObserver::new(&chain, &followers, &mut connected);
             observer.disconnected_txs.limit = limit;
-            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             metrics::with_local_recorder(&recorder, || {
                 observer.switch_to_branch(target, |hash| {
                     [old, &fork, &tip]
@@ -523,6 +510,15 @@ mod tests {
             );
             let admitted = std::mem::take(&mut *admissions.0.lock());
             assert_eq!(admitted.as_slice(), expected);
+            assert_eq!(
+                observer.disconnected_txs.summary(admitted.len()),
+                ReorgRecoverySummary {
+                    collected_bytes: bytes,
+                    candidate_count: candidates,
+                    committed_count: expected.len(),
+                    truncated,
+                }
+            );
             let samples = recorder.handle().render();
             let assert_sample = |name: &str, expected: usize| -> TestResult {
                 let value = samples.lines().find_map(|line| {
@@ -535,11 +531,11 @@ mod tests {
                 assert_eq!(value, Some(f64::from(u32::try_from(expected)?)), "{name}");
                 Ok(())
             };
-            assert_sample("node_sync_reorg_recovery_summaries", 1)?;
-            assert_sample("node_sync_reorg_disconnected_tx_bytes", bytes)?;
-            assert_sample("node_sync_reorg_disconnected_tx_candidates", candidates)?;
-            assert_sample("node_sync_reorg_disconnected_tx_committed", admitted.len())?;
-            assert_sample("node_sync_reorg_disconnected_tx_truncated", truncated)?;
+            assert_sample("node_sync_reorg_recovery_summaries", switches)?;
+            assert_sample(
+                "node_sync_reorg_recovery_truncated_total",
+                usize::from(switches >= 2),
+            )?;
             let pool = pool.read();
             assert!(pool.dynamic_memory_usage() <= ceiling);
             assert_eq!(pool.len(), 1);
@@ -591,7 +587,6 @@ mod tests {
         })
     }
 
-    // D09
     #[test]
     fn disconnected_collector_reports_truncation_only_below_the_exact_limit() {
         let first = eligible_tx(1, 4);
