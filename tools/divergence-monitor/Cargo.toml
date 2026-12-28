@@ -15,6 +15,9 @@ workspace = true
 name = "divergence-monitor"
 path = "src/main.rs"
 
+[features]
+test-seam = []
+
 [dependencies]
 base64.workspace = true
 clap.workspace = true
