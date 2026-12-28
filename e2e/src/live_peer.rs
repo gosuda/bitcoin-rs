@@ -252,6 +252,16 @@ impl LivePeer {
         }
     }
 
+    fn pump_tip_step(&mut self, deadline: Instant) -> Result<()> {
+        self.pump_until(Duration::from_millis(400), deadline, |peer, items| {
+            for item in items {
+                peer.serve_item(item, deadline.min(Instant::now() + RESPONSE_TIMEOUT))?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(())
+    }
+
     pub fn pump_until(
         &mut self,
         poll_for: Duration,
@@ -389,11 +399,6 @@ pub fn pump_until_tip(
         if Instant::now() >= deadline || peer.dropped {
             return Ok(false);
         }
-        peer.pump_until(Duration::from_millis(400), deadline, |peer, items| {
-            for item in items {
-                peer.serve_item(item, deadline.min(Instant::now() + RESPONSE_TIMEOUT))?;
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
+        peer.pump_tip_step(deadline)?;
     }
 }

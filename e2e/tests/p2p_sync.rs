@@ -299,6 +299,7 @@ fn split_and_rejoin(
     Ok((core, node, mined))
 }
 
+// SYNC-04
 #[test]
 fn split_rejoin_adopts_core_winner_and_indexes_its_basic_filters() -> Result<()> {
     let (mut core, mut node, mined) =
@@ -336,6 +337,7 @@ fn split_rejoin_adopts_core_winner_and_indexes_its_basic_filters() -> Result<()>
     core.stop()
 }
 
+// SYNC-04
 #[test]
 fn split_rejoin_adopts_core_winner_without_enabling_filters() -> Result<()> {
     let (mut core, mut node, mined) =

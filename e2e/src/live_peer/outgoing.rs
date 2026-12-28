@@ -54,7 +54,6 @@ mod tests {
     use std::io::Write as _;
     use std::net::{Shutdown, TcpListener, TcpStream};
 
-    // SYNC-04
     #[test]
     fn expired_write_deadline_writes_nothing() {
         let result = write_message(
@@ -68,7 +67,6 @@ mod tests {
         );
     }
 
-    // SYNC-04
     #[test]
     fn first_scripted_write_failure_keeps_command_context() {
         let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
@@ -207,9 +205,22 @@ mod tests {
         Ok(())
     }
 
-    // SYNC-04
     #[test]
     fn pump_propagates_the_first_required_response_error() -> Result<()> {
+        #[derive(Debug)]
+        enum Pump {
+            Normal,
+            Stalled,
+            Tip,
+        }
+
+        fn serve(peer: &mut LivePeer, items: &[Inventory]) -> Result<()> {
+            for item in items {
+                peer.serve_item(item, Instant::now() + Duration::from_secs(1))?;
+            }
+            Ok(())
+        }
+
         let block = bitcoin::constants::genesis_block(bitcoin::Network::Regtest);
         let hash = block.block_hash();
         let headers = GetHeadersMessage::new(Vec::new(), bitcoin::BlockHash::all_zeros());
@@ -222,19 +233,19 @@ mod tests {
             (NetworkMessage::Ping(42), "pong"),
         ] {
             let frame = serialize(&RawNetworkMessage::new(Magic::REGTEST, request));
-            for pump in [LivePeer::pump, LivePeer::pump_while_stalled] {
+            for pump in [Pump::Normal, Pump::Stalled, Pump::Tip] {
                 let (mut peer, mut remote) = loopback()?;
                 peer.stream.shutdown(Shutdown::Write)?;
                 peer.offer_bodies(std::slice::from_ref(&block));
                 remote.write_all(&frame)?;
-                let result = pump(&mut peer, Duration::from_secs(2), &mut |peer, items| {
-                    for item in items {
-                        peer.serve_item(item, Instant::now() + Duration::from_secs(1))?;
-                    }
-                    Ok(())
-                });
+                let dur = Duration::from_secs(2);
+                let result = match pump {
+                    Pump::Normal => peer.pump(dur, &mut serve),
+                    Pump::Stalled => peer.pump_while_stalled(dur, &mut serve),
+                    Pump::Tip => peer.pump_tip_step(Instant::now() + dur),
+                };
                 let Err(Error::Io(e)) = result else {
-                    panic!("lost {response} failure: {result:?}")
+                    panic!("{pump:?} pump lost {response} failure: {result:?}")
                 };
                 assert!(
                     e.to_string()
