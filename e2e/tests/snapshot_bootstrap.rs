@@ -9,7 +9,7 @@ use bitcoin_rs_e2e::helpers::{
     coinbase_at, funding_output, mine_bare_blocks, op_true_script, p2sh_true_script, raw_spend_to,
     submit_genesis, tx_hex,
 };
-use bitcoin_rs_e2e::node::bitcoin_rs_storage_convert_binary;
+use bitcoin_rs_e2e::node::{bitcoin_rs_binary, bitcoin_rs_storage_convert_binary};
 use bitcoin_rs_e2e::{Error, Kind, ProcessNode, Result, SpawnOptions, ValueExt};
 use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
 use bitcoin_rs_storage::{encode_block_record, read_block_record};
@@ -437,6 +437,7 @@ fn snapshot_round_trip_matches_an_ordinary_node_and_catches_up() -> Result<()> {
         network: "regtest",
     })?)?;
     assert_eq!(imported.str_field("trust_source")?, "operator");
+    assert_eq!(imported.str_field("imported_attestation")?, "unattested");
     assert_eq!(attestation_level(&b_dir.path().join("node"))?, 0);
 
     let mut a = spawn_at(a_dir, INDEXED)?;
@@ -1126,6 +1127,10 @@ fn utxo_only_snapshot_equals_the_core_reference_dump() -> Result<()> {
 // RCV-17, RCV-19, IDX-13
 #[test]
 fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()> {
+    // Prerequisites: `bitcoin-rs` and `bitcoin-rs-storage-convert` binaries;
+    // their errors name the missing binary and build flag.
+    bitcoin_rs_binary()?;
+    bitcoin_rs_storage_convert_binary()?;
     let work = TempDir::new()?;
     let (a_dir, exported) = export_indexed(reference_node()?, &work.path().join("a"))?;
     let digest = exported.str_field("manifest_sha256")?.to_owned();
@@ -1133,6 +1138,8 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
     let a_blocks = work.path().join("a-blocks");
     copy_dir(&a_dir.path().join("node/blocks"), &a_blocks)?;
 
+    // Ordinary-anchor oracle: A replayed genesis..ANCHOR in full mode.
+    assert_eq!(attestation_level(&a_dir.path().join("node"))?, 2);
     let mut a = spawn_at(a_dir, INDEXED)?;
     let mut c = ProcessNode::spawn_with(
         Kind::BitcoinRs,
@@ -1152,17 +1159,23 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
         );
     }
     wait_indexes(&mut c, ANCHOR)?;
-    let (_c_dir, c_exported) = export_indexed(c.stop_keep_datadir()?, &work.path().join("c"))?;
+    let (c_dir, c_exported) = export_indexed(c.stop_keep_datadir()?, &work.path().join("c"))?;
+    // The independently replayed node at the same ANCHOR is Full.
+    assert_eq!(attestation_level(&c_dir.path().join("node"))?, 2);
     assert_eq!(c_exported.str_field("manifest_sha256")?, digest);
 
     let b_dir = TempDir::new()?;
-    succeeded(&import(&Import {
+    let imported = succeeded(&import(&Import {
         snapshot: &work.path().join("a"),
         blocks: &a_blocks,
         to: &b_dir.path().join("node"),
         trust: Some(digest),
         network: "regtest",
     })?)?;
+    // Before any spawn: a trusted import reporting Full fails here.
+    assert_eq!(imported.str_field("imported_attestation")?, "unattested");
+    assert_eq!(imported.u64_field("anchor_height")?, ANCHOR);
+    assert_eq!(attestation_level(&b_dir.path().join("node"))?, 0);
     let mut b = spawn_at(b_dir, INDEXED)?;
     b.wait_block_count(ANCHOR, Duration::from_secs(120))?;
     wait_indexes(&mut b, ANCHOR)?;
@@ -1172,16 +1185,30 @@ fn independent_exports_agree_and_full_mode_revalidates_an_import() -> Result<()>
     assert_eq!(attestation_level(&b_node)?, 2);
     assert!(!b_node.join("full-revalidation").exists());
 
+    // Full-mode revalidation upgrades chain provenance only; it does not
+    // make indexes rebuilt from the snapshot exportable.
     let kind = refused(&export(&b_node, &work.path().join("b-indexed"), false)?)?;
-    assert_eq!(kind, "index_from_snapshot");
+    assert_eq!(
+        kind, "index_from_snapshot",
+        "revalidation upgrades chain provenance only; \
+         snapshot-derived indexes remain non-exportable"
+    );
     assert!(!work.path().join("b-indexed").exists());
-    succeeded(&export(&b_node, &work.path().join("b-utxo"), true)?)?;
+    let utxo_export = succeeded(&export(&b_node, &work.path().join("b-utxo"), true)?)?;
+    assert_eq!(utxo_export.u64_field("anchor_height")?, ANCHOR);
     rebuild_index(&b_node)?;
     let mut b = spawn_at(b_dir, INDEXED)?;
     wait_indexes(&mut b, ANCHOR)?;
+    // Content oracle: worker catch-up to ANCHOR after rebuild matches A.
+    assert_eq!(
+        b.rpc("getindexinfo", &json!([]))?,
+        a.rpc("getindexinfo", &json!([]))?
+    );
+    assert_eq!(script_views(&mut b)?, script_views(&mut a)?);
     let b_dir = b.stop_keep_datadir()?;
     let b_node = b_dir.path().join("node");
     let rebuilt = succeeded(&export(&b_node, &work.path().join("b-rebuilt"), false)?)?;
     assert_eq!(rebuilt.str_field("manifest_sha256")?, digest_a);
+    assert_eq!(attestation_level(&b_node)?, 2);
     a.stop()
 }
