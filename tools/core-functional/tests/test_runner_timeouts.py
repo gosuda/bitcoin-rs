@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import importlib.util
 import json
 import os
@@ -23,6 +24,11 @@ from pathlib import Path
 from typing import TextIO
 
 RUNNER = Path(__file__).resolve().parents[1] / "bin" / "runner.py"
+NODE = b"#!/bin/sh\necho 9\n"
+
+
+def cache_dir(base: Path, binary: bytes = NODE) -> Path:
+    return base.resolve() / "cache" / hashlib.sha256(binary).hexdigest()
 
 
 def load_runner():
@@ -64,6 +70,7 @@ def make_args(dest: Path, results: Path, timeout: int) -> argparse.Namespace:
         tests=[],
         dest=str(dest),
         config=str(results / "config.ini"),
+        base_results_dir=str(results),
         results_dir=str(results),
         cache_dir=results / "cache",
         jobs=1,
@@ -247,6 +254,9 @@ class AttemptIsolationTests(unittest.TestCase):
         dest = root / "dest"
         functional = dest / "test" / "functional"
         functional.mkdir(parents=True)
+        binary = dest / "bitcoin-rs"
+        binary.write_bytes(NODE)
+        binary.chmod(0o755)
         (functional / "alpha.py").write_text(
             self._cached_checker_body(), encoding="utf-8"
         )
@@ -279,7 +289,11 @@ class AttemptIsolationTests(unittest.TestCase):
         )
         return subprocess.run(
             command,
-            env={**os.environ, **(env_extra or {})},
+            env={
+                **os.environ,
+                "BITCOIN_RS_BIN": str(dest / "bitcoin-rs"),
+                **(env_extra or {}),
+            },
             capture_output=True,
             check=False,
             text=True,
@@ -348,7 +362,11 @@ class AttemptIsolationTests(unittest.TestCase):
                 command,
                 stdout=out_handle,
                 stderr=err_handle,
-                env={**os.environ, **(env_extra or {})},
+                env={
+                    **os.environ,
+                    "BITCOIN_RS_BIN": str(dest / "bitcoin-rs"),
+                    **(env_extra or {}),
+                },
                 text=True,
             )
         except OSError:
@@ -421,12 +439,66 @@ class AttemptIsolationTests(unittest.TestCase):
 
     @staticmethod
     def _staging_leftovers(base: Path) -> list[Path]:
-        return sorted(
-            [
-                *Path(base).glob(".cache-build-*"),
-                *Path(base, "cache").glob(".cache-build-*"),
-            ]
-        )
+        return sorted(base.rglob(".cache-build-*"))
+
+    def test_replacing_binary_at_same_path_uses_its_own_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "results"
+            probe = (
+                "import os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "cache = Path(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--cachedir=')))\n"
+                "epoch = cache / 'node0' / 'epoch'\n"
+                "current = subprocess.check_output([os.environ['BITCOIN_RS_BIN']], timeout=5)\n"
+            )
+            dest, template = self._write_dest(
+                root,
+                probe + "if not epoch.parent.exists():\n"
+                "    epoch.parent.mkdir()\n"
+                "    epoch.write_bytes(current)\n",
+            )
+            (dest / "test" / "functional" / "alpha.py").write_text(
+                probe + "sys.exit(0 if epoch.read_bytes() == current else 9)\n",
+                encoding="utf-8",
+            )
+            binary = dest / "bitcoin-rs"
+            first = self._invoke(dest, base, template, tests=("alpha",))
+            self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
+            (prior,) = self._reports(base)
+            prior_bytes = prior.read_bytes()
+
+            stamp = binary.stat().st_mtime_ns
+            replacement = b"#!/bin/sh\necho 8\n"
+            binary.write_bytes(replacement)
+            os.utime(binary, ns=(stamp, stamp))
+            second = self._invoke(dest, base, template, tests=("alpha",))
+            self.assertEqual(second.returncode, 0, second.stderr or second.stdout)
+            self.assertEqual(prior.read_bytes(), prior_bytes)
+            (latest,) = [path for path in self._reports(base) if path != prior]
+            for path, content, epoch in ((prior, NODE, b"9\n"), (latest, replacement, b"8\n")):
+                report = self._load(path)
+                self.assertEqual(report["status"], "PASS")
+                cache = cache_dir(base, content)
+                self.assertEqual(report["shared_cache_dir"], str(cache))
+                self.assertEqual((cache / "node0" / "epoch").read_bytes(), epoch)
+
+    def test_all_skipped_is_incomplete_without_changing_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "results"
+            dest, template = self._write_dest(root, self._success_cache_body())
+            (dest / "test" / "functional" / "alpha.py").write_text(
+                "raise SystemExit(77)\n", encoding="utf-8"
+            )
+            proc = self._invoke(dest, base, template, tests=("alpha",))
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            (path,) = self._reports(base)
+            report = self._load(path)
+            self.assertEqual(report["status"], "INCOMPLETE")
+            self.assertEqual(report["totals"], {"pass": 0, "skip": 1, "fail": 0, "total": 1})
+            self.assertEqual(report["tests"][0]["status"], "SKIP")
+            self.assertIn("INCOMPLETE", path.with_name("report.md").read_text(encoding="utf-8"))
 
     # CORE-07
     def test_failed_cache_publishes_terminal_report_and_preserves_prior_pass(
@@ -436,7 +508,7 @@ class AttemptIsolationTests(unittest.TestCase):
             root = Path(tmp)
             dest, template = self._write_dest(root, self._success_cache_body())
             base = root / "results"
-            seed_path = base / "cache" / "node0" / "seed.txt"
+            seed_path = cache_dir(base) / "node0" / "seed.txt"
             seed_path.parent.mkdir(parents=True)
             seed_path.write_bytes(b"seed\n")
 
@@ -495,7 +567,7 @@ class AttemptIsolationTests(unittest.TestCase):
             self.assertTrue(log_path.exists())
             self.assertIn("cache boom", log_path.read_text(encoding="utf-8"))
             self.assertEqual(
-                failed["shared_cache_dir"], str(base.resolve() / "cache")
+                failed["shared_cache_dir"], str(cache_dir(base))
             )
 
     # CORE-07
@@ -508,7 +580,7 @@ class AttemptIsolationTests(unittest.TestCase):
     def test_concurrent_attempts_reuse_warm_cache_without_rewriting_marker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "results"
-            marker = base / "cache" / "node0" / "complete.txt"
+            marker = cache_dir(base) / "node0" / "complete.txt"
             marker.parent.mkdir(parents=True)
             marker.write_bytes(b"complete\n")
             os.utime(marker, (1, 1))
@@ -518,7 +590,7 @@ class AttemptIsolationTests(unittest.TestCase):
 
     def _check_concurrent_attempts(self, base: Path) -> None:
         dest, template = self._write_dest(base.parent, self._success_cache_body())
-        marker = base / "cache" / "node0" / "complete.txt"
+        marker = cache_dir(base) / "node0" / "complete.txt"
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             futures = [
                 executor.submit(self._invoke, dest, base, template)
@@ -552,7 +624,7 @@ class AttemptIsolationTests(unittest.TestCase):
                 Path(report["results_dir"]).resolve(), path.parent.resolve()
             )
             self.assertEqual(
-                report["shared_cache_dir"], str(base.resolve() / "cache")
+                report["shared_cache_dir"], str(cache_dir(base))
             )
 
     def test_failed_fresh_build_leaves_no_shared_node0_then_clean_attempt_succeeds(
@@ -562,7 +634,7 @@ class AttemptIsolationTests(unittest.TestCase):
             root = Path(tmp)
             dest, template = self._write_dest(root, self._success_cache_body())
             base = root / "results"
-            seed_path = base / "cache" / "seed.txt"
+            seed_path = cache_dir(base) / "seed.txt"
             seed_path.parent.mkdir(parents=True)
             seed_path.write_bytes(b"keep\n")
             (dest / "test" / "functional" / "create_cache.py").write_text(
@@ -584,7 +656,7 @@ class AttemptIsolationTests(unittest.TestCase):
                 dest, base, template, tests=("alpha",), jobs=1, timeout=10
             )
             self.assertEqual(proc.returncode, 3, proc.stderr or proc.stdout)
-            self.assertFalse((base / "cache" / "node0").exists())
+            self.assertFalse((cache_dir(base) / "node0").exists())
             self.assertEqual(seed_path.read_bytes(), b"keep\n")
             self.assertEqual(self._staging_leftovers(base), [])
             reports = self._reports(base)
@@ -613,7 +685,7 @@ class AttemptIsolationTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
             self.assertEqual(
-                (base / "cache" / "node0" / "complete.txt").read_text(
+                (cache_dir(base) / "node0" / "complete.txt").read_text(
                     encoding="utf-8"
                 ),
                 "complete\n",
@@ -649,7 +721,7 @@ class AttemptIsolationTests(unittest.TestCase):
                 "time.sleep(30)\n",
             )
             base = root / "results"
-            seed_path = base / "cache" / "seed.txt"
+            seed_path = cache_dir(base) / "seed.txt"
             seed_path.parent.mkdir(parents=True)
             seed_path.write_bytes(b"keep\n")
             proc = self._invoke(
@@ -670,7 +742,7 @@ class AttemptIsolationTests(unittest.TestCase):
             )
             self.assertIn("| create_cache | FAIL (timeout) |", report_md)
             self.assertEqual(seed_path.read_bytes(), b"keep\n")
-            self.assertFalse((base / "cache" / "node0").exists())
+            self.assertFalse((cache_dir(base) / "node0").exists())
             self.assertEqual(self._staging_leftovers(base), [])
 
     @staticmethod
@@ -722,7 +794,7 @@ class AttemptIsolationTests(unittest.TestCase):
                 "sys.exit(3)\n",
                 encoding="utf-8",
             )
-            seed_path = base / "cache" / "seed.txt"
+            seed_path = cache_dir(base) / "seed.txt"
             seed_path.parent.mkdir(parents=True)
             seed_path.write_bytes(b"keep\n")
             proc = self._invoke(
@@ -739,7 +811,7 @@ class AttemptIsolationTests(unittest.TestCase):
             self.assertTrue((dest / "test" / "functional" / "clean.ran").is_file())
             self.assertEqual(record["status"], "PASS")
             self.assertEqual(record["exit_code"], 0)
-            self.assertFalse((base / "cache" / "node0").exists())
+            self.assertFalse((cache_dir(base) / "node0").exists())
             self.assertEqual(seed_path.read_bytes(), b"keep\n")
             self.assertEqual(self._staging_leftovers(base), [])
             private_cache = reports[0].parent / "private-cache"
@@ -765,7 +837,7 @@ class AttemptIsolationTests(unittest.TestCase):
                 self.assertEqual(record["name"], "clean")
                 self.assertEqual(record["status"], "PASS")
                 self.assertTrue((path.parent / "private-cache").is_dir())
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
 
     def test_failed_cold_builder_blocks_nonliteral_clean_params(self) -> None:
         for args in ("[[str(1)]]", "[[]] if True else []", "({**{}},)", "{[]: 1}"):
@@ -787,7 +859,7 @@ class AttemptIsolationTests(unittest.TestCase):
                 self.assertEqual(record["status"], "FAIL")
                 self.assertEqual(record["exit_code"], 3)
                 self.assertFalse((path.parent / "private-cache").exists())
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
 
     def test_bad_cache_setup_blocks_even_a_clean_case_and_writes_both_reports(self) -> None:
         for failure in ("cache file", "node0 loop", "missing builder", "no node0", "warm failure", "timeout"):
@@ -798,8 +870,8 @@ class AttemptIsolationTests(unittest.TestCase):
                 functional = dest / "test" / "functional"
                 builder = functional / "create_cache.py"
                 base = root / "results"
-                cache = base / "cache"
-                base.mkdir()
+                cache = cache_dir(base)
+                cache.parent.mkdir(parents=True)
                 if failure == "cache file":
                     cache.write_bytes(b"not a directory")
                 elif failure == "node0 loop":
@@ -882,7 +954,7 @@ class AttemptIsolationTests(unittest.TestCase):
                     path.with_name("report.md").read_text(encoding="utf-8"),
                 )
                 self.assertFalse((path.parent / "private-cache").exists())
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
 
     def test_cold_build_stages_inside_precreated_cache_and_publishes(
         self,
@@ -891,7 +963,7 @@ class AttemptIsolationTests(unittest.TestCase):
             root = Path(tmp)
             dest, template = self._write_dest(root, self._success_cache_body())
             base = root / "results"
-            seed_path = base / "cache" / "seed.txt"
+            seed_path = cache_dir(base) / "seed.txt"
             seed_path.parent.mkdir(parents=True)
             seed_path.write_bytes(b"keep\n")
             ready = root / "builder.ready"
@@ -966,14 +1038,14 @@ class AttemptIsolationTests(unittest.TestCase):
                 )
                 self.assertTrue(
                     any(
-                        (base / "cache").glob(
+                        cache_dir(base).glob(
                             ".cache-build-*/cache/node0/partial.txt"
                         )
                     )
                 )
                 self.assertEqual(list(base.glob(".cache-build-*")), [])
                 self.assertEqual(list(base.parent.glob(".cache-build-*")), [])
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
                 release.write_text("go\n", encoding="utf-8")
                 builder_returncode = self._finish(builder, "builder")
                 self.assertEqual(
@@ -983,7 +1055,7 @@ class AttemptIsolationTests(unittest.TestCase):
                     + _read_out(root / "builder.stderr.log"),
                 )
                 self.assertEqual(
-                    (base / "cache" / "node0" / "complete.txt").read_text(
+                    (cache_dir(base) / "node0" / "complete.txt").read_text(
                         encoding="utf-8"
                     ),
                     "complete\n",
@@ -1058,7 +1130,7 @@ class AttemptIsolationTests(unittest.TestCase):
                     wait_pid_dead(builder_pid),
                     "owned cache builder survived runner cancellation",
                 )
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
                 self.assertEqual(self._staging_leftovers(base), [])
                 self.assertEqual(self._reports(base), [])
             finally:
@@ -1182,10 +1254,10 @@ class AttemptIsolationTests(unittest.TestCase):
                     "builder ready handshake",
                     timeout=15,
                 )
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
                 self.assertTrue(
                     any(
-                        (base / "cache").glob(
+                        cache_dir(base).glob(
                             ".cache-build-*/cache/node0/partial.txt"
                         )
                     )
@@ -1195,7 +1267,7 @@ class AttemptIsolationTests(unittest.TestCase):
                     dest, base, template, tests=("alpha",), jobs=1, timeout=2
                 )
                 self.assertEqual(short_proc.returncode, 2)
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
                 short_reports = self._reports(base)
                 self.assertEqual(len(short_reports), 1)
                 short_report_path = short_reports[0]
@@ -1250,7 +1322,7 @@ class AttemptIsolationTests(unittest.TestCase):
                     "multi reader started",
                     timeout=15,
                 )
-                self.assertFalse((base / "cache" / "node0").exists())
+                self.assertFalse((cache_dir(base) / "node0").exists())
                 release.write_text("go\n", encoding="utf-8")
                 builder_returncode = self._finish(builder, "builder")
                 serial_returncode = self._finish(serial, "serial reader")
@@ -1274,7 +1346,7 @@ class AttemptIsolationTests(unittest.TestCase):
                     + _read_out(root / "multi.stderr.log"),
                 )
                 self.assertEqual(
-                    (base / "cache" / "node0" / "complete.txt").read_text(
+                    (cache_dir(base) / "node0" / "complete.txt").read_text(
                         encoding="utf-8"
                     ),
                     "complete\n",

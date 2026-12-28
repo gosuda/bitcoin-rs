@@ -8,7 +8,7 @@
 #   --jobs N           parallel tests (default 4)
 #   --timeout SECS     per-test timeout (default 300)
 #   --results-dir DIR  parent dir for per-attempt report dirs (default target/core-functional/results)
-#                      the shared chain cache stays at DIR/cache
+#                      chain cache: DIR/cache/<SHA-256 of node binary>
 #   --dest DIR         extraction dir (default target/core-functional/core-v31.1;
 #                      create it first with fetch-core-tests.sh)
 #   --list             print the clean-candidate test names and exit
@@ -18,7 +18,7 @@
 #   BITCOIN_RS_EXTRA_ARGS  (optional) extra bitcoin-rs flags, appended verbatim
 #                      by the wrapper after translation
 #
-# Exit codes: 0 no failures, 1 at least one FAIL, 2 usage/environment error, or the
+# Exit codes: 0 no failures (even if all skip), 1 any FAIL, 2 usage/environment error, or the
 # exit code from create_cache.py if cache setup fails.
 
 set -euo pipefail

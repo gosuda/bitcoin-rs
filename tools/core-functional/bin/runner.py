@@ -32,7 +32,8 @@ RPC/p2p ports for the rest of the parallel run. Interrupting cache creation
 stops the builder's process group and reaps the builder before staging
 cleanup. This does not cancel tests running in worker threads.
 
-Each invocation gets a new child under the results parent and only the cache is shared.
+Each invocation gets a new child under the results parent. Only invocations
+with identical node executable bytes share a chain cache.
 """
 
 import argparse
@@ -41,6 +42,7 @@ import concurrent.futures
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -93,6 +95,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--template", required=True, help="config.ini template to render")
     return parser.parse_args()
+
+
+def _node_sha256(binary: pathlib.Path) -> str:
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise OSError(f"BITCOIN_RS_BIN must name an executable file: {binary}")
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def render_config(template: pathlib.Path | str, dest: pathlib.Path | str, output_path: pathlib.Path | str) -> None:
@@ -205,7 +217,7 @@ def prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
     priming/publication only, not case execution, and is released before
     any test runs.
     """
-    lock_path = pathlib.Path(args.cache_dir).parent / "cache-create.lock"
+    lock_path = pathlib.Path(args.base_results_dir) / "cache-create.lock"
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+") as lock_file:
@@ -379,10 +391,16 @@ def publish_report(args: argparse.Namespace, env: dict[str, str], records: list[
         provenance = {}
         sys.stderr.write(f"runner: warning: could not read PROVENANCE file: {exc}\n")
     wall_secs = round(time.monotonic() - started, 1)
+    if counts["FAIL"] or error is not None:
+        status = "FAIL"
+    elif counts["PASS"]:
+        status = "PASS"
+    else:
+        status = "INCOMPLETE"
     report: dict[str, object] = {
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "attempt_id": attempt_dir.name,
-        "status": "FAIL" if counts["FAIL"] or error else "PASS",
+        "status": status,
         "error": error,
         "core_tag": provenance.get("core_tag"),
         "core_commit": provenance.get("core_commit"),
@@ -392,7 +410,7 @@ def publish_report(args: argparse.Namespace, env: dict[str, str], records: list[
         "config": str(config_path),
         "results_dir": str(attempt_dir),
         "base_results_dir": str(base_dir),
-        "shared_cache_dir": str(args.cache_dir),
+        "shared_cache_dir": str(args.cache_dir) if args.cache_dir is not None else None,
         "jobs": args.jobs,
         "timeout_secs": args.timeout,
         "wall_secs": wall_secs,
@@ -410,6 +428,7 @@ def publish_report(args: argparse.Namespace, env: dict[str, str], records: list[
     lines = [
         "# Core functional lane results",
         "",
+        f"- status: {status}",
         f"- generated: {report['generated_utc']}",
         f"- Core: {report['core_tag']} ({report['core_commit']}) from {report['core_source_repo']}",
         f"- node binary: `{report['bitcoin_rs_bin']}` via bin/bitcoind-wrapper",
@@ -451,7 +470,7 @@ def main() -> int:
     attempt_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"attempt-{stamp}-{os.getpid()}-", dir=base_dir))
     args.base_results_dir = str(base_dir)
     args.results_dir = str(attempt_dir)
-    args.cache_dir = base_dir / "cache"
+    args.cache_dir = None
     results_dir = attempt_dir
     config_path = results_dir / "config.ini"
     args.config = str(config_path)
@@ -463,13 +482,19 @@ def main() -> int:
 
     print(f"results dir : {results_dir}")
     print(f"attempt id  : {attempt_dir.name}")
-    print(f"shared cache: {args.cache_dir}")
     print(f"core tests  : {args.dest}")
     print(f"node binary : {env.get('BITCOIN_RS_BIN', '<unset>')}")
     print(f"wrapper     : {env.get('BITCOIND', '<unset>')}")
     print(f"tests={len(args.tests)} jobs={args.jobs} timeout={args.timeout}s", flush=True)
 
     try:
+        binary = env.get("BITCOIN_RS_BIN")
+        if not binary:
+            raise OSError("BITCOIN_RS_BIN is not set")
+        node_path = pathlib.Path(binary).absolute()
+        env["BITCOIN_RS_BIN"] = str(node_path)
+        args.cache_dir = base_dir / "cache" / _node_sha256(node_path)
+        print(f"shared cache: {args.cache_dir}", flush=True)
         render_config(args.template, pathlib.Path(args.dest).resolve(), config_path)
     except (OSError, UnicodeError) as exc:
         publish_report(args, env, [failure_record("setup", time.monotonic() - started, PrimeOutcome(PrimeStatus.FAILED, None, str(exc)))], started, error=f"setup failed: {exc}")
