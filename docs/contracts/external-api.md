@@ -108,7 +108,7 @@ The [service documentation](../silent-payments.md) specifies the index, RPC resu
 - With `blockhash`, it reads only that block.
 - Both forms take the request latch and poll it. Neither holds a blocking-quota slot (`API-34`).
 - The registry declares `Interruptible`.
-- `gettxout` and `gettxoutproof` answer Core `-32603` when the coin store cannot read or decode a coin row. They never answer `null` for that coin and never fall back to the txindex.
+- `gettxout` and `gettxoutproof` answer Core `-32603` when the coin store cannot read or decode a coin row. They never answer `null` for that coin and never fall back to the txindex. With `include_mempool` enabled (the default), `gettxout` waits for the chain transition and returns `-1` (`chain generation is odd; retry`) if the generation is still odd or changes during the read; callers can safely retry the same request.
 
 #### Authenticated management methods
 

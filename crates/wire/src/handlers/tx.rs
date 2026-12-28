@@ -247,8 +247,8 @@ std::thread_local! {
 fn arm_pool_capture_hook(hook: impl FnOnce() + 'static) {
     AFTER_POOL_CAPTURE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
+#[cfg(test)]
 fn release_pool_capture() {
-    #[cfg(test)]
     AFTER_POOL_CAPTURE.with(|slot| {
         if let Some(hook) = slot.borrow_mut().take() {
             hook();
@@ -267,87 +267,72 @@ pub(crate) fn gettxout(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
 
     let outpoint = OutPoint::new(txid, vout_u32);
 
-    if include_mempool {
-        let entry_generation = ctx
-            .mempool
-            .gateway
-            .stable_generation()
-            .ok_or_else(chain_generation_retry)?;
-        enum PoolAnswer {
-            Spent,
-            Pooled(Arc<Tx>, Hash256),
-            Absent,
-        }
-        let answer = {
-            let pool = ctx.mempool.gateway.read();
-            if pool.is_outpoint_spent(&outpoint) {
-                PoolAnswer::Spent
-            } else if let Some(entry) = pool.entry_by_txid(&txid) {
-                PoolAnswer::Pooled(Arc::clone(&entry.tx), ctx.chain.applied_hash())
-            } else {
-                PoolAnswer::Absent
-            }
-        };
-        release_pool_capture();
-        let generation_moved = || ctx.mempool.gateway.stable_generation() != Some(entry_generation);
-        match answer {
-            PoolAnswer::Spent => {
-                if generation_moved() {
-                    return Err(chain_generation_retry());
-                }
-                return Ok(Value::new_null());
-            }
-            PoolAnswer::Pooled(tx, best_block) => {
-                if let Ok(vout) = usize::try_from(vout_u32)
-                    && let Some(output) = tx.outputs.get(vout)
-                {
-                    if generation_moved() {
-                        return Err(chain_generation_retry());
-                    }
-                    return txout_typed(ctx, output, 0, false, best_block);
-                }
-            }
-            PoolAnswer::Absent => {}
-        }
-        let stable = ctx.chain.with_stable_chainstate(|| {
-            ctx.chain
-                .utxo
-                .get_entry(&outpoint)
-                .map(|live| live.map(|live| (live, ctx.chain.applied_view())))
-        })?;
-        if generation_moved() {
-            return Err(chain_generation_retry());
-        }
-        let Some((live, view)) = stable else {
-            return Ok(Value::new_null());
-        };
-        let confirmations = view.height().saturating_sub(live.height).saturating_add(1);
-        return txout_typed(
-            ctx,
-            &live.txout,
-            confirmations,
-            live.coinbase,
-            view.hash(ctx.chain.chain_network),
-        );
+    enum Snapshot {
+        Missing,
+        Pooled(Arc<Tx>, usize, Hash256),
+        Committed(bitcoin_rs_storage::utxo::UtxoCoin, AppliedView),
     }
 
-    let Some((live, view)) = ctx.chain.with_stable_chainstate(|| {
-        ctx.chain
-            .utxo
-            .get_entry(&outpoint)
-            .map(|live| live.map(|live| (live, ctx.chain.applied_view())))
-    })?
-    else {
-        return Ok(Value::new_null());
-    };
-    let confirmations = view.height().saturating_sub(live.height).saturating_add(1);
-    txout_typed(
-        ctx,
-        &live.txout,
-        confirmations,
-        live.coinbase,
-        view.hash(ctx.chain.chain_network),
-    )
+    let snapshot = ctx.chain.with_stable_chainstate(|| {
+        let committed = || -> Result<Snapshot, RpcError> {
+            Ok(match ctx.chain.utxo.get_entry(&outpoint)? {
+                Some(coin) => Snapshot::Committed(coin, ctx.chain.applied_view()),
+                None => Snapshot::Missing,
+            })
+        };
+        if !include_mempool {
+            return committed();
+        }
+
+        let gateway = &ctx.mempool.gateway;
+        let generation = gateway
+            .stable_generation()
+            .ok_or_else(chain_generation_retry)?;
+        let pool_answer = {
+            let pool = gateway.read();
+            if pool.is_outpoint_spent(&outpoint) {
+                Some(Snapshot::Missing)
+            } else if let Some(entry) = pool.entry_by_txid(&txid)
+                && let Ok(index) = usize::try_from(vout_u32)
+                && index < entry.tx.outputs.len()
+            {
+                Some(Snapshot::Pooled(
+                    Arc::clone(&entry.tx),
+                    index,
+                    ctx.chain.applied_hash(),
+                ))
+            } else {
+                None
+            }
+        };
+        #[cfg(test)]
+        release_pool_capture();
+        let answer = match pool_answer {
+            Some(answer) => answer,
+            None => committed()?,
+        };
+        if gateway.stable_generation() != Some(generation) {
+            return Err(chain_generation_retry());
+        }
+        Ok(answer)
+    })?;
+
+    match snapshot {
+        Snapshot::Missing => Ok(Value::new_null()),
+        Snapshot::Pooled(tx, index, best_block) => {
+            txout_typed(ctx, &tx.outputs[index], 0, false, best_block)
+        }
+        Snapshot::Committed(coin, view) => {
+            let confirmations = view.height().saturating_sub(coin.height).saturating_add(1);
+            txout_typed(
+                ctx,
+                &coin.txout,
+                confirmations,
+                coin.coinbase,
+                view.hash(ctx.chain.chain_network),
+            )
+        }
+    }
 }
 
 fn txout_typed(
