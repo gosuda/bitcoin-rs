@@ -34,6 +34,13 @@ MARKER_HASH = "aa" * 32
 FRESH_HASH = "bb" * 32
 COINBASE_TXID = "cc" * 32
 EXPECTED_MARKER = f"{MARKER_HASH}|{COINBASE_TXID}|{MARKER_ADDRESS}|5000000000"
+TXOUT = {
+    "bestblock": MARKER_HASH,
+    "confirmations": 1,
+    "coinbase": True,
+    "value": 50.0,
+    "scriptPubKey": {"address": MARKER_ADDRESS},
+}
 
 
 def block_json(height, block_hash, txid=COINBASE_TXID, address=MARKER_ADDRESS, value=50.0):
@@ -100,9 +107,12 @@ case "$cmd" in
         printf '%s' "$n" >"$FAKE_STATE/counter"
         printf 'cid-%s' "$n" >"$FAKE_STATE/current_cid"
         vol="$FAKE_STATE/volumes/${restore:-${project}_data}"
+        stage=mine
         if [ -n "$restore" ]; then
+          stage=restore
           [ -d "$vol" ] || exit 1
         else
+          if [ -f "$vol/data.txt" ]; then stage=restart; fi
           mkdir -p "$vol"
           case "${FAKE_COLLISION:-}" in
             unlabeled|foreign|conflict|inspect)
@@ -119,6 +129,10 @@ case "$cmd" in
           [ -f "$vol/CURRENT_SCHEMA" ] || printf '1\n' >"$vol/CURRENT_SCHEMA"
           [ -f "$vol/data.txt" ] || printf 'chain-data\n' >"$vol/data.txt"
           printf 'com.docker.compose.project=%s\n' "$project" >"$vol.labels"
+        fi
+        printf '%s' "$stage" >"$FAKE_STATE/stage"
+        if [ "$stage" = "${FAKE_LOSE_BLOCK_AT:-}" ]; then
+          rm -f "$vol/marker.json"
         fi
         printf '%s' "$vol" >"$FAKE_STATE/active_volume"
         ;;
@@ -250,7 +264,15 @@ case "$cmd" in
         tar -C "$vol_dir" -czf "$backup/data.tgz" .
         ;;
       *"tar --sort=name"*)
-        tar --sort=name -C "$vol_dir" -cf - . | sha256sum
+        cd "$vol_dir" || exit 1
+        if [[ "$vol" == *_restore-* ]]; then
+          export DIGEST_STAGE=restored
+        elif [ "$(cat "$FAKE_STATE/stage")" = restore ]; then
+          export DIGEST_STAGE=original_after
+        else
+          export DIGEST_STAGE=original_before
+        fi
+        "${@//\/data/.}"
         ;;
       *"tar -C /data -xzf"*)
         tar -C "$vol_dir" -xzf "$backup/data.tgz"
@@ -321,6 +343,15 @@ case "$payload" in
         ;;
     esac
     ;;
+  *'"method":"gettxout"'*)
+    if [[ "$payload" != *'"params":["__COINBASE_TXID__",0,false]'* ]] || [ "$height" != 1 ]; then
+      printf '{"result":null}'
+    elif [ "$(cat "$FAKE_STATE/stage")" = "${FAKE_TXOUT_AT:-}" ]; then
+      printf '%s' "$FAKE_TXOUT_REPLY"
+    else
+      printf '%s' '__TXOUT_REPLY__'
+    fi
+    ;;
   *'"method":"getblock"'*)
     hash=$(printf '%s' "$payload" | sed -n 's/.*"params":\["\([^"]*\)".*/\1/p')
     if [ "$hash" = "__MARKER_HASH__" ] && [ "$height" = "1" ]; then
@@ -351,6 +382,8 @@ class DeployCheckTest(unittest.TestCase):
         curl = (
             CURL_STUB.replace("__MARKER_HASH__", MARKER_HASH)
             .replace("__GENESIS_HASH__", GENESIS_HASH)
+            .replace("__COINBASE_TXID__", COINBASE_TXID)
+            .replace("__TXOUT_REPLY__", json.dumps({"result": TXOUT}))
             .replace("__MARKER_BLOCK__", block_json(1, MARKER_HASH))
             .replace("__GENESIS_BLOCK__", block_json(0, GENESIS_HASH))
         )
@@ -500,6 +533,112 @@ class DeployCheckTest(unittest.TestCase):
         remaining = sorted(p.name for p in (self.state / "volumes").iterdir())
         self.assertEqual(remaining, ["foreign_data"])
         self.assertEqual((foreign / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+
+    def test_compose_detects_marker_loss_at_each_reopen(self) -> None:
+        for stage, label in (
+            ("restart", "compose after clean stop/start"),
+            ("restore", "compose after archive restore"),
+        ):
+            with self.subTest(stage=stage):
+                result = self.run_compose_stage({"FAKE_LOSE_BLOCK_AT": stage})
+                self.assertIn(f"compose: marker {EXPECTED_MARKER}", result.stdout)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr)
+                self.assertEqual(list((self.state / "volumes").iterdir()), [])
+
+    def test_compose_requires_unspent_coin_even_when_block_survives(self) -> None:
+        for stage, label, reply in (
+            ("mine", None, {}),
+            ("mine", None, {"result": {**TXOUT, "confirmations": True}}),
+            ("restart", "compose after clean stop/start", {"result": None}),
+            ("restore", "compose after archive restore", {"result": None}),
+            ("restore", "compose after archive restore", {"result": {**TXOUT, "value": 49.0}}),
+        ):
+            with self.subTest(stage=stage, reply=reply):
+                result = self.run_compose_stage(
+                    {"FAKE_TXOUT_AT": stage, "FAKE_TXOUT_REPLY": json.dumps(reply)}
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("gettxout", result.stderr)
+                self.assertIn(COINBASE_TXID, result.stderr)
+                if label is None:
+                    self.assertNotIn("compose: marker", result.stdout)
+                else:
+                    self.assertIn(f"compose: marker {EXPECTED_MARKER}", result.stdout)
+                    self.assertIn(label, result.stderr)
+
+    def test_compose_rejects_failed_tar_even_with_matching_digest(self) -> None:
+        tar = shutil.which("tar")
+        if tar is None:
+            self.fail("tar is required for the archive fixture")
+        self._write_exe(
+            "tar",
+            f'#!/usr/bin/env bash\n{shlex.quote(tar)} "$@" || exit $?\n'
+            'if [ "${DIGEST_STAGE:-}" = "$FAIL_DIGEST_AT" ]; then\n'
+            '  echo "tar failed at $DIGEST_STAGE" >&2\n'
+            '  exit 42\n'
+            'fi\n',
+        )
+        for stage in ("original_before", "restored", "original_after"):
+            with self.subTest(stage=stage):
+                result = self.run_compose_stage({"FAIL_DIGEST_AT": stage})
+                self.assertIn(f"tar failed at {stage}", result.stderr)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(list((self.state / "volumes").iterdir()), [])
+
+    def test_kind_interrupt_during_create_deletes_only_reserved_cluster(self) -> None:
+        self._write_exe("kubectl", "#!/bin/sh\nexit 1\n")
+        self._write_exe(
+            "kind",
+            r"""#!/usr/bin/env bash
+printf 'kind %s\n' "$*" >>"$FAKE_STATE/calls.log"
+case "$1 $2" in
+  "get clusters")
+    case "$FAKE_KIND" in
+      collision) echo "$cluster" ;;
+      unavailable) exit 1 ;;
+      interrupt|wait_timeout) echo another-cluster ;;
+    esac
+    ;;
+  "create cluster")
+    printf '%s' "$4" >"$FAKE_STATE/partial_cluster"
+    if [ "$FAKE_KIND" = wait_timeout ]; then exit 1; fi
+    kill -TERM "$PPID"
+    exit 143
+    ;;
+  "delete cluster")
+    [ "$(cat "$FAKE_STATE/partial_cluster")" = "$4" ] || exit 1
+    rm "$FAKE_STATE/partial_cluster"
+    ;;
+  *) exit 1 ;;
+esac
+""",
+        )
+        for mode in ("collision", "unavailable", "wait_timeout", "interrupt"):
+            with self.subTest(mode=mode):
+                (self.state / "calls.log").write_text("", encoding="utf-8")
+                result = self.sourced(
+                    "export cluster; kind_stage test-image",
+                    {"FAKE_KIND": mode},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                calls = self.calls_log()
+                self.assertIn("kind get clusters", calls)
+                if mode in ("interrupt", "wait_timeout"):
+                    self.assertFalse((self.state / "partial_cluster").exists())
+                    create = re.search(
+                        r"kind create cluster --name (bitcoin-rs-check-[0-9a-f]+) ", calls
+                    )
+                    if create is None:
+                        self.fail(f"no test cluster created:\n{calls}")
+                    name = create.group(1)
+                    self.assertEqual(
+                        [line for line in calls.splitlines() if line.startswith("kind delete")],
+                        [f"kind delete cluster --name {name}"],
+                    )
+                else:
+                    self.assertNotIn("kind create", calls)
+                    self.assertNotIn("kind delete", calls)
 
     def test_compose_collision_preserves_unproven_volume(self) -> None:
         for collision in ("unlabeled", "foreign", "conflict", "inspect", "restore"):

@@ -89,7 +89,7 @@ if isinstance(height, bool) or not isinstance(height, int) or height < 1:
     sys.exit(1)
 if not isinstance(block_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", block_hash):
     sys.exit(1)
-if not isinstance(txid, str) or not txid:
+if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{64}", txid):
     sys.exit(1)
 if not isinstance(address, str) or not address:
     sys.exit(1)
@@ -115,10 +115,39 @@ rpc_scalar() {
 }
 
 capture_chain_marker() {
-  local transport="$1" hash block
-  hash="$(rpc_scalar "$transport" "$(rpc_request getbestblockhash)")"
-  block="$("$transport" "$(rpc_request_params getblock "[\"$hash\",2]")")"
-  printf '%s' "$block" | marker_from_block_json
+  local transport="$1" hash="${2:-}" marker block_hash txid coin_address value_sats
+  if [ -z "$hash" ]; then
+    hash="$(rpc_scalar "$transport" "$(rpc_request getbestblockhash)")" || fail "cannot read chain tip"
+  fi
+  marker="$("$transport" "$(rpc_request_params getblock "[\"$hash\",2]")" | marker_from_block_json)" ||
+    fail "cannot read marker block $hash"
+  IFS='|' read -r block_hash txid coin_address value_sats <<<"$marker"
+  [ "$block_hash" = "$hash" ] || fail "marker block hash differs from $hash"
+  "$transport" "$(rpc_request_params gettxout "[\"$txid\",0,false]")" |
+    python3 -c '
+import json, sys
+from decimal import Decimal
+
+block_hash, address, sats = sys.argv[1:]
+try:
+    reply = json.load(sys.stdin, parse_float=Decimal)
+except ValueError:
+    sys.exit(1)
+if not isinstance(reply, dict) or reply.get("error") is not None:
+    sys.exit(1)
+coin = reply.get("result")
+if not isinstance(coin, dict):
+    sys.exit(1)
+script = coin.get("scriptPubKey")
+confirmations = coin.get("confirmations")
+value = coin.get("value")
+if (coin.get("bestblock") != block_hash or coin.get("coinbase") is not True
+        or type(confirmations) is not int or confirmations != 1
+        or not isinstance(script, dict) or script.get("address") != address
+        or type(value) not in (int, Decimal) or value != Decimal(sats).scaleb(-8)):
+    sys.exit(1)
+' "$hash" "$coin_address" "$value_sats" || fail "gettxout $txid:0: missing, spent or inconsistent coinbase output"
+  printf '%s\n' "$marker"
 }
 
 mine_chain_marker() {
@@ -130,14 +159,17 @@ mine_chain_marker() {
   if [ -z "$hash" ] || [ "$hash" = "$genesis" ]; then
     fail "mining did not advance beyond genesis"
   fi
-  marker="$("$transport" "$(rpc_request_params getblock "[\"$hash\",2]")" | marker_from_block_json)"
+  marker="$(capture_chain_marker "$transport" "$hash")" || return 1
   [ "$(printf '%s' "$marker" | cut -d'|' -f3)" = "$marker_address" ] || fail "mined marker address differs: $marker"
   printf '%s\n' "$marker"
 }
 
 volume_digest() {
-  docker run --rm -v "$1:/data:ro" "$helper_image" \
-    sh -c 'tar --sort=name -C /data -cf - . | sha256sum' | awk '{print $1}'
+  local digest
+  digest="$(docker run --rm -v "$1:/data:ro" "$helper_image" \
+    bash -o pipefail -c 'tar --sort=name -C /data -cf - . | sha256sum')" ||
+    fail "cannot digest volume $1"
+  printf '%s\n' "${digest%% *}"
 }
 
 volume_is_owned() {
@@ -395,10 +427,10 @@ wait_healthy() {
 }
 
 kind_stage() {
-  local release=check sts password uid out marker suffix
+  local release=check sts password uid out marker suffix clusters existing
   image="$1"
   dir="$(mktemp -d)"
-  cluster_created=0
+  delete_cluster=0
   suffix="$(random_secret | cut -c1-16)"
   cluster="bitcoin-rs-check-$suffix"
   ns="bitcoin-rs-check-$suffix"
@@ -415,7 +447,7 @@ kind_stage() {
       kubectl -n "$ns" get pods,pvc,events >&2 2>/dev/null || true
       kubectl -n "$ns" logs "$pod" --tail 50 >&2 2>/dev/null || true
     fi
-    if [ "${cluster_created:-0}" = "1" ]; then
+    if [ "${delete_cluster:-0}" = "1" ]; then
       kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
     fi
     [ -d "${dir:-/nonexistent}" ] && rm -rf -- "${dir:?mktemp dir unset}" || true
@@ -423,8 +455,14 @@ kind_stage() {
   trap 'cleanup_kind $?' EXIT
 
   step "kind: create cluster and load $image"
+  clusters="$(kind get clusters)" || fail "cannot list existing kind clusters"
+  while IFS= read -r existing; do
+    [ "$existing" != "$cluster" ] || fail "kind cluster $cluster already exists"
+  done <<<"$clusters"
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  delete_cluster=1
   kind create cluster --name "$cluster" --wait 180s
-  cluster_created=1
   kind load docker-image "$image" --name "$cluster"
   kubectl create namespace "$ns"
   kubectl -n "$ns" create secret generic bitcoin-rs-rpc \
