@@ -516,6 +516,7 @@ mod tests {
         Ok(current.generation)
     }
 
+    // RCV-10
     #[test]
     fn image_directory_sync_failure_preserves_published_current() -> TestResult {
         let dir = tempdir()?;
