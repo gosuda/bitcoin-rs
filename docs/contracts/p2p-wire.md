@@ -459,10 +459,11 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 ### `P2P-09`: Block-body service eligibility
 
-- **Owner**: `statically_fanout_eligible` (`download_window.rs`) determines service eligibility for automatic block-body requests.
-- Automatic request, fan-out, prefix-probe, and cold-front-hedge paths read it.
+- **Owner**: `download_window/policy.rs` defines service eligibility for automatic block-body requests.
+- Automatic requests use `serves_requested_height`. For fan-out and prefix probes, `statically_fanout_eligible` also excludes inbound peers.
+- The `BlockDownloadPolicy` contains the node IBD latch, the requested height, and the optional active-chain height that the peer demonstrated.
+- The cold-front hedge uses `classify_body_source` with the peer's effective height, the active front height, and the node IBD latch.
 - None of these paths re-derives a witness rule.
-- It consumes a `BlockDownloadPolicy` (node IBD latch plus requested height).
 - During initial block download only `NODE_NETWORK` qualifies (`net_processing.cpp`).
 - Afterward a peer without it qualifies only inside the last 288 blocks of its demonstrated chain (`NODE_NETWORK_LIMITED_MIN_BLOCKS`).
 - A peer below the requested height never qualifies.
