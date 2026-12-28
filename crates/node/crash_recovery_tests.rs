@@ -1585,8 +1585,8 @@ fn an_invalid_script_inside_an_open_epoch_fails_and_lands_where_core_does() -> R
 }
 
 use bitcoin_rs_index::{
-    BasicFilter, CapabilityState, DerivedIndexInfo, ScriptHash, ScriptHistoryRecord,
-    ScriptIndexRecord, TransactionBlock, TxQueryError,
+    BasicFilter, CapabilityState, DerivedIndexInfo, IndexCapability, IndexWatermark, Indexer,
+    ScriptHash, ScriptHistoryRecord, ScriptIndexRecord, TransactionBlock, TxQueryError,
 };
 
 const INDEX_READY_BUDGET: Duration = Duration::from_secs(120);
@@ -1673,7 +1673,7 @@ fn run_index_commit_worker(state: &mut NodeState, data_dir: &Path, scenario: &st
     let mut chain = index_chain()?;
     let spend = chain
         .pop()
-        .expect("index fixture ends with the first spend");
+        .ok_or_else(|| TestError::message("index fixture ends with the first spend"))?;
     let height = u32::try_from(chain.len() + 1)?;
     for block in std::iter::once(Network::Regtest.genesis_block()).chain(chain) {
         state.apply_block(&bitcoin_rs_consensus::primitives::BlockImage::from_local(
@@ -1694,6 +1694,34 @@ fn run_index_commit_worker(state: &mut NodeState, data_dir: &Path, scenario: &st
     Err(TestError::message(
         "the index commit returned instead of holding for the kill",
     ))
+}
+
+fn persisted_tx_lookup(data_dir: &Path) -> Result<Option<IndexWatermark>> {
+    fn read(store: impl KvStore) -> Result<Option<IndexWatermark>> {
+        let watermark = Indexer::new(std::sync::Arc::new(store))
+            .capability_watermark(IndexCapability::TxLookup)
+            .map_err(bitcoin_rs_index::runtime::DerivedIndexWorkerError::from)?;
+        Ok(watermark)
+    }
+
+    let dir = data_dir.join("txindex");
+    match test_config(data_dir.to_path_buf()).storage.backend {
+        StorageBackend::RocksDb => read(bitcoin_rs_storage::RocksDbStore::open_with_cache(dir, 0)?),
+        #[cfg(feature = "surrealkv")]
+        StorageBackend::SurrealKv => {
+            read(bitcoin_rs_storage::SurrealKvStore::open_with_cache(dir, 0)?)
+        }
+        #[cfg(not(feature = "surrealkv"))]
+        StorageBackend::SurrealKv => Err(TestError::message(
+            "surrealkv is not compiled into this test binary",
+        )),
+        #[cfg(feature = "mdbx")]
+        StorageBackend::Mdbx => read(bitcoin_rs_storage::MdbxStore::open_with_cache(dir, 0)?),
+        #[cfg(not(feature = "mdbx"))]
+        StorageBackend::Mdbx => Err(TestError::message(
+            "mdbx is not compiled into this test binary",
+        )),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1755,7 +1783,7 @@ fn assert_index_unavailable(
         .ok_or_else(|| TestError::message("txindex query must exist"))?;
     assert!(
         matches!(index.transaction(&probe), Err(TxQueryError::Unavailable(_))),
-        "txindex must answer unavailable before catch-up, not an empty miss"
+        "txindex must answer unavailable before the index opens, not an empty miss"
     );
     let scripts = state
         .script_index_query()
@@ -1765,7 +1793,7 @@ fn assert_index_unavailable(
             scripts.history_page(*spend_script, None, 100),
             Err(TxQueryError::Unavailable(_))
         ),
-        "script history must answer unavailable before catch-up, not an empty page"
+        "script history must answer unavailable before the index opens, not an empty page"
     );
     let filters_query = state
         .compact_filter_query()
@@ -1775,17 +1803,17 @@ fn assert_index_unavailable(
             filters_query.block_filter(Hash256::from(tip.block_hash())),
             Err(TxQueryError::Unavailable(_))
         ),
-        "compact filters must answer unavailable before catch-up, not an empty miss"
+        "compact filters must answer unavailable before the index opens, not an empty miss"
     );
     match filters_query.filter_index_info() {
         Ok(info) => assert!(
             !info.synced,
-            "filter index must not claim synced before catch-up"
+            "filter index must not claim synced before the index opens"
         ),
         Err(TxQueryError::Unavailable(_)) => {}
         Err(error) => {
             return Err(TestError::message(format!(
-                "filter index info before catch-up must be unavailable, not {error}"
+                "filter index info before the index opens must be unavailable or unsynced, not {error}"
             )));
         }
     }
@@ -1796,14 +1824,24 @@ fn assert_index_unavailable(
 #[test]
 fn sigkill_around_a_durable_commit_replays_bodies_and_resumes_derived_indexes() -> Result<()> {
     let chain = index_chain()?;
+    let prefix_height = chain.len() - 1;
+    let before_spend = IndexWatermark {
+        height: u32::try_from(prefix_height)?,
+        hash: *chain[prefix_height - 1].block_hash().as_bytes(),
+    };
     let spend_script = ScriptHash::from_script_bytes(&[0x51]);
     for (scenario, allowed_height) in [
-        ("index-before-commit", chain.len() - 1),
+        ("index-before-commit", prefix_height),
         ("index-after-commit", chain.len()),
     ] {
         let temp = tempfile::tempdir()?;
         let data_dir = temp.path().join(format!("{scenario}-node"));
         spawn_and_kill_worker(scenario, &data_dir, Duration::from_secs(120), None)?;
+        assert_eq!(
+            persisted_tx_lookup(&data_dir)?,
+            Some(before_spend),
+            "{scenario}: persisted TxLookup must end at the block before the spend"
+        );
         let allowed_height_u32 = u32::try_from(allowed_height)?;
         let allowed_tip = Hash256::from(chain[allowed_height - 1].block_hash());
         let oracle_dir = temp.path().join("oracle-node");
@@ -1865,7 +1903,7 @@ fn sigkill_around_a_durable_commit_replays_bodies_and_resumes_derived_indexes() 
                 "{scenario}: the applied spend must leave a restorable undo record"
             );
         }
-        let restart_answers = |context: &str| -> Result<IndexAnswers> {
+        let restart_answers = |context: &str, expected: IndexWatermark| -> Result<IndexAnswers> {
             let mut resumed = NodeState::open(index_test_config(data_dir.clone()), None)?;
             let tip = resumed
                 .chainstate()
@@ -1888,16 +1926,27 @@ fn sigkill_around_a_durable_commit_replays_bodies_and_resumes_derived_indexes() 
             )?;
             assert_eq!(undo, oracle_undo, "{context}: restarted referenced undo");
             assert_index_unavailable(&resumed, &chain, allowed_height, &spend_script)?;
+            assert_eq!(
+                persisted_tx_lookup(&data_dir)?,
+                Some(expected),
+                "{context}: opening the node must preserve the saved TxLookup frontier"
+            );
             resumed.start_index_workers()?;
             wait_for_index_ready(&resumed, context)?;
             capture_index_answers(&resumed, &chain, allowed_height, &spend_script)
         };
-        let first = restart_answers(&format!("{scenario} first restart"))?;
+        let first = restart_answers(&format!("{scenario} first restart"), before_spend)?;
         assert_eq!(
             first, oracle_answers,
             "{scenario}: derived indexes after catch-up equal the clean replay"
         );
-        let second = restart_answers(&format!("{scenario} second restart"))?;
+        let second = restart_answers(
+            &format!("{scenario} second restart"),
+            IndexWatermark {
+                height: allowed_height_u32,
+                hash: *chain[allowed_height - 1].block_hash().as_bytes(),
+            },
+        )?;
         assert_eq!(
             second, oracle_answers,
             "{scenario}: derived indexes survive a second restart unchanged"
