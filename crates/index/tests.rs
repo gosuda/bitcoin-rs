@@ -11865,11 +11865,13 @@ mod segment_recovery {
         Ok(snapshot.iter_prefix(cf, prefix)?.count())
     }
 
+    type GenerationRows = Vec<(Vec<u8>, Vec<u8>)>;
+
     fn generation_rows(
         store: &RocksDbStore,
         cf: ColumnFamily,
         gen_id: u64,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, TestError> {
+    ) -> Result<GenerationRows, TestError> {
         let snapshot = store.snapshot()?;
         let prefix = gen_id.to_be_bytes();
         let rows = snapshot
@@ -11972,17 +11974,16 @@ mod segment_recovery {
         candidate.txs[1].inputs[0].txid = [0xE3; 32];
         candidate.txs[1].inputs[0].height = 2;
 
+        type SealFixture = (
+            TempDir,
+            TempDir,
+            RocksDbStore,
+            Vec<(ColumnFamily, [u8; 32])>,
+        );
+
         let setup = |earlier: &[CommittedBlock],
                      candidate: &CommittedBlock|
-         -> Result<
-            (
-                TempDir,
-                TempDir,
-                RocksDbStore,
-                Vec<(ColumnFamily, [u8; 32])>,
-            ),
-            TestError,
-        > {
+         -> Result<SealFixture, TestError> {
             let dir = tempdir()?;
             let scratch = tempdir()?;
             let store = RocksDbStore::open(dir.path())?;

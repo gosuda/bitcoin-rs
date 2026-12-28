@@ -2672,10 +2672,12 @@ mod rollback_retire_tests {
         }
     }
 
+    type SpendRow = (u32, Vec<(u32, u32)>);
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct FrontierOracle {
         history: Vec<(u32, [u8; 32], u32, u32, u8)>,
-        spends: Vec<Vec<(u32, Vec<(u32, u32)>)>>,
+        spends: Vec<Vec<SpendRow>>,
         filters: Vec<Option<crate::BasicFilter>>,
     }
 
@@ -2959,12 +2961,12 @@ mod rollback_retire_tests {
                     .with_seal_scratch(scratch.path().to_path_buf());
                 ownership.assert_durable(&reopened, &blocks, &pre_oracle)?;
                 if generation == 3 {
-                    for height in trigger_height..blocks.len() {
+                    for (height, block) in blocks.iter().enumerate().skip(trigger_height) {
                         commit_frontier_block(
                             &mut reopened,
                             caps,
                             u32::try_from(height)?,
-                            &blocks[height],
+                            block,
                             &coins,
                         )?;
                     }
