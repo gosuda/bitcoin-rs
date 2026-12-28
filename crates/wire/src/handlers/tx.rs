@@ -2092,6 +2092,7 @@ mod tests {
         );
     }
 
+    // QRY-02
     #[test]
     fn getrawtransaction_never_attaches_view_confirmations_to_another_block_at_the_same_height() {
         let active = fixture_genesis();
@@ -2148,7 +2149,11 @@ mod tests {
 
         let result = getrawtransaction(&ctx, &json!([txid.to_string(), 2]));
         assert!(
-            matches!(result, Err(RpcError::Misc(_))),
+            matches!(
+                &result,
+                Err(RpcError::Misc(message))
+                    if message == "transaction block changed during the query; retry"
+            ),
             "verbosity 2 must not attach another block's spends: {result:?}"
         );
 

@@ -244,6 +244,12 @@ pub struct TransactionBlock {
 pub trait DerivedIndexQuery: Send + Sync {
     fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError>;
     fn outpoint_value(&self, outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError>;
+
+    /// Verbose `getrawtransaction` calls this first to get the transaction and
+    /// its block identity in one lookup. The default returns `Ok(None)` for
+    /// adapters without location data, so the caller falls back to [`Self::transaction`].
+    /// On indexes where both methods use the same lookup, a verbose miss costs
+    /// two lookups.
     fn transaction_block(
         &self,
         txid: &Txid,
