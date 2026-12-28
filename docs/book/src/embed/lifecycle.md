@@ -41,7 +41,7 @@ RPC listeners bind, and the node records the real bound address with its surface
 
 The record lives in `NodeServices::rpc_addresses` and is filled from `TcpListener::local_addr`, so binding `127.0.0.1:0` yields the kernel-assigned port. The accessor on `NodeServices` is crate-private and compiled for tests only. The public `Node` has no address accessor.
 
-An external embedder that binds `:0` therefore cannot read the port back from the public API. Choose a known free port, or install a tracing subscriber and parse the `rpc listener bound` event. The test harness reaches the crate-private accessor because it lives inside the crate.
+Choose a known free port, or, if you bind to `:0`, install a logger compatible with the `log` crate before calling `Node::start`. Read the structured `addr` field of the `rpc listener bound` record at `INFO` level. A `tracing` subscriber alone does not receive `log` records. The test harness reaches the crate-private accessor because it lives inside the crate.
 
 The P2P listener logs its configured address, not the bound one. A run with `--p2p-listen 127.0.0.1:0` prints `addr=127.0.0.1:0`, so that log line does not tell you which port the kernel chose.
 
