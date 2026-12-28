@@ -1733,27 +1733,26 @@ mod tests {
 
     // SYNC-04
     #[test]
-    fn expiring_another_owner_preserves_healthy_ownership_and_staged_successor() -> TestResult {
-        struct Snapshot {
-            healthy_owned: bool,
-            other_owned: bool,
-            staged_len: usize,
-            tip_hash: Option<Hash256>,
-            successor_requests: usize,
-            healthy_connected: bool,
-            healthy_cooling_down: bool,
-            tail_requested_from_owner: bool,
-            tail_owner_is_other: bool,
-            tail_owner_is_live_replacement: bool,
+    fn timeout_or_disconnect_preserves_healthy_ownership_and_staged_successor() -> TestResult {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum OtherOwner {
+            Retained,
+            TimedOut,
+            Disconnected,
         }
-        let run = |expire_other: bool| -> Result<Snapshot, TestError> {
+
+        let run = |event: OtherOwner| -> Result<Hash256, TestError> {
             let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(3)?;
-            sync.install_budget(super::SyncBudget {
-                max_pending_blocks: 8,
-                max_peer_inflight: 2,
-                getdata_batch_limit: 2,
-                ..super::default_sync_budget(Network::Regtest)
-            });
+            let timeout = Duration::from_secs(30);
+            sync.install_budget(
+                super::SyncBudget {
+                    max_pending_blocks: 8,
+                    max_peer_inflight: 2,
+                    getdata_batch_limit: 2,
+                    ..super::default_sync_budget(Network::Regtest)
+                }
+                .with_pending_timeout_override(timeout),
+            );
             let healthy_addr = test_addr(9_830, 0)?;
             let other_addr = test_addr(9_830, 1)?;
             let spare_addr = test_addr(9_830, 2)?;
@@ -1766,11 +1765,17 @@ mod tests {
             sync.chain.bootstrap_genesis();
             let hash = |index: usize| Hash256::from(blocks[index].block_hash());
             assert_eq!(
-                sync.fetch_block_from_peer(hash(0), healthy.connection_id().get()),
+                sync.fetch_block_from_peer(hash(2), other.connection_id().get()),
                 Ok(())
             );
+            if event == OtherOwner::TimedOut {
+                sync.scheduler
+                    .lock()
+                    .window
+                    .backdate_stall_for_test(timeout);
+            }
             assert_eq!(
-                sync.fetch_block_from_peer(hash(2), other.connection_id().get()),
+                sync.fetch_block_from_peer(hash(0), healthy.connection_id().get()),
                 Ok(())
             );
             assert_eq!(
@@ -1785,96 +1790,120 @@ mod tests {
             blocks_tx.send(bitcoin_rs_p2p::InboundBlock::from_local(blocks[1].clone()))?;
             sync.drain_inbound_blocks();
             assert!(sync.scheduler.lock().stager.contains(&hash(1)));
-            if expire_other {
+            if event == OtherOwner::Disconnected {
                 assert!(peers.disconnect_source(other));
                 sync.reconcile_peer_sessions();
             }
-            let healthy_owned = sync.owns_body_fetch(healthy, hash(0));
-            let other_owned = sync.owns_body_fetch(other, hash(2));
-            let staged_len = sync.scheduler.lock().stager.received_len();
+            let assert_healthy = || {
+                assert!(peers.is_current(healthy), "{event:?}");
+                let scheduler = sync.scheduler.lock();
+                let now = Instant::now();
+                assert!(
+                    !scheduler.window.peer_in_staller_cooldown(healthy, now),
+                    "{event:?}"
+                );
+                assert_eq!(
+                    scheduler.window.peer_priority_key(healthy, now).0,
+                    0,
+                    "{event:?}"
+                );
+            };
+            let assert_paused = || {
+                assert_healthy();
+                assert!(sync.owns_body_fetch(healthy, hash(0)), "{event:?}");
+                let scheduler = sync.scheduler.lock();
+                assert_eq!(
+                    scheduler.window.pending_owner(&hash(0)),
+                    Some(healthy),
+                    "{event:?}"
+                );
+                assert!(scheduler.stager.contains(&hash(1)), "{event:?}");
+                assert_eq!(scheduler.stager.received_len(), 1, "{event:?}");
+                assert_eq!(scheduler.window.pending_owner(&hash(1)), None, "{event:?}");
+            };
+
+            sync.tick();
+            assert_paused();
+            let owner = sync
+                .scheduler
+                .lock()
+                .window
+                .pending_owner(&hash(2))
+                .ok_or("the tail must have a live owner before the front is delivered")?;
+            assert!(peers.is_current(owner), "{event:?}");
+            assert_eq!(
+                sync.owns_body_fetch(other, hash(2)),
+                event == OtherOwner::Retained
+            );
+            if event == OtherOwner::Retained {
+                assert_eq!(owner, other);
+            } else {
+                assert!(owner == healthy || owner == spare, "{event:?}");
+            }
+            let tail_hash = blocks[2].block_hash();
+            for (source, rx) in [
+                (healthy, &healthy_rx),
+                (other, &other_rx),
+                (spare, &spare_rx),
+            ] {
+                let requested = witness_block_inventory(drain_getdata_items(rx))?;
+                let expected =
+                    (event != OtherOwner::Retained && source == owner).then_some(tail_hash);
+                assert_eq!(
+                    requested.as_slice(),
+                    expected.as_slice(),
+                    "{event:?}: {source:?}"
+                );
+            }
+
+            sync.tick();
+            assert_paused();
+            assert_eq!(peers.is_current(other), event == OtherOwner::Retained);
+            {
+                let scheduler = sync.scheduler.lock();
+                let now = Instant::now();
+                assert_eq!(
+                    scheduler.window.pending_owner(&hash(2)),
+                    Some(owner),
+                    "{event:?}"
+                );
+                assert_eq!(
+                    scheduler.window.peer_in_staller_cooldown(other, now),
+                    event == OtherOwner::TimedOut,
+                    "{event:?}"
+                );
+                assert_eq!(
+                    scheduler.window.peer_priority_key(other, now).0,
+                    u32::from(event == OtherOwner::TimedOut),
+                    "{event:?}"
+                );
+            }
             let mut front = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
             front.source = Some(healthy);
             blocks_tx.send(front)?;
             sync.drain_inbound_blocks();
             assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(2));
             sync.tick();
-            let healthy_items = drain_getdata_items(&healthy_rx);
-            let other_items = drain_getdata_items(&other_rx);
-            let spare_items = drain_getdata_items(&spare_rx);
-            let successor_requests = healthy_items
-                .iter()
-                .chain(other_items.iter())
-                .chain(spare_items.iter())
-                .filter(|item| {
-                    **item
-                        == Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(
-                            *blocks[1].block_hash().as_bytes(),
-                        ))
-                })
-                .count();
-            let tail_inv = Inventory::WitnessBlock(bitcoin::BlockHash::from_byte_array(
-                *blocks[2].block_hash().as_bytes(),
-            ));
-            let owner2 = sync.scheduler.lock().window.pending_owner(&hash(2));
-            let tail_requested_from_owner = match owner2 {
-                Some(owner) if owner == healthy => healthy_items
-                    .iter()
-                    .filter(|item| **item == tail_inv)
-                    .count(),
-                Some(owner) if owner == spare => {
-                    spare_items.iter().filter(|item| **item == tail_inv).count()
-                }
-                Some(owner) if owner == other => {
-                    other_items.iter().filter(|item| **item == tail_inv).count()
-                }
-                _ => 0,
-            } > 0;
-            let tail_owner_is_other = owner2 == Some(other);
-            let tail_owner_is_live_replacement = owner2.is_some_and(|owner| {
-                (owner == healthy || owner == spare) && peers.is_current(owner)
-            });
-            let deliver_source = owner2.ok_or(
-                "the scheduler must reassign the abandoned hash to a live peer before delivery",
-            )?;
+            for rx in [&healthy_rx, &other_rx, &spare_rx] {
+                assert!(
+                    drain_getdata_items(rx).is_empty(),
+                    "{event:?}: duplicate request"
+                );
+            }
+            assert!(sync.owns_body_fetch(owner, hash(2)), "{event:?}");
             let mut tail = bitcoin_rs_p2p::InboundBlock::from_local(blocks[2].clone());
-            tail.source = Some(deliver_source);
+            tail.source = Some(owner);
             blocks_tx.send(tail)?;
             sync.drain_inbound_blocks();
-            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(3));
-            assert_eq!(applied_tip.load_full().map(|tip| tip.hash), Some(hash(2)));
-            Ok(Snapshot {
-                healthy_owned,
-                other_owned,
-                staged_len,
-                tip_hash: applied_tip.load_full().map(|tip| tip.hash),
-                successor_requests,
-                healthy_connected: peers.is_connected(healthy_addr),
-                healthy_cooling_down: sync
-                    .scheduler
-                    .lock()
-                    .window
-                    .peer_in_staller_cooldown(healthy, Instant::now()),
-                tail_requested_from_owner,
-                tail_owner_is_other,
-                tail_owner_is_live_replacement,
-            })
+            let tip = applied_tip.load_full().ok_or("missing applied tip")?;
+            assert_eq!(tip.height, 3);
+            assert_eq!(tip.hash, hash(2));
+            assert_healthy();
+            Ok(tip.hash)
         };
-        let control = run(false)?;
-        let expired = run(true)?;
-        assert!(control.healthy_owned && expired.healthy_owned);
-        assert!(control.other_owned && !expired.other_owned);
-        assert_eq!(control.staged_len, expired.staged_len);
-        assert_eq!(control.staged_len, 1);
-        assert_eq!(control.tip_hash, expired.tip_hash);
-        assert!(control.tip_hash.is_some());
-        assert_eq!(control.successor_requests, 0);
-        assert_eq!(expired.successor_requests, 0);
-        assert!(control.tail_owner_is_other && !expired.tail_owner_is_other);
-        assert!(!control.tail_owner_is_live_replacement);
-        assert!(expired.tail_owner_is_live_replacement);
-        assert!(!control.tail_requested_from_owner && expired.tail_requested_from_owner);
-        assert!(control.healthy_connected && expired.healthy_connected);
-        assert!(!control.healthy_cooling_down && !expired.healthy_cooling_down);
+        let control = run(OtherOwner::Retained)?;
+        assert_eq!(run(OtherOwner::TimedOut)?, control);
+        assert_eq!(run(OtherOwner::Disconnected)?, control);
         Ok(())
     }
 
