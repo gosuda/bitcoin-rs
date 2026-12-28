@@ -9367,12 +9367,14 @@ mod recovery_tests {
         let a4 = chain.applied_tip_snapshot().expect("original tip");
         h.settle(&mut None);
         h.assert_at(&a4);
+        let body_source: Arc<dyn BlockBodySource> =
+            Arc::new(FixtureBodySource(Arc::clone(&f.bodies)));
         let engine = Arc::new(DerivedIndexQueryEngine::new(
             Arc::clone(&h.runtime),
             Arc::new(crate::Indexer::new(Arc::clone(&h.store))),
             BlockTreeReader::new(Arc::clone(&f.tree)),
             TipReader::new(Arc::clone(&h.applied_tip)),
-            Some(Arc::new(FixtureBodySource(Arc::clone(&f.bodies))) as Arc<dyn BlockBodySource>),
+            Some(body_source),
             QueryEngineLive {
                 enabled: IndexCapabilities::HISTORICAL,
                 generation: Arc::new(Generation::new(1)),
