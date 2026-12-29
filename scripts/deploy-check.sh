@@ -15,7 +15,7 @@ kubeconform_version=1.33.0
 clean_exit='bitcoin-rs node exited cleanly'
 booting='bitcoin-rs node booting'
 helper_image='debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
-restored='restored chainstate checkpoint'
+marker_address='bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080'
 
 step() { echo "==> $*"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
@@ -37,7 +37,173 @@ wait_for_log_text() {
 }
 
 rpc_request() {
-  printf '{"jsonrpc":"1.0","id":"deploy-check","method":"%s","params":[]}' "$1"
+  rpc_request_params "$1" '[]'
+}
+
+rpc_request_params() {
+  printf '{"jsonrpc":"1.0","id":"deploy-check","method":"%s","params":%s}' "$1" "$2"
+}
+
+rpc_result() {
+  python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("error") is not None or "result" not in data:
+    sys.exit(1)
+result = data["result"]
+if isinstance(result, (dict, list)):
+    print(json.dumps(result, separators=(",", ":")))
+else:
+    print(result)
+'
+}
+
+marker_from_block_json() {
+  python3 -c '
+import json, re, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if isinstance(data, dict) and data.get("error") is not None:
+    sys.exit(1)
+result = data
+if isinstance(data, dict) and "result" in data:
+    result = data["result"]
+if not isinstance(result, dict):
+    sys.exit(1)
+try:
+    height = result["height"]
+    block_hash = result["hash"]
+    tx = result["tx"][0]
+    txid = tx["txid"]
+    vout = tx["vout"][0]
+    address = vout["scriptPubKey"]["address"]
+    value = vout["value"]
+except Exception:
+    sys.exit(1)
+if isinstance(height, bool) or not isinstance(height, int) or height < 1:
+    sys.exit(1)
+if not isinstance(block_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", block_hash):
+    sys.exit(1)
+if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{64}", txid):
+    sys.exit(1)
+if not isinstance(address, str) or not address:
+    sys.exit(1)
+if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+    sys.exit(1)
+try:
+    value_sats = round(value * 100000000)
+except Exception:
+    sys.exit(1)
+print(f"{block_hash}|{txid}|{address}|{value_sats}")
+'
+}
+
+require_marker_match() {
+  local expected="$1" actual="$2" label="$3"
+  [ -n "$actual" ] || fail "$label: no chain marker"
+  [ "$actual" = "$expected" ] || fail "$label: chain marker differs: expected $expected, got $actual"
+}
+
+rpc_scalar() {
+  local transport="$1" payload="$2"
+  "$transport" "$payload" | rpc_result
+}
+
+capture_chain_marker() {
+  local transport="$1" hash="${2:-}" marker block_hash txid coin_address value_sats
+  if [ -z "$hash" ]; then
+    hash="$(rpc_scalar "$transport" "$(rpc_request getbestblockhash)")" || fail "cannot read chain tip"
+  fi
+  marker="$("$transport" "$(rpc_request_params getblock "[\"$hash\",2]")" | marker_from_block_json)" ||
+    fail "cannot read marker block $hash"
+  IFS='|' read -r block_hash txid coin_address value_sats <<<"$marker"
+  [ "$block_hash" = "$hash" ] || fail "marker block hash differs from $hash"
+  "$transport" "$(rpc_request_params gettxout "[\"$txid\",0,false]")" |
+    python3 -c '
+import json, sys
+from decimal import Decimal
+
+block_hash, address, sats = sys.argv[1:]
+try:
+    reply = json.load(sys.stdin, parse_float=Decimal)
+except ValueError:
+    sys.exit(1)
+if not isinstance(reply, dict) or reply.get("error") is not None:
+    sys.exit(1)
+coin = reply.get("result")
+if not isinstance(coin, dict):
+    sys.exit(1)
+script = coin.get("scriptPubKey")
+confirmations = coin.get("confirmations")
+value = coin.get("value")
+if (coin.get("bestblock") != block_hash or coin.get("coinbase") is not True
+        or type(confirmations) is not int or confirmations != 1
+        or not isinstance(script, dict) or script.get("address") != address
+        or type(value) not in (int, Decimal) or value != Decimal(sats).scaleb(-8)):
+    sys.exit(1)
+' "$hash" "$coin_address" "$value_sats" || fail "gettxout $txid:0: missing, spent or inconsistent coinbase output"
+  printf '%s\n' "$marker"
+}
+
+mine_chain_marker() {
+  local transport="$1" genesis hash marker
+  [ "$(rpc_scalar "$transport" "$(rpc_request getblockcount)")" = "0" ] || fail "chain is not at genesis height"
+  rpc_scalar "$transport" "$(rpc_request_params generatetoaddress "[1,\"$marker_address\"]")" >/dev/null
+  genesis="$(rpc_scalar "$transport" "$(rpc_request_params getblockhash '[0]')")"
+  hash="$(rpc_scalar "$transport" "$(rpc_request_params getblockhash '[1]')")"
+  if [ -z "$hash" ] || [ "$hash" = "$genesis" ]; then
+    fail "mining did not advance beyond genesis"
+  fi
+  marker="$(capture_chain_marker "$transport" "$hash")" || return 1
+  [ "$(printf '%s' "$marker" | cut -d'|' -f3)" = "$marker_address" ] || fail "mined marker address differs: $marker"
+  printf '%s\n' "$marker"
+}
+
+volume_digest() {
+  local digest
+  digest="$(docker run --rm -v "$1:/data:ro" "$helper_image" \
+    bash -o pipefail -c 'tar --sort=name -C /data -cf - . | sha256sum')" ||
+    fail "cannot digest volume $1"
+  printf '%s\n' "${digest%% *}"
+}
+
+volume_is_owned() {
+  local name="$1" token="$2" labels
+  [ -n "$token" ] || return 1
+  labels="$(docker volume inspect --format \
+    '{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}|{{with index .Labels "bitcoin-rs-check.owner"}}{{.}}{{end}}|{{with index .Labels "bitcoin-rs-check.role"}}{{.}}{{end}}' \
+    "$name")" || return 1
+  case "$name" in
+    "${token}_data") [ "$labels" = "${token}||" ] ;;
+    "${token}_restore-"?*) [ "$labels" = "|${token}|restore" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+remove_owned_volume() {
+  if volume_is_owned "$1" "$2"; then
+    docker volume rm "$1"
+  else
+    step "keep volume $1: ownership not confirmed"
+  fi
+}
+
+unique_volume_name() {
+  local prefix="$1" suffix="${2:-}" candidate secret _
+  for _ in {1..10}; do
+    secret="$(random_secret)"
+    candidate="${prefix}-${secret:0:16}"
+    if ! docker volume inspect "${candidate}${suffix}" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  fail "no unused volume name for prefix $prefix"
 }
 
 random_secret() {
@@ -56,7 +222,7 @@ expect_render_failure() {
 lint_stage() {
   local values
   dir="$(mktemp -d)"
-  trap 'rm -rf "$dir"' EXIT
+  trap '[ -d "${dir:-/nonexistent}" ] && rm -rf -- "${dir:?mktemp dir unset}" || true' EXIT
   printf '"rpc\134u005fpassword" = "x"\n' >"$dir/escaped-key.toml"
   printf 'note = """\n"rpc_password" = "text in a string"\n"""\n' >"$dir/multi-line.toml"
   for values in "$chart"/ci/*.yaml "$chart"/examples/*.yaml; do
@@ -105,29 +271,48 @@ lint_stage() {
 }
 
 compose_stage() {
-  local rpc_port=28443 p2p_port=28444 password cid out started elapsed
+  local rpc_port password cid out started elapsed marker original_digest
   image="$1"
+  rpc_target="$(sed -n 's/^NODE_RPC_PORT=//p' deploy/compose/.env.example)"
   dir="$(mktemp -d)"
-  project="bitcoin-rs-check-$$"
+  restore_volume=
+  project="$(unique_volume_name "bitcoin-rs-check-$$" _data)"
   password="$(random_secret)"
   cp -R deploy/compose/. "$dir/"
   dc() {
-    NODE_IMAGE="$image" docker compose --project-directory "$dir" -p "$project" \
+    NODE_RPC_HOST_PORT=0 NODE_P2P_HOST_PORT=0 NODE_RPC_PORT="$rpc_target" NODE_IMAGE="$image" \
+      docker compose --project-directory "$dir" -p "$project" \
       -f "$dir/compose.yaml" "$@"
+  }
+  read_rpc_port() {
+    local binding
+    binding="$(dc "$@" port bitcoin-rs "$rpc_target")"
+    [[ "$binding" =~ ^127\.0\.0\.1:([1-9][0-9]*)$ ]] || fail "RPC is published on $binding"
+    rpc_port="${BASH_REMATCH[1]}"
+  }
+  compose_rpc() {
+    curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --user "operator:${password}" \
+      --header 'content-type: application/json' --data "$1" \
+      "http://127.0.0.1:${rpc_port}/"
   }
   # shellcheck disable=SC2329
   cleanup_compose() {
     dc logs --no-color >"$dir/node.log" 2>&1 || true
     [ "${1:-0}" -eq 0 ] || tail -n 50 "$dir/node.log" >&2 || true
-    dc down --volumes --remove-orphans >/dev/null 2>&1 || true
-    rm -rf "$dir"
+    dc down --remove-orphans >/dev/null 2>&1 || true
+    if [ -f "$dir/compose.restore.yaml" ]; then
+      dc -f "$dir/compose.restore.yaml" down --remove-orphans >/dev/null 2>&1 || true
+    fi
+    if [ -n "${restore_volume:-}" ]; then
+      remove_owned_volume "$restore_volume" "$project" || true
+    fi
+    remove_owned_volume "${project}_data" "$project" || true
+    [ -d "${dir:-/nonexistent}" ] && rm -rf -- "${dir:?mktemp dir unset}" || true
   }
   trap 'cleanup_compose $?' EXIT
 
   step "compose: a missing password stops docker compose"
-  sed -e "s/^NODE_RPC_PORT=.*/NODE_RPC_PORT=${rpc_port}/" \
-    -e "s/^NODE_P2P_PORT=.*/NODE_P2P_PORT=${p2p_port}/" \
-    deploy/compose/.env.example >"$dir/.env"
+  cp deploy/compose/.env.example "$dir/.env"
   if dc config --quiet >/dev/null 2>&1; then
     fail "docker compose accepted an empty BITCOIN_RS_RPC_PASSWORD"
   fi
@@ -141,15 +326,14 @@ compose_stage() {
   step "compose: start and wait for health"
   dc up --detach --no-build --pull missing
   cid="$(dc ps --quiet bitcoin-rs)"
-  wait_healthy "$cid"
+  wait_healthy "$cid" 0
 
   step "compose: RPC answers on loopback only"
-  [ "$(dc port bitcoin-rs "$rpc_port")" = "127.0.0.1:${rpc_port}" ] ||
-    fail "RPC is published on $(dc port bitcoin-rs "$rpc_port")"
-  out="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --user "operator:${password}" \
-    --header 'content-type: application/json' --data "$(rpc_request getblockcount)" \
-    "http://127.0.0.1:${rpc_port}/")"
+  read_rpc_port
+  out="$(compose_rpc "$(rpc_request getblockcount)")"
   case "$out" in *'"result":0'*) ;; *) fail "unexpected getblockcount answer: $out" ;; esac
+  marker="$(mine_chain_marker compose_rpc)"
+  step "compose: marker $marker"
 
   step "compose: clean stop"
   started=$SECONDS
@@ -159,58 +343,115 @@ compose_stage() {
   contains "$(dc logs --no-color bitcoin-rs)" "$clean_exit" || fail "no clean-exit log line"
   step "compose: stopped cleanly in ${elapsed}s"
 
-  step "compose: restart opens the same chainstate"
+  step "compose: clean start reopens the same chain"
   dc up --detach --no-build --pull missing
-  wait_healthy "$cid"
-  contains "$(dc logs --no-color bitcoin-rs)" "$restored" || fail "no checkpoint restore after restart"
+  cid="$(dc ps --quiet bitcoin-rs)"
+  [ -n "$cid" ] || fail "no container ID after clean start"
+  wait_healthy "$cid" 0
+  read_rpc_port
+  require_marker_match "$marker" "$(capture_chain_marker compose_rpc)" "compose after clean stop/start"
 
   step "compose: down keeps the data volume"
   dc down
-  docker volume inspect "${project}_data" >/dev/null || fail "the data volume is gone"
+  volume_is_owned "${project}_data" "$project" || fail "cannot confirm ownership of the stopped data volume"
 
   step "compose: read CURRENT_SCHEMA and back up the stopped volume"
+  original_digest="$(volume_digest "${project}_data")"
+  [ -n "$original_digest" ] || fail "empty digest for the stopped data volume"
   out="$(docker run --rm -v "${project}_data:/data:ro" "$helper_image" cat /data/CURRENT_SCHEMA)"
   case "$out" in ''|*[!0-9]*) fail "unexpected CURRENT_SCHEMA: $out" ;; esac
   docker run --rm -v "${project}_data:/data:ro" -v "$dir:/backup" "$helper_image" \
     tar -C /data -czf /backup/data.tgz .
   contains "$(tar -tzf "$dir/data.tgz")" 'CURRENT_SCHEMA' || fail "the backup has no CURRENT_SCHEMA"
-  step "compose: CURRENT_SCHEMA is $out, backup has $(tar -tzf "$dir/data.tgz" | wc -l | tr -d ' ') entries"
+  restore_volume="$(unique_volume_name "${project}_restore")"
+  docker volume create --label "bitcoin-rs-check.owner=${project}" --label bitcoin-rs-check.role=restore "$restore_volume"
+  volume_is_owned "$restore_volume" "$project" || fail "cannot confirm ownership of the restore volume"
+  docker run --rm -v "$restore_volume:/data" -v "$dir:/backup:ro" "$helper_image" tar -C /data -xzf /backup/data.tgz
+  [ "$(volume_digest "$restore_volume")" = "$original_digest" ] || fail "restored volume digest differs from the original: $original_digest"
+  cat >"$dir/compose.restore.yaml" <<EOF
+volumes:
+  data:
+    external: true
+    name: $restore_volume
+EOF
+  dc -f "$dir/compose.restore.yaml" up --detach --no-build --pull missing
+  cid="$(dc -f "$dir/compose.restore.yaml" ps --quiet bitcoin-rs)"
+  [ -n "$cid" ] || fail "no container ID after archive restore"
+  wait_healthy "$cid" 0
+  read_rpc_port -f "$dir/compose.restore.yaml"
+  require_marker_match "$marker" "$(capture_chain_marker compose_rpc)" "compose after archive restore"
+  dc -f "$dir/compose.restore.yaml" down
+  [ "$(volume_digest "${project}_data")" = "$original_digest" ] || fail "original volume digest changed during archive restore: $original_digest"
+  step "compose: CURRENT_SCHEMA is $out, backup has $(tar -tzf "$dir/data.tgz" | wc -l | tr -d ' ') entries, original digest $original_digest"
+}
+
+container_snapshot() {
+  local cid="$1"
+  docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.Running}}' "$cid"
+}
+
+parse_container_snapshot() {
+  local snapshot="$1" expected_restarts="${2:-0}"
+  IFS='|' read -r status health restarts running <<<"$snapshot"
+  case "$restarts" in
+    ''|*[!0-9]*) fail "unexpected restart count: $restarts" ;;
+  esac
+  [ "$restarts" = "$expected_restarts" ] ||
+    fail "unexpected restart count: $restarts (expected $expected_restarts)"
+  [ "$running" = "true" ] ||
+    fail "the container stopped (status=$status, health=$health, running=$running)"
 }
 
 wait_healthy() {
-  local cid="$1" status
+  local cid="$1" expected="${2:-0}" poll="${DEPLOY_CHECK_POLL_SECONDS:-5}" snapshot _
+  case "$poll" in
+    ''|*[!0-9]*) fail "unexpected DEPLOY_CHECK_POLL_SECONDS: $poll" ;;
+  esac
   for _ in $(seq 1 120); do
-    status="$(docker inspect --format '{{.State.Health.Status}}' "$cid")"
-    [ "$status" = "healthy" ] && return 0
-    [ "$(docker inspect --format '{{.State.Running}}' "$cid")" = "true" ] || fail "the container stopped"
-    [ "$(docker inspect --format '{{.RestartCount}}' "$cid")" = "0" ] || fail "the container restarted"
-    sleep 5
+    snapshot="$(container_snapshot "$cid")"
+    parse_container_snapshot "$snapshot" "$expected"
+    [ "$(printf '%s' "$snapshot" | cut -d'|' -f2)" = "healthy" ] && return 0
+    sleep "$poll"
   done
   fail "the container did not become healthy"
 }
 
 kind_stage() {
-  local release=check sts password uid out
+  local release=check sts password uid out marker suffix clusters existing
   image="$1"
   dir="$(mktemp -d)"
-  cluster="bitcoin-rs-check-$$"
-  ns=bitcoin-rs-check
+  delete_cluster=0
+  suffix="$(random_secret | cut -c1-16)"
+  cluster="bitcoin-rs-check-$suffix"
+  ns="bitcoin-rs-check-$suffix"
   sts="${release}-bitcoin-rs"
   pod="${sts}-0"
   password="$(random_secret)"
   export KUBECONFIG="$dir/kubeconfig"
+  kind_rpc() {
+    kubectl -n "$ns" exec "$pod" -- curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --user "operator:${password}" --header 'content-type: application/json' --data "$1" http://127.0.0.1:18443/
+  }
   # shellcheck disable=SC2329
   cleanup_kind() {
     if [ "${1:-0}" -ne 0 ]; then
       kubectl -n "$ns" get pods,pvc,events >&2 2>/dev/null || true
       kubectl -n "$ns" logs "$pod" --tail 50 >&2 2>/dev/null || true
     fi
-    kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
-    rm -rf "$dir"
+    if [ "${delete_cluster:-0}" = "1" ]; then
+      kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
+    fi
+    [ -d "${dir:-/nonexistent}" ] && rm -rf -- "${dir:?mktemp dir unset}" || true
   }
   trap 'cleanup_kind $?' EXIT
 
   step "kind: create cluster and load $image"
+  clusters="$(kind get clusters)" || fail "cannot list existing kind clusters"
+  while IFS= read -r existing; do
+    [ "$existing" != "$cluster" ] || fail "kind cluster $cluster already exists"
+  done <<<"$clusters"
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  delete_cluster=1
   kind create cluster --name "$cluster" --wait 180s
   kind load docker-image "$image" --name "$cluster"
   kubectl create namespace "$ns"
@@ -222,6 +463,10 @@ kind_stage() {
     --set image.repository="${image%:*}" --set image.tag="${image##*:}" \
     --set image.pullPolicy=Never --wait --timeout 10m
   helm test "$release" --namespace "$ns" --logs
+
+  step "kind: mine one unique marker block"
+  marker="$(mine_chain_marker kind_rpc)"
+  step "kind: marker $marker"
 
   step "kind: security context and exposure"
   [ "$(kubectl -n "$ns" exec "$pod" -- id -u)" = "10001" ] || fail "the node does not run as UID 10001"
@@ -252,7 +497,7 @@ kind_stage() {
   step "kind: the new pod opens the same chainstate"
   wait_new_pod "$uid"
   kubectl -n "$ns" wait --for=condition=Ready "pod/$pod" --timeout 10m
-  contains "$(kubectl -n "$ns" logs "$pod")" "$restored" || fail "no checkpoint restore after recreation"
+  require_marker_match "$marker" "$(capture_chain_marker kind_rpc)" "kind after pod replacement"
 
   step "kind: a config change restarts the pod"
   uid="$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')"
@@ -261,6 +506,7 @@ kind_stage() {
   kubectl -n "$ns" rollout status "statefulset/$sts" --timeout 10m
   [ "$(kubectl -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')" != "$uid" ] || fail "the pod was not restarted"
   contains "$(kubectl -n "$ns" logs "$pod")" 'dbcache_mb: 64' || fail "the new dbcache_mb is not in the boot line"
+  require_marker_match "$marker" "$(capture_chain_marker kind_rpc)" "kind after config restart"
 
   step "kind: helm uninstall keeps the data volume"
   helm uninstall "$release" --namespace "$ns" --wait
