@@ -25,6 +25,7 @@ GENESIS = (
 )
 HEADER = bytes.fromhex(GENESIS)[:80]
 ANCHOR = hashlib.sha256(hashlib.sha256(HEADER).digest()).digest()[::-1].hex()
+DEFAULT_SCRIPT_FLAGS = ("NULLDUMMY", "P2SH", "TAPROOT", "WITNESS")
 
 
 def report() -> dict[str, object]:
@@ -44,11 +45,17 @@ def report() -> dict[str, object]:
 
 class Replay(observer.Node):
     def __init__(
-        self, final_hash: str = ANCHOR, sequence: int = 1, ids: tuple[str, ...] = ()
+        self,
+        final_hash: str = ANCHOR,
+        sequence: int = 1,
+        ids: tuple[str, ...] = (),
+        script_flags: tuple[str, ...] = DEFAULT_SCRIPT_FLAGS,
     ):
         super().__init__(1, b"fixture:only", time.monotonic() + 10)
         self.final_hash = final_hash
         self.final_pool = sequence, list(ids)
+        self.script_flags = list(script_flags)
+        self.export_rpcs: list[tuple[str, tuple[object, ...]]] = []
         self.replayed = False
 
     def replay(
@@ -58,15 +65,19 @@ class Replay(observer.Node):
         return subprocess.CompletedProcess(args, 0, json.dumps(report()).encode())
 
     def rpc(self, method: str, *params: object) -> object:
+        anchor = self.final_hash if self.replayed else ANCHOR
         if method == "getblockchaininfo":
-            anchor = self.final_hash if self.replayed else ANCHOR
             return {"chain": "regtest", "blocks": 0, "bestblockhash": anchor}
+        if method == "getdeploymentinfo" and params == (anchor,):
+            return {"script_flags": self.script_flags}
         if method == "getrawmempool" and params == (False, True):
             sequence, ids = self.final_pool if self.replayed else (1, [])
             return {"txids": ids, "mempool_sequence": sequence}
         if method == "getblockhash" and params == (0,):
+            self.export_rpcs.append((method, params))
             return ANCHOR
         if method == "getblock" and params == (ANCHOR, 0):
+            self.export_rpcs.append((method, params))
             return GENESIS
         raise AssertionError(method)
 
@@ -86,6 +97,24 @@ class ObservationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     observer.observe(node, Path("census"), 144, 3)
                 self.assertTrue(node.replayed)
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_rejects_experimental_p2mr_rule_profile_before_replay(self) -> None:
+        for flags in (
+            ("NULLDUMMY", "P2MR", "P2SH", "TAPROOT", "WITNESS"),
+            ("NULLDUMMY", "P2MR_PQSIG", "P2SH", "TAPROOT", "WITNESS"),
+            ("NULLDUMMY", "P2MR", "P2MR_PQSIG", "P2SH", "TAPROOT", "WITNESS"),
+        ):
+            node = Replay(script_flags=flags)
+            with (
+                self.subTest(flags=flags),
+                patch.object(subprocess, "run", node.replay),
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                with self.assertRaises(ValueError):
+                    observer.observe(node, Path("census"), 144, 3)
+                self.assertEqual(node.export_rpcs, [])
+                self.assertFalse(node.replayed)
                 self.assertEqual(stdout.getvalue(), "")
 
     def test_cli_publishes_only_stable_replays(self) -> None:

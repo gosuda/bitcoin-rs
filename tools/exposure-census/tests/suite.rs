@@ -8,6 +8,7 @@ use bitcoin_rs_consensus::primitives::{
     Amount, Block, BlockHash, Network, OutPoint, Tx, TxIn, TxOut, consensus_bytes, deserialize,
     hex::{hex_decode, hex_encode},
 };
+use bitcoin_rs_consensus::verify_block::BIP360_P2MR_PROFILE_NAME;
 use serde::Deserialize;
 use sonic_rs::{JsonValueTrait as _, Value, json};
 use tempfile::tempdir;
@@ -16,7 +17,7 @@ use thiserror::Error;
 const BASE: &str = "385901ccbd69dff6bbd00065d01fb8a9e464dede7cfe0372443884f9b1dcf6b9";
 const COMMITMENT: &str = "17dcc016d188d16068907cdeb38b75691a118d43053b8cd6a25969419381d13a";
 const BLOCKS: &str = include_str!("../../../testdata/storage/fixtures/core-v2/blocks200.json");
-const VECTORS: &str = include_str!("../../../testdata/exposure-census/bip362-v0.8.0.json");
+const VECTORS: &str = include_str!("../../../testdata/exposure-census/bip362-v0.8.1.json");
 const P2PK_ARCHIVE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../p2pk-scan/examples/regtest-p2pk.blocks.hex"
@@ -119,6 +120,36 @@ fn refuses_an_empty_archive_and_wrong_snapshot_anchor() -> Result<(), TestError>
             .args(["--snapshot-format", "core-v2"])
             .output()?,
     );
+    Ok(())
+}
+
+#[test]
+fn refuses_the_experimental_bip360_p2mr_rule_profile() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    for profile in [BIP360_P2MR_PROFILE_NAME, "unknown"] {
+        refused(
+            command("200", BASE)
+                .args(["--rule-profile", profile])
+                .arg("--snapshot")
+                .arg(core())
+                .args(["--snapshot-format", "core-v2"])
+                .arg("--scratch-dir")
+                .arg(dir.path())
+                .output()?,
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    }
+    let accepted = report(
+        command("200", BASE)
+            .args(["--rule-profile", "bitcoin"])
+            .arg("--snapshot")
+            .arg(core())
+            .args(["--snapshot-format", "core-v2"])
+            .arg("--scratch-dir")
+            .arg(dir.path())
+            .output()?,
+    )?;
+    assert_eq!(accepted["total"]["outputs"], 200);
     Ok(())
 }
 
@@ -428,6 +459,14 @@ fn reconciles_every_coin_in_the_core_regtest_snapshot() -> Result<(), TestError>
     let full = report(first)?;
     let expected = json!({"outputs":200, "sats":872500000000_u64});
     assert_eq!(full["schema_version"], "bip362-census.v1");
+    assert_eq!(
+        full["draft_revision"],
+        "368072350c18c441693c096ec2b9e94089262413"
+    );
+    assert_eq!(
+        full["reference_vectors_revision"],
+        "735bb6fc7022ef3f644e7b27fe92083ddb5e60b7"
+    );
     assert_eq!(full["total"], expected);
     assert_eq!(full["snapshot"]["hash_serialized_3"], COMMITMENT);
     assert_eq!(full["hash_serialized_3"], COMMITMENT);
