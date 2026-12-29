@@ -356,7 +356,7 @@ def run_one(test: str, args: argparse.Namespace, env: dict[str, str], cache_dir:
     results_dir = pathlib.Path(args.results_dir).resolve()
     tmpdir = results_dir / "tmp" / test
     if tmpdir.exists():
-        shutil.rmtree(tmpdir)  # framework requires a nonexistent --tmpdir
+        shutil.rmtree(tmpdir)
     command = [
         sys.executable, str(script),
         f"--configfile={pathlib.Path(args.config).resolve()}",
@@ -444,7 +444,7 @@ def _prime_cache(args: argparse.Namespace, env: dict[str, str]) -> PrimeOutcome:
     results_dir = pathlib.Path(args.results_dir).resolve()
     scratch = results_dir / "cache-create"
     if scratch.exists():
-        shutil.rmtree(scratch)  # framework requires a nonexistent --tmpdir
+        shutil.rmtree(scratch)
     print("priming shared chain cache (create_cache.py, serial)", flush=True)
     logs = results_dir / "cache-create-logs"
     logs.mkdir(parents=True, exist_ok=True)

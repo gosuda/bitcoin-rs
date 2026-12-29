@@ -1,10 +1,11 @@
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use bitcoin_rs_consensus::primitives::{Amount, Hash256, OutPoint, Script, TxOut, Txid};
-use rayon::prelude::*;
 use sha2::Digest as _;
 
+use super::blocks::{Charge, InputBudget, InputBytes};
 use crate::snapshot::BootstrapError;
 
 const CHUNK_MAGIC: [u8; 8] = *b"SSCHUNK2";
@@ -125,25 +126,38 @@ impl ChunkWriter {
 }
 
 #[derive(Debug)]
-pub(crate) struct Chunk {
+pub(super) struct Chunk<'a> {
     first_height: u32,
     counts: Vec<u32>,
     starts: Vec<u64>,
     bits: Range<usize>,
     records: Vec<Range<usize>>,
-    bytes: Vec<u8>,
+    bytes: InputBytes<'a>,
+    _index_charge: Option<Charge<'a>>,
     path: PathBuf,
 }
 
-impl Chunk {
-    pub(crate) fn parse(bytes: Vec<u8>, path: &Path) -> Result<Self, BootstrapError> {
+impl<'a> Chunk<'a> {
+    pub(super) fn parse(
+        bytes: impl Into<InputBytes<'a>>,
+        path: &Path,
+    ) -> Result<Self, BootstrapError> {
+        let bytes = bytes.into();
         let mut reader = Reader::new(&bytes, path);
         reader.magic(CHUNK_MAGIC)?;
         reader.mode()?;
         let first_height = reader.u32()?;
         let blocks = reader.u32()?;
-        let mut counts = Vec::with_capacity(usize::try_from(blocks).unwrap_or(0).min(1 << 20));
-        let mut starts = Vec::with_capacity(counts.capacity());
+        let entries = usize::try_from(blocks).unwrap_or(usize::MAX);
+        if entries > (bytes.len() - reader.offset()) / 8 {
+            return Err(reader.bad("truncated block counts or record lengths"));
+        }
+        let index_bytes = entries
+            .checked_mul(size_of::<u32>() + size_of::<u64>() + size_of::<Range<usize>>())
+            .ok_or_else(|| reader.bad("chunk index size overflow"))?;
+        let index_charge = bytes.charge_index(path, index_bytes)?;
+        let mut counts = Vec::with_capacity(entries);
+        let mut starts = Vec::with_capacity(entries);
         let mut total = 0_u64;
         for _ in 0..blocks {
             let count = reader.u32()?;
@@ -168,6 +182,7 @@ impl Chunk {
             starts,
             bits,
             records,
+            _index_charge: index_charge,
             bytes,
             path: path.to_path_buf(),
         })
@@ -202,7 +217,11 @@ impl Chunk {
             })?;
         let mut reader = Reader::new(&self.bytes[range.clone()], &self.path);
         let spent_len = reader.u32()?;
-        let mut spent = Vec::with_capacity(usize::try_from(spent_len).unwrap_or(0).min(1 << 16));
+        let spent_count = usize::try_from(spent_len).unwrap_or(usize::MAX);
+        if spent_count > range.len().saturating_sub(8) / 13 {
+            return Err(reader.bad("truncated spent coins"));
+        }
+        let mut spent = Vec::with_capacity(spent_count);
         for _ in 0..spent_len {
             spent.push(reader.coin()?);
         }
@@ -254,7 +273,11 @@ impl Manifest {
             return Err(reader.bad("zero chunk size or block count"));
         }
         let count = blocks.div_ceil(chunk_blocks);
-        let mut chunks = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(1 << 20));
+        let entries = usize::try_from(count).unwrap_or(usize::MAX);
+        if entries > (bytes.len() - reader.offset()) / size_of::<Digest>() {
+            return Err(reader.bad("truncated chunk digests"));
+        }
+        let mut chunks = Vec::with_capacity(entries);
         for _ in 0..count {
             chunks.push(reader.array::<32>()?);
         }
@@ -269,15 +292,45 @@ impl Manifest {
     }
 }
 
+fn file_digest(path: &Path, budget: &InputBudget) -> Result<Digest, BootstrapError> {
+    let metadata = std::fs::metadata(path).map_err(BootstrapError::io(path))?;
+    if !metadata.is_file() {
+        return Err(BootstrapError::ArtifactFormat {
+            path: path.to_owned(),
+            reason: "expected a regular chunk file".to_owned(),
+        });
+    }
+    let len = metadata.len();
+    let mut file = std::fs::File::open(path)
+        .map_err(BootstrapError::io(path))?
+        .take(len.saturating_add(1));
+    let size = usize::try_from(len)
+        .unwrap_or(usize::MAX)
+        .min(64 << 10)
+        .min(budget.remaining())
+        .max(1);
+    let _charge = budget.reserve(path, size)?;
+    let mut scratch = vec![0; size];
+    let mut hash = sha2::Sha256::new();
+    loop {
+        let read = file.read(&mut scratch).map_err(BootstrapError::io(path))?;
+        if read == 0 {
+            if file.limit() != 1 {
+                return Err(BootstrapError::ArtifactFormat {
+                    path: path.to_owned(),
+                    reason: "chunk length changed during hashing".to_owned(),
+                });
+            }
+            return Ok(hash.finalize().into());
+        }
+        hash.update(&scratch[..read]);
+    }
+}
+
 pub(crate) fn seal(dir: &Path, manifest: &Manifest) -> Result<Digest, BootstrapError> {
+    let budget = InputBudget::new(super::MAX_INPUT_BYTES);
     let chunks = (0..manifest.chunks.len())
-        .into_par_iter()
-        .map(|index| {
-            let path = dir.join(chunk_file(index));
-            std::fs::read(&path)
-                .map(|bytes| digest(&bytes))
-                .map_err(BootstrapError::io(path))
-        })
+        .map(|index| file_digest(&dir.join(chunk_file(index)), &budget))
         .collect::<Result<Vec<_>, BootstrapError>>()?;
     let bytes = Manifest {
         chunks,
@@ -290,82 +343,106 @@ pub(crate) fn seal(dir: &Path, manifest: &Manifest) -> Result<Digest, BootstrapE
 }
 
 #[derive(Debug)]
-pub(crate) struct Artifacts {
+pub(super) struct Artifacts<'a> {
     manifest: Manifest,
-    chunks: Vec<Chunk>,
+    dir: PathBuf,
+    budget: &'a InputBudget,
 }
 
-impl Artifacts {
-    /// Accepts each chunk only when its digest is the one the trusted
-    /// manifest names, and names every missing or different chunk in one
-    /// error so that only those chunks need a refetch.
-    pub(crate) fn load(dir: &Path, manifest: Manifest) -> Result<Self, BootstrapError> {
-        let loaded: Vec<Option<(PathBuf, Vec<u8>)>> = manifest
-            .chunks
-            .par_iter()
-            .enumerate()
-            .map(|(index, expected)| {
-                let path = dir.join(chunk_file(index));
-                std::fs::read(&path)
-                    .ok()
-                    .filter(|bytes| digest(bytes) == *expected)
-                    .map(|bytes| (path, bytes))
-            })
-            .collect();
-        let bad: Vec<usize> = loaded
-            .iter()
-            .enumerate()
-            .filter_map(|(index, chunk)| chunk.is_none().then_some(index))
-            .collect();
+impl<'a> Artifacts<'a> {
+    pub(super) fn load(
+        dir: &Path,
+        manifest: Manifest,
+        budget: &'a InputBudget,
+    ) -> Result<Self, BootstrapError> {
+        let artifacts = Self {
+            manifest,
+            dir: dir.to_owned(),
+            budget,
+        };
+        let mut bad = Vec::new();
+        let mut malformed = None;
+        for (index, _) in artifacts.manifest.chunks.iter().enumerate() {
+            match artifacts.read_chunk(index) {
+                Ok(_) => {}
+                Err(BootstrapError::SwiftSyncChunks { .. }) => bad.push(index),
+                Err(error) => {
+                    malformed.get_or_insert(error);
+                }
+            }
+        }
         if !bad.is_empty() {
             return Err(BootstrapError::SwiftSyncChunks { chunks: bad });
         }
-        let chunks = loaded
-            .into_par_iter()
-            .flatten()
-            .map(|(path, bytes)| Chunk::parse(bytes, &path))
-            .collect::<Result<Vec<_>, BootstrapError>>()?;
-        for (index, chunk) in chunks.iter().enumerate() {
-            let first = u32::try_from(index)
-                .unwrap_or(u32::MAX)
-                .saturating_mul(manifest.chunk_blocks);
-            let expected = manifest
-                .chunk_blocks
-                .min(manifest.blocks.saturating_sub(first));
-            if chunk.first_height() != first || u32::try_from(chunk.blocks()).ok() != Some(expected)
-            {
-                return Err(BootstrapError::ArtifactFormat {
-                    path: chunk.path.clone(),
-                    reason: "chunk shape differs from the manifest".to_owned(),
-                });
-            }
+        if let Some(error) = malformed {
+            return Err(error);
         }
-        Ok(Self { manifest, chunks })
+        Ok(artifacts)
     }
 
-    pub(crate) const fn manifest(&self) -> &Manifest {
+    pub(super) const fn manifest(&self) -> &Manifest {
         &self.manifest
     }
 
-    pub(crate) fn blocks(&self) -> usize {
-        usize::try_from(self.manifest.blocks).unwrap_or(usize::MAX)
+    pub(super) fn remaining(&self) -> usize {
+        self.budget.remaining()
     }
 
-    pub(crate) fn chunk_count(&self) -> usize {
-        self.chunks.len()
-    }
-
-    pub(crate) fn chunk_index(&self, height: usize) -> usize {
-        height / usize::try_from(self.manifest.chunk_blocks).unwrap_or(usize::MAX)
-    }
-
-    pub(crate) fn chunk(&self, height: usize) -> Option<(&Chunk, usize)> {
-        if height >= self.blocks() {
-            return None;
+    pub(super) fn chunk(&self, index: usize) -> Result<Chunk<'a>, BootstrapError> {
+        match self.read_chunk(index) {
+            Err(BootstrapError::SwiftSyncChunks { .. }) => {
+                let mut bad = Vec::new();
+                for (other, expected) in self.manifest.chunks.iter().enumerate() {
+                    if other == index
+                        || file_digest(&self.dir.join(chunk_file(other)), self.budget)
+                            .ok()
+                            .as_ref()
+                            != Some(expected)
+                    {
+                        bad.push(other);
+                    }
+                }
+                Err(BootstrapError::SwiftSyncChunks { chunks: bad })
+            }
+            result => result,
         }
-        let index = self.chunk_index(height);
-        let local = height - index * usize::try_from(self.manifest.chunk_blocks).ok()?;
-        Some((self.chunks.get(index)?, local))
+    }
+
+    fn read_chunk(&self, index: usize) -> Result<Chunk<'a>, BootstrapError> {
+        let path = self.dir.join(chunk_file(index));
+        let damaged = || BootstrapError::SwiftSyncChunks {
+            chunks: vec![index],
+        };
+        let expected = self.manifest.chunks[index];
+        let metadata = std::fs::metadata(&path).map_err(|_| damaged())?;
+        if !metadata.is_file() {
+            return Err(damaged());
+        }
+        let len = metadata.len();
+        let bytes = match self.budget.read_file(&path, len) {
+            Ok(bytes) if digest(&bytes) == expected => bytes,
+            Err(error @ BootstrapError::ArtifactFormat { .. })
+                if file_digest(&path, self.budget).ok() == Some(expected) =>
+            {
+                return Err(error);
+            }
+            _ => return Err(damaged()),
+        };
+        let chunk = Chunk::parse(bytes, &path)?;
+        let first = u32::try_from(index)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(self.manifest.chunk_blocks);
+        let expected = self
+            .manifest
+            .chunk_blocks
+            .min(self.manifest.blocks.saturating_sub(first));
+        if chunk.first_height() != first || u32::try_from(chunk.blocks()).ok() != Some(expected) {
+            return Err(BootstrapError::ArtifactFormat {
+                path,
+                reason: "chunk shape differs from the manifest".to_owned(),
+            });
+        }
+        Ok(chunk)
     }
 }
 
