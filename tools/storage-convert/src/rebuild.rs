@@ -26,7 +26,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use crate::block_recode::block_file_number;
-use crate::error::ConvertError;
+use crate::error::{ConvertError, ScratchCleanupError};
 use crate::fs_util::check_symlink_final_component;
 use crate::report::{FamilyResetReport, RebuildIndexReport};
 use crate::target::open_destination_store;
@@ -156,13 +156,15 @@ impl Scratch {
         })
     }
 
-    fn cleanup(self, parent: &Path) -> io::Result<()> {
-        std::fs::remove_dir_all(&self.path).map_err(|error| {
-            io::Error::new(error.kind(), format!("'{}': {error}", self.path.display()))
+    fn cleanup(self, parent: &Path) -> Result<(), ScratchCleanupError> {
+        std::fs::remove_dir_all(&self.path).map_err(|source| ScratchCleanupError {
+            path: self.path,
+            source,
         })?;
         if self.created_parent {
-            std::fs::remove_dir(parent).map_err(|error| {
-                io::Error::new(error.kind(), format!("'{}': {error}", parent.display()))
+            std::fs::remove_dir(parent).map_err(|source| ScratchCleanupError {
+                path: parent.to_owned(),
+                source,
             })?;
         }
         Ok(())
@@ -306,13 +308,17 @@ fn rebuild_index(
             warnings,
             "rebuild-index: {outcome}; scratch cleanup failed at {error}"
         ) {
-            let detail = match result {
-                Ok(_) => outcome.to_owned(),
-                Err(failure) => failure.to_string(),
-            };
-            return Err(ConvertError::InvalidOperation(format!(
-                "{detail}; scratch cleanup failed at {error}; warning output failed: {write_error}"
-            )));
+            return Err(match result {
+                Ok(_) => ConvertError::PublishedCleanupWarning {
+                    cleanup: error,
+                    warning: write_error,
+                },
+                Err(source) => ConvertError::RebuildCleanupWarning {
+                    source: Box::new(source),
+                    cleanup: error,
+                    warning: write_error,
+                },
+            });
         }
     }
     let (reset, blocks) = result?;
@@ -1115,6 +1121,56 @@ mod tests {
             run_rebuild_index(datadir, 1 << 20)?;
             assert_eq!(generation(&index)?, clean);
             assert_eq!(all_rows(&chain)?, original);
+        }
+        Ok(())
+    }
+
+    // IDX-10
+    #[test]
+    fn failed_cleanup_warning_keeps_the_publication_outcome() -> TestResult {
+        for fail_publication in [true, false] {
+            let root = tempfile::tempdir()?;
+            disposable_archive(root.path())?;
+            let interrupt = |phase: Phase, store: &dyn KvStore, run: &Path| {
+                if phase == Phase::Publication {
+                    fs::remove_dir(run)?;
+                    fs::write(run, b"residue")?;
+                    if fail_publication {
+                        store.arm_persist_fault(PersistFault::FailApply);
+                    }
+                }
+                Ok(())
+            };
+            let mut sink = &mut [][..];
+            let error = rebuild_index(root.path(), 1 << 20, &mut sink, Some(&interrupt))
+                .err()
+                .ok_or("expected cleanup warning failure")?;
+            let source = std::error::Error::source(&error).ok_or("missing failure source")?;
+            assert!(source.source().is_some());
+            let (cleanup, warning) = match error {
+                ConvertError::RebuildCleanupWarning {
+                    source,
+                    cleanup,
+                    warning,
+                } if fail_publication => {
+                    assert!(matches!(
+                        *source,
+                        ConvertError::RebuildPhase {
+                            phase: Phase::Publication,
+                            ..
+                        }
+                    ));
+                    (cleanup, warning)
+                }
+                ConvertError::PublishedCleanupWarning { cleanup, warning } if !fail_publication => {
+                    let (_, marks, _) = generation(&root.path().join("txindex"))?;
+                    assert_eq!(marks.tx_lookup.map(|mark| mark.height), Some(1));
+                    (cleanup, warning)
+                }
+                other => return Err(other.into()),
+            };
+            assert_eq!(warning.kind(), io::ErrorKind::WriteZero);
+            assert_eq!(fs::read(cleanup.path)?, b"residue");
         }
         Ok(())
     }
