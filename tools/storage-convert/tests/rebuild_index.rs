@@ -258,6 +258,7 @@ fn snapshot_source(root: &Path) -> TestResult {
     Ok(())
 }
 
+// RCV-09
 #[test]
 fn current_commands_require_exact_schema_before_backend_open_or_publication() -> TestResult {
     let root = tempfile::tempdir()?;

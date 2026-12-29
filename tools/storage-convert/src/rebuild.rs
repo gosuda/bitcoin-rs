@@ -904,7 +904,31 @@ mod tests {
     use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
     use bitcoin_rs_storage::{FlatFileBlockStore, KvPair, PersistFault, RocksDbStore};
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    #[derive(Debug, thiserror::Error)]
+    enum TestError {
+        #[error("convert error: {0}")]
+        Convert(#[from] ConvertError),
+        #[error("io error: {0}")]
+        Io(#[from] io::Error),
+        #[error("storage error: {0}")]
+        Storage(#[from] bitcoin_rs_storage::StorageError),
+        #[error("index error: {0}")]
+        Index(#[from] bitcoin_rs_index::IndexError),
+        #[error("regtest fixture error: {0}")]
+        RegtestFixture(#[from] bitcoin_rs_chain::chain::regtest_fixture::RegtestFixtureError),
+        #[error("utf-8 error: {0}")]
+        Utf8(#[from] std::string::FromUtf8Error),
+        #[error("assertion failed: {0}")]
+        Assertion(String),
+    }
+
+    impl From<&str> for TestError {
+        fn from(message: &str) -> Self {
+            Self::Assertion(message.to_owned())
+        }
+    }
+
+    type TestResult<T = ()> = Result<T, TestError>;
     type Rows = Vec<(ColumnFamily, Vec<KvPair>)>;
 
     fn all_rows(path: &Path) -> Result<Rows, ConvertError> {
