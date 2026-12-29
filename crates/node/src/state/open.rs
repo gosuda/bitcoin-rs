@@ -780,24 +780,24 @@ impl NodeState {
                             "mempool snapshot restore deadline expired; consider raising --mempool-snapshot-restore-timeout-secs"
                         );
                     }
-                    tracing::info!(
-                        candidates = report.candidates,
-                        restored = report.restored,
-                        skipped = report.skipped,
-                        timed_out = report.timed_out,
-                        limited = report.limited,
-                        limited_missing_facts = report.limited_missing_facts,
-                        limited_cluster_size = report.limited_cluster_size,
-                        limited_retry_exhausted = report.limited_retry_exhausted,
-                        limited_subset_budget = report.limited_subset_budget,
-                        package_attempts = report.package_attempts,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        status = if report.skipped == 0 && !report.timed_out {
+                    log::info!(
+                        "mempool snapshot revalidation finished; candidates={} restored={} skipped={} timed_out={} limited={} limited_missing_facts={} limited_cluster_size={} limited_retry_exhausted={} limited_subset_budget={} package_attempts={} elapsed_ms={} status={}",
+                        report.candidates,
+                        report.restored,
+                        report.skipped,
+                        report.timed_out,
+                        report.limited,
+                        report.limited_missing_facts,
+                        report.limited_cluster_size,
+                        report.limited_retry_exhausted,
+                        report.limited_subset_budget,
+                        report.package_attempts,
+                        started.elapsed().as_millis(),
+                        if report.skipped == 0 && !report.timed_out {
                             "restored"
                         } else {
                             "partially_restored"
-                        },
-                        "mempool snapshot revalidation finished"
+                        }
                     );
                 }
                 Ok(None) => tracing::info!(
