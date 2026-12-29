@@ -24,13 +24,12 @@ use bitcoin_rs_storage::utxo::stats::CoinStats;
 use rayon::prelude::*;
 
 use super::aggregate::{Aggregate, Salt};
-use super::artifact::{Artifacts, HintCoin};
+use super::artifact::{Artifacts, Chunk, HintCoin};
+use super::blocks::Body;
 use crate::snapshot::BootstrapError;
 
-const PRIME_STRIDE: u64 = 4_294_967_291;
-
 pub(crate) struct ChainView<'a> {
-    pub(crate) bodies: Vec<&'a [u8]>,
+    pub(super) bodies: Vec<Body<'a>>,
     pub(crate) headers: Vec<(Header, Hash256)>,
     pub(crate) mtp: Vec<u32>,
 }
@@ -48,14 +47,14 @@ pub(crate) struct Validated {
 
 struct Context<'a> {
     chain: &'a ChainView<'a>,
-    artifacts: &'a Artifacts,
-    salt: Salt,
+    chunk: &'a Chunk<'a>,
+    salt: &'a Salt,
     network: Network,
     bip34_height: u32,
 }
 
 struct Tally {
-    residuals: Vec<Aggregate>,
+    residual: Aggregate,
     stats: CoinStats,
     transactions: u64,
     inputs: u64,
@@ -67,9 +66,9 @@ struct Tally {
 }
 
 impl Tally {
-    fn new(chunks: usize) -> Self {
+    fn new() -> Self {
         Self {
-            residuals: vec![Aggregate::ZERO; chunks],
+            residual: Aggregate::ZERO,
             stats: CoinStats::new(),
             transactions: 0,
             inputs: 0,
@@ -82,9 +81,7 @@ impl Tally {
     }
 
     fn merge(mut self, other: Self) -> Self {
-        for (mine, theirs) in self.residuals.iter_mut().zip(other.residuals) {
-            mine.merge(theirs);
-        }
+        self.residual.merge(other.residual);
         self.stats.muhash.combine(&other.stats.muhash);
         self.stats.total_amount = self
             .stats
@@ -119,9 +116,9 @@ impl UtxoView for TxUndoView<'_> {
 ///
 /// Then the undo coins that every rule reads are exactly the outputs that the
 /// hints mark spent, and the hinted-unspent outputs are the coin set at the tip.
-pub(crate) fn validate(
+pub(super) fn validate(
     chain: &ChainView<'_>,
-    artifacts: &Artifacts,
+    artifacts: &Artifacts<'_>,
     salt: Salt,
     network: Network,
 ) -> Result<Validated, BootstrapError> {
@@ -137,7 +134,7 @@ pub(crate) fn validate(
 #[cfg(test)]
 pub(super) fn validate_pre_bip34_regtest(
     chain: &ChainView<'_>,
-    artifacts: &Artifacts,
+    artifacts: &Artifacts<'_>,
     salt: Salt,
 ) -> Result<Validated, BootstrapError> {
     validate_at_bip34_height(chain, artifacts, salt, Network::Regtest, 500)
@@ -145,7 +142,7 @@ pub(super) fn validate_pre_bip34_regtest(
 
 fn validate_at_bip34_height(
     chain: &ChainView<'_>,
-    artifacts: &Artifacts,
+    artifacts: &Artifacts<'_>,
     salt: Salt,
     network: Network,
     bip34_height: u32,
@@ -161,39 +158,36 @@ fn validate_at_bip34_height(
             hinted: manifest.blocks,
         });
     }
-    let context = Context {
-        chain,
-        artifacts,
-        salt,
-        network,
-        bip34_height,
-    };
-    let chunks = artifacts.chunk_count();
-    let count = u64::try_from(blocks).unwrap_or(u64::MAX);
-    let tally = (0..blocks)
-        .into_par_iter()
-        .map(|index| {
-            usize::try_from(
-                u64::try_from(index)
-                    .unwrap_or(u64::MAX)
-                    .wrapping_mul(PRIME_STRIDE)
-                    % count,
-            )
-            .unwrap_or(usize::MAX)
-        })
-        .try_fold(
-            || Tally::new(chunks),
-            |mut tally, height| {
-                check_block(&context, height, &mut tally)?;
-                Ok::<Tally, BootstrapError>(tally)
-            },
-        )
-        .try_reduce(|| Tally::new(chunks), |left, right| Ok(left.merge(right)))?;
-    let mut total = Aggregate::ZERO;
-    for residual in &tally.residuals {
-        total.merge(*residual);
+    let mut tally = Tally::new();
+    let chunk_len = usize::try_from(manifest.chunk_blocks).unwrap_or(usize::MAX);
+    for (index, bodies) in chain.bodies.chunks(chunk_len).enumerate() {
+        let chunk = artifacts.chunk(index)?;
+        let first = index * chunk_len;
+        let largest = bodies.iter().map(Body::len).max().unwrap_or(1).max(1);
+        let lanes = (artifacts.remaining() / largest).clamp(1, rayon::current_num_threads());
+        let per_lane = bodies.len().div_ceil(lanes);
+        let context = Context {
+            chain,
+            chunk: &chunk,
+            salt: &salt,
+            network,
+            bip34_height,
+        };
+        let partial = bodies
+            .par_chunks(per_lane)
+            .enumerate()
+            .map(|(lane, group)| {
+                let mut partial = Tally::new();
+                let start = first + lane * per_lane;
+                for (offset, body) in group.iter().enumerate() {
+                    check_block(&context, start + offset, body, &mut partial)?;
+                }
+                Ok::<Tally, BootstrapError>(partial)
+            })
+            .try_reduce(Tally::new, |left, right| Ok(left.merge(right)))?;
+        tally = tally.merge(partial);
     }
-    if !total.is_zero() {
+    if !tally.residual.is_zero() {
         return Err(BootstrapError::AggregateUnbalanced {
             added: tally.aggregate_added,
             removed: tally.aggregate_removed,
@@ -340,14 +334,14 @@ impl BlockScope<'_> {
 fn check_block(
     context: &Context<'_>,
     height: usize,
+    body: &Body<'_>,
     tally: &mut Tally,
 ) -> Result<(), BootstrapError> {
     let block_number = u32::try_from(height).unwrap_or(u32::MAX);
-    let parsed = ParsedBlock::parse_exact(context.chain.bodies[height]).map_err(|source| {
-        BootstrapError::BlockDecode {
-            height: block_number,
-            source,
-        }
+    let body = body.read()?;
+    let parsed = ParsedBlock::parse_exact(&body).map_err(|source| BootstrapError::BlockDecode {
+        height: block_number,
+        source,
     })?;
     let facts = BlockFacts::from_parsed(&parsed);
     let block = parsed.materialize();
@@ -377,10 +371,8 @@ fn check_block(
         previous_mtp,
         header.time,
     );
-    let missing = BootstrapError::BlockMissing {
-        height: block_number,
-    };
-    let (artifact, local) = context.artifacts.chunk(height).ok_or(missing)?;
+    let artifact = context.chunk;
+    let local = height - usize::try_from(artifact.first_height()).unwrap_or(usize::MAX);
     let (first_output, output_count) =
         artifact
             .outputs(local)
@@ -421,7 +413,7 @@ fn check_block(
         tally.undo.push((height, record));
         return Ok(());
     }
-    let residual = &mut tally.residuals[context.artifacts.chunk_index(height)];
+    let residual = &mut tally.residual;
     let mut spent = undo.spent.iter();
     let mut restores = Vec::with_capacity(block_inputs);
     let mut output_index = first_output;
@@ -567,14 +559,14 @@ fn check_bip30(chain: &ChainView<'_>) -> Result<usize, BootstrapError> {
     let mut unspent: HashMap<Txid, HashMap<u32, u32>> = HashMap::new();
     let mut seen: HashSet<Txid> = HashSet::new();
     let mut coinbase_duplicates = 0_usize;
-    for index in 0..chain.bodies.len() {
+    for (index, body) in chain.bodies.iter().enumerate() {
         let block_number = u32::try_from(index).unwrap_or(u32::MAX);
-        let parsed = ParsedBlock::parse_exact(chain.bodies[index]).map_err(|source| {
-            BootstrapError::BlockDecode {
+        let body = body.read()?;
+        let parsed =
+            ParsedBlock::parse_exact(&body).map_err(|source| BootstrapError::BlockDecode {
                 height: block_number,
                 source,
-            }
-        })?;
+            })?;
         if block_number == 0 {
             continue;
         }
@@ -653,7 +645,7 @@ mod tests {
 
     use bitcoin_rs_consensus::primitives::{Hash256, Header, deserialize};
 
-    use super::{ChainView, check_bip30};
+    use super::{Body, ChainView, check_bip30};
     use crate::snapshot::BootstrapError;
 
     fn true_script() -> ScriptBuf {
@@ -721,10 +713,9 @@ mod tests {
             .collect()
     }
 
-    fn view_of<'a>(bodies: &'a [Vec<u8>], refs: &mut Vec<&'a [u8]>) -> ChainView<'a> {
-        refs.extend(bodies.iter().map(Vec::as_slice));
+    fn view_of(bodies: &[Vec<u8>]) -> ChainView<'_> {
         ChainView {
-            bodies: refs.to_vec(),
+            bodies: bodies.iter().map(|body| Body::Fixture(body)).collect(),
             headers: headers_of(bodies),
             mtp: vec![0_u32; bodies.len()],
         }
@@ -747,8 +738,7 @@ mod tests {
         let mut control = prefix.clone();
         control.push(single);
         let control_bodies: Vec<Vec<u8>> = control.iter().map(serialize).collect();
-        let mut control_refs = Vec::new();
-        let control_chain = view_of(&control_bodies, &mut control_refs);
+        let control_chain = view_of(&control_bodies);
         assert!(
             matches!(check_bip30(&control_chain), Ok(0)),
             "one copy of each txid replays clean"
@@ -757,8 +747,7 @@ mod tests {
         let mut duplicated = prefix;
         duplicated.push(doubled);
         let duplicated_bodies: Vec<Vec<u8>> = duplicated.iter().map(serialize).collect();
-        let mut duplicated_refs = Vec::new();
-        let duplicated_chain = view_of(&duplicated_bodies, &mut duplicated_refs);
+        let duplicated_chain = view_of(&duplicated_bodies);
         let result = check_bip30(&duplicated_chain);
         assert!(
             matches!(result, Err(BootstrapError::DuplicateTxid { height: 3, .. })),

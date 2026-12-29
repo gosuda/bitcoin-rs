@@ -359,8 +359,7 @@ pub fn reclaim_scanned_pruned_flat_block_files<S: crate::KvStore>(
     if frontier_height == 0 {
         return Ok(());
     }
-    let mut file_numbers = file_numbers.to_vec();
-    file_numbers.sort_unstable();
+    debug_assert!(file_numbers.is_sorted());
     let mut retained_file_numbers = BTreeSet::new();
     if !file_numbers.is_empty() {
         for row in store.iter_prefix(
@@ -384,7 +383,11 @@ pub fn reclaim_scanned_pruned_flat_block_files<S: crate::KvStore>(
             }
         }
     }
-    file_numbers.retain(|file_number| !retained_file_numbers.contains(file_number));
+    let file_numbers: Vec<u32> = file_numbers
+        .iter()
+        .copied()
+        .filter(|file_number| !retained_file_numbers.contains(file_number))
+        .collect();
     reclaim_staged_flat_block_files(store, block_files, &file_numbers)
 }
 

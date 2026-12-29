@@ -654,9 +654,6 @@ impl SurrealKvStore {
         let mut peekable = rows.peekable();
         let mut prev_key: Option<Vec<u8>> = None;
 
-        if cf == crate::pruning::BLOCK_DATA_CF {
-            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
-        }
         while let Some((k, v)) = peekable.next() {
             if let Some(prev) = &prev_key {
                 if k.as_slice() <= prev.as_slice() {
@@ -674,6 +671,9 @@ impl SurrealKvStore {
                     || is_oversized)
             {
                 self.bridge.commit(txn)?;
+                if cf == crate::pruning::BLOCK_DATA_CF {
+                    self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                }
                 txn = self
                     .tree
                     .begin_with_mode(surrealkv::Mode::WriteOnly)
@@ -695,6 +695,9 @@ impl SurrealKvStore {
 
             if is_oversized {
                 self.bridge.commit(txn)?;
+                if cf == crate::pruning::BLOCK_DATA_CF {
+                    self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                }
                 txn = self
                     .tree
                     .begin_with_mode(surrealkv::Mode::WriteOnly)
@@ -708,6 +711,9 @@ impl SurrealKvStore {
 
         if batch_bytes > 0 {
             self.bridge.commit(txn)?;
+            if cf == crate::pruning::BLOCK_DATA_CF {
+                self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         Ok(count)
     }

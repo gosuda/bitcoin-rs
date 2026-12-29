@@ -943,6 +943,40 @@ mod backend_equivalence {
                 }
 
                 #[test]
+                fn block_body_ingest_publishes_generation_after_row_commit() -> TestResult<()> {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    let temp = tempfile::TempDir::new()?;
+                    let db_path = temp.path().join("db");
+                    let scratch_path = temp.path().join("scratch");
+                    let store = ($open)(&db_path)?;
+                    let before = match store.block_body_locator_generation() {
+                        Some(generation) => generation,
+                        None => panic!("backend must publish locator generations"),
+                    };
+                    let mut key = vec![b'b'];
+                    key.extend_from_slice(&0_u32.to_be_bytes());
+                    key.extend_from_slice(&[0x42; 32]);
+                    let observed = AtomicU64::new(u64::MAX);
+                    let rows = vec![(key.clone(), b"position".to_vec())];
+                    let mut iter = rows.into_iter().inspect(|_| {
+                        observed.store(
+                            store.block_body_locator_generation().unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                    });
+                    let count =
+                        store.ingest_sorted(ColumnFamily::BlockBodies, &mut iter, &scratch_path)?;
+                    assert_eq!(count, 1);
+                    assert_eq!(observed.load(Ordering::Relaxed), before);
+                    assert!(store.block_body_locator_generation() > Some(before));
+                    assert_eq!(
+                        store.get(ColumnFamily::BlockBodies, &key)?,
+                        Some(b"position".to_vec())
+                    );
+                    Ok(())
+                }
+
+                #[test]
                 fn ingest_sorted_order_rejection_and_oversize_single_row() -> TestResult<()> {
                     let temp = tempfile::TempDir::new()?;
                     let db_path = temp.path().join("db");

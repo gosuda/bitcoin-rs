@@ -261,9 +261,6 @@ impl MdbxStore {
         let mut batch_bytes = 0usize;
         let mut prev_key: Option<Vec<u8>> = None;
         let mut tx: Option<signet_libmdbx::TxSync<signet_libmdbx::RwSync>> = None;
-        if cf == crate::pruning::BLOCK_DATA_CF {
-            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
-        }
 
         for (k, v) in rows {
             check_key(&k)?;
@@ -284,6 +281,9 @@ impl MdbxStore {
             {
                 if let Some(t) = tx.take() {
                     t.commit().map_err(StorageError::backend)?;
+                    if cf == crate::pruning::BLOCK_DATA_CF {
+                        self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 batch_bytes = 0;
             }
@@ -304,6 +304,9 @@ impl MdbxStore {
             if is_oversized {
                 if let Some(t) = tx.take() {
                     t.commit().map_err(StorageError::backend)?;
+                    if cf == crate::pruning::BLOCK_DATA_CF {
+                        self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 batch_bytes = 0;
             } else {
@@ -313,6 +316,9 @@ impl MdbxStore {
 
         if let Some(t) = tx.take() {
             t.commit().map_err(StorageError::backend)?;
+            if cf == crate::pruning::BLOCK_DATA_CF {
+                self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         Ok(count)
     }

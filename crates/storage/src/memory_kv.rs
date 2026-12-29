@@ -416,14 +416,14 @@ impl KvStore for MemoryKvStore {
         rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
         _scratch: &std::path::Path,
     ) -> Result<u64, StorageError> {
-        if cf == crate::pruning::BLOCK_DATA_CF {
-            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
-        }
         let mut count = 0_u64;
         let mut guard = self.cfs.write();
         for (key, value) in rows {
             guard[cf.index()].insert(key, value);
             count += 1;
+        }
+        if cf == crate::pruning::BLOCK_DATA_CF && count != 0 {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(count)
     }
@@ -470,7 +470,7 @@ pub fn memory_commit_authority(budget_bytes: u64) -> Arc<CommitAuthority> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestResult;
+    use crate::test_support::{TestError, TestResult};
 
     #[test]
     fn checkpoint_roundtrip_preserves_rows_and_empty_families() -> TestResult {
@@ -519,6 +519,43 @@ mod tests {
             matches!(&result, Err(StorageError::Io(error))
                 if error.to_string() == "injected image sync failure"),
             "checkpoint must propagate the image sync failure, got {result:?}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn block_body_ingest_publishes_generation_after_row_insertion() -> TestResult {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let store = MemoryKvStore::new();
+        let before = store
+            .block_body_locator_generation()
+            .ok_or(TestError::Missing("locator generation"))?;
+        let mut key = vec![b'b'];
+        key.extend_from_slice(&0_u32.to_be_bytes());
+        key.extend_from_slice(&[0x42; 32]);
+        let observed = AtomicU64::new(u64::MAX);
+        let rows = vec![(key.clone(), b"position".to_vec())];
+        let mut iter = rows.into_iter().inspect(|_| {
+            observed.store(
+                store.block_body_locator_generation().unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        });
+        let count = store.ingest_sorted(
+            ColumnFamily::BlockBodies,
+            &mut iter,
+            std::path::Path::new("."),
+        )?;
+        assert_eq!(count, 1);
+        assert_eq!(observed.load(Ordering::Relaxed), before);
+        assert!(
+            store
+                .block_body_locator_generation()
+                .ok_or(TestError::Missing("locator generation"))?
+                > before
+        );
+        assert_eq!(
+            store.get(ColumnFamily::BlockBodies, &key)?,
+            Some(b"position".to_vec())
         );
         Ok(())
     }

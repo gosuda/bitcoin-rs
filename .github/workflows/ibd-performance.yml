@@ -14,6 +14,7 @@ on:
       - docs/benchmarks/**
       - docs/contracts/ibd-performance.md
       - scripts/ci-ibd.sh
+      - scripts/tests/test_ci_ibd.py
       - tools/benchmark-campaign/**
       - tools/benchmark-support/**
   workflow_dispatch:
@@ -27,6 +28,10 @@ on:
         description: Optional workflow run ID with a matched measure artifact
         type: string
         default: ""
+      baseline_attempt:
+        description: Attempt of the baseline run to download
+        type: number
+        default: 1
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       TMPDIR: /var/tmp
-      IBD_OUTPUT_DIR: target/benchmarks/ibd
+      IBD_OUTPUT_DIR: target/benchmarks/ibd/${{ github.run_id }}-${{ github.run_attempt }}
       IBD_STAGE: ${{ inputs.stage || 'check' }}
       IBD_BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
     steps:
@@ -57,22 +62,44 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.stage == 'measure' && inputs.baseline_run_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ibd-measure
+          name: ${{ inputs.baseline_attempt == 1 && 'ibd-measure' || format('ibd-measure-{0}', inputs.baseline_attempt) }}
           path: target/benchmarks/ibd-baseline
           run-id: ${{ inputs.baseline_run_id }}
           github-token: ${{ github.token }}
+      - name: Check IBD evidence handling
+        if: env.IBD_STAGE == 'check'
+        run: python3 -m unittest discover -s scripts/tests -p test_ci_ibd.py -v
       - name: Run IBD stage
+        id: evidence
         run: |
           if [[ "$IBD_STAGE" == measure && -n "$IBD_BASELINE_RUN_ID" ]]; then
             scripts/ci-ibd.sh measure target/benchmarks/ibd-baseline/measure.json
           else
             scripts/ci-ibd.sh "$IBD_STAGE"
           fi
+      - name: Summarize IBD evidence
+        if: always()
+        env:
+          STAGE_OUTCOME: ${{ steps.evidence.outcome }}
+        run: |
+          if [[ "$IBD_STAGE" == check ]]; then
+            kind='checks only, no measurement'
+          elif [[ "$IBD_STAGE" == smoke ]]; then
+            kind='smoke fixtures, no performance comparison'
+          elif [[ "$IBD_STAGE" == measure && -n "$IBD_BASELINE_RUN_ID" ]]; then
+            kind='matched comparison'
+          else
+            kind='measurement'
+          fi
+          if [[ "$STAGE_OUTCOME" != success ]]; then
+            kind='incomplete, no qualified result'
+          fi
+          printf '### IBD %s: %s (%s)\n' "$IBD_STAGE" "$STAGE_OUTCOME" "$kind" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload IBD evidence
         if: always() && github.event_name == 'workflow_dispatch' && inputs.stage != 'check'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ibd-${{ inputs.stage }}
-          path: target/benchmarks/ibd/
-          if-no-files-found: ignore
+          name: ${{ github.run_attempt == '1' && format('ibd-{0}', inputs.stage) || format('ibd-{0}-{1}', inputs.stage, github.run_attempt) }}
+          path: ${{ env.IBD_OUTPUT_DIR }}/
+          if-no-files-found: error
           retention-days: 14
