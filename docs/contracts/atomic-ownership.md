@@ -349,6 +349,7 @@ Proof: `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_ful
 - When a writer waits, new readers must not join the active readers. The last reader must release its guard before a writer can start.
 - When a writer releases the domain, the oldest waiting reader gets one turn before the next writer. If no writer waits, other readers can join it. A timeout must not reserve a turn. `ARCH-07` sets the order of foreground and background writers.
 - `DerivedIndexQuery::transaction_block` MUST return the transaction body, occurrence height, and occurrence block hash from one captured read prefix. A caller MUST resolve confirmation metadata by that block hash. It MUST NOT join the occurrence height to a later active-chain publication.
+- For a verbose index query, `getrawtransaction` calls `transaction_block` first. The default implementation returns `Ok(None)` for adapters without block data. On `Ok(None)`, the handler calls `transaction`. If the transaction is not a coinbase and verbosity is 2, the handler requires a block record and asks the caller to retry. Otherwise, it returns the transaction without confirmation metadata. If both methods use the same lookup, a missing transaction causes two lookups.
 
 ### `QRY-03`: Extension stability for historical queries
 

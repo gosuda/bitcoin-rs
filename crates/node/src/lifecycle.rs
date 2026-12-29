@@ -369,7 +369,8 @@ fn bind_rpc(
 #[cfg(test)]
 type BeforeBootstrapGenesis = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
 #[cfg(test)]
-type BeforeAdmissionCheck = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader)>;
+type BeforeAdmissionCheck =
+    Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader, &std::sync::Mutex<()>)>;
 #[cfg(test)]
 type BeforeRpcStart = Box<dyn FnOnce(&[(RpcServer, RpcSurface)]) -> std::io::Result<()>>;
 
@@ -438,17 +439,20 @@ fn run_before_index_shutdown_hook() {
 
 #[cfg(test)]
 fn inject_before_admission_check(
-    hook: impl FnOnce(&bitcoin_rs_consensus::latch::LatchReader) + 'static,
+    hook: impl FnOnce(&bitcoin_rs_consensus::latch::LatchReader, &std::sync::Mutex<()>) + 'static,
 ) {
     BEFORE_ADMISSION_CHECK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(hook));
     });
 }
 #[cfg(test)]
-fn run_before_admission_check_hook(pending: Option<&LatchReader>) {
+fn run_before_admission_check_hook(
+    pending: Option<&LatchReader>,
+    admission: &std::sync::Mutex<()>,
+) {
     BEFORE_ADMISSION_CHECK.with(|slot| {
         if let (Some(hook), Some(pending)) = (slot.borrow_mut().take(), pending) {
-            hook(pending);
+            hook(pending, admission);
         }
     });
 }
@@ -477,6 +481,136 @@ fn run_before_recovery_recheck_hook() {
 
 #[cfg(not(test))]
 const fn run_before_recovery_recheck_hook() {}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LifecycleGateKind {
+    StartupFinish,
+    CleanCheckpoint,
+}
+
+#[cfg(test)]
+struct LifecycleGate {
+    kind: LifecycleGateKind,
+    data_dir: std::path::PathBuf,
+    entered: crossbeam_channel::Sender<()>,
+    entries: Arc<std::sync::atomic::AtomicUsize>,
+    released: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+static LIFECYCLE_GATES: std::sync::Mutex<Vec<LifecycleGate>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn lifecycle_gate_key(data_dir: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(data_dir) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (data_dir.parent(), data_dir.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(name);
+        }
+    }
+    data_dir.to_path_buf()
+}
+
+#[cfg(test)]
+pub(crate) fn arm_lifecycle_gate(
+    kind: LifecycleGateKind,
+    data_dir: &std::path::Path,
+) -> (
+    crossbeam_channel::Receiver<()>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (entered_tx, entered_rx) = bounded(1);
+    let entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let key = lifecycle_gate_key(data_dir);
+    let mut gates = LIFECYCLE_GATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|gate| !(gate.kind == kind && gate.data_dir == key));
+    gates.push(LifecycleGate {
+        kind,
+        data_dir: key,
+        entered: entered_tx,
+        entries: Arc::clone(&entries),
+        released: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+    });
+    (entered_rx, entries)
+}
+
+#[cfg(test)]
+pub(crate) fn release_lifecycle_gate(kind: LifecycleGateKind, data_dir: &std::path::Path) {
+    let key = lifecycle_gate_key(data_dir);
+    let released = {
+        let gates = LIFECYCLE_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates
+            .iter()
+            .find(|gate| gate.kind == kind && gate.data_dir == key)
+            .map(|gate| Arc::clone(&gate.released))
+    };
+    if let Some(released) = released {
+        let (done, wake) = &*released;
+        *done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_lifecycle_gate(kind: LifecycleGateKind, data_dir: &std::path::Path) {
+    let key = lifecycle_gate_key(data_dir);
+    let mut gates = LIFECYCLE_GATES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|gate| !(gate.kind == kind && gate.data_dir == key));
+}
+
+#[cfg(test)]
+fn run_lifecycle_gate(kind: LifecycleGateKind, data_dir: &std::path::Path) {
+    let key = lifecycle_gate_key(data_dir);
+    let gate = {
+        let gates = LIFECYCLE_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates
+            .iter()
+            .find(|gate| gate.kind == kind && gate.data_dir == key)
+            .map(|gate| {
+                (
+                    gate.entered.clone(),
+                    Arc::clone(&gate.entries),
+                    Arc::clone(&gate.released),
+                )
+            })
+    };
+    let Some((entered, entries, released)) = gate else {
+        return;
+    };
+    entries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _sent = entered.try_send(());
+    let (done, wake) = &*released;
+    let mut released_flag = done
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !*released_flag {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, timeout) = wake
+            .wait_timeout(released_flag, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        released_flag = guard;
+        if timeout.timed_out() {
+            break;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TeardownMode {
@@ -600,14 +734,13 @@ impl NodeServices {
                 &mut first_error,
             );
         }
-        if producers_quiescent && let Some(state) = state {
+        if producers_quiescent
+            && matches!(mode, TeardownMode::CleanShutdown)
+            && let Some(state) = state
+        {
             let history = state.mempool_reader().read().estimator_history();
             bitcoin_rs_mempool::fee_history::save(state.data_dir(), &history);
-            if state.config().persist_mempool
-                && matches!(mode, TeardownMode::CleanShutdown)
-                && first_error.is_none()
-                && !closed_for_recovery
-            {
+            if state.config().persist_mempool && first_error.is_none() && !closed_for_recovery {
                 save_mempool_snapshot(state);
             }
         }
@@ -936,6 +1069,8 @@ fn publish_clean_checkpoint_if_eligible(
     if let (Some(state), TeardownMode::CleanShutdown, None) = (state, mode, first_error.as_ref())
         && !closed_for_recovery
     {
+        #[cfg(test)]
+        run_lifecycle_gate(LifecycleGateKind::CleanCheckpoint, state.data_dir());
         run_before_clean_checkpoint_hook();
         match state.publish_checkpoint() {
             Ok(None) => {
@@ -982,6 +1117,10 @@ struct StartupGuard {
 
 impl StartupGuard {
     fn finish(mut self, context: Arc<bitcoin_rs_wire::context::Context>) -> crate::embed::Node {
+        #[cfg(test)]
+        if let Some(state) = self.state.as_ref() {
+            run_lifecycle_gate(LifecycleGateKind::StartupFinish, state.data_dir());
+        }
         let Some(state) = self.state.take() else {
             panic!("completed startup owns state");
         };
@@ -1007,13 +1146,57 @@ impl Drop for StartupGuard {
     }
 }
 
+#[cfg(test)]
+static ADMISSION_CONTENTION_REPORTER: std::sync::Mutex<
+    Option<(usize, crossbeam_channel::Sender<()>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn register_admission_contention_reporter(
+    admission: &std::sync::Mutex<()>,
+    reporter: crossbeam_channel::Sender<()>,
+) {
+    let key = std::ptr::from_ref(admission).addr();
+    *ADMISSION_CONTENTION_REPORTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, reporter));
+}
+
+#[cfg(test)]
+fn clear_admission_contention_reporter() {
+    *ADMISSION_CONTENTION_REPORTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+#[cfg(test)]
+fn report_admission_contention(admission: &std::sync::Mutex<()>) {
+    let key = std::ptr::from_ref(admission).addr();
+    let slot = ADMISSION_CONTENTION_REPORTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((registered, reporter)) = &*slot
+        && *registered == key
+    {
+        let _sent = reporter.try_send(());
+    }
+}
+
 fn trigger_admitted(
     admission: &std::sync::Mutex<()>,
     latch: &bitcoin_rs_consensus::latch::LatchWriter,
 ) {
-    let _admitted = admission
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _admitted = match admission.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            report_admission_contention(admission);
+            admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+    };
     latch.trigger();
 }
 
@@ -1271,7 +1454,7 @@ pub(crate) fn start_node_with_logging(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(test)]
-    run_before_admission_check_hook(external_shutdown.as_ref());
+    run_before_admission_check_hook(external_shutdown.as_ref(), &admission);
     if external_shutdown
         .as_ref()
         .is_some_and(LatchReader::is_triggered)
@@ -1355,6 +1538,32 @@ impl Drop for RequiredRpcListener {
     }
 }
 
+fn finished_required_listener_failure(
+    rpc_threads: &mut Vec<std::thread::JoinHandle<std::io::Result<()>>>,
+    rpc_addresses: &mut Vec<(RpcSurface, std::net::SocketAddr)>,
+) -> Option<RunError> {
+    let mut index = 0;
+    while index < rpc_threads.len() {
+        if !rpc_threads[index].is_finished() {
+            index += 1;
+            continue;
+        }
+        let surface = rpc_addresses.get(index).map(|(surface, _)| *surface);
+        let handle = rpc_threads.remove(index);
+        if index < rpc_addresses.len() {
+            rpc_addresses.remove(index);
+        }
+        match handle.join() {
+            Ok(Err(error)) if surface != Some(RpcSurface::Public) => {
+                return Some(error.into());
+            }
+            Ok(Err(_)) | Ok(Ok(())) => {}
+            Err(_) => return Some(RunError::RpcListenerPanicked),
+        }
+    }
+    None
+}
+
 fn rpc_startup_failure(services: &mut NodeServices, address: std::net::SocketAddr) -> RunError {
     let disconnected = || {
         RunError::Io(std::io::Error::other(format!(
@@ -1435,6 +1644,12 @@ fn start_rpc_listeners(
             return Err(rpc_startup_failure(services, address));
         }
         if shutdown.is_triggered() {
+            if let Some(error) = finished_required_listener_failure(
+                &mut services.rpc_threads,
+                &mut services.rpc_addresses,
+            ) {
+                return Err(error);
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 format!("rpc listener startup cancelled at {address}"),
@@ -1516,6 +1731,42 @@ mod tests {
                 "available parallelism {available}"
             );
         }
+    }
+
+    // EMB-01, EMB-07
+    #[test]
+    fn finished_required_listener_failure_preserves_the_first_required_error() {
+        fn errored(message: &'static str) -> JoinHandle<io::Result<()>> {
+            thread::spawn(move || Err(io::Error::other(message)))
+        }
+
+        let address = SocketAddr::from(([127, 0, 0, 1], 8333));
+        let mut threads = vec![
+            errored("public ignored"),
+            errored("first required"),
+            errored("second required"),
+        ];
+        let mut addresses = vec![
+            (RpcSurface::Public, address),
+            (RpcSurface::Management, address),
+            (RpcSurface::Management, address),
+        ];
+        let deadline = std::time::Instant::now() + WITNESS_BOUND;
+        while threads.iter().any(|thread| !thread.is_finished()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener error fixtures did not finish"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let Some(RunError::Io(error)) =
+            finished_required_listener_failure(&mut threads, &mut addresses)
+        else {
+            panic!("the first required listener error must survive");
+        };
+        assert_eq!(error.to_string(), "first required");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(addresses.len(), 1);
     }
 
     // WF-02
@@ -3627,37 +3878,113 @@ mod tests {
         Ok(())
     }
 
+    // ARCH-05
     #[test]
     fn shutdown_request_waits_out_startup_admission() -> Result<(), TestError> {
         struct ClearAdmissionWitness;
         impl Drop for ClearAdmissionWitness {
             fn drop(&mut self) {
                 BEFORE_ADMISSION_CHECK.with(|slot| drop(slot.take()));
+                clear_admission_contention_reporter();
             }
         }
         let temp = tempfile::tempdir()?;
         let config = isolated_config(&temp.path().join("node-admission"));
         let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded(1);
-        let (observed_tx, observed_rx) = crossbeam_channel::bounded(1);
+        let (contended_tx, contended_rx) = crossbeam_channel::bounded(1);
         let _clear_witness = ClearAdmissionWitness;
-        inject_before_admission_check(move |pending| {
+        inject_before_admission_check(move |pending, admission| {
+            register_admission_contention_reporter(admission, contended_tx.clone());
             assert_eq!(shutdown_tx.try_send(()), Ok(()));
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            assert_eq!(observed_tx.try_send(pending.is_triggered()), Ok(()));
+            assert_eq!(
+                contended_rx.recv_timeout(WITNESS_BOUND),
+                Ok(()),
+                "the forwarder must attempt the admission mutex while startup holds it"
+            );
+            assert!(
+                !pending.is_triggered(),
+                "the latch must stay clear while admission is held"
+            );
         });
         let node = start_node(
             config,
             RuntimeInputs::default().with_shutdown(shutdown_rx),
             false,
         )?;
-        let triggered_during_admission = observed_rx
-            .recv_timeout(WITNESS_BOUND)
-            .map_err(|_| TestError::Timeout("admission hook never reported"))?;
-        assert!(
-            !triggered_during_admission,
-            "a request delivered during admission must wait for the admission section to end"
+        assert_eq!(
+            node.state
+                .shutdown_reader()
+                .closed()
+                .recv_timeout(WITNESS_BOUND),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+            "the latch must fire after startup releases admission"
         );
+        assert!(node.state.shutdown_reader().is_triggered());
         node.shutdown_blocking()?;
+        Ok(())
+    }
+
+    // ARCH-05
+    #[test]
+    fn startup_abort_leaves_fee_history_unchanged_and_clean_shutdown_persists_it()
+    -> Result<(), TestError> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("node-fee-history-abort");
+        let history_path = data_dir.join("fee-estimator-history.dat");
+        let held = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let held_addr = held.local_addr()?;
+        let mut failed_config = isolated_config(&data_dir);
+        failed_config.rpc.bind = held_addr;
+        failed_config.persist_mempool = false;
+        let mut clean_config = isolated_config(&data_dir);
+        clean_config.persist_mempool = false;
+
+        let failed = start_node(failed_config.clone(), RuntimeInputs::default(), false);
+        assert!(failed.is_err(), "the held rpc bind must fail startup");
+        assert!(
+            !history_path.exists(),
+            "startup abort must not create fee history when none existed"
+        );
+
+        let node = start_node(clean_config.clone(), RuntimeInputs::default(), false)?;
+        node.shutdown_blocking()?;
+        let prior = std::fs::read(&history_path)?;
+        #[cfg(unix)]
+        let prior_inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&history_path)?.ino()
+        };
+        assert!(
+            !prior.is_empty(),
+            "clean shutdown must persist fee history with persist_mempool=false"
+        );
+
+        let failed = start_node(failed_config, RuntimeInputs::default(), false);
+        assert!(failed.is_err(), "the held rpc bind must fail startup");
+        assert_eq!(
+            std::fs::read(&history_path)?,
+            prior,
+            "startup abort must leave a prior fee history byte for byte unchanged"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&history_path)?.ino()
+            },
+            prior_inode,
+            "startup abort must not replace the prior fee history file"
+        );
+
+        drop(held);
+        std::fs::remove_file(&history_path)?;
+        let node = start_node(clean_config, RuntimeInputs::default(), false)?;
+        node.shutdown_blocking()?;
+        let fresh = std::fs::read(&history_path)?;
+        assert!(
+            !fresh.is_empty(),
+            "a clean run after abort must persist fresh fee history"
+        );
         Ok(())
     }
 

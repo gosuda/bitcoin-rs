@@ -24,7 +24,8 @@ const MAX_CONNECTION_REQUESTS: usize = 1_000;
 const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1_024 * 1_024;
-pub(crate) const JSON_RPC_ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
+const MAX_HTTP_UPDATED_PSBT_BYTES: usize =
+    MAX_BODY_BYTES - r#"{"jsonrpc":"2.0","id":1,"method":"utxoupdatepsbt","params":[""]}"#.len();
 
 pub(crate) const MAX_BROADCAST_BODY_BYTES: usize = 800_000;
 
@@ -328,7 +329,8 @@ impl RpcServer {
         connections: Arc<ConnectionTracker>,
         started: Option<crossbeam_channel::Sender<()>>,
     ) -> io::Result<()> {
-        let stop = RpcStop(Arc::clone(&self.handler));
+        let listener_shutdown = shutdown.child();
+        let listener_shutdown_reader = listener_shutdown.reader();
         let handler_clone = Arc::clone(&self.handler);
         let _handler_guard = shutdown.on_cancel(move || {
             handler_clone.stop();
@@ -348,23 +350,23 @@ impl RpcServer {
             .register(&mut listener, LISTENER_TOKEN, mio::Interest::READABLE)?;
         let waker = Arc::new(mio::Waker::new(readiness.registry(), WAKER_TOKEN)?);
         let waker_cancel = Arc::clone(&waker);
-        let _cancel_guard = shutdown.on_cancel(move || {
+        let _cancel_guard = listener_shutdown_reader.on_cancel(move || {
             let _ = waker_cancel.wake();
         });
         let connection_waker = Arc::clone(&connections);
-        let _connection_guard = shutdown.on_cancel(move || {
+        let _connection_guard = listener_shutdown_reader.on_cancel(move || {
             connection_waker.wake_readers();
         });
         let mut events = mio::Events::with_capacity(2);
         let context = AcceptContext {
             active: Arc::new(Mutex::new(ActiveConnections::default())),
             connections: Arc::clone(&connections),
-            shutdown: shutdown.clone(),
+            shutdown: listener_shutdown_reader.clone(),
             surface,
         };
         if let Some(started) = started {
             crossbeam_channel::select_biased! {
-                recv(shutdown.closed()) -> _ => return Ok(()),
+                recv(listener_shutdown_reader.closed()) -> _ => return Ok(()),
                 send(started, ()) -> result => result.map_err(|_| {
                     io::Error::new(io::ErrorKind::BrokenPipe, "rpc startup receiver disconnected")
                 })?,
@@ -377,7 +379,7 @@ impl RpcServer {
             }
         }
         let mut outcome = Ok(());
-        while !shutdown.is_triggered() {
+        while !listener_shutdown_reader.is_triggered() {
             match accept(&listener) {
                 Ok((stream, addr)) => {
                     let stream: TcpStream = stream.into();
@@ -389,9 +391,11 @@ impl RpcServer {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(error) =
-                        wait_for_accept_readiness(shutdown, &mut readiness, &mut events)
-                    {
+                    if let Err(error) = wait_for_accept_readiness(
+                        &listener_shutdown_reader,
+                        &mut readiness,
+                        &mut events,
+                    ) {
                         outcome = Err(error);
                         break;
                     }
@@ -408,14 +412,14 @@ impl RpcServer {
                     }
                     _ => {
                         log::warn!("rpc accept failed; retrying after backoff: {error}");
-                        if !wait_accept_backoff(shutdown) {
+                        if !wait_accept_backoff(&listener_shutdown_reader) {
                             break;
                         }
                     }
                 },
             }
         }
-        drop(stop);
+        listener_shutdown.trigger();
         connections.wake_readers();
         drain_connections(&connections);
         outcome
@@ -514,6 +518,7 @@ impl RpcServer {
                     drop(current.slot);
                     current = crossbeam_channel::select_biased! {
                         recv(stop.closed()) -> _ => break,
+                        recv(shutdown.closed()) -> _ => break,
                         recv(next) -> job => match job {
                             Ok(job) => job,
                             Err(_) => break,
@@ -741,8 +746,6 @@ fn drain_connections(connections: &ConnectionTracker) {
     }
 }
 
-struct RpcStop(Arc<Handler>);
-
 struct RequestTimer {
     started: Instant,
     surface: RpcSurface,
@@ -757,12 +760,6 @@ impl Drop for RequestTimer {
             "route" => self.route,
         )
         .record(self.started.elapsed().as_secs_f64());
-    }
-}
-
-impl Drop for RpcStop {
-    fn drop(&mut self) {
-        self.0.stop();
     }
 }
 
@@ -1985,6 +1982,18 @@ fn handle_single_json(
             pre_reservation_refusal,
         };
     }
+    let result = result.and_then(|value| {
+        if method == "utxoupdatepsbt"
+            && value
+                .as_str()
+                .is_some_and(|text| text.len() > MAX_HTTP_UPDATED_PSBT_BYTES)
+        {
+            return Err(RpcError::InvalidParameter(
+                "PSBT update exceeds size limit".into(),
+            ));
+        }
+        Ok(value)
+    });
     match result {
         Ok(result) => CallResponse::reply(version.success_response(result, &id), version, None),
         Err(error) => {
@@ -2419,6 +2428,67 @@ struct ResponseHead<'a> {
 mod tests {
     mod listeners {
         use super::*;
+
+        #[test]
+        fn http_updated_psbt_round_trips_at_the_last_compact_envelope_quantum() -> io::Result<()> {
+            use crate::handlers::tx::psbt::tests::{
+                decoded, live_coin_handler, padded_updater_pair,
+            };
+            use bitcoin::hashes::Hash as _;
+
+            let coin = bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(35),
+                script_pubkey: bitcoin::ScriptBuf::new_p2wpkh(
+                    &bitcoin::WPubkeyHash::from_byte_array([7; 20]),
+                ),
+            };
+            let rpc = live_coin_handler(&coin);
+            let server = RunningServer::start(rpc.context(), RpcSurface::Shared, 16)?;
+            let update = |text: &str| -> io::Result<Value> {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"utxoupdatepsbt","params":["{text}"]}}"#
+                );
+                assert_eq!(body.len(), text.len() + 64);
+                assert!(body.len() <= 16_777_216);
+                let mut stream = server.connect()?;
+                stream.write_all(&json_rpc_head(Some(GOOD_TOKEN), body.len()))?;
+                stream.write_all(body.as_bytes())?;
+                drop(body);
+                let mut response = String::new();
+                stream.read_to_string(&mut response)?;
+                let (head, json) = response.split_once("\r\n\r\n").expect("HTTP response");
+                assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+                let reply: Value = sonic_rs::from_str(json).expect("JSON-RPC response");
+                assert_eq!(reply["id"].as_u64(), Some(1));
+                Ok(reply)
+            };
+
+            const LAST: usize = 16_777_152;
+            {
+                let (input, expected) = padded_updater_pair(LAST / 4 * 3, coin.clone());
+                assert!(input.len() < LAST);
+                let updated = update(&input)?;
+                drop(input);
+                let text = updated["result"].as_str().expect("updated PSBT");
+                assert_eq!(text.len(), LAST);
+                assert_eq!(decoded(&updated["result"]), expected);
+                let again = update(text)?;
+                assert_eq!(again["result"].as_str().expect("reused PSBT").len(), LAST);
+                assert_eq!(decoded(&again["result"]), expected);
+            }
+            let (input, expected) = padded_updater_pair(LAST / 4 * 3 + 1, coin);
+            assert!(input.len() < LAST);
+            assert_eq!(crate::base64::encode(&expected.serialize()).len(), LAST + 4);
+            let direct = rpc
+                .dispatch("utxoupdatepsbt", &sonic_rs::json!([input.as_str()]))
+                .expect("the same update fits without the HTTP envelope");
+            assert_eq!(decoded(&direct), expected);
+            drop(direct);
+            let rejected = update(&input)?;
+            assert_eq!(rejected["error"]["code"].as_i64(), Some(-8));
+            assert!(rejected.get("result").is_none());
+            Ok(())
+        }
 
         // API-10
         #[test]

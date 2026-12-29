@@ -265,7 +265,7 @@ fn describe_node_metrics() {
     );
     metrics::describe_gauge!(
         NODE_READINESS_GAUGE,
-        "1 when the durable chain, its script attestation, each required index, and every required RPC listener cover the selected tip; 0 during initial block download, after a required listener exits, or after shutdown begins"
+        "1 when the durable chain, its script attestation, and each required index cover the selected tip, and every required RPC listener has started; 0 during initial block download, after a required listener exits, or after shutdown begins"
     );
     metrics::describe_histogram!(
         "index.family_planned_write_bytes",
