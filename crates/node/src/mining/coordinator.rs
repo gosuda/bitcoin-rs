@@ -451,8 +451,10 @@ impl MiningService {
     ) -> Result<BlockTemplate, MiningControlError> {
         let _cancel_guard = cancel.map(|cancel| {
             let wake = Arc::clone(&self.wake);
+            let prep = Arc::clone(&self.prep.shared);
             cancel.on_cancel(move || {
                 wake.notify_all();
+                prep.wake.notify_all();
             })
         });
         let waited = if let Some(long_poll_id) = long_poll_id {
@@ -579,14 +581,11 @@ impl MiningService {
     fn join_preparation(
         &self,
         key: GenerationKey,
+        cancel: Option<&bitcoin_rs_consensus::latch::LatchReader>,
     ) -> Result<Option<ReadyPreparation>, MiningControlError> {
         let mut mailbox = self.prep.mailbox();
         loop {
-            if self.shutdown.is_triggered() {
-                return Err(MiningControlError::Unavailable(CompactString::from(
-                    "node is shutting down",
-                )));
-            }
+            self.check_template_request(cancel)?;
             if mailbox.stopped {
                 return Ok(None);
             }
@@ -671,8 +670,9 @@ impl MiningService {
     fn prepared_candidate_for_key(
         &self,
         key: GenerationKey,
+        ready: Option<ReadyPreparation>,
     ) -> Result<Option<Arc<Candidate>>, MiningControlError> {
-        let Some(ready) = self.join_preparation(key)? else {
+        let Some(ready) = ready else {
             return Ok(None);
         };
         if self.live_generation_key() != key {
@@ -745,6 +745,7 @@ impl MiningService {
     ) -> Result<Arc<Candidate>, MiningControlError> {
         let cache_key = CandidateKey::ordinary(key);
         let mut state = self.state.lock();
+        self.check_template_request(cancel)?;
         if self.live_generation_key() != key {
             return Err(generation_race());
         }
@@ -769,8 +770,9 @@ impl MiningService {
             armed: true,
         };
 
+        let ready = self.join_preparation(key, cancel)?;
         let assembled = self
-            .prepared_candidate_for_key(key)
+            .prepared_candidate_for_key(key, ready)
             .and_then(|prepared| prepared.map_or_else(|| self.assemble_for_key(cache_key), Ok));
         let mut state = self.state.lock();
         let returned = if self.shutdown.is_triggered() {
@@ -4752,6 +4754,54 @@ mod tests {
             0,
             "no lazy finish ran for the joined key"
         );
+    }
+
+    // API-11, SYNC-03, SYNC-05
+    #[test]
+    fn cancelled_preparation_owner_leaves_the_prepared_work_for_its_follower() {
+        use bitcoin_rs_consensus::latch::{LatchReader, LatchWriter};
+
+        let tip = tip_snapshot(Hash256::from_le_bytes(&[0x68; 32]));
+        let pool = Arc::new(GatedPool::new(5, 2));
+        let service = service_with_source(
+            Some(tip.clone()),
+            pool.clone(),
+            Arc::new(ResolvedChain),
+            LatchReader::fixture_never(),
+        );
+        service.stage_tip(
+            &tip,
+            &BlockImage::from_local(Network::Regtest.genesis_block()),
+        );
+        wait_until_entered(&pool);
+        service.publish_block_generation(tip.hash, &MutationResult::empty());
+        let cancel = LatchWriter::new();
+        std::thread::scope(|scope| {
+            let owner = scope
+                .spawn(|| service.get_block_template_cancel(None, None, Some(&cancel.reader())));
+            wait_until_parked(&service);
+            let follower = scope.spawn(|| service.get_block_template(None, None));
+            wait_until(
+                Instant::now() + WAKE_PROOF_TIMEOUT,
+                || service.state.lock().ordinary_waiters == 1,
+                "the follower never joined the ordinary flight",
+            );
+            cancel.trigger();
+            wait_until(
+                Instant::now() + LONG_POLL_SLICE * 3,
+                || owner.is_finished(),
+                "the cancelled owner retained the flight until preparation finished",
+            );
+            pool.release();
+            assert!(matches!(
+                owner.join(),
+                Ok(Err(MiningControlError::Unavailable(message)))
+                    if message.as_str() == "request cancelled"
+            ));
+            assert!(matches!(follower.join(), Ok(Ok(_))));
+        });
+        assert_eq!(pool.projection_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.live_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
