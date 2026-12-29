@@ -42,6 +42,7 @@ pub(super) fn write_message(
             Err(e) => return Err(error(e)),
         }
     }
+    remaining()?;
     Ok(())
 }
 
@@ -120,6 +121,25 @@ mod tests {
         let expected = RawNetworkMessage::new(Magic::REGTEST, NetworkMessage::Pong(8));
         assert_eq!(actual, serialize(&expected));
         Ok(())
+    }
+
+    #[test]
+    fn write_rechecks_the_deadline_after_the_final_write() {
+        let mut attempts = 0;
+        let result = write_message(
+            "slow",
+            NetworkMessage::Pong(9),
+            Instant::now() + Duration::from_millis(500),
+            |bytes, _| {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(bytes.len())
+            },
+        );
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut && e.to_string().contains("slow: send pong"))
+        );
     }
 
     fn loopback() -> Result<(LivePeer, TcpStream)> {
