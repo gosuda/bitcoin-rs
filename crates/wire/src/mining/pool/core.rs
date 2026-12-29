@@ -371,6 +371,26 @@ impl PoolCore {
         self.pending_count.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "test-seam")]
+    #[must_use]
+    pub fn seed_pending_share_for_test(
+        &self,
+        worker: WorkerIdentity,
+        share: AcceptedShare,
+    ) -> bool {
+        let Settlement::Pooled(ledger) = &self.settlement else {
+            return false;
+        };
+        let Some(mut reservation) = self.reserve_outbox_space(ledger.as_ref()) else {
+            return false;
+        };
+        reservation.commit_reserved(Pending::Share {
+            worker,
+            share,
+            completion: Arc::new(Completion::new(1)),
+        })
+    }
+
     #[must_use]
     pub fn layout(&self) -> ExtranonceLayout {
         self.layout
