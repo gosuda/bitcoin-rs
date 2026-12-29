@@ -368,18 +368,24 @@ def private_mesh(binaries: dict[str, Path], state: Path, evidence: Path) -> Gene
              "private-i2pd", str(MESH), str(state / "mesh"), str(state / "reseed.zip"), binary]
     if run_group(setup, clean, evidence / "fixture.log", 300):
         raise Blocked("private i2pd fixture provisioning failed; inspect fixture.log")
-    with ExitStack() as stack:
-        routers = []
+    try:
+        with ExitStack() as stack:
+            routers = []
+            for index in range(7):
+                home = state / "mesh" / f"r{index}"
+                command = [binary, f"--datadir={home}/data", f"--conf={home}/i2pd.conf"]
+                routers.append(launch(stack, command, evidence / f"r{index}.log", dict(clean, HOME=str(home))))
+            for index, router in enumerate(routers):
+                wait_owned_sam(router, RECEIVER + index)
+            yield {"OVERLAY_I2PD_RECEIVER": f"127.0.0.1:{RECEIVER}",
+                   "OVERLAY_I2PD_SENDER": f"127.0.0.1:{SENDER}", "OVERLAY_REDIAL_MS": str(REDIAL_MS)}
+            if any(router.poll() is not None for router in routers):
+                raise RuntimeError("private i2pd router exited during measurement")
+    finally:
         for index in range(7):
-            home = state / "mesh" / f"r{index}"
-            command = [binary, f"--datadir={home}/data", f"--conf={home}/i2pd.conf"]
-            routers.append(launch(stack, command, evidence / f"r{index}.log", dict(clean, HOME=str(home))))
-        for index, router in enumerate(routers):
-            wait_owned_sam(router, RECEIVER + index)
-        yield {"OVERLAY_I2PD_RECEIVER": f"127.0.0.1:{RECEIVER}",
-               "OVERLAY_I2PD_SENDER": f"127.0.0.1:{SENDER}", "OVERLAY_REDIAL_MS": str(REDIAL_MS)}
-        if any(router.poll() is not None for router in routers):
-            raise RuntimeError("private i2pd router exited during measurement")
+            router_log = state / "mesh" / f"r{index}" / "log" / "i2pd.log"
+            if router_log.is_file():
+                shutil.copy2(router_log, evidence / f"r{index}-i2pd.log")
 
 
 def digest(path: Path) -> str:

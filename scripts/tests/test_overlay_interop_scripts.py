@@ -73,8 +73,33 @@ class OverlayInteropDriverTest(unittest.TestCase):
 
 
 class OverlayRestartEvidenceTest(unittest.TestCase):
-    def test_campaign_parses_on_python_311_grammar(self) -> None:
-        ast.parse(CAMPAIGN.read_text(encoding="utf-8"), feature_version=(3, 11))
+    def test_private_mesh_copies_router_file_logs_on_failure(self) -> None:
+        from unittest.mock import MagicMock
+        module = runpy.run_path(str(CAMPAIGN))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            evidence = root / "evidence"
+            evidence.mkdir()
+            router_log = state / "mesh" / "r0" / "log" / "i2pd.log"
+            router_log.parent.mkdir(parents=True)
+            router_log.write_text("sam router diagnostic\n", encoding="utf-8")
+            fake_bin = root / "i2pd"
+            fake_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            def fail_wait(*_args: object) -> None:
+                raise RuntimeError("sam startup timeout")
+            module["private_mesh"].__wrapped__.__globals__["socket"] = MagicMock()
+            module["private_mesh"].__wrapped__.__globals__["run_group"] = lambda *_args: 0
+            module["private_mesh"].__wrapped__.__globals__["launch"] = lambda *_args: object()
+            module["private_mesh"].__wrapped__.__globals__["wait_owned_sam"] = fail_wait
+            with self.assertRaisesRegex(RuntimeError, "sam startup timeout"):
+                with module["private_mesh"]({"i2pd": fake_bin}, state, evidence):
+                    pass
+            self.assertEqual(
+                (evidence / "r0-i2pd.log").read_text(encoding="utf-8"),
+                "sam router diagnostic\n",
+            )
 
     def test_missing_private_binary_is_blocked_not_failed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

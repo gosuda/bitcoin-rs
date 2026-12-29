@@ -424,7 +424,6 @@ fn unanswered_set_is_not_repeated_while_a_generated_block_holds_the_clear_guard(
 
             let started = Instant::now();
             let [first, suppressed] = pair.confirmed_polls()?;
-            // The one-second interval alone can age a blocked set past one second.
             assert!(
                 started.elapsed() >= Duration::from_secs(2),
                 "the two polls ended before the request deadline plus the poll interval"
