@@ -59,6 +59,13 @@ pub(crate) enum ConvertError {
     #[error("invalid operation: {0}")]
     InvalidOperation(String),
 
+    #[error("invalid operation: {phase}: {source}")]
+    RebuildPhase {
+        phase: crate::rebuild::Phase,
+        #[source]
+        source: Box<ConvertError>,
+    },
+
     #[error("snapshot archive for base {base} failed verification: {reason}")]
     SnapshotArchiveInvalid { base: String, reason: String },
 

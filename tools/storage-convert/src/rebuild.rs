@@ -169,16 +169,16 @@ impl Scratch {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
     Staging,
     Reset,
     Ingestion,
     Publication,
 }
 
-impl Phase {
-    fn failure(self, error: ConvertError) -> ConvertError {
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let consequence = match self {
             Self::Staging => "staging failed; the existing index was not reset",
             Self::Reset => {
@@ -191,7 +191,7 @@ impl Phase {
                 "publication failed after reset; publication is unconfirmed; rerun rebuild-index offline"
             }
         };
-        ConvertError::InvalidOperation(format!("{consequence}: {error}"))
+        f.write_str(consequence)
     }
 }
 
@@ -292,7 +292,10 @@ fn rebuild_index(
     };
     let result = run
         .build(datadir, chainstate_store.as_deref(), &budget)
-        .map_err(|error| run.phase.failure(error));
+        .map_err(|source| ConvertError::RebuildPhase {
+            phase: run.phase,
+            source: Box::new(source),
+        });
     if let Err(error) = scratch.cleanup(&scratch_dir) {
         let outcome = if result.is_ok() {
             "index published; do not repeat the reset for cleanup"
@@ -1041,6 +1044,7 @@ mod tests {
         Ok(())
     }
 
+    // IDX-10
     #[test]
     fn interrupted_rebuild_never_syncs_partial_rows_and_reruns_to_clean_generation() -> TestResult {
         let root = tempfile::tempdir()?;
@@ -1091,8 +1095,9 @@ mod tests {
             let mut warnings = Vec::new();
             let error = rebuild_index(datadir, 1 << 20, &mut warnings, Some(&interrupt))
                 .err()
-                .ok_or("interruption did not reach the requested operation")?
-                .to_string();
+                .ok_or("interruption did not reach the requested operation")?;
+            assert!(std::error::Error::source(&error).is_some());
+            let error = error.to_string();
             assert!(
                 error.contains(label) && error.contains("rebuild-index"),
                 "{error}"
