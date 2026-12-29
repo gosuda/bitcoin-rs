@@ -655,15 +655,7 @@ fn invalidate_permanent_failure(
     handles: &Chainstate,
     hash: Hash256,
 ) -> (Box<[Hash256]>, WindowApplyDisposition) {
-    #[cfg(not(test))]
-    let result = crate::reorg::invalidate_and_republish(handles, hash);
-    #[cfg(test)]
-    let result = if invalidation_fault::armed() {
-        Err(crate::reorg::InvalidationError::NoValidTip)
-    } else {
-        crate::reorg::invalidate_and_republish(handles, hash)
-    };
-    match result {
+    match crate::reorg::invalidate_and_republish(handles, hash) {
         Ok(outcome) => (
             outcome.invalid.into_boxed_slice(),
             WindowApplyDisposition::Permanent,
@@ -1725,14 +1717,14 @@ pub(crate) mod prepare_fault {
 }
 
 #[cfg(test)]
-mod invalidation_fault {
+pub(crate) mod invalidation_fault {
     use std::cell::Cell;
 
     thread_local! {
         static ARMED: Cell<bool> = const { Cell::new(false) };
     }
 
-    pub(super) fn armed() -> bool {
+    pub(crate) fn armed() -> bool {
         ARMED.with(|slot| slot.replace(false))
     }
 
@@ -2033,7 +2025,7 @@ mod workspace_guard_tests {
         assert_eq!(error.disposition, WindowApplyDisposition::Fatal);
         assert!(
             error.invalidated.is_empty(),
-            "failed invalidation invalidates nothing"
+            "failed publication must not report a completed invalidation"
         );
         assert_eq!(error.applied, 0);
         assert_eq!(
@@ -2046,11 +2038,11 @@ mod workspace_guard_tests {
             )],
             "a failed invalidation is an operational failure, not a consensus verdict",
         );
-        assert_ne!(
+        assert_eq!(
             node_status(&setup.chain, invalid_hash),
             Some(NodeStatus::Invalid)
         );
-        assert_ne!(
+        assert_eq!(
             node_status(&setup.chain, trailing_hash),
             Some(NodeStatus::Invalid)
         );
