@@ -1041,8 +1041,19 @@ mod tests {
             let key = sealed_gen_key(capability, 7);
             let mut batch = store.new_batch();
             batch.put(ColumnFamily::IdxMeta, &key, &malformed);
+            batch.put(
+                ColumnFamily::IdxMeta,
+                &sealed_gen_key(capability, 8),
+                &valid,
+            );
             store.write_durable(batch)?;
             let snapshot = store.snapshot()?;
+            assert!(matches!(
+                super::tail::next_gen_id(snapshot.as_ref()),
+                Err(crate::IndexError::Storage(
+                    bitcoin_rs_storage::StorageError::IncompatibleData(_)
+                ))
+            ));
             assert!(
                 matches!(
                     sealed_generations(snapshot.as_ref(), capability),

@@ -378,22 +378,21 @@ impl StreamingSegmentBuilder {
         {
             return Err(BulkBuilderError::InvalidBlockSequence);
         }
-        let count = u32::try_from(block.txs.len()).map_err(|_| ordinal_capacity_error())?;
-        if self.ordinal.checked_add(count).is_none() {
-            return Err(ordinal_capacity_error());
+        let history = self.capabilities.contains(IndexCapability::ScriptHistory);
+        let needs_tx_dir = history || self.capabilities.contains(IndexCapability::TxLookup);
+        if needs_tx_dir {
+            let count = u32::try_from(block.txs.len()).map_err(|_| ordinal_capacity_error())?;
+            self.ordinal
+                .checked_add(count)
+                .ok_or_else(ordinal_capacity_error)?;
         }
         self.closed = true;
         self.first_height.get_or_insert(block.height);
 
-        for tx in &block.txs {
-            let ordinal = self.ordinal;
-            self.ordinal = self
-                .ordinal
-                .checked_add(1)
-                .ok_or_else(ordinal_capacity_error)?;
-            let needs_tx_dir = self.capabilities.contains(IndexCapability::TxLookup)
-                || self.capabilities.contains(IndexCapability::ScriptHistory);
-            if needs_tx_dir {
+        if needs_tx_dir {
+            for tx in &block.txs {
+                let ordinal = self.ordinal;
+                self.ordinal += 1;
                 let tx_key = encode_tx_dir_key(self.gen_id, &tx.txid, ordinal);
                 let tx_val = encode_tx_dir_value(block.height, tx.offset, tx.len);
                 self.tx_dir.push_row(tx_key.to_vec(), tx_val.to_vec())?;
@@ -406,10 +405,10 @@ impl StreamingSegmentBuilder {
                     len: tx.len,
                 });
                 self.tx_dir.push_row(rev_key.to_vec(), rev_val.to_vec())?;
-            }
-            if self.capabilities.contains(IndexCapability::ScriptHistory) {
-                self.push_inputs(block.height, ordinal, &tx.inputs)?;
-                self.push_outputs(ordinal, &tx.outputs)?;
+                if history {
+                    self.push_inputs(block.height, ordinal, &tx.inputs)?;
+                    self.push_outputs(ordinal, &tx.outputs)?;
+                }
             }
         }
 
@@ -1546,15 +1545,22 @@ mod tests {
         }
         assert_eq!(found, expected);
         let scratch = tempfile::tempdir()?;
-        let gated = BulkSegmentBuilder::new(
+        let builder = BulkSegmentBuilder::new(
             Arc::new(UnboundedBudget),
             None,
             scratch.path().to_path_buf(),
         )
-        .without_tx_dir()
-        .build_generation_rows(1, &blocks)?;
+        .without_tx_dir();
+        let gated = builder.build_generation_rows(1, &blocks)?;
         assert!(gated.tx_dir.is_empty());
         assert_eq!(gated.filters.len(), blocks.len());
+        let mut filters = builder.stream(1);
+        filters.ordinal = u32::MAX;
+        for block in &blocks {
+            filters.push_block(block)?;
+        }
+        assert_eq!(filters.ordinal, u32::MAX);
+        assert_eq!(filters.finish_rows()?.filters, gated.filters);
         Ok(())
     }
 

@@ -1299,27 +1299,10 @@ const TAIL_SEALED: [IndexCapability; 3] = [
     IndexCapability::CompactFilters,
 ];
 
-fn newest_sealed_for(
-    snapshot: &dyn KvSnapshot,
-    capability: IndexCapability,
-) -> Result<Option<SealedGen>, IndexError> {
-    let prefix = super::sealed_gen_prefix(capability);
-    let Some((key, value)) = snapshot.last_prefix(ColumnFamily::IdxMeta, &prefix)? else {
-        return Ok(None);
-    };
-    let record = key
-        .get(prefix.len()..)
-        .and_then(|suffix| super::decode_sealed_gen_record(suffix, &value).ok());
-    match record {
-        Some(_) => Ok(record),
-        None => Ok(sealed_generations(snapshot, capability)?.pop()),
-    }
-}
-
 fn newest_tail_sealed(snapshot: &dyn KvSnapshot) -> Result<Option<SealedGen>, IndexError> {
     let mut newest: Option<SealedGen> = None;
     for capability in TAIL_SEALED {
-        if let Some(sealed) = newest_sealed_for(snapshot, capability)?
+        if let Some(sealed) = sealed_generations(snapshot, capability)?.pop()
             && newest.is_none_or(|current| sealed.gen_id > current.gen_id)
         {
             newest = Some(sealed);
@@ -1539,17 +1522,7 @@ pub(crate) fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], I
         return Ok(head);
     }
     let capability = IndexCapability::CompactFilters;
-    let Some(newest) = newest_sealed_for(snapshot, capability)? else {
-        return Ok([0; 32]);
-    };
-    if let Some(head) = header(newest.gen_id)? {
-        return Ok(head);
-    }
-    for record in sealed_generations(snapshot, capability)?
-        .into_iter()
-        .rev()
-        .skip(1)
-    {
+    for record in sealed_generations(snapshot, capability)?.into_iter().rev() {
         if let Some(head) = header(record.gen_id)? {
             return Ok(head);
         }
