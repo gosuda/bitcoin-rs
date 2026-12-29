@@ -340,7 +340,7 @@ Queue accounting:
 - The queue holds one entry per connection. A new entry keeps the first hash for peer credit. After the drain credits a known hash, the next unprocessed hash can earn credit even if a header request is pending.
 - If no request is pending and the entry contains only copies of one known hash, the drain sends no request. A different hash before the drain sets a pending header request. Repeats cannot cancel it.
 - While another request owns the frontier, the drain still credits a known first hash. The pending request waits for the owner to release the frontier.
-- If the shared outbound budget is full and the drain cannot send `getheaders`, the announcement stays in the queue for the next drain.
+- If the shared outbound budget prevents a `getheaders` request, the drain keeps the announcement for retry only while its source connection is current. The drain discards stale announcements. A replacement connection does not inherit them.
 - The owner never changes mid-flight.
 - Local checks cover repeated and distinct hashes from one connection and credit for a later known hash while another connection owns the request. When two peers announce unknown blocks, one receives `getheaders`. The other waits until the first request clears. These checks do not establish a bound on wait time or fairness under sustained arrivals. The [evidence index](evidence-index.md) lists the tests for `P2P-07`.
 - Near-tip direct fetch: `direct_fetch_announced_tip` asks the proving connection for the body inside the admitting drain (Core `HeadersDirectFetchBlocks` and `CanDirectFetch`).
