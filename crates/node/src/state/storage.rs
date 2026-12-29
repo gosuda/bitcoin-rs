@@ -346,6 +346,8 @@ struct PruneHeights {
     executed: u32,
 }
 
+type ReclaimScanKey = (u32, Vec<u32>, Option<u64>);
+
 pub(super) struct NodePruneService<S: KvStore> {
     store: Arc<S>,
     block_files: Arc<FlatFileBlockStore>,
@@ -354,7 +356,7 @@ pub(super) struct NodePruneService<S: KvStore> {
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     automatic_target_bytes: Option<u64>,
-    reclaim_scan_cache: Mutex<Option<(u32, Vec<u32>)>>,
+    reclaim_scan_cache: Mutex<Option<ReclaimScanKey>>,
     #[cfg(test)]
     before_execute: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -489,16 +491,20 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
             &*self.store,
             &self.block_files,
         ) {
-            Ok(scan_key) => {
-                let unchanged = self
-                    .reclaim_scan_cache
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|cached| *cached == scan_key);
+            Ok((frontier_height, file_numbers, locator_generation)) => {
+                let scan_key = (frontier_height, file_numbers, locator_generation);
+                let unchanged = scan_key.2.is_some()
+                    && self
+                        .reclaim_scan_cache
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|cached| *cached == scan_key);
                 if !unchanged {
-                    match bitcoin_rs_storage::pruning::reclaim_pruned_flat_block_files(
+                    match bitcoin_rs_storage::pruning::reclaim_scanned_pruned_flat_block_files(
                         &*self.store,
                         &self.block_files,
+                        frontier_height,
+                        &scan_key.1,
                     ) {
                         Ok(()) => {
                             *self.reclaim_scan_cache.lock() = Some(scan_key);
@@ -722,6 +728,10 @@ mod prune {
             self.inner.new_batch()
         }
 
+        fn block_body_locator_generation(&self) -> Option<u64> {
+            self.inner.block_body_locator_generation()
+        }
+
         fn write(
             &self,
             batch: bitcoin_rs_storage::BufferedWriteBatch,
@@ -792,8 +802,7 @@ mod prune {
     }
 
     #[test]
-    fn automatic_reclaim_skips_a_repeated_body_scan_for_an_unchanged_queue() -> Result<(), TestError>
-    {
+    fn automatic_reclaim_caches_only_until_a_body_locator_changes() -> Result<(), TestError> {
         let dir = tempfile::tempdir()?;
         let authority_state = prune_authority(dir.path())?;
         let data_dir = dir.path().join("node");
@@ -856,6 +865,32 @@ mod prune {
                 )?
                 .is_some(),
             "the retained file must remain queued rather than being reclaimed"
+        );
+
+        let mut remove_retained = store.new_batch();
+        remove_retained.delete(
+            bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+            &block_body_key(350, hash),
+        );
+        store.write(remove_retained)?;
+        assert!(
+            service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!(
+                    "automatic pass after locator removal failed: {error}"
+                )))?
+                .is_none(),
+            "the oversized target must still select no new prune"
+        );
+        assert_eq!(store.body_scans(), 5);
+        assert!(
+            store
+                .get(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::block_file_max_height_key(1)
+                )?
+                .is_none(),
+            "the unreferenced file must be reclaimed after its locator changes"
         );
         Ok(())
     }

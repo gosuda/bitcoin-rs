@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -24,6 +24,7 @@ pub const MEMORY_KV_FILE: &str = "memory_kv.bin";
 pub struct MemoryKvStore {
     cfs: RwLock<Families>,
     fail_next_fenced_write: AtomicBool,
+    body_locator_generation: AtomicU64,
 }
 
 impl MemoryKvStore {
@@ -105,6 +106,7 @@ impl MemoryKvStore {
         Ok(Self {
             cfs: RwLock::new(cfs),
             fail_next_fenced_write: AtomicBool::new(false),
+            body_locator_generation: AtomicU64::new(0),
         })
     }
 }
@@ -340,9 +342,17 @@ impl KvStore for MemoryKvStore {
         BufferedWriteBatch::default()
     }
 
+    fn block_body_locator_generation(&self) -> Option<u64> {
+        Some(self.body_locator_generation.load(Ordering::Acquire))
+    }
+
     fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+        let touches_body_locator = batch.touches_block_body_locator();
         let mut guard = self.cfs.write();
         apply_ops(&mut guard, batch.into_ops());
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -364,7 +374,11 @@ impl KvStore for MemoryKvStore {
         if !matched {
             return Ok(false);
         }
+        let touches_body_locator = batch.touches_block_body_locator();
         apply_ops(&mut guard, batch.into_ops());
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(true)
     }
 
@@ -402,6 +416,9 @@ impl KvStore for MemoryKvStore {
         rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
         _scratch: &std::path::Path,
     ) -> Result<u64, StorageError> {
+        if cf == crate::pruning::BLOCK_DATA_CF {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         let mut count = 0_u64;
         let mut guard = self.cfs.write();
         for (key, value) in rows {
@@ -419,6 +436,9 @@ impl KvStore for MemoryKvStore {
             .collect();
         for key in doomed {
             guard[cf.index()].remove(&key);
+        }
+        if cf == crate::pruning::BLOCK_DATA_CF {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }

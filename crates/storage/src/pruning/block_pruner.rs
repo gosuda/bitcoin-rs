@@ -14,7 +14,7 @@ pub(crate) const BLOCK_FILE_PREFIX_BYTES: &[u8] = b"blkfile";
 const BLOCK_FILE_KEY_LEN: usize = 11;
 const HEIGHT_START: usize = 1;
 const HEIGHT_END: usize = 5;
-const KEY_LEN: usize = 37;
+pub(crate) const KEY_LEN: usize = 37;
 
 pub const BLOCK_DATA_CF: ColumnFamily = ColumnFamily::BlockBodies;
 

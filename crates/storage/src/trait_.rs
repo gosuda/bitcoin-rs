@@ -194,6 +194,10 @@ pub trait KvStore: Send + Sync + 'static {
 
     fn new_batch(&self) -> BufferedWriteBatch;
 
+    fn block_body_locator_generation(&self) -> Option<u64> {
+        None
+    }
+
     fn put(&self, cf: ColumnFamily, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let mut batch = self.new_batch();
         batch.put(cf, key, value);

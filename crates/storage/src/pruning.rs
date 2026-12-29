@@ -55,6 +55,10 @@ const PRUNE_EXECUTED_METADATA_KEY: &[u8] = b"node:prune_executed";
 /// when a retry repeats the same frontier and requested height.
 const PRUNE_BATCH_METADATA_KEY: &[u8] = b"node:prune_batch";
 
+pub(crate) fn is_block_body_locator_key(cf: crate::ColumnFamily, key: &[u8]) -> bool {
+    cf == BLOCK_DATA_CF && key.len() == block_pruner::KEY_LEN && key[0] == b'b'
+}
+
 fn load_u32_metadata<S: crate::KvStore + ?Sized>(
     store: &S,
     key: &[u8],
@@ -305,7 +309,8 @@ pub fn reclaim_staged_flat_block_files<S: crate::KvStore>(
 pub fn pruned_flat_block_file_candidates<S: crate::KvStore>(
     store: &S,
     block_files: &crate::FlatFileBlockStore,
-) -> Result<(u32, Vec<u32>), PruneError> {
+) -> Result<(u32, Vec<u32>, Option<u64>), PruneError> {
+    let locator_generation = store.block_body_locator_generation();
     let current_file_number = block_files.current_file_number();
     let frontier = ExecutedFrontier::reconstruct(store)?;
     let mut file_numbers = Vec::new();
@@ -334,18 +339,28 @@ pub fn pruned_flat_block_file_candidates<S: crate::KvStore>(
         }
         file_numbers.sort_unstable();
     }
-    Ok((frontier.height(), file_numbers))
+    Ok((frontier.height(), file_numbers, locator_generation))
 }
 
 pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
     store: &S,
     block_files: &crate::FlatFileBlockStore,
 ) -> Result<(), PruneError> {
-    let (frontier_height, mut file_numbers) =
-        pruned_flat_block_file_candidates(store, block_files)?;
+    let (frontier_height, file_numbers, _) = pruned_flat_block_file_candidates(store, block_files)?;
+    reclaim_scanned_pruned_flat_block_files(store, block_files, frontier_height, &file_numbers)
+}
+
+pub fn reclaim_scanned_pruned_flat_block_files<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+    frontier_height: u32,
+    file_numbers: &[u32],
+) -> Result<(), PruneError> {
     if frontier_height == 0 {
         return Ok(());
     }
+    let mut file_numbers = file_numbers.to_vec();
+    file_numbers.sort_unstable();
     let mut retained_file_numbers = BTreeSet::new();
     if !file_numbers.is_empty() {
         for row in store.iter_prefix(
