@@ -324,12 +324,15 @@ fn verify_image_witness_rules(
     facts: &BlockFacts,
 ) -> Result<(), ConsensusError> {
     if let Some(wtxids) = facts.wtxids() {
-        return check_image_witness_malleation(
-            image,
-            context,
-            wtxids,
-            facts.witness_merkle_root().as_ref(),
-        );
+        let cached = facts.witness_merkle_root();
+        return check_image_witness_malleation(image, context, || {
+            if wtxids.len() != image.tx_count() {
+                return None;
+            }
+            cached
+                .map(|root| *root.as_bytes())
+                .or_else(|| compute_witness_merkle_root(wtxids))
+        });
     }
     if context.segwit_active && image_witness_commitment(image).is_some() {
         return Err(ConsensusError::WitnessNonceSize);
@@ -361,8 +364,7 @@ pub(crate) fn image_witness_commitment_index(coinbase: &TransactionView<'_>) -> 
 fn check_image_witness_malleation(
     image: &BlockImage,
     context: BlockRuleContext,
-    wtxids: &[Wtxid],
-    witness_root: Option<&Txid>,
+    witness_root: impl FnOnce() -> Option<[u8; 32]>,
 ) -> Result<(), ConsensusError> {
     if context.segwit_active {
         if let Some(commitment) = image_witness_commitment(image) {
@@ -373,13 +375,10 @@ fn check_image_witness_malleation(
             if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
                 return Err(ConsensusError::WitnessNonceSize);
             }
-            if !image_witness_commitment_hash_matches(
-                image,
-                wtxids,
-                witness_root,
-                commitment,
-                coinbase.witness_item(0, 0),
-            ) {
+            let matches = witness_root().is_some_and(|root| {
+                commitment_matches_root(commitment, &root, coinbase.witness_item(0, 0))
+            });
+            if !matches {
                 return Err(ConsensusError::WitnessCommitment);
             }
             return Ok(());
@@ -389,28 +388,6 @@ fn check_image_witness_malleation(
         return Err(ConsensusError::UnexpectedWitness);
     }
     Ok(())
-}
-
-fn image_witness_commitment_hash_matches(
-    image: &BlockImage,
-    wtxids: &[Wtxid],
-    witness_root: Option<&Txid>,
-    commitment: &[u8],
-    reserved: &[u8],
-) -> bool {
-    if wtxids.len() != image.tx_count() {
-        return false;
-    }
-    let root = match witness_root {
-        Some(root) => *root.as_bytes(),
-        None => {
-            let Some(root) = compute_witness_merkle_root(wtxids) else {
-                return false;
-            };
-            root
-        }
-    };
-    commitment_matches_root(commitment, &root, reserved)
 }
 
 fn verify_block_merkle_and_size(block: &Block, facts: &BlockFacts) -> Result<(), ConsensusError> {
@@ -469,7 +446,9 @@ fn verify_block_witness_rules(
     facts: &BlockFacts,
 ) -> Result<(), ConsensusError> {
     if let Some(wtxids) = facts.wtxids() {
-        return check_witness_malleation(block, context, wtxids);
+        return check_witness_malleation(block, context, || {
+            witness_merkle_root_for_block(block, wtxids)
+        });
     }
     if context.segwit_active && witness_commitment(block).is_some() {
         return Err(ConsensusError::WitnessNonceSize);
@@ -830,7 +809,7 @@ fn witness_commitment(block: &Block) -> Option<&[u8]> {
 fn check_witness_malleation(
     block: &Block,
     context: BlockRuleContext,
-    wtxids: &[Wtxid],
+    witness_root: impl FnOnce() -> Option<[u8; 32]>,
 ) -> Result<(), ConsensusError> {
     if context.segwit_active {
         if let Some(commitment) = witness_commitment(block) {
@@ -840,7 +819,9 @@ fn check_witness_malleation(
             if input.witness.len() != 1 || input.witness[0].len() != 32 {
                 return Err(ConsensusError::WitnessNonceSize);
             }
-            if !witness_commitment_hash_matches(block, wtxids, commitment, &input.witness[0]) {
+            let matches = witness_root()
+                .is_some_and(|root| commitment_matches_root(commitment, &root, &input.witness[0]));
+            if !matches {
                 return Err(ConsensusError::WitnessCommitment);
             }
             return Ok(());
@@ -859,7 +840,7 @@ pub fn block_witness_commitment_matches(block: &Block, wtxids: &[Wtxid]) -> bool
         BlockRuleContext {
             segwit_active: true,
         },
-        wtxids,
+        || witness_merkle_root_for_block(block, wtxids),
     )
     .is_ok()
 }
@@ -945,27 +926,9 @@ pub fn check_block_body_binding(
     if is_sixty_four_byte_mutation(&block.txs) {
         return Err(ConsensusError::SixtyFourByteMutation);
     }
-
-    let commitment = witness_commitment(block);
-    if context.segwit_active {
-        if let Some(commitment) = commitment {
-            let Some(input) = block.txs.first().and_then(|tx| tx.inputs.first()) else {
-                return Err(ConsensusError::WitnessNonceSize);
-            };
-            if input.witness.len() != 1 || input.witness[0].len() != 32 {
-                return Err(ConsensusError::WitnessNonceSize);
-            }
-            let wtxids: Vec<Wtxid> = block.txs.iter().map(Tx::wtxid).collect();
-            if !witness_commitment_hash_matches(block, &wtxids, commitment, &input.witness[0]) {
-                return Err(ConsensusError::WitnessCommitment);
-            }
-            return Ok(());
-        }
-    }
-    if block.txs.iter().any(Tx::has_witness) {
-        return Err(ConsensusError::UnexpectedWitness);
-    }
-    Ok(())
+    check_witness_malleation(block, context, || {
+        witness_merkle_root_slice(&block.txs, |tx| *tx.wtxid().as_bytes(), detect_kernel())
+    })
 }
 
 /// Checks the header commitment to the non-witness transactions without checking witness data.
@@ -992,46 +955,16 @@ pub fn check_image_body_binding(
     context: BlockRuleContext,
 ) -> Result<(), ConsensusError> {
     check_image_transaction_commitment(image)?;
-
-    let commitment = image_witness_commitment(image);
-    if context.segwit_active {
-        if let Some(commitment) = commitment {
-            let coinbase = image.tx(0);
-            if coinbase.input_count() == 0 {
-                return Err(ConsensusError::WitnessNonceSize);
-            }
-            if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
-                return Err(ConsensusError::WitnessNonceSize);
-            }
-            let matches = witness_merkle_root_identities(image.identities(), detect_kernel())
-                .is_some_and(|root| {
-                    commitment_matches_root(commitment, &root, coinbase.witness_item(0, 0))
-                });
-            if !matches {
-                return Err(ConsensusError::WitnessCommitment);
-            }
-            return Ok(());
-        }
-    }
-    if image.has_witness() {
-        return Err(ConsensusError::UnexpectedWitness);
-    }
-    Ok(())
+    check_image_witness_malleation(image, context, || {
+        witness_merkle_root_identities(image.identities(), detect_kernel())
+    })
 }
 
-fn witness_commitment_hash_matches(
-    block: &Block,
-    wtxids: &[Wtxid],
-    commitment: &[u8],
-    reserved: &[u8],
-) -> bool {
+fn witness_merkle_root_for_block(block: &Block, wtxids: &[Wtxid]) -> Option<[u8; 32]> {
     if wtxids.len() != block.txs.len() {
-        return false;
+        return None;
     }
-    let Some(root) = compute_witness_merkle_root(wtxids) else {
-        return false;
-    };
-    commitment_matches_root(commitment, &root, reserved)
+    compute_witness_merkle_root(wtxids)
 }
 
 #[must_use]
