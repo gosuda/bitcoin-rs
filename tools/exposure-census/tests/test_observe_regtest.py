@@ -55,6 +55,7 @@ class Replay(observer.Node):
         self.final_hash = final_hash
         self.final_pool = sequence, list(ids)
         self.script_flags = list(script_flags)
+        self.export_rpcs: list[tuple[str, tuple[object, ...]]] = []
         self.replayed = False
 
     def replay(
@@ -73,8 +74,10 @@ class Replay(observer.Node):
             sequence, ids = self.final_pool if self.replayed else (1, [])
             return {"txids": ids, "mempool_sequence": sequence}
         if method == "getblockhash" and params == (0,):
+            self.export_rpcs.append((method, params))
             return ANCHOR
         if method == "getblock" and params == (ANCHOR, 0):
+            self.export_rpcs.append((method, params))
             return GENESIS
         raise AssertionError(method)
 
@@ -99,6 +102,7 @@ class ObservationTests(unittest.TestCase):
     def test_rejects_experimental_p2mr_rule_profile_before_replay(self) -> None:
         for flags in (
             ("NULLDUMMY", "P2MR", "P2SH", "TAPROOT", "WITNESS"),
+            ("NULLDUMMY", "P2MR_PQSIG", "P2SH", "TAPROOT", "WITNESS"),
             ("NULLDUMMY", "P2MR", "P2MR_PQSIG", "P2SH", "TAPROOT", "WITNESS"),
         ):
             node = Replay(script_flags=flags)
@@ -109,6 +113,7 @@ class ObservationTests(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     observer.observe(node, Path("census"), 144, 3)
+                self.assertEqual(node.export_rpcs, [])
                 self.assertFalse(node.replayed)
                 self.assertEqual(stdout.getvalue(), "")
 
