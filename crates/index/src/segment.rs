@@ -2300,6 +2300,104 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn index_writer_open_refuses_invalid_seal_markers_across_reopen_without_mutating_tail()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+        use std::sync::Arc;
+
+        type CfRows = Vec<(Vec<u8>, Vec<u8>)>;
+        type StoreDump = Vec<(ColumnFamily, CfRows)>;
+
+        fn dump_store(store: &RocksDbStore) -> Result<StoreDump, crate::portable::TestError> {
+            let cfs = [
+                ColumnFamily::UtxoMeta,
+                ColumnFamily::IdxMeta,
+                ColumnFamily::TxDir,
+                ColumnFamily::ScriptDict,
+                ColumnFamily::ScriptPost,
+                ColumnFamily::SpendDir,
+                ColumnFamily::ScriptStats,
+                ColumnFamily::Filters,
+                ColumnFamily::ScriptLive,
+            ];
+            let snapshot = store.snapshot()?;
+            let mut out = Vec::with_capacity(cfs.len());
+            for cf in cfs {
+                let rows = snapshot
+                    .iter_prefix(cf, &[])?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push((cf, rows));
+            }
+            Ok(out)
+        }
+
+        let cov = super::Coverage::new(0, 0, [7; 32]);
+        let gen0_marker =
+            super::seal_marker_value(0, &cov, crate::IndexCapabilities::ALL, 1).to_vec();
+        let gen1_marker =
+            super::seal_marker_value(1, &cov, crate::IndexCapabilities::ALL, 1).to_vec();
+        let cases: [(&str, Option<Vec<u8>>, Option<Vec<u8>>); 4] = [
+            ("gen0_staging_only", Some(gen0_marker.clone()), None),
+            (
+                "gen0_matching_pair",
+                Some(gen0_marker.clone()),
+                Some(gen0_marker),
+            ),
+            ("truncated_staging", Some(b"short".to_vec()), None),
+            ("orphan_committed", None, Some(gen1_marker)),
+        ];
+
+        let block = dense_block(0, [0; 32], 2);
+        for (label, staging, committed) in cases {
+            let dir = tempfile::tempdir()?;
+            {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+                commit_from_facts(&mut writer, crate::IndexCapabilities::ALL, &block)?;
+                let mut batch = store.new_batch();
+                if let Some(bytes) = &staging {
+                    batch.put(ColumnFamily::IdxMeta, super::SEAL_STAGING_KEY, bytes);
+                }
+                if let Some(bytes) = &committed {
+                    batch.put(ColumnFamily::IdxMeta, super::SEAL_COMMITTED_KEY, bytes);
+                }
+                store.write_durable(batch)?;
+            }
+
+            let before = {
+                let store = RocksDbStore::open(dir.path())?;
+                let dump = dump_store(&store)?;
+                let tx_rows = store
+                    .snapshot()?
+                    .iter_prefix(ColumnFamily::TxDir, &0u64.to_be_bytes())?
+                    .count();
+                assert!(
+                    tx_rows > 0,
+                    "{label}: live generation-0 tail rows must exist"
+                );
+                dump
+            };
+
+            for attempt in [1_u8, 2_u8] {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                assert!(
+                    matches!(
+                        crate::IndexWriter::open(Arc::clone(&store), 1),
+                        Err(crate::IndexError::InvalidSealMarker)
+                    ),
+                    "{label}: reopen attempt {attempt} must fail with InvalidSealMarker"
+                );
+                assert_eq!(
+                    dump_store(store.as_ref())?,
+                    before,
+                    "{label}: reopen attempt {attempt} must leave store rows unchanged"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 use crate::{IndexCapabilities, IndexCapability};
