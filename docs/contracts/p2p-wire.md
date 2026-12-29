@@ -461,7 +461,7 @@ These local behavioral proofs do not establish complete Core peer-lifecycle pari
 
 - **Owner**: `download_window/policy.rs` defines service eligibility for automatic block-body requests.
 - Automatic requests use `serves_requested_height`. For fan-out and prefix probes, `statically_fanout_eligible` also excludes inbound peers.
-- The `BlockDownloadPolicy` contains the node IBD latch, the requested height, and the optional active-chain height that the peer demonstrated.
+- The `BlockDownloadPolicy` contains the node IBD latch, the requested height, and an optional effective peer height. When the peer has demonstrated no tip, the scheduler can use the claimed height. Otherwise, it checks the demonstrated tips against the active chain.
 - The cold-front hedge uses `classify_body_source` with the peer's effective height, the active front height, and the node IBD latch.
 - None of these paths re-derives a witness rule.
 - During initial block download only `NODE_NETWORK` qualifies (`net_processing.cpp`).
