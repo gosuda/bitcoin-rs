@@ -61,6 +61,23 @@ pub(crate) enum ConvertError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error(
+        "I/O error: scratch creation failed before staging; the existing index was not reset: {0}"
+    )]
+    ScratchCreation(#[source] std::io::Error),
+
+    #[error(
+        "I/O error: scratch creation failed before staging; the existing index was not reset: {source}; scratch cleanup failed at {cleanup}"
+    )]
+    ScratchCreationRollback {
+        #[source]
+        source: std::io::Error,
+        cleanup: ScratchCleanupError,
+    },
+
+    #[error("incompatible or corrupt storage data: {0}")]
+    Index(#[from] bitcoin_rs_index::IndexError),
+
     #[error("incompatible or corrupt storage data: {0}")]
     IncompatibleData(String),
 

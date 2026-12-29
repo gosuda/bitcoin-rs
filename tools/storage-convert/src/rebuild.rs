@@ -123,14 +123,16 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn create(parent: &Path) -> io::Result<Self> {
+    fn create(parent: &Path) -> Result<Self, ConvertError> {
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+        getrandom::fill(&mut nonce)
+            .map_err(io::Error::other)
+            .map_err(ConvertError::ScratchCreation)?;
         let path = parent.join(format!("run-{}", hex(&nonce)));
         let created_parent = match std::fs::create_dir(parent) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && parent.is_dir() => false,
-            Err(error) => return Err(error),
+            Err(error) => return Err(ConvertError::ScratchCreation(error)),
         };
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -140,15 +142,15 @@ impl Scratch {
         }
         if let Err(error) = builder.create(&path) {
             if created_parent && let Err(cleanup) = std::fs::remove_dir(parent) {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error}; scratch cleanup failed at '{}': {cleanup}",
-                        parent.display()
-                    ),
-                ));
+                return Err(ConvertError::ScratchCreationRollback {
+                    source: error,
+                    cleanup: ScratchCleanupError {
+                        path: parent.to_owned(),
+                        source: cleanup,
+                    },
+                });
             }
-            return Err(error);
+            return Err(ConvertError::ScratchCreation(error));
         }
         Ok(Self {
             path,
@@ -274,14 +276,7 @@ fn rebuild_index(
         };
     let scratch_dir = datadir.join("txindex_rebuild_scratch");
     check_symlink_final_component(&scratch_dir)?;
-    let scratch = Scratch::create(&scratch_dir).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "scratch creation failed before staging; the existing index was not reset: {error}"
-            ),
-        )
-    })?;
+    let scratch = Scratch::create(&scratch_dir)?;
     let budget = std::sync::Arc::new(RebuildBudget::new(
         u64::try_from(budget_bytes).unwrap_or(u64::MAX),
     ));
@@ -395,8 +390,7 @@ impl RebuildRun<'_> {
             coverage,
             u32::try_from(tx_total).unwrap_or(u32::MAX),
             capabilities,
-        )
-        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        )?;
         Ok((reset, blocks))
     }
 
@@ -409,8 +403,7 @@ impl RebuildRun<'_> {
             .map(|builder| builder.prepare_ingest(store))
             .transpose()?;
         self.enter(Phase::Reset)?;
-        let reset = bitcoin_rs_index::reset_offline(store)
-            .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
+        let reset = bitcoin_rs_index::reset_offline(store)?;
         self.enter(Phase::Ingestion)?;
         let coverage = match prepared {
             Some(rows) => rows.ingest()?,
@@ -1314,6 +1307,7 @@ mod tests {
         Ok(())
     }
 
+    // IDX-05
     #[test]
     fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails()
     -> Result<(), ConvertError> {
@@ -1333,8 +1327,17 @@ mod tests {
         let scratch = datadir.join("txindex_rebuild_scratch");
         fs::write(&scratch, b"occupied")?;
         let result = run_rebuild_index(datadir, 1 << 20);
+        let cause = result
+            .as_ref()
+            .err()
+            .and_then(std::error::Error::source)
+            .and_then(|source| source.downcast_ref::<io::Error>());
+        assert_eq!(
+            cause.map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
         assert!(
-            matches!(&result, Err(ConvertError::Io(cause)) if cause.kind() == io::ErrorKind::AlreadyExists),
+            cause.and_then(io::Error::raw_os_error).is_some(),
             "{result:?}"
         );
         assert_eq!(fs::read(&scratch)?, b"occupied");
