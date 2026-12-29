@@ -47,12 +47,23 @@ opening and legacy-format rebuild decisions live in `runtime/startup.rs`.
 Public paths and on-disk encodings do not depend on this layout.
 
 ## Features
-- `silent-payments` builds support for the experimental BIP352 public
-  tweak index. The runtime option is off by default. With
-  `--silent-payments`, the index worker saves rows and tracks coverage
-  with a separate watermark. See the [index contract](../../docs/contracts/indexing.md)
-  for reset behavior and the [setup guide](../../docs/silent-payments.md)
-  for retained history and startup requirements.
+- `silent-payments` compiles the experimental BIP352 public tweak index;
+  it does not enable it. Without the build feature, the node rejects
+  `--silent-payments` before opening node data. The runtime option is
+  off by default. With both, the index worker backfills one durable
+  row per block from genesis, tracks coverage with its own
+  `(height, hash)` watermark separate from the ordinary capabilities,
+  and resumes after the last matching block on restart. A missing
+  retained body or undo record stops coverage at the gap instead of
+  serving an empty success, and a branch that leaves the tweak
+  watermark off the applied chain rewinds those rows before replay.
+  Enabling it neither requires nor enables `TxLookup`,
+  `ScriptHistory`, `ScriptLive`, or `CompactFilters`. It stores public
+  scan material only: wallet keys, ECDH, and payment discovery stay
+  with the receiver. See the [index contract](../../docs/contracts/indexing.md)
+  for startup replay, retained-history requirements, and reset
+  behavior, and the [setup guide](../../docs/silent-payments.md) for
+  operational requirements.
 - `surrealkv`: forwards the optional SurrealKV backend feature to `bitcoin-rs-storage`
 - `mdbx`: forwards the optional libmdbx backend feature to `bitcoin-rs-storage`
 - `test-seam`: exposes in-workspace test composition; production dependencies never enable it

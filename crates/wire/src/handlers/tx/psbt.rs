@@ -32,27 +32,52 @@ fn parse(raw: &str) -> Result<Psbt, RpcError> {
     let bytes = base64::decode(raw).map_err(|()| invalid())?;
     let mut reader = bytes.as_slice();
     let psbt = Psbt::deserialize_from_reader(&mut reader).map_err(|_| invalid())?;
-    if !reader.is_empty() {
+    if !reader.is_empty() || !consistent_prevouts(&psbt) {
         return Err(invalid());
     }
+    Ok(psbt)
+}
+
+pub(super) fn consistent_prevouts(psbt: &Psbt) -> bool {
     for (txin, input) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs) {
         if let Some(previous) = &input.non_witness_utxo {
             let outpoint = txin.previous_output;
-            let output = previous
-                .output
-                .get(usize::try_from(outpoint.vout).map_err(|_| invalid())?)
-                .ok_or_else(invalid)?;
+            let Some(output) = usize::try_from(outpoint.vout)
+                .ok()
+                .and_then(|index| previous.output.get(index))
+            else {
+                return false;
+            };
             if previous.compute_txid() != outpoint.txid
                 || input
                     .witness_utxo
                     .as_ref()
                     .is_some_and(|coin| coin != output)
             {
-                return Err(invalid());
+                return false;
             }
         }
     }
-    Ok(psbt)
+    true
+}
+
+pub(super) fn conflicting_split_prevouts(current: &Psbt, incoming: &Psbt) -> bool {
+    current
+        .unsigned_tx
+        .input
+        .iter()
+        .zip(&current.inputs)
+        .zip(&incoming.inputs)
+        .any(|((txin, left), right)| {
+            let conflicts = |parent: &Input, witness: &Input| {
+                parent.non_witness_utxo.is_some()
+                    && parent.witness_utxo.is_none()
+                    && witness.witness_utxo.as_ref().is_some_and(|coin| {
+                        funding_output(parent, txin.previous_output.vout) != Some(coin)
+                    })
+            };
+            conflicts(left, right) || conflicts(right, left)
+        })
 }
 
 fn psbt_param(params: &Value, max: usize) -> Result<Psbt, RpcError> {
@@ -405,7 +430,7 @@ pub(crate) fn joinpsbts(_ctx: &Arc<Context>, params: &Value) -> Result<Value, Rp
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use alloc::sync::Arc;
     use bitcoin::hashes::Hash as _;
     use bitcoin::hex::DisplayHex as _;
@@ -441,7 +466,7 @@ mod tests {
         base64::encode(&psbt.serialize())
     }
 
-    fn decoded(value: &Value) -> Psbt {
+    pub(crate) fn decoded(value: &Value) -> Psbt {
         Psbt::deserialize(&base64::decode(value.as_str().expect("string")).expect("base64"))
             .expect("BIP174")
     }
@@ -687,6 +712,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn split_prevouts_round_trip_and_conflicting_coins_never_reach_finalization() {
+        let rpc = Handler::new(Arc::new(Context::new()));
+        let mut parent = fixture(35).unsigned_tx;
+        parent.output[0].script_pubkey =
+            ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20]));
+        let mut full = fixture(10);
+        full.unsigned_tx.input[0].previous_output = OutPoint::new(parent.compute_txid(), 0);
+        let mut witness = full.clone();
+        witness.inputs[0].witness_utxo = Some(parent.output[0].clone());
+        full.inputs[0].non_witness_utxo = Some(parent);
+
+        for (first, second) in [(&full, &witness), (&witness, &full)] {
+            let mut native = first.clone();
+            native.combine(second.clone()).expect("library merge");
+            let combined = rpc
+                .dispatch("combinepsbt", &json!([[encoded(first), encoded(second)]]))
+                .expect("matching split coins");
+            assert_eq!(decoded(&combined), native);
+            for method in ["decodepsbt", "analyzepsbt"] {
+                let result = rpc.dispatch(method, &json!([combined])).expect("reuse");
+                assert_eq!(result["fee"].as_f64(), Some(0.00000025));
+            }
+            let finalized = rpc
+                .dispatch("finalizepsbt", &json!([combined, false]))
+                .expect("matching unsigned PSBT");
+            assert_eq!(finalized["complete"].as_bool(), Some(false));
+        }
+
+        witness.inputs[0].witness_utxo.as_mut().expect("coin").value = Amount::from_sat(36);
+        for (first, second) in [(&full, &witness), (&witness, &full)] {
+            let mut native = first.clone();
+            native
+                .combine(second.clone())
+                .expect("library merge of split fields");
+            let input = &native.inputs[0];
+            let retained_conflict =
+                input.non_witness_utxo.is_some() && input.witness_utxo.is_some();
+            let raw = encoded(&native);
+            for method in ["decodepsbt", "analyzepsbt"] {
+                let result = rpc.dispatch(method, &json!([raw]));
+                if retained_conflict {
+                    assert_eq!(
+                        result.expect_err("contradictory library result").code(),
+                        -22
+                    );
+                } else {
+                    result.expect("library normalized the conflicting pair");
+                }
+            }
+            assert_eq!(
+                rpc.dispatch("combinepsbt", &json!([[encoded(first), encoded(second)]]))
+                    .expect_err("one satoshi conflict")
+                    .code(),
+                -32_602
+            );
+        }
+        full.inputs[0].witness_utxo = witness.inputs[0].witness_utxo.take();
+        let conflicting = encoded(&full);
+        assert_eq!(
+            rpc.dispatch("combinepsbt", &json!([[conflicting]]))
+                .expect_err("already inconsistent")
+                .code(),
+            -32_602
+        );
+        assert_eq!(
+            rpc.dispatch("finalizepsbt", &json!([conflicting, false]))
+                .expect_err("inconsistent finalization input")
+                .code(),
+            -32_602
+        );
+    }
+
     // API-02
     #[test]
     fn analysis_separates_missing_metadata_valid_signatures_and_verified_finals() {
@@ -875,6 +973,49 @@ mod tests {
                 .code(),
             -8
         );
+    }
+
+    #[test]
+    fn join_global_maps_follow_argument_order_and_reject_conflicting_origins() {
+        let rpc = Handler::new(Arc::new(Context::new()));
+        let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"
+            .parse::<bitcoin::bip32::Xpub>()
+            .expect("public fixture");
+        let mut first = fixture(9);
+        let mut second = fixture(2);
+        for (psbt, tag) in [(&mut first, 9), (&mut second, 2)] {
+            psbt.unknown.insert(
+                raw::Key {
+                    type_value: 0xdd,
+                    key: vec![1],
+                },
+                vec![tag],
+            );
+            psbt.proprietary.insert(
+                raw::ProprietaryKey {
+                    prefix: b"fixture".to_vec(),
+                    subtype: 1,
+                    key: vec![2],
+                },
+                vec![tag, 3],
+            );
+            psbt.xpub.insert(
+                xpub,
+                (xpub.fingerprint(), bitcoin::bip32::DerivationPath::master()),
+            );
+        }
+        let join =
+            |a: &Psbt, b: &Psbt| rpc.dispatch("joinpsbts", &json!([[encoded(a), encoded(b)]]));
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            let joined = decoded(&join(a, b).expect("identical origins"));
+            assert_eq!(joined.unknown, a.unknown);
+            assert_eq!(joined.proprietary, a.proprietary);
+            assert_eq!(joined.xpub, a.xpub);
+        }
+        second.xpub.get_mut(&xpub).expect("origin").0 = [1, 2, 3, 4].into();
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            assert_eq!(join(a, b).expect_err("different origins").code(), -8);
+        }
     }
 
     // API-02
@@ -1149,7 +1290,7 @@ mod tests {
         }
     }
 
-    fn padded_updater_pair(target_bytes: usize, coin: TxOut) -> (String, Psbt) {
+    pub(crate) fn padded_updater_pair(target_bytes: usize, coin: TxOut) -> (String, Psbt) {
         let mut expected = fixture(6);
         expected.inputs[0].witness_utxo = Some(coin);
         let base_len = expected.serialize().len();
@@ -1194,7 +1335,7 @@ mod tests {
         (input_text, expected)
     }
 
-    fn live_coin_handler(coin: &TxOut) -> Handler {
+    pub(crate) fn live_coin_handler(coin: &TxOut) -> Handler {
         let ctx = Arc::new(Context::new());
         let mut changes = BlockChanges::default();
         changes.add(UtxoAdd::new(
@@ -1212,13 +1353,12 @@ mod tests {
 
     // API-02
     #[test]
-    fn updater_returns_reusable_output_inside_the_envelope_allowance() {
+    fn in_process_updater_reuses_the_full_base64_limit_without_an_http_envelope() {
         let coin = TxOut {
             value: Amount::from_sat(35),
             script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
         };
-        let limit = crate::server::MAX_BODY_BYTES;
-        let encoded_limit = limit - crate::server::JSON_RPC_ENVELOPE_ALLOWANCE_BYTES;
+        let encoded_limit = 16 * 1_024 * 1_024;
         let rpc = live_coin_handler(&coin);
         let (input_text, expected) = padded_updater_pair(encoded_limit / 4 * 3, coin);
         assert!(input_text.len() < encoded_limit);
@@ -1228,14 +1368,6 @@ mod tests {
         let text = updated.as_str().expect("string");
         assert_eq!(text.len(), encoded_limit);
         assert_eq!(decoded(&updated), expected);
-        let envelope = sonic_rs::json!({
-            "jsonrpc":"2.0",
-            "id":1,
-            "method":"utxoupdatepsbt",
-            "params":[text],
-        });
-        let envelope = sonic_rs::to_string(&envelope).expect("request envelope");
-        assert!(envelope.len() <= limit);
         let again = rpc
             .dispatch("utxoupdatepsbt", &json!([text]))
             .expect("reuse at limit");
@@ -1245,13 +1377,12 @@ mod tests {
 
     // API-02
     #[test]
-    fn updater_rejects_output_one_base64_quantum_over_the_reusable_limit() {
+    fn in_process_updater_rejects_one_quantum_over_the_full_base64_limit() {
         let coin = TxOut {
             value: Amount::from_sat(35),
             script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([7; 20])),
         };
-        let limit =
-            crate::server::MAX_BODY_BYTES - crate::server::JSON_RPC_ENVELOPE_ALLOWANCE_BYTES;
+        let limit = 16 * 1_024 * 1_024;
         let rpc = live_coin_handler(&coin);
         let (input_text, expected) = padded_updater_pair(limit / 4 * 3 + 1, coin);
         let over_text = encoded(&expected);

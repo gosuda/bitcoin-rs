@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use std::borrow::Cow;
 use std::str::FromStr;
 
 use bitcoin::hex::{DisplayHex as _, FromHex as _};
@@ -74,7 +75,7 @@ pub fn route(ctx: &Arc<Context>, path: &str, query: &str, enabled: bool) -> Resp
         return route_block(ctx, suffix, BlockTxVerbosity::Ids);
     }
     if let Some(suffix) = path.strip_prefix("/rest/blockpart/") {
-        return route_block_part(ctx, suffix);
+        return route_block_part(ctx, suffix, query);
     }
     if let Some(suffix) = path.strip_prefix("/rest/block/") {
         return route_block(ctx, suffix, BlockTxVerbosity::Full);
@@ -212,13 +213,17 @@ fn route_block(ctx: &Arc<Context>, suffix: &str, verbosity: BlockTxVerbosity) ->
     }
 }
 
-fn route_block_part(ctx: &Arc<Context>, suffix: &str) -> Response {
+fn route_block_part(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
     let (hash_text, format) = split_format(suffix);
     let Ok(hash) = Hash256::from_str(hash_text) else {
         return bad_request(format!("Invalid hash: {hash_text}"));
     };
     let Some(format) = format else {
         return format_not_found(available_formats());
+    };
+    let (start, end) = match parse_block_part_bounds(query) {
+        Ok(range) => range,
+        Err(response) => return response,
     };
     let Some(record) = ctx.chain.block_by_hash(hash) else {
         return not_found_with(format!("{hash_text} not found"));
@@ -230,13 +235,91 @@ fn route_block_part(ctx: &Arc<Context>, suffix: &str) -> Response {
         Ok(body) => body,
         Err(response) => return response,
     };
+    if end > body.len() {
+        return bad_request("Offset or size is out of range");
+    }
+    let part = &body[start..end];
     match format {
-        "bin" => binary_response("application/octet-stream", &body),
+        "bin" => binary_response("application/octet-stream", part),
         "hex" => text_response(
             "text/plain",
-            format!("{}\n", body.to_lower_hex_string()).into_bytes(),
+            format!("{}\n", part.to_lower_hex_string()).into_bytes(),
         ),
-        _ => format_not_found(available_formats()),
+        _ => bad_request("JSON output is not supported for this request type"),
+    }
+}
+
+fn parse_block_part_bounds(query: &str) -> Result<(usize, usize), Response> {
+    let parse_value = |key: &str| -> Result<usize, Response> {
+        let Some(value) = decoded_query_value(query, key) else {
+            return Err(bad_request(
+                "Missing or invalid \"offset\" or \"size\" parameter",
+            ));
+        };
+        let Some(parsed) = parse_ascii_decimal::<u64>(&value) else {
+            return Err(bad_request(
+                "Missing or invalid \"offset\" or \"size\" parameter",
+            ));
+        };
+        usize::try_from(parsed)
+            .map_err(|_| bad_request("Missing or invalid \"offset\" or \"size\" parameter"))
+    };
+    let offset = parse_value("offset")?;
+    let size = parse_value("size")?;
+    if size == 0 {
+        return Err(bad_request("Offset or size is out of range"));
+    }
+    let Some(end) = offset.checked_add(size) else {
+        return Err(bad_request("Offset or size is out of range"));
+    };
+    Ok((offset, end))
+}
+
+fn decoded_query_value<'a>(query: &'a str, key: &str) -> Option<Cow<'a, str>> {
+    for pair in query.split('&') {
+        if let Some((k, value)) = pair.split_once('=') {
+            let decoded_key = percent_decode_once(k);
+            if &*decoded_key == key {
+                return Some(percent_decode_once(value));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_once(value: &str) -> Cow<'_, str> {
+    if !value.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(value);
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex_value),
+                bytes.get(index + 2).copied().and_then(hex_value),
+            ) {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    match String::from_utf8(decoded) {
+        Ok(text) => Cow::Owned(text),
+        Err(_) => Cow::Borrowed(value),
+    }
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -320,7 +403,15 @@ fn route_mempool(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
 
 fn route_headers(ctx: &Arc<Context>, suffix: &str, query: &str) -> Response {
     let (hash_text, format) = split_format(suffix);
-    let count = match parse_count(query) {
+    let (path_count, hash_text) = match hash_text.split_once('/') {
+        Some((count_text, hash_text)) => (Some(count_text), hash_text),
+        None => (None, hash_text),
+    };
+    let count_result = match path_count {
+        Some(count_text) => validate_header_count(count_text),
+        None => parse_count(query),
+    };
+    let count = match count_result {
         Ok(count) => count,
         Err(response) => return response,
     };
@@ -725,13 +816,19 @@ fn parse_count(query: &str) -> Result<u32, Response> {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        if key == "count" {
-            count = Some(value);
+        let decoded_key = percent_decode_once(key);
+        let decoded_value = percent_decode_once(value);
+        if &*decoded_key == "count" {
+            count = Some(decoded_value);
         }
     }
     let Some(value) = count else {
         return Ok(DEFAULT_HEADER_COUNT);
     };
+    validate_header_count(&value)
+}
+
+fn validate_header_count(value: &str) -> Result<u32, Response> {
     let Some(parsed) = parse_ascii_decimal::<u64>(value) else {
         return Err(invalid_count(value));
     };
@@ -1161,12 +1258,13 @@ mod tests {
         let _second = ctx.try_acquire_block_render().expect("second permit");
         let ctx = Arc::new(ctx);
 
-        for path in [
-            format!("/rest/block/{hash}.json"),
-            format!("/rest/blockpart/{hash}.hex"),
+        for (path, query) in [
+            (format!("/rest/block/{hash}.json"), ""),
+            (format!("/rest/blockpart/{hash}.hex"), "offset=0&size=1"),
+            (format!("/rest/blockpart/{hash}.json"), "offset=0&size=1"),
         ] {
-            let response = route(&ctx, &path, "", true);
-            assert_eq!(response.status, 503, "{path}");
+            let response = route(&ctx, &path, query, true);
+            assert_eq!(response.status, 503, "{path}?{query}");
         }
     }
 
@@ -1254,14 +1352,21 @@ mod tests {
             publish_active_chain(&ctx, &[genesis.header]);
             let ctx = Arc::new(ctx);
 
-            for path in [
-                format!("/rest/block/{}.json", genesis.block_hash()),
-                format!("/rest/block/{}.hex", genesis.block_hash()),
-                format!("/rest/block/{}.bin", genesis.block_hash()),
-                format!("/rest/blockpart/{}.hex", genesis.block_hash()),
+            for (path, query) in [
+                (format!("/rest/block/{}.json", genesis.block_hash()), ""),
+                (format!("/rest/block/{}.hex", genesis.block_hash()), ""),
+                (format!("/rest/block/{}.bin", genesis.block_hash()), ""),
+                (
+                    format!("/rest/blockpart/{}.hex", genesis.block_hash()),
+                    "offset=0&size=1",
+                ),
+                (
+                    format!("/rest/blockpart/{}.json", genesis.block_hash()),
+                    "offset=0&size=1",
+                ),
             ] {
-                let response = route(&ctx, &path, "", true);
-                assert_eq!(response.status, expected, "{path}");
+                let response = route(&ctx, &path, query, true);
+                assert_eq!(response.status, expected, "{path}?{query}");
             }
         }
 
@@ -1760,6 +1865,229 @@ mod tests {
         }
     }
 
+    struct StoredBlockSource(Vec<u8>);
+
+    impl bitcoin_rs_storage::block_body::BlockBodySource for StoredBlockSource {
+        fn block_body(
+            &self,
+            _height: u32,
+            _hash: BlockHash,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::block_body::BlockBodyReadError> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    fn large_block() -> Block {
+        let tx = Tx {
+            version: 1,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: vec![0x51].into(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(50 * 100_000_000),
+                script_pubkey: vec![0x51; 600].into(),
+            }],
+            lock_time: LockTime::ZERO,
+        };
+        Block {
+            header: Header {
+                version: 1,
+                prev_blockhash: BlockHash::default(),
+                merkle_root: tx.txid().0,
+                time: 1_296_688_602,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce: 2,
+            },
+            txs: vec![tx],
+        }
+    }
+
+    fn blockpart_context() -> (Arc<Context>, String, Vec<u8>) {
+        let block = large_block();
+        let expected_bytes = consensus_bytes(&block);
+        let mut ctx = Context::new();
+        ctx.chain.add_block(BlockRecord::from_block(0, &block));
+        ctx.chain.block_body_source = Some(Arc::new(StoredBlockSource(expected_bytes.clone())));
+        publish_active_chain(&ctx, &[block.header]);
+        (
+            Arc::new(ctx),
+            block.block_hash().to_string(),
+            expected_bytes,
+        )
+    }
+
+    #[test]
+    fn blockpart_binary_and_hex_serve_exact_byte_ranges() {
+        let (ctx, hash, expected) = blockpart_context();
+        assert!(
+            expected.len() >= 500,
+            "expected bytes must be at least 500 long: {}",
+            expected.len()
+        );
+
+        for (offset, size) in [(20, 300), (expected.len() - 5, 5), (0, expected.len())] {
+            let start = offset;
+            let end = offset + size;
+            let query = format!("offset={offset}&size={size}");
+
+            let bin_path = format!("/rest/blockpart/{hash}.bin");
+            let response = route(&ctx, &bin_path, &query, true);
+            assert_eq!(response.status, 200, "{bin_path}?{query}");
+            assert_eq!(response.body, expected[start..end], "{bin_path}?{query}");
+
+            let hex_path = format!("/rest/blockpart/{hash}.hex");
+            let response = route(&ctx, &hex_path, &query, true);
+            assert_eq!(response.status, 200, "{hex_path}?{query}");
+            assert_eq!(
+                response.body,
+                format!("{}\n", expected[start..end].to_lower_hex_string()).into_bytes(),
+                "{hex_path}?{query}"
+            );
+        }
+
+        let bin_path = format!("/rest/blockpart/{hash}.bin");
+        let response = route(&ctx, &bin_path, "offset=%32%30&size=%33%30%30", true);
+        assert_eq!(response.status, 200, "{bin_path}");
+        assert_eq!(response.body, expected[20..320], "{bin_path}");
+
+        let response = route(&ctx, &bin_path, "offset=%2532%2530&size=300", true);
+        assert_eq!(response.status, 400, "{bin_path}");
+
+        let block_path = format!("/rest/block/{hash}.bin");
+        let response = route(&ctx, &block_path, "offset=20&size=300", true);
+        assert_eq!(response.status, 200, "{block_path}");
+        assert_eq!(response.body, expected, "{block_path}");
+    }
+
+    #[test]
+    fn blockpart_rejects_missing_zero_past_eof_overflow_and_json() {
+        let (ctx, hash, expected) = blockpart_context();
+        let bin_path = format!("/rest/blockpart/{hash}.bin");
+        let body_len = expected.len();
+
+        for query in [
+            String::new(),
+            "offset=20".to_string(),
+            "size=300".to_string(),
+            "offset=20&size=0".to_string(),
+            format!("offset={body_len}&size=1"),
+            format!("offset=0&size={}", body_len + 1),
+            format!("offset={}&size=1", body_len + 1),
+            "offset=-1&size=1".to_string(),
+            "offset=+1&size=1".to_string(),
+            "offset=18446744073709551615&size=18446744073709551615".to_string(),
+            "offset=18446744073709551616&size=1".to_string(),
+        ] {
+            let response = route(&ctx, &bin_path, &query, true);
+            assert_eq!(response.status, 400, "{bin_path}?{query}");
+        }
+
+        let json_path = format!("/rest/blockpart/{hash}.json");
+        let response = route(&ctx, &json_path, "offset=20&size=300", true);
+        assert_eq!(response.status, 400, "{json_path}");
+        assert_eq!(
+            response.body, b"JSON output is not supported for this request type",
+            "{json_path}"
+        );
+
+        let response = route(&ctx, &json_path, &format!("offset={body_len}&size=1"), true);
+        assert_eq!(response.status, 400, "{json_path}");
+        assert_eq!(
+            response.body, b"Offset or size is out of range",
+            "{json_path}"
+        );
+
+        const UNKNOWN_HASH: &str =
+            "0000000000000000000000000000000000000000000000000000000000000001";
+        for format in ["bin", "hex", "json"] {
+            let path = format!("/rest/blockpart/{UNKNOWN_HASH}.{format}");
+            let response = route(&ctx, &path, "offset=20&size=300", true);
+            assert_eq!(response.status, 404, "{path}");
+            assert_eq!(
+                response.body,
+                format!("{UNKNOWN_HASH} not found").as_bytes(),
+                "{path}"
+            );
+            let missing = route(&ctx, &path, "", true);
+            assert_eq!(missing.status, 400, "{path}");
+            assert_eq!(
+                missing.body, b"Missing or invalid \"offset\" or \"size\" parameter",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_legacy_path_count_matches_query_form_and_wins_over_query() {
+        let ctx = Arc::new(Context::new());
+        let bits: u32 = 0x1d00_ffff;
+        let mut headers = Vec::with_capacity(7);
+        let mut prev_blockhash = BlockHash::default();
+        for nonce in 1..=7_u32 {
+            let header = Header {
+                version: 1,
+                prev_blockhash,
+                merkle_root: Hash256::default(),
+                time: 1,
+                bits: CompactTarget::from_consensus(bits),
+                nonce,
+            };
+            prev_blockhash = header.compute_hash();
+            headers.push(header);
+        }
+        publish_active_chain(&ctx, &headers);
+        let first = headers[0].compute_hash();
+
+        let canonical_path = format!("/rest/headers/{first}.json");
+        let response = route(&ctx, &canonical_path, "", true);
+        assert_eq!(response.status, 200, "{canonical_path}");
+        let values: Vec<Value> = sonic_rs::from_slice(&response.body).expect("headers JSON");
+        assert_eq!(values.len(), 5, "{canonical_path}");
+
+        let mut legacy_json_body = None;
+        for format in ["json", "hex", "bin"] {
+            let legacy_path = format!("/rest/headers/2/{first}.{format}");
+            let legacy = route(&ctx, &legacy_path, "", true);
+            assert_eq!(legacy.status, 200, "{legacy_path}");
+            let canonical_path = format!("/rest/headers/{first}.{format}");
+            let canonical = route(&ctx, &canonical_path, "count=2", true);
+            assert_eq!(canonical.status, 200, "{canonical_path}?count=2");
+            assert_eq!(legacy.body, canonical.body, "{legacy_path}");
+            assert_eq!(legacy.content_type, canonical.content_type, "{legacy_path}");
+            if format == "json" {
+                legacy_json_body = Some(legacy.body.clone());
+            }
+        }
+        let legacy_json_body = legacy_json_body.expect("json legacy body");
+        let values: Vec<Value> = sonic_rs::from_slice(&legacy_json_body).expect("headers JSON");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].get("height").and_then(Value::as_u64), Some(0));
+        assert_eq!(values[1].get("height").and_then(Value::as_u64), Some(1));
+
+        for query in ["count=1", "count=abc"] {
+            let path = format!("/rest/headers/2/{first}.json");
+            let response = route(&ctx, &path, query, true);
+            assert_eq!(response.status, 200, "{path}?{query}");
+            assert_eq!(response.body, legacy_json_body, "{path}?{query}");
+        }
+
+        let response = route(&ctx, &canonical_path, "count=%32", true);
+        assert_eq!(response.status, 200, "{canonical_path}?count=%32");
+        assert_eq!(
+            response.body, legacy_json_body,
+            "{canonical_path}?count=%32"
+        );
+
+        for (count, query) in [("0", ""), ("2001", ""), ("abc", ""), ("0", "count=2")] {
+            let path = format!("/rest/headers/{count}/{first}.json");
+            let response = route(&ctx, &path, query, true);
+            assert_eq!(response.status, 400, "{path}?{query}");
+        }
+    }
+
     #[test]
     fn headers_serve_the_block_header_bytes_verbatim() {
         let ctx = Arc::new(Context::new());
@@ -1817,9 +2145,14 @@ mod tests {
             (format!("/rest/block/{HASH}.hex"), "", 404),
             (format!("/rest/block/{HASH}.bin"), "", 404),
             ("/rest/block/not-a-hash.json".into(), "", 400),
-            (format!("/rest/blockpart/{HASH}.bin"), "", 404),
-            (format!("/rest/blockpart/{HASH}.hex"), "", 404),
-            (format!("/rest/blockpart/{HASH}.json"), "", 404),
+            (format!("/rest/blockpart/{HASH}.bin"), "", 400),
+            (format!("/rest/blockpart/{HASH}.hex"), "", 400),
+            (format!("/rest/blockpart/{HASH}.json"), "", 400),
+            (
+                format!("/rest/blockpart/{HASH}.bin"),
+                "offset=20&size=300",
+                404,
+            ),
             ("/rest/chaininfo.json".into(), "", 200),
             ("/rest/chaininfo.bin".into(), "", 404),
             ("/rest/chaininfoXYZ.json".into(), "", 404),
@@ -1843,6 +2176,8 @@ mod tests {
             ("/rest/mempool/foo.json".into(), "", 400),
             ("/rest/mempool/info.bin".into(), "", 404),
             (format!("/rest/headers/{HASH}.json"), "count=1", 200),
+            (format!("/rest/headers/1/{HASH}.json"), "", 200),
+            (format!("/rest/headers/0/{HASH}.json"), "", 400),
             (format!("/rest/headers/{HASH}.txt"), "count=1", 400),
             ("/rest/getutxos.json".into(), "", 400),
             ("/rest/getutxos/not-a-txid-0.json".into(), "", 400),

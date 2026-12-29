@@ -9,7 +9,7 @@ use bytes::Bytes;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use surrealkv::LSMIterator;
 
 pub const SURREALKV_DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -456,6 +456,7 @@ pub struct SurrealKvStore {
     tree: Arc<surrealkv::Tree>,
     bridge: Arc<BridgeHandle>,
     write_lock: parking_lot::Mutex<()>,
+    body_locator_generation: AtomicU64,
     configured_cache_capacity: u64,
     configured_max_memtable_size: usize,
     path: PathBuf,
@@ -553,6 +554,7 @@ impl SurrealKvStore {
             tree,
             bridge: Arc::new(bridge),
             write_lock: parking_lot::Mutex::new(()),
+            body_locator_generation: AtomicU64::new(0),
             configured_cache_capacity: cache_bytes,
             configured_max_memtable_size: max_memtable,
             path,
@@ -592,6 +594,7 @@ impl SurrealKvStore {
             .begin_with_mode(surrealkv::Mode::ReadWrite)
             .map_err(StorageError::backend)?;
 
+        let touches_body_locator = batch.touches_block_body_locator();
         let encoded_bytes = apply_batch_ops(&mut txn, batch)?;
 
         match durability {
@@ -604,7 +607,11 @@ impl SurrealKvStore {
         }
 
         count_write(durability.label(), encoded_bytes);
-        self.bridge.commit(txn)
+        let outcome = self.bridge.commit(txn);
+        if outcome.is_ok() && touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        outcome
     }
 
     pub fn multi_get(
@@ -664,6 +671,9 @@ impl SurrealKvStore {
                     || is_oversized)
             {
                 self.bridge.commit(txn)?;
+                if cf == crate::pruning::BLOCK_DATA_CF {
+                    self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                }
                 txn = self
                     .tree
                     .begin_with_mode(surrealkv::Mode::WriteOnly)
@@ -685,6 +695,9 @@ impl SurrealKvStore {
 
             if is_oversized {
                 self.bridge.commit(txn)?;
+                if cf == crate::pruning::BLOCK_DATA_CF {
+                    self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                }
                 txn = self
                     .tree
                     .begin_with_mode(surrealkv::Mode::WriteOnly)
@@ -698,6 +711,9 @@ impl SurrealKvStore {
 
         if batch_bytes > 0 {
             self.bridge.commit(txn)?;
+            if cf == crate::pruning::BLOCK_DATA_CF {
+                self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         Ok(count)
     }
@@ -719,7 +735,11 @@ impl SurrealKvStore {
         let end_prefixed = prefixed_key(cf, end);
         txn.delete_range(&start_prefixed, &end_prefixed)
             .map_err(StorageError::backend)?;
-        self.bridge.commit(txn)
+        let outcome = self.bridge.commit(txn);
+        if outcome.is_ok() && cf == crate::pruning::BLOCK_DATA_CF {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        outcome
     }
 
     pub fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
@@ -861,6 +881,10 @@ impl KvStore for SurrealKvStore {
         BufferedWriteBatch::default()
     }
 
+    fn block_body_locator_generation(&self) -> Option<u64> {
+        Some(self.body_locator_generation.load(Ordering::Acquire))
+    }
+
     fn put(&self, cf: ColumnFamily, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let mut batch = self.new_batch();
         batch.put(cf, key, value);
@@ -914,11 +938,15 @@ impl KvStore for SurrealKvStore {
             }
         }
 
+        let touches_body_locator = batch.touches_block_body_locator();
         let encoded_bytes = apply_batch_ops(&mut txn, batch)?;
 
         txn.set_durability(surrealkv::Durability::Immediate);
         count_write("durable", encoded_bytes);
         self.bridge.commit(txn)?;
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(true)
     }
 

@@ -5,6 +5,7 @@ use bitcoin_rs_consensus::primitives::{Block, Hash256, Network, OutPoint, deseri
 use bitcoin_rs_storage::utxo::stats::CoinStats;
 
 use super::artifact::{self, BlockUndo, ChunkWriter, Digest, HintCoin, Manifest};
+use super::blocks::Body;
 use super::validate::is_unspendable;
 use crate::snapshot::BootstrapError;
 
@@ -14,8 +15,8 @@ pub(crate) struct Produced {
     pub(crate) manifest: Digest,
 }
 
-pub(crate) fn produce(
-    bodies: &[&[u8]],
+pub(super) fn produce(
+    bodies: &[Body<'_>],
     network: Network,
     chunk_blocks: u32,
     out: &Path,
@@ -32,7 +33,7 @@ pub(crate) fn produce(
             local_index = 0;
         }
         let chunk = writers.len() - 1;
-        let block = deserialize::<Block>(bytes)
+        let block = deserialize::<Block>(&bytes.read()?)
             .map_err(|source| BootstrapError::BlockDecode { height, source })?;
         tip = block.block_hash().0;
         let mut block_undo = BlockUndo::default();
