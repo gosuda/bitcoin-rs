@@ -145,7 +145,7 @@ When usage exceeds the cap, `capture_eviction` walks chunks from the lowest fee 
 
 The estimator's samples outlive the process in `fee-estimator-history.dat`. `fee_history::load` refuses a path that is not a regular file or is larger than 64 MiB, decodes the bytes through `FeeEstimator::from_history_bytes`, and adopts them only on success (`crates/mempool/src/fee_history.rs`). A missing file logs at debug level; an unreadable or rejected file logs a warning and leaves the file in place, so the node starts with insufficient data instead of deleting evidence.
 
-`fee_history::save` writes and syncs `fee-estimator-history.dat.tmp`, then renames it over the live file (`fee_history.rs`). It first re-reads the live file and refuses to replace one it cannot decode, so a corrupt history is preserved rather than overwritten. The node calls `save` once commit producers have stopped, even on a startup abort; the estimator parameters and the RPC surface are in [mempool policy](../use/mempool-and-policy.md).
+`fee_history::save` writes and syncs `fee-estimator-history.dat.tmp`, then renames it over the live file (`fee_history.rs`). It first re-reads the live file and refuses to replace one it cannot decode, so a corrupt history is preserved rather than overwritten. The node calls `save` on a clean shutdown once commit producers have stopped, regardless of `persist_mempool`; a startup abort does not call `save`, so any existing history file stays unchanged and none is created when none exists; the estimator parameters and the RPC surface are in [mempool policy](../use/mempool-and-policy.md).
 
 ## Orphan handling
 
