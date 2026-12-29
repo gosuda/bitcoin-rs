@@ -392,6 +392,7 @@ The crash and error points produce exactly these results:
 - Every mode warns with the marker identity and the mode chosen.
 - Every mode publishes a clean checkpoint, and retires the marker only after that publication is durable.
 - The publisher retires the disconnect marker before the full revalidation marker. If disconnect retirement fails, the publisher keeps both markers. A later publication can retry retirement.
+- Proof: The publisher test injects a disconnect retirement failure after the checkpoint is durable. It checks that both markers remain and that the next successful recovery publication clears them.
 - A restored tip that leads the head is recovery input, not divergence, and the rewind discards it.
 - An unreadable marker or head, no head at all, a missing body or undo row, or an unauthenticated chain prefix is divergence.
 - Divergence MUST fail closed, retain the marker, and stop startup.
