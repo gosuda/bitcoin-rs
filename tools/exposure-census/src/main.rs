@@ -335,19 +335,16 @@ mod tests {
             blocks: Some(dir.path().join("missing-blocks.hex")),
             dormant_blocks: None,
             mempool: None,
-            snapshot: None,
+            snapshot: Some(dir.path().join("missing-snapshot.dat")),
             snapshot_format: Format::NativeV4,
             utxo_hash: None,
             scratch_dir: Some(missing_scratch.clone()),
             legacy_tables: None,
         };
-        match run(&args) {
-            Err(Error::Input(message)) => {
-                assert!(message.contains(BIP360_P2MR_PROFILE_NAME), "{message}");
-            }
-            Err(other) => panic!("expected input refusal, got {other:?}"),
-            Ok(_) => panic!("experimental rule profile must fail"),
-        }
+        assert!(matches!(
+            run(&args),
+            Err(Error::UnsupportedRuleProfile(ref profile)) if profile == BIP360_P2MR_PROFILE_NAME
+        ));
         assert!(!missing_scratch.exists());
         Ok(())
     }

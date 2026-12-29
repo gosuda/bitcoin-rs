@@ -69,6 +69,12 @@ pub(crate) enum Error {
         #[source]
         source: Box<Error>,
     },
+    #[error(
+        "rule profile {0} is not supported: exposure-census implements BIP 362 v0.8.1 pre-BIP-360, pre-PQ disclosure rules"
+    )]
+    UnsupportedRuleProfile(String),
+    #[error("unknown rule profile {0} (expected bitcoin)")]
+    UnknownRuleProfile(String),
     #[error("{0}")]
     Input(String),
     #[error("UTXO count or satoshi amount overflow")]
@@ -79,14 +85,9 @@ pub(crate) fn validate_rule_profile(name: &str) -> Result<RuleProfile, Error> {
     match name {
         _ if name == RuleProfile::BITCOIN.name() => Ok(RuleProfile::BITCOIN),
         BIP360_P2MR_PROFILE_NAME | "bip360-p2mr" | "bip360-p2mr-pqsig" => {
-            Err(Error::Input(format!(
-                "rule profile {name} is not supported: exposure-census implements BIP 362 v0.8.1 pre-BIP-360, pre-PQ disclosure rules"
-            )))
+            Err(Error::UnsupportedRuleProfile(name.to_owned()))
         }
-        _ => Err(Error::Input(format!(
-            "unknown rule profile {name} (expected {})",
-            RuleProfile::BITCOIN.name()
-        ))),
+        _ => Err(Error::UnknownRuleProfile(name.to_owned())),
     }
 }
 
@@ -453,17 +454,17 @@ mod tests {
             Some(RuleProfile::BITCOIN)
         );
         for unsupported in [BIP360_P2MR_PROFILE_NAME, "bip360-p2mr", "bip360-p2mr-pqsig"] {
-            match validate_rule_profile(unsupported) {
-                Err(Error::Input(message)) => {
-                    assert!(message.contains(unsupported), "{message}");
-                    assert!(message.contains("BIP 362 v0.8.1"), "{message}");
-                }
-                other => panic!("expected input error for {unsupported}, got {other:?}"),
-            }
+            assert!(
+                matches!(
+                    validate_rule_profile(unsupported),
+                    Err(Error::UnsupportedRuleProfile(ref profile)) if profile == unsupported
+                ),
+                "expected unsupported profile refusal for {unsupported}"
+            );
         }
-        match validate_rule_profile("unknown") {
-            Err(Error::Input(message)) => assert!(message.contains("unknown rule profile")),
-            other => panic!("expected unknown profile error, got {other:?}"),
-        }
+        assert!(matches!(
+            validate_rule_profile("unknown"),
+            Err(Error::UnknownRuleProfile(ref profile)) if profile == "unknown"
+        ));
     }
 }

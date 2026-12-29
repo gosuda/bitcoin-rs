@@ -125,16 +125,21 @@ fn refuses_an_empty_archive_and_wrong_snapshot_anchor() -> Result<(), TestError>
 
 #[test]
 fn refuses_the_experimental_bip360_p2mr_rule_profile() -> Result<(), TestError> {
-    let out = command("200", BASE)
-        .args(["--rule-profile", BIP360_P2MR_PROFILE_NAME])
-        .arg("--snapshot")
-        .arg(core())
-        .args(["--snapshot-format", "core-v2"])
-        .output()?;
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(BIP360_P2MR_PROFILE_NAME), "{stderr}");
+    let dir = tempdir()?;
+    let missing_scratch = dir.path().join("never-created");
+    for profile in [BIP360_P2MR_PROFILE_NAME, "unknown"] {
+        refused(
+            command("200", BASE)
+                .args(["--rule-profile", profile])
+                .arg("--snapshot")
+                .arg(dir.path().join("missing-snapshot.dat"))
+                .args(["--snapshot-format", "core-v2"])
+                .arg("--scratch-dir")
+                .arg(&missing_scratch)
+                .output()?,
+        );
+        assert!(!missing_scratch.exists());
+    }
     Ok(())
 }
 
