@@ -98,7 +98,9 @@ fn maintenance_step(
         .as_ref()
         .map_or(0, |tip| tip.height);
     let published_height = publisher.durable_tip_height.load(Ordering::Acquire);
-    if !should_publish_checkpoint(elapsed, applied_height, published_height) {
+    if !publisher.full_marker_retirement_pending()
+        && !should_publish_checkpoint(elapsed, applied_height, published_height)
+    {
         return false;
     }
     match publisher.publish_unless_shutdown(shutdown) {
@@ -154,13 +156,14 @@ mod tests {
     use bitcoin_rs_storage::{DisconnectMarker, StorageError, UndoStore};
 
     use crate::chain::regtest_fixture::mined_regtest_child_at;
-    use crate::checkpoint::publisher::CheckpointPublisher;
+    use crate::checkpoint::publisher::{CheckpointPublisher, gate_next_full_marker_retirement};
     use crate::checkpoint::{CheckpointError, CheckpointWrite};
     use crate::test_fixtures::{TestError, TestResult};
     use bitcoin_rs_consensus::latch::LatchWriter;
 
     use bitcoin_rs_storage::recovery_evidence::{
-        ConsensusQuarantineEvidence, ConsensusQuarantineRead, read_consensus_quarantine,
+        ConsensusQuarantineEvidence, ConsensusQuarantineRead, FULL_REVALIDATION_MARKER,
+        read_consensus_quarantine,
     };
 
     use crate::quarantine::{ConsensusQuarantine, QuarantineState};
@@ -210,6 +213,7 @@ mod tests {
             chain_events: Arc::new(crate::events::ChainEventPublisher::detached(0)),
             durable_tip_height: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             store: Arc::new(bitcoin_rs_storage::memory_kv::MemoryKvStore::default()),
+            retry_full_marker: AtomicBool::new(false),
             on_published: parking_lot::Mutex::new(None),
         })
     }
@@ -552,6 +556,148 @@ mod tests {
         Ok(())
     }
 
+    fn sabotage_full_marker_retirement(data_dir: &std::path::Path) {
+        let marker = data_dir.join(FULL_REVALIDATION_MARKER);
+        gate_next_full_marker_retirement(move || {
+            assert!(std::fs::remove_file(&marker).is_ok());
+            assert!(std::fs::create_dir(&marker).is_ok());
+        });
+    }
+
+    fn repair_full_marker(marker: &std::path::Path) -> TestResult<()> {
+        std::fs::remove_dir(marker)?;
+        std::fs::write(marker, b"required\n")?;
+        Ok(())
+    }
+
+    fn chain_with_interrupted_full_marker_retirement() -> TestResult<(
+        tempfile::TempDir,
+        crate::Chainstate,
+        Arc<AtomicU32>,
+        std::path::PathBuf,
+    )> {
+        let dir = tempfile::tempdir()?;
+        let network = Network::Regtest;
+        let mut chain = crate::test_fixtures::handles(network, Arc::new(UtxoSet::new()));
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        let genesis = network.genesis_block();
+        chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        let durable_tip_height = Arc::new(AtomicU32::new(0));
+        chain.configure_checkpointing(dir.path(), Arc::clone(&durable_tip_height))?;
+        chain.publish_checkpoint()?;
+        let child = mined_regtest_child_at(genesis.block_hash(), 1)?;
+        chain.apply_block(&BlockImage::from_local(child.clone()))?;
+        chain.publish_checkpoint()?;
+        chain.disconnect_block(&child)?;
+        let hash = Hash256::from(child.block_hash());
+        chain.undo_store.arm_disconnect(1, hash)?;
+        chain.undo_store.complete_disconnect(1, hash)?;
+        let marker = dir.path().join(FULL_REVALIDATION_MARKER);
+        std::fs::write(&marker, b"required\n")?;
+        sabotage_full_marker_retirement(dir.path());
+        let result = chain.publish_checkpoint();
+        assert!(matches!(
+            result,
+            Err(CheckpointError::FullRevalidationMarker(_))
+        ));
+        assert!(chain.undo_store.load_disconnect_marker()?.is_none());
+        assert_eq!(durable_tip_height.load(Ordering::Acquire), 1);
+        Ok((dir, chain, durable_tip_height, marker))
+    }
+
+    // RCV-14, RCV-15, SYNC-04
+    #[test]
+    fn maintenance_retries_interrupted_full_marker_retirement_without_height_advance() -> TestResult
+    {
+        let (dir, chain, durable_tip_height, marker) =
+            chain_with_interrupted_full_marker_retirement()?;
+        let publisher = chain
+            .checkpoint_publisher
+            .as_ref()
+            .ok_or(TestError::Missing("checkpoint publisher"))?;
+        assert!(publisher.full_marker_retirement_pending());
+        repair_full_marker(&marker)?;
+        assert!(super::maintenance_step(
+            publisher,
+            CHECKPOINT_PUBLICATION_CADENCE,
+            &chain.shutdown_reader()
+        ));
+        assert!(!publisher.full_marker_retirement_pending());
+        assert!(!marker.exists());
+        assert!(chain.undo_store.load_disconnect_marker()?.is_none());
+        assert_eq!(durable_tip_height.load(Ordering::Acquire), 0);
+        let root = dir.path().join(CHECKPOINT_ROOT);
+        let current = std::fs::read(root.join("CURRENT"))?;
+        assert!(!super::maintenance_step(
+            publisher,
+            CHECKPOINT_PUBLICATION_CADENCE,
+            &chain.shutdown_reader()
+        ));
+        assert_eq!(std::fs::read(root.join("CURRENT"))?, current);
+        Ok(())
+    }
+
+    // RCV-14, RCV-15, SYNC-04
+    #[test]
+    fn maintenance_keeps_full_marker_retry_pending_when_the_clear_fails_again() -> TestResult {
+        let (_dir, chain, durable_tip_height, marker) =
+            chain_with_interrupted_full_marker_retirement()?;
+        let publisher = chain
+            .checkpoint_publisher
+            .as_ref()
+            .ok_or(TestError::Missing("checkpoint publisher"))?;
+        assert!(super::maintenance_step(
+            publisher,
+            CHECKPOINT_PUBLICATION_CADENCE,
+            &chain.shutdown_reader()
+        ));
+        assert!(publisher.full_marker_retirement_pending());
+        assert!(marker.is_dir());
+        assert!(chain.undo_store.load_disconnect_marker()?.is_none());
+        assert_eq!(durable_tip_height.load(Ordering::Acquire), 1);
+        repair_full_marker(&marker)?;
+        assert!(super::maintenance_step(
+            publisher,
+            CHECKPOINT_PUBLICATION_CADENCE,
+            &chain.shutdown_reader()
+        ));
+        assert!(!publisher.full_marker_retirement_pending());
+        assert!(!marker.exists());
+        assert_eq!(durable_tip_height.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    // RCV-14, RCV-15, SYNC-04
+    #[test]
+    fn maintenance_does_not_republish_for_an_in_progress_full_revalidation_marker() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let network = Network::Regtest;
+        let mut chain = crate::test_fixtures::handles(network, Arc::new(UtxoSet::new()));
+        chain.block_body_store = Some(Arc::new(crate::test_support::MemoryBodies::default()));
+        let genesis = network.genesis_block();
+        chain.apply_block(&BlockImage::from_local(genesis.clone()))?;
+        chain.configure_checkpointing(dir.path(), Arc::new(AtomicU32::new(0)))?;
+        chain.publish_checkpoint()?;
+        let marker = dir.path().join(FULL_REVALIDATION_MARKER);
+        std::fs::write(&marker, b"required\n")?;
+        let publisher = chain
+            .checkpoint_publisher
+            .as_ref()
+            .ok_or(TestError::Missing("checkpoint publisher"))?;
+        assert!(!publisher.full_marker_retirement_pending());
+        let root = dir.path().join(CHECKPOINT_ROOT);
+        let current = std::fs::read(root.join("CURRENT"))?;
+        assert!(!super::maintenance_step(
+            publisher,
+            CHECKPOINT_PUBLICATION_CADENCE,
+            &chain.shutdown_reader()
+        ));
+        assert!(marker.is_file());
+        assert!(!publisher.full_marker_retirement_pending());
+        assert_eq!(std::fs::read(root.join("CURRENT"))?, current);
+        Ok(())
+    }
+
     fn gated_publisher(
         base: &CheckpointPublisher,
         undo_store: Arc<dyn UndoStore>,
@@ -575,6 +721,7 @@ mod tests {
             chain_events: Arc::clone(&base.chain_events),
             durable_tip_height: Arc::clone(&base.durable_tip_height),
             store: Arc::clone(&base.store),
+            retry_full_marker: AtomicBool::new(false),
             on_published: parking_lot::Mutex::new(base.on_published.lock().clone()),
         })
     }
