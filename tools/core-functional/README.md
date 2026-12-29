@@ -829,15 +829,20 @@ tools/core-functional/run.sh --jobs 8 --timeout 600 --results-dir target/core-fu
 tools/core-functional/run.sh --list                  # list candidate tests
 ```
 
+Pass bare test names or names with one `.py` suffix, not paths. The runner
+rejects duplicate names, aliases of the same file, and empty or ambiguous
+names before building the cache or starting a case.
+
 `--results-dir` selects the parent results directory (default
 `target/core-functional/results`); each attempt is `attempt-.../` under it
 and owns its rendered config, logs, per-test `tmp/` datadirs, and both
 reports (`report.md` (human table), `report.json` (machine record incl. Core
-tag + commit, node binary path, per-test exit codes and failure log tails)),
-even for failed cache setup. Pass the printed attempt directory to
-`tests/triage_summary.py`. Both reports mark the attempt `FAIL` if a case
-fails or setup reports an error. Otherwise, at least one pass gives `PASS`;
-no passes gives `INCOMPLETE`. An all-skipped run still exits 0.
+tag + commit, node binary path and digest, client patches, per-test exit
+codes and failure log tails)), even for failed cache setup. Pass the printed
+attempt directory to `tests/triage_summary.py`. Both reports mark the attempt
+`FAIL` if a case fails or setup reports an error. Otherwise, at least one
+pass gives `PASS`; no passes gives `INCOMPLETE`. An all-skipped run still
+exits 0.
 
 The runner hashes the contents of `BITCOIN_RS_BIN` with SHA-256 before
 priming the cache. `shared_cache_dir` in `report.json` identifies the
@@ -845,6 +850,8 @@ selected directory, `<parent>/cache/<sha256>`. Identical binaries share a
 chain even at different paths. Rebuilding the binary with different bytes
 selects a new cache without deleting the old one. The runner ignores legacy
 `<parent>/cache/node0` seeds. Keep the binary unchanged during an attempt.
+When no executable node binary is identified outside wrapper mode, the
+attempt uses a private unidentified cache and the report cannot qualify.
 Every attempt primes the shared cache under the same bounded cache lock
 before any test runs, whether serial, `--jobs 1`, single-test, or parallel,
 and the lock is released before case execution. A missing cache is built in a
@@ -859,7 +866,8 @@ timed-out build removes only its staging tree. Interrupting cache creation
 stops the builder's process group and reaps the builder before cleanup.
 Interrupting the runner does not cancel tests already running in workers.
 
-Cache setup errors stop the attempt before any test runs. Both reports
+Apart from the clean-chain fallback below, cache setup errors stop the
+attempt before any test runs. When an attempt stops this way, both reports
 record a `create_cache` failure. A lock or builder timeout also sets
 `timeout: true` in `report.json` and marks the failure in `report.md`.
 
@@ -872,8 +880,18 @@ method that assigns `self.setup_clean_chain = True` exactly once and
 unconditionally. Other direct assignments to `self` may use constants or
 nested list, tuple, and dictionary literals, such as `self.extra_args = [[]]`.
 Calls, computed values, and control flow in that method rule out the
-fallback. Cached-chain tests and tests the runner cannot classify never
-run after a failed build.
+fallback. That fallback report contains only the test record; it does not
+record `create_cache`. Cached-chain tests and tests the runner cannot
+classify never run after a failed build.
+
+**Exit zero does not mean `qualified: true`.** The wrapper always requires
+the `tests/required-candidates.txt` list, even for an explicit subset.
+Qualification needs the pinned Core identity, a node binary digest, a pass
+for every required case and no failures among additional cases. That required
+list leaves out the three candidates this configuration cannot execute:
+`example_test` skips because `ENABLE_WALLET=false`, and the two USDT interface
+tests skip because `ENABLE_USDT_TRACEPOINTS=false`. They remain selected and
+recorded as framework skips, but they do not make qualification impossible.
 
 ## Pieces
 
@@ -883,8 +901,9 @@ run after a failed build.
 | `bin/bitcoind-wrapper` | Python adapter exec'd by the framework. Translates Core-style argv to bitcoin-rs flags, derives a supported-only `bitcoin-rs-derived.conf` from the framework's `bitcoin.conf`, and creates the RPC cookie file where the framework reads it (`<datadir>/<chain>/.cookie`), pointing the node at it via `--rpc-cookie`. The node's own data directory is `<datadir>/bitcoin-rs-data` (bitcoin-rs refuses a fresh datadir holding foreign entries, and the framework always pre-populates `<datadir>/` with `bitcoin.conf` and `stderr/`/`stdout/`; keeping the node dir at the datadir top level means the framework's cache copytree carries the premined chain in the node's own storage format). Also creates the Core-facing layout `<datadir>/<chain>/{,wallets}` (mode 0700) that Core bitcoind always creates, the framework's cache teardown `rmdir`s, and `feature_posix_fs_permissions.py` asserts. With no chain marker anywhere the wrapper defaults to mainnet (Core's default), so the cookie lands at `<datadir>/.cookie` where the framework's `get_auth_cookie(datadir, "")` reads it. `printtoconsole=0` (the framework's setting) translates to the fully-silent composed directive `--log-level=off,rocksdb=off` (run 4 measured the earlier bare `--log-level=off`; the closest equivalent of Core's "console stays quiet" behavior that tests assert at teardown). Unmappable flags/conf keys are dropped and appended as JSON lines to `<datadir>/wrapper-dropped-flags.log`. Silent on stdout/stderr in success paths. Reads `BITCOIN_RS_BIN` (required) and `BITCOIN_RS_EXTRA_ARGS` (optional, appended verbatim). |
 | `config.ini` | Template framework config; `run.sh` renders `@CORE_TESTS_DIR@` into the results dir. `ENABLE_BITCOIND=true`, every other component `false` so wallet/cli/zmq-dependent tests take the framework's own skip paths. |
 | `shim/sitecustomize.py` | PYTHONPATH startup hook; every patch is an explicitly recorded bitcoin-rs deviation (see the file header); every patch carries a disable env var. Three patches remain active: (1) monkeypatches `test_framework.wallet.MiniWallet.generate` to mine via the implemented `generatetoaddress` RPC instead of the unimplemented `generatetodescriptor` (ADDRESS_OP_TRUE mode only; other modes keep upstream behavior and fail loudly); (2) no-ops the one framework-plumbing RPC the node still lacks, `setmocktime` (no candidate test calls it itself; NG-3); (3) strips exactly the `stop(wait=0)` teardown form (Core's hidden wait argument; the node's stop takes none - non-zero waits still fail honestly; NG-4). Two run-1 patches were deleted once the node closed their gaps and run 2 + direct probes verified the closures: the client-side params-rewrite for `"params":{}` and `generatetoaddress` named-object forms (NG-1, closed by `862068637`) and the `syncwithvalidationinterfacequeue` no-op (NG-2, same commit). No Core code is copied; the patches preserve upstream post-conditions where they apply. |
-| `run.sh` + `tools/core-functional/bin/runner.py` | Runner: per-test `python3 <test>.py --configfile <rendered config.ini> --tmpdir <attempt>/tmp/<test> --cachedir <parent>/cache/<sha256>` with the shim on `PYTHONPATH`, cwd `= <dest>/test/functional`. Before any test runs, in serial, single-test, `--jobs 1`, and parallel attempts alike, it primes the shared cache under the bounded `cache-create.lock` (released before case execution). An existing `node0` is reused as-is: `create_cache.py` runs under the lock against the shared cache and the framework skips mining when `node0` exists, and the runner never deletes shared cache contents, so pre-existing seeds survive success, failure, and timeout; a missing cache is built by `create_cache.py` in a private staging cache inside the cache root, so publication stays on the cache filesystem even when the cache is on its own mount, and only a successful build producing `node0` is atomically published to `<parent>/cache/<sha256>/node0`, so a failed or timed-out first build never leaves a bare partial `node0` in the shared cache and waiting runs only ever see a completed cache. Interrupting cache creation stops the builder's process group and reaps the builder before cleanup. Cache failures produce a FAIL `create_cache` record before any test runs, except for the single clean-chain case described in [Usage](#usage). A cache timeout always stops the attempt and sets `timeout: true`. Each test runs as its own process group; a timeout kills the whole group so node processes a timed-out test spawned cannot linger and hold ports. Classifies 0=PASS, 77=SKIP, else=FAIL (timeout tracked separately). Fails fast (exit 2, before running anything) when `BITCOIN_RS_BIN` is unset/missing. Records per-test exit code, duration, framework-log tail, and captured stdout/stderr tails in `report.json` (a relative `--results-dir` is resolved, since tests run with a different cwd). |
+| `run.sh` + `tools/core-functional/bin/runner.py` | Runner: per-test `python3 <test>.py --configfile <rendered config.ini> --tmpdir <attempt>/tmp/<test> --cachedir <parent>/cache/<sha256>` with the shim on `PYTHONPATH`, cwd `= <dest>/test/functional`. Before any test runs, in serial, single-test, `--jobs 1`, and parallel attempts alike, it primes the shared cache under the bounded `cache-create.lock` (released before case execution). An existing `node0` is reused as-is: `create_cache.py` runs under the lock against the shared cache and the framework skips mining when `node0` exists, and the runner never deletes shared cache contents, so pre-existing seeds survive success, failure, and timeout; a missing cache is built by `create_cache.py` in a private staging cache inside the cache root, so publication stays on the cache filesystem even when the cache is on its own mount, and only a successful build producing `node0` is atomically published to `<parent>/cache/<sha256>/node0`, so a failed or timed-out first build never leaves a bare partial `node0` in the shared cache and waiting runs only ever see a completed cache. Interrupting cache creation stops the builder's process group and reaps the builder before cleanup. Cache failures produce a FAIL `create_cache` record before any test runs, except for the single clean-chain case described in [Usage](#usage). A cache timeout always stops the attempt and sets `timeout: true`. Each test runs as its own process group; a timeout kills the whole group so node processes a timed-out test spawned cannot linger and hold ports. Classifies 0=PASS, 77=SKIP, else=FAIL (timeout tracked separately). In wrapper mode, fails fast (exit 2, before running anything) when `BITCOIN_RS_BIN` is unset/missing. Records per-test exit code, duration, framework-log tail, and captured stdout/stderr tails in `report.json` (a relative `--results-dir` is resolved, since tests run with a different cwd). |
 | `tests/clean-candidates.txt` | The 46 tests selected by static RPC-dependency analysis at derivation time: an upper bound on candidates, not pass claims. |
+| `tests/required-candidates.txt` | The 43 candidates qualification requires, with the reason for each configuration-skipped exclusion recorded at the top. |
 | `tests/wrapper_smoke.py` | Wrapper regression guard: covers the translation table, cookie/datadir layout (including the mainnet default and `bitcoin-rs-data` redirect), drop logging, and error paths. |
 | `tests/shim_smoke.py` | Shim regression guard: covers every disable-switch contract exercised locally, currently the wallet-generation shim switch. |
 | `tests/triage_summary.py` | Scratch aid: one line per non-PASS test with the innermost exception from its `test_framework.log`. |

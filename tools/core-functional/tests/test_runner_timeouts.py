@@ -267,7 +267,7 @@ class AttemptIsolationTests(unittest.TestCase):
             create_cache_body, encoding="utf-8"
         )
         (dest / "PROVENANCE").write_text(
-            "core_tag=v31.1\ncore_commit=abc\nsource_repo=https://example.invalid/core\n",
+            "core_tag=v31.1\ncore_commit=9be056a8a72b624dae9623b2f7bded92c2a21c91\nsource_repo=https://example.invalid/core\n",
             encoding="utf-8",
         )
         template = root / "config.ini.tmpl"
@@ -721,7 +721,8 @@ class AttemptIsolationTests(unittest.TestCase):
                 "time.sleep(30)\n",
             )
             base = root / "results"
-            seed_path = cache_dir(base) / "seed.txt"
+            node0 = cache_dir(base) / "node0"
+            seed_path = node0 / "seed.txt"
             seed_path.parent.mkdir(parents=True)
             seed_path.write_bytes(b"keep\n")
             proc = self._invoke(
@@ -741,8 +742,8 @@ class AttemptIsolationTests(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn("| create_cache | FAIL (timeout) |", report_md)
+            self.assertTrue(node0.is_dir())
             self.assertEqual(seed_path.read_bytes(), b"keep\n")
-            self.assertFalse((cache_dir(base) / "node0").exists())
             self.assertEqual(self._staging_leftovers(base), [])
 
     @staticmethod
