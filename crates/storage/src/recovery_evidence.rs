@@ -436,9 +436,48 @@ pub fn read_consensus_quarantine(dir: &Path, genesis_hash: &str) -> ConsensusQua
     }
 }
 
+#[cfg(any(test, feature = "test-seam"))]
+std::thread_local! {
+    static QUARANTINE_DIR_SYNC_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+pub fn fail_next_consensus_quarantine_dir_syncs(count: usize) {
+    QUARANTINE_DIR_SYNC_FAILURES.with(|failures| {
+        failures.set(count);
+    });
+}
+
+fn sync_consensus_quarantine_dir(dir: &Dir) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-seam"))]
+    {
+        let injected = QUARANTINE_DIR_SYNC_FAILURES.with(|failures| {
+            let remaining = failures.get();
+            if remaining > 0 {
+                failures.set(remaining - 1);
+                true
+            } else {
+                false
+            }
+        });
+        if injected {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+    }
+    crate::checkpoint::fs::sync_dir(dir)
+}
+
 pub fn write_consensus_quarantine(
     dir: &Path,
     record: &ConsensusQuarantineRecord,
+) -> Result<(), EvidenceError> {
+    write_consensus_quarantine_with_sync(dir, record, sync_consensus_quarantine_dir)
+}
+
+fn write_consensus_quarantine_with_sync(
+    dir: &Path,
+    record: &ConsensusQuarantineRecord,
+    sync_dir: impl Fn(&Dir) -> std::io::Result<()>,
 ) -> Result<(), EvidenceError> {
     record.check_fields()?;
     match std::fs::symlink_metadata(dir.join(CONSENSUS_QUARANTINE_FILE)) {
@@ -447,7 +486,7 @@ pub fn write_consensus_quarantine(
                 ConsensusQuarantineRead::Set(on_disk) if on_disk == *record => {
                     let capability =
                         cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-                    crate::checkpoint::fs::sync_dir(&capability)?;
+                    sync_dir(&capability)?;
                     Ok(())
                 }
                 _ => Err(EvidenceError::QuarantineRecordPresent),
@@ -456,15 +495,23 @@ pub fn write_consensus_quarantine(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    write_sidecar(
+    write_sidecar_with_sync(
         dir,
         CONSENSUS_QUARANTINE_FILE,
         &sonic_rs::to_string(record)?,
         |data| ConsensusQuarantineRecord::decode(data, &record.genesis_hash).is_some(),
+        sync_dir,
     )
 }
 
 pub fn clear_consensus_quarantine(dir: &Path) -> Result<(), EvidenceError> {
+    clear_consensus_quarantine_with_sync(dir, sync_consensus_quarantine_dir)
+}
+
+fn clear_consensus_quarantine_with_sync(
+    dir: &Path,
+    sync_dir: impl Fn(&Dir) -> std::io::Result<()>,
+) -> Result<(), EvidenceError> {
     match std::fs::rename(
         dir.join(CONSENSUS_QUARANTINE_FILE),
         dir.join(CONSENSUS_QUARANTINE_CLEARED_FILE),
@@ -474,7 +521,7 @@ pub fn clear_consensus_quarantine(dir: &Path) -> Result<(), EvidenceError> {
         Err(error) => return Err(error.into()),
     }
     let capability = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-    crate::checkpoint::fs::sync_dir(&capability)?;
+    sync_dir(&capability)?;
     Ok(())
 }
 
@@ -1454,6 +1501,92 @@ mod tests {
             ConsensusQuarantineRead::Clear
         );
         clear_consensus_quarantine(dir.path()).expect("clear when clear");
+    }
+
+    // RCV-16
+    #[test]
+    fn quarantine_write_sync_failure_after_rename_keeps_the_record_for_a_retry_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+
+        fail_next_consensus_quarantine_dir_syncs(1);
+        let first = write_consensus_quarantine(dir.path(), &record);
+        assert!(
+            matches!(first, Err(EvidenceError::Io(_))),
+            "a directory sync failure after the rename must reach the caller, got {first:?}"
+        );
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record.clone()),
+            "the record renamed into place stays readable for a retry"
+        );
+
+        let syncs = std::cell::Cell::new(0_u32);
+        write_consensus_quarantine_with_sync(dir.path(), &record, |_| {
+            syncs.set(syncs.get() + 1);
+            Ok(())
+        })
+        .expect("retry after the failed sync");
+        assert_eq!(
+            syncs.get(),
+            1,
+            "retrying the already-present record needs exactly one directory sync"
+        );
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Set(record)
+        );
+    }
+
+    // RCV-16
+    #[test]
+    fn quarantine_clear_sync_failure_sets_record_aside_and_a_retry_sync_makes_it_durable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = ConsensusQuarantineRecord::new(G, 1_700_000_000, quarantine_evidence())
+            .expect("record");
+        write_consensus_quarantine(dir.path(), &record).expect("write");
+        let record_bytes =
+            std::fs::read(dir.path().join(CONSENSUS_QUARANTINE_FILE)).expect("record bytes");
+
+        fail_next_consensus_quarantine_dir_syncs(1);
+        let first = clear_consensus_quarantine(dir.path());
+        assert!(
+            matches!(first, Err(EvidenceError::Io(_))),
+            "a directory sync failure after the rename must reach the caller, got {first:?}"
+        );
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear,
+            "the current record is set aside even when the sync fails"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(CONSENSUS_QUARANTINE_CLEARED_FILE))
+                .expect("cleared record bytes"),
+            record_bytes,
+            "the cleared file holds the record that was set aside"
+        );
+
+        let syncs = std::cell::Cell::new(0_u32);
+        clear_consensus_quarantine_with_sync(dir.path(), |_| {
+            syncs.set(syncs.get() + 1);
+            Ok(())
+        })
+        .expect("retry after the failed sync");
+        assert_eq!(
+            syncs.get(),
+            1,
+            "retrying the clear needs exactly one directory sync"
+        );
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), G),
+            ConsensusQuarantineRead::Clear
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(CONSENSUS_QUARANTINE_CLEARED_FILE))
+                .expect("cleared record bytes after retry"),
+            record_bytes
+        );
     }
 
     // RCV-16

@@ -147,11 +147,14 @@ fn wait_tip(node: &mut ProcessNode, tip: &Value) -> Result<()> {
 // RCV-20, RCV-21
 #[test]
 fn swiftsync_import_equals_an_ordinary_node_and_catches_up_from_core() -> Result<()> {
+    bitcoin_rs_binary()?;
+    bitcoin_rs_storage_convert_binary()?;
     let mut fixture = Fixture::build()?;
     let b_dir = TempDir::new()?;
     let imported = succeeded(&fixture.import(&b_dir.path().join("node"))?)?;
     assert_eq!(imported.str_field("trust_source")?, "operator");
     assert_eq!(imported.str_field("attestation")?, "full");
+    assert_eq!(imported.u64_field("anchor_height")?, ANCHOR);
     assert_eq!(attestation_level(&b_dir.path().join("node"))?, 2);
     let exported = fixture.work.path().join("snapshot");
     succeeded(&run_convert(&[
