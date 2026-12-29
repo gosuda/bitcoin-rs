@@ -8600,6 +8600,7 @@ mod tests {
             Ok(())
         }
 
+        // SYNC-04
         #[test]
         fn manual_request_on_losing_branch_survives_retarget_in_either_reply_order() -> TestResult {
             for body_first in [true, false] {
