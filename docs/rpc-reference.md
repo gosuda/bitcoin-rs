@@ -221,7 +221,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 | surface | since | notes |
 |---|---|---|
 | `/rest/block/` | 0.4.0 | Full transaction projection omits undo fees and prevouts; the shared undo read capability is used by spenttxouts and getblock verbosity 2/3. |
-| `/rest/headers/` | 0.4.0 | Unknown but well-formed block hashes answer an empty 200 rather than 404; query parameters other than count are ignored (crates/wire/src/rest.rs). |
+| `/rest/headers/` | 0.4.0 | Legacy /rest/headers/<count>/<hash> path form is accepted and its count takes precedence over the query count; unknown but well-formed block hashes answer an empty 200 rather than 404; query parameters other than count are ignored (crates/wire/src/rest.rs). |
 | `/rest/getutxos` | 0.4.0 | GET and bounded canonical binary/hex POST share UTXO and mempool lookup. Intentionally corrects Core 31.1 POST string-length-prefix decoding; rejects mixed inputs, JSON bodies and trailing data. POST limit: 2048 bytes, 15 outpoints. |
 | `/rest/deploymentinfo/` | 0.4.0 | Reports actual native activation: CSV/Segwit use historical BIP9 on mainnet/testnet3; Taproot is height-based and testdummy is absent. Regtest activation heights and script flags follow Core 31.1; off-header-chain queries have a 2,000,000-ancestor budget. See docs/contracts/external-api.md#native-deployment-reporting. |
 | `/rest/deploymentinfo` | 0.4.0 | Reports actual native activation: CSV/Segwit use historical BIP9 on mainnet/testnet3; Taproot is height-based and testdummy is absent. Regtest activation heights and script flags follow Core 31.1; off-header-chain queries have a 2,000,000-ancestor budget. See docs/contracts/external-api.md#native-deployment-reporting. |
@@ -233,7 +233,7 @@ Unimplemented-set derivation: audited against the Bitcoin Core v31.0 source comm
 |---|---|---|
 | `/rest/tx/` | 0.4.0 |  |
 | `/rest/block/notxdetails/` | 0.4.0 |  |
-| `/rest/blockpart/` | 0.4.0 | bin/hex only; JSON rejected, matching Core's /rest/blockpart (bitcoin-core/src/rest.cpp rest_block_part). |
+| `/rest/blockpart/` | 0.4.0 | bin/hex only; requires offset and size query bounds for the exact byte range, JSON rejected with HTTP 400, matching Core's /rest/blockpart (bitcoin-core/src/rest.cpp rest_block_part). |
 | `/rest/chaininfo` | 0.4.0 |  |
 | `/rest/mempool/` | 0.4.0 |  |
 | `/rest/blockhashbyheight/` | 0.4.0 |  |
