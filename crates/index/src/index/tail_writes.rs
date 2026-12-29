@@ -1260,6 +1260,68 @@ mod rollback_retire_tests {
         Ok(())
     }
 
+    #[test]
+    fn filter_header_for_distinguishes_retained_and_active_siblings()
+    -> Result<(), crate::portable::TestError> {
+        use crate::writer::ReconcileWriter;
+
+        let mut writer = IndexWriter::open(Arc::new(MemoryKvStore::new()), 1)?;
+        let (base_body, old_body) = filter_chain();
+        let base = commit_filter_block(&mut writer, 0, &base_body)?;
+        let old = commit_filter_block(&mut writer, 1, &old_body)?;
+        let old_header = writer
+            .snapshot()?
+            .compact_filter(old.height, &old.hash)?
+            .ok_or("missing original filter")?
+            .header;
+
+        let (fence, _) = writer.fenced_watermarks()?;
+        writer.commit_rollback_one_for_with_cursor_with_spent_scripts(
+            fence,
+            IndexCapabilities::COMPACT_FILTERS,
+            Some(base),
+            &old_body,
+            ConsumerCursorUpdate::Clear,
+            &FixtureScripts,
+        )?;
+        let sibling = block_with_prev(
+            vec![tx(
+                OutPoint::new(Txid(Hash256::from_le_bytes(&[0xc3; 32])), 0),
+                vec![0x53],
+            )],
+            BlockHash::from(Hash256::from_le_bytes(&base.hash)),
+            3,
+        );
+        let active = commit_filter_block(&mut writer, old.height, &consensus_bytes(&sibling))?;
+        assert_ne!(old.hash, active.hash);
+        let snapshot = writer.snapshot()?;
+        let active_header = snapshot
+            .compact_filter(active.height, &active.hash)?
+            .ok_or("missing replacement filter")?
+            .header;
+        assert_ne!(old_header, active_header);
+        assert_eq!(snapshot.compact_filter(old.height, &old.hash)?, None);
+        assert_eq!(
+            snapshot
+                .stale_compact_filter(&old.hash)?
+                .map(|row| row.header),
+            Some(old_header)
+        );
+        drop(snapshot);
+
+        let writer = parking_lot::RwLock::new(writer);
+        let absent = IndexWatermark {
+            height: old.height,
+            hash: [0xee; 32],
+        };
+        assert_eq!(writer.filter_header_for(old)?, Some(old_header));
+        assert_eq!(writer.filter_header_for(active)?, Some(active_header));
+        assert_eq!(writer.filter_header_for(absent)?, None);
+        assert_eq!(writer.filter_header_for(active)?, Some(active_header));
+        assert_eq!(writer.filter_header_for(old)?, Some(old_header));
+        Ok(())
+    }
+
     // REO-04, IDX-06, IDX-10
     #[test]
     fn corrupt_sealed_filter_refuses_rollback_without_retiring()

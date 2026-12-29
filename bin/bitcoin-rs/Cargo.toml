@@ -48,6 +48,7 @@ windows-sys.workspace = true
 [features]
 ibd-bench = ["bitcoin-rs-node/ibd-identity", "dep:sonic-rs"]
 usdt = ["bitcoin-rs-consensus/usdt"]
+test-seam = ["bitcoin-rs-node/test-seam"]
 
 default = ["zmq"]
 kernel = ["bitcoin-rs-node/kernel"]

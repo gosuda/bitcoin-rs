@@ -465,6 +465,23 @@ fn pass_engine_digest_gate() {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CAPTURE_GATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn gate_next_capture(gate: impl FnOnce() + 'static) {
+    CAPTURE_GATE.with(|slot| *slot.borrow_mut() = Some(Box::new(gate)));
+}
+
+#[cfg(test)]
+fn pass_capture_gate() {
+    if let Some(gate) = CAPTURE_GATE.with(|slot| slot.borrow_mut().take()) {
+        gate();
+    }
+}
+
 fn load_headers(
     generation_dir: &Dir,
     config: headers::HeaderCheckpointConfig,
@@ -1047,6 +1064,8 @@ fn capture_checkpoint(
     applied_tip: &TipSnapshot,
     options: CheckpointWriteOptions<'_>,
 ) -> Result<CapturedCheckpoint, CheckpointError> {
+    #[cfg(test)]
+    pass_capture_gate();
     let chain_tx_count = applied_tip.chain_tx_count;
     let stage = begin_checkpoint_stage(data_dir, options.root_name, options.retention)?;
     options

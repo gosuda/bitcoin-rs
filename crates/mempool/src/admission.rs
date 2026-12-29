@@ -2381,6 +2381,45 @@ mod tests {
         assert_eq!(retried[0].result, Ok(SubmitOutcome::AlreadyConfirmed));
     }
 
+    #[test]
+    fn import_that_would_trim_a_resident_leaves_it_unchanged() {
+        let gateway = Arc::new(MempoolGateway::new(
+            Arc::new(RwLock::new(Mempool::new(crate::MempoolLimits {
+                max_total_bytes: one_entry_ceiling(),
+                ..crate::MempoolLimits::default()
+            }))),
+            None,
+            ValidationEngine::Native,
+            None,
+        ));
+        let (resident, resident_chain) = independent_spend(81);
+        let (incoming, incoming_chain) = independent_spend(82);
+        let now = unix_time_secs();
+        assert!(matches!(
+            gateway.submit_transaction(
+                Arc::clone(&resident),
+                AdmissionOrigin::Rpc,
+                None,
+                now,
+                &resident_chain
+            ),
+            Ok(SubmitOutcome::Committed(_))
+        ));
+        let sequence = gateway.read().sequence_number();
+        let budget = SnapshotBudget {
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            cancelled: &|| false,
+        };
+        let result = gateway.submit_import(Arc::clone(&incoming), now, &incoming_chain, budget);
+        assert!(
+            !matches!(result, Ok(SubmitOutcome::Committed(_))),
+            "an import must not commit by trimming a resident: {result:?}"
+        );
+        assert!(gateway.read().contains_txid(&resident.txid()));
+        assert!(!gateway.read().contains_txid(&incoming.txid()));
+        assert_eq!(gateway.read().sequence_number(), sequence);
+    }
+
     struct UnreadableConfirmation(Coins);
     impl AdmissionChain for UnreadableConfirmation {
         fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
