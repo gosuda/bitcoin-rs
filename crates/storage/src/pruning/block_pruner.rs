@@ -1,3 +1,5 @@
+use alloc::collections::BTreeSet;
+
 use crate::{
     BlockFilePosition, BufferedWriteBatch, ColumnFamily, FlatFileBlockStore, KvStore, StorageError,
     decode_block_file_max_height,
@@ -97,6 +99,7 @@ pub(crate) fn stage_flat_block_file_prune<S: KvStore>(
             file_numbers.push(file_no);
         }
     }
+    file_numbers.sort_unstable();
 
     let target_bytes = policy.target_size_bytes();
     let mut total_bytes = 0_u64;
@@ -118,12 +121,32 @@ pub(crate) fn stage_flat_block_file_prune<S: KvStore>(
             .unwrap_or_else(|| prune_below_height.saturating_sub(1));
         let below_horizon = height < prune_below_height;
         if selected_file || below_horizon {
-            candidates.push((key, row_bytes, height, selected_file));
+            candidates.push((key, row_bytes, height, selected_file, position.file_no));
         }
     }
+
+    let mut retained_file_numbers = BTreeSet::new();
+    for (_, _, height, selected_file, file_no) in &candidates {
+        if *selected_file && *height >= prune_below_height {
+            retained_file_numbers.insert(*file_no);
+        }
+    }
+    if !retained_file_numbers.is_empty() {
+        file_numbers.retain(|file_number| !retained_file_numbers.contains(file_number));
+        candidates.retain(|(_, _, height, selected_file, file_no)| {
+            *height < prune_below_height
+                || (*selected_file && !retained_file_numbers.contains(file_no))
+        });
+        for (_, _, _, selected_file, file_no) in &mut candidates {
+            if retained_file_numbers.contains(file_no) {
+                *selected_file = false;
+            }
+        }
+    }
+
     let mut remaining_bytes = total_bytes;
     let mut outcome = PruneOutcome::default();
-    for (key, row_bytes, height, selected_file) in candidates {
+    for (key, row_bytes, height, selected_file, _) in candidates {
         if !selected_file && remaining_bytes <= target_bytes {
             continue;
         }
