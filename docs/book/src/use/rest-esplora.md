@@ -30,7 +30,7 @@ Routes are GET-only except for `POST /rest/getutxos.bin` and `POST /rest/getutxo
 
 - `/rest/tx/{txid}` checks the mempool first. It looks up confirmed transactions only when the transaction index is enabled.
 - `/rest/block/{hash}` and `/rest/block/notxdetails/{hash}` return a block. The second form replaces transaction objects with transaction ids.
-- `/rest/blockpart/{hash}` returns the raw block and accepts only hex or binary.
+- `/rest/blockpart/{hash}.bin?offset=20&size=300` returns bytes 20 through 319 of the raw block. Use `.hex` for the same bytes in hexadecimal. Both bounds are required, and the range must be nonempty and fit in the block. Use `/rest/block/{hash}.bin` for the entire block.
 - `/rest/chaininfo` returns a chain summary. It accepts JSON only.
 - `/rest/mempool/info` and `/rest/mempool/contents` return the pool summary or its contents.
 - `/rest/headers/{hash}?count=N` walks forward by height from an active-chain hash. `count` defaults to 5 and must be between 1 and 2,000. A hash that is not on the active chain returns an empty result.
