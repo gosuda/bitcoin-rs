@@ -75,7 +75,7 @@ pub(crate) enum ConvertError {
         cleanup: ScratchCleanupError,
     },
 
-    #[error("incompatible or corrupt storage data: {0}")]
+    #[error("index error: {0}")]
     Index(#[from] bitcoin_rs_index::IndexError),
 
     #[error("incompatible or corrupt storage data: {0}")]
