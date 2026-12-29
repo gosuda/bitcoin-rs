@@ -708,27 +708,7 @@ impl KvStore for RocksDbStore {
     }
 
     fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
-        let mut flush_options = FlushOptions::default();
-        flush_options.set_wait(true);
-        for family in ColumnFamily::ALL {
-            let handle = self.cf_handle(*family)?;
-            self.db
-                .flush_cf_opt(handle, &flush_options)
-                .map_err(StorageError::backend)?;
-        }
-        let cp = Checkpoint::new(&self.db).map_err(StorageError::backend)?;
-        cp.create_checkpoint(dir).map_err(StorageError::backend)?;
-        for entry in std::fs::read_dir(dir).map_err(StorageError::Io)? {
-            let entry = entry.map_err(StorageError::Io)?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.ends_with(".log") {
-                std::fs::remove_file(entry.path()).map_err(StorageError::Io)?;
-            }
-        }
-        Ok(())
+        self.checkpoint_with_image_sync(dir, crate::checkpoint::fs::sync_dir)
     }
 
     fn engine_cache_bytes(&self) -> u64 {
@@ -776,6 +756,40 @@ impl Drop for PendingSsts {
 }
 
 impl RocksDbStore {
+    fn checkpoint_with_image_sync(
+        &self,
+        dir: &Path,
+        sync_dir: impl FnOnce(&cap_std::fs::Dir) -> std::io::Result<()>,
+    ) -> Result<(), StorageError> {
+        let mut flush_options = FlushOptions::default();
+        flush_options.set_wait(true);
+        for family in ColumnFamily::ALL {
+            let handle = self.cf_handle(*family)?;
+            self.db
+                .flush_cf_opt(handle, &flush_options)
+                .map_err(StorageError::backend)?;
+        }
+        let cp = Checkpoint::new(&self.db).map_err(StorageError::backend)?;
+        cp.create_checkpoint(dir).map_err(StorageError::backend)?;
+        for entry in std::fs::read_dir(dir).map_err(StorageError::Io)? {
+            let entry = entry.map_err(StorageError::Io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".log") {
+                std::fs::remove_file(entry.path()).map_err(StorageError::Io)?;
+            }
+        }
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Sync) {
+            return Err(fault.strike());
+        }
+        let image_dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+            .map_err(StorageError::Io)?;
+        sync_dir(&image_dir).map_err(StorageError::Io)
+    }
+
     fn build_ssts(
         &self,
         cf: ColumnFamily,
@@ -1829,5 +1843,53 @@ mod tests {
         );
         assert_eq!(super::tmpfs_probe_parent(Path::new("/db")), Path::new("/"));
         assert!(rustix::fs::statfs(super::tmpfs_probe_parent(Path::new("chainstate"))).is_ok());
+    }
+
+    // RCV-10
+    #[test]
+    fn checkpoint_image_directory_sync_failure_propagates_after_log_removal()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path().join("db"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Coins, b"image-sync-key", b"committed");
+        store.write(batch)?;
+        let image = dir.path().join("image");
+        let mut syncs = 0;
+        let result = store.checkpoint_with_image_sync(&image, |image_dir| {
+            assert!(image_dir.metadata("CURRENT")?.is_file());
+            for entry in image_dir.entries()? {
+                let name = entry?.file_name();
+                assert!(!name.to_string_lossy().ends_with(".log"), "{name:?}");
+            }
+            syncs += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(syncs, 1);
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        Ok(())
+    }
+
+    // RCV-10
+    #[test]
+    fn checkpoint_without_sync_fault_reopens_with_committed_rows()
+    -> Result<(), crate::test_support::TestError> {
+        let dir = tempfile::tempdir()?;
+        let store = RocksDbStore::open(dir.path().join("db"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Coins, b"image-sync-key", b"committed");
+        store.write(batch)?;
+        let image = dir.path().join("image");
+        store.checkpoint(&image)?;
+        drop(store);
+        let reopened = RocksDbStore::open(&image)?;
+        assert_eq!(
+            reopened.get(ColumnFamily::Coins, b"image-sync-key")?,
+            Some(b"committed".to_vec())
+        );
+        Ok(())
     }
 }
