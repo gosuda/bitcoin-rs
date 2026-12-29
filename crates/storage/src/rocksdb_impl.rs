@@ -175,6 +175,7 @@ pub struct RocksDbStore {
     db: rust_rocksdb::DB,
     write_lock: parking_lot::Mutex<()>,
     tail_cuts: AtomicU64,
+    body_locator_generation: AtomicU64,
     cache: Cache,
     resources: Option<Arc<RocksDbResources>>,
     #[cfg(any(test, feature = "test-seam"))]
@@ -295,6 +296,7 @@ impl RocksDbStore {
             db,
             write_lock: parking_lot::Mutex::new(()),
             tail_cuts: AtomicU64::new(0),
+            body_locator_generation: AtomicU64::new(0),
             cache,
             resources,
             #[cfg(any(test, feature = "test-seam"))]
@@ -343,6 +345,7 @@ impl RocksDbStore {
         durability: WriteDurability,
         guard: parking_lot::MutexGuard<'_, ()>,
     ) -> Result<(), StorageError> {
+        let touches_body_locator = batch.touches_block_body_locator();
         count_write(durability.label(), batch.encoded_bytes);
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Apply) {
@@ -369,6 +372,9 @@ impl RocksDbStore {
             self.db.write(&rocks_batch).map_err(StorageError::backend)
         };
         outcome?;
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
             return Err(fault.strike());
@@ -455,11 +461,19 @@ impl KvStore for RocksDbStore {
         BufferedWriteBatch::default()
     }
 
+    fn block_body_locator_generation(&self) -> Option<u64> {
+        Some(self.body_locator_generation.load(Ordering::Acquire))
+    }
+
     fn put(&self, cf: ColumnFamily, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let _guard = self.write_lock.lock();
         self.db
             .put_cf(self.cf_handle(cf)?, key, value)
-            .map_err(StorageError::backend)
+            .map_err(StorageError::backend)?;
+        if crate::pruning::is_block_body_locator_key(cf, key) {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
     }
 
     fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
@@ -681,6 +695,9 @@ impl KvStore for RocksDbStore {
         self.db
             .delete_range_cf_opt(cf_handle, start, end, &write_opts)
             .map_err(StorageError::backend)?;
+        if cf == crate::pruning::BLOCK_DATA_CF {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
 
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
@@ -890,6 +907,9 @@ impl RocksDbStore {
                 .ingest_external_file_cf_opts(self.cf_handle(cf)?, &opts, files.paths.clone())
                 .map_err(StorageError::backend)?;
             files.paths.clear();
+        }
+        if cf == crate::pruning::BLOCK_DATA_CF && files.count != 0 {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(files.count)
     }

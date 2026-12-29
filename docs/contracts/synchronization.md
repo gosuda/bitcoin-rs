@@ -83,7 +83,7 @@ These contracts remain authoritative. This page adds no second source of truth f
 - `P2P-05` owns only selection of the next required body.
 - `IndexWriter` atomic commit paths own publication of capability watermarks.
 - Publication uses `commit_block` for selected capabilities, and `seed_script_live_stream` with bounded batch commits for `ScriptLive`.
-- Node readiness is false during initial block download or after shutdown begins. Node readiness requires the durable applied tip to match the selected header target. It requires the script attestation for the configured validation mode. Each configured `TxLookup`, `ScriptHistory`, and `ScriptLive` index must cover the same tip. If none are configured, only the chain conditions apply. `Node::is_ready` and `node.ready` report this result. Compact filter and RPC capability status remain separate.
+- Node readiness is false during initial block download or after shutdown begins. Node readiness requires the durable applied tip to match the selected header target. It requires the script attestation for the configured validation mode. Each configured `TxLookup`, `ScriptHistory`, and `ScriptLive` index must cover the same tip. Every configured RPC listener must have started, whether or not any of these indexes are configured. `Node::is_ready` and `node.ready` report this result. Compact filter and RPC capability status remain separate.
 - No consumer may derive "fully synchronized", "validated", or "ready" from a different frontier.
 - `sync_progress` reports blocks and headers separately for this reason (`crates/wire/src/context.rs`).
 
