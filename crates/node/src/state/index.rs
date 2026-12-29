@@ -397,6 +397,210 @@ mod readiness_tests {
         Ok(())
     }
 
+    // SYNC-01, SYNC-05
+    #[test]
+    fn http_sampler_and_embedded_views_agree_on_txlookup_lag_identity_and_filters() -> TestResult {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        use std::thread::JoinHandle;
+        use std::time::{Duration, Instant};
+
+        use crate::metrics::tests::{
+            SERVER_TEST_LOCK, identity, scrape_node_ready, spawn_stepped_readiness_sampler,
+        };
+        use bitcoin_rs_consensus::latch::LatchWriter;
+        use bitcoin_rs_p2p::service::{JoinOutcome, join_with_deadline};
+
+        struct ProbeWorker<T> {
+            name: &'static str,
+            shutdown: LatchWriter,
+            thread: Option<JoinHandle<T>>,
+        }
+
+        impl<T> ProbeWorker<T> {
+            fn stop(&mut self) -> Result<T, TestError> {
+                self.shutdown.trigger();
+                let thread = self.thread.take().ok_or(TestError::Missing(self.name))?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                match join_with_deadline(thread, deadline, self.name) {
+                    JoinOutcome::Joined(result) => {
+                        result.map_err(|_| TestError::Panicked(self.name))
+                    }
+                    JoinOutcome::TimedOut => Err(TestError::Timeout(self.name)),
+                }
+            }
+        }
+
+        impl<T> Drop for ProbeWorker<T> {
+            fn drop(&mut self) {
+                if self.thread.is_some() {
+                    let _ = self.stop();
+                }
+            }
+        }
+
+        let _server_guard = SERVER_TEST_LOCK.lock();
+        let dir = tempfile::tempdir()?;
+        let mut config = crate::NodeConfig::default_for_network(Network::Regtest);
+        config.indexes.txindex = true;
+        config.indexes.script_index = ScriptIndexMode::Disabled;
+        config.indexes.blockfilterindex = true;
+        config.validation.mode = bitcoin_rs_chain::ValidationMode::Full;
+        config.data_dir = dir.path().join("three-views");
+        let node = crate::Node {
+            state: NodeState::open(config, None)?,
+            services: None,
+            context: Arc::new(bitcoin_rs_wire::context::Context::new()),
+        };
+        let genesis = Network::Regtest.genesis_block();
+        let now = u32::try_from(unix_time_secs())?;
+        let canonical = mined_regtest_child_at_time(genesis.block_hash(), now, 1)?;
+        let wrong = mined_regtest_child_at_time(genesis.block_hash(), now.saturating_add(1), 1)?;
+        assert_ne!(canonical.block_hash(), wrong.block_hash());
+        node.state
+            .apply_block(&BlockImage::from_local(genesis.clone()))?;
+        node.state
+            .apply_block(&BlockImage::from_local(canonical.clone()))?;
+        let owner = node
+            .state
+            .derived_index
+            .enabled
+            .as_ref()
+            .ok_or(TestError::Missing("configured projection owner"))?;
+        let chain = node.state.chainstate();
+        let enabled = IndexCapabilities::TX_LOOKUP.with_compact_filters(true);
+        let make_engine = |child: &Block,
+                           advanced: IndexCapabilities|
+         -> Result<Arc<DerivedIndexLifecycle>, TestError> {
+            let store = Arc::new(MemoryKvStore::default());
+            let limits = PreparedBatchLimits {
+                max_rows: 1024,
+                max_bytes: 1 << 20,
+            };
+            let mut writer = IndexWriter::open(Arc::clone(&store), 1)
+                .map_err(|error| TestError::message(error.to_string()))?;
+            for (height, block, capabilities) in [(0, &genesis, enabled), (1, child, advanced)] {
+                let prepared = writer
+                    .prepare_block_with_spent_scripts(
+                        capabilities,
+                        height,
+                        block.block_hash().0.to_le_bytes(),
+                        &consensus_bytes(block),
+                        &NoSpends,
+                    )
+                    .map_err(|error| TestError::message(error.to_string()))?;
+                let mut batch = PreparedBatch::new(limits);
+                batch
+                    .try_push(prepared)
+                    .map_err(|_| TestError::Missing("fixture index batch"))?;
+                writer
+                    .commit_forward(batch)
+                    .map_err(|error| TestError::message(error.to_string()))?;
+            }
+            let opened = open_derived_index_store_on_worker(store, limits, 1)?;
+            Ok(Arc::new(DerivedIndexLifecycle::Serving(
+                opened.fixture_query_engine(Arc::clone(&owner.runtime), &chain, enabled),
+            )))
+        };
+
+        let readiness = node.state.readiness();
+        let context = Arc::new(
+            bitcoin_rs_wire::context::Context::new().with_readiness(move || readiness.is_ready()),
+        );
+        let handler = Arc::new(bitcoin_rs_wire::Handler::new(context));
+        let server = bitcoin_rs_wire::RpcServer::bind(
+            "127.0.0.1:0",
+            Arc::new(bitcoin_rs_wire::Auth::basic("user", "password")),
+            handler,
+            8,
+            Duration::from_secs(5),
+            false,
+        )?;
+        let http_addr = server.local_addr()?;
+        let http_shutdown = LatchWriter::new();
+        let http_reader = http_shutdown.reader();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let mut http = ProbeWorker {
+            name: "readiness RPC listener",
+            shutdown: http_shutdown,
+            thread: Some(std::thread::Builder::new().spawn(move || {
+                server.serve_surface_with_startup_acknowledgement(
+                    http_reader,
+                    bitcoin_rs_wire::RpcSurface::Shared,
+                    started_tx,
+                )
+            })?),
+        };
+        started_rx.recv_timeout(Duration::from_secs(10))?;
+
+        let mut metrics_server = crate::metrics::MetricsServer::bind(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            bitcoin_rs_consensus::latch::LatchReader::fixture_never(),
+            &identity(),
+        )?;
+        let sampler_shutdown = LatchWriter::new();
+        let (thread, tick) =
+            spawn_stepped_readiness_sampler(&node.state, sampler_shutdown.reader())?;
+        let mut sampler = ProbeWorker {
+            name: "readiness sampler",
+            shutdown: sampler_shutdown,
+            thread: Some(thread),
+        };
+
+        let ready = |expected: bool| -> TestResult {
+            tick()?;
+            assert_eq!(node.is_ready(), expected, "embedded readiness");
+            let mut stream = TcpStream::connect_timeout(&http_addr, Duration::from_secs(5))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            stream.write_all(
+                b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\r\nConnection: close\r\n\r\n",
+            )?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response)?;
+            let expected_status = if expected { "200" } else { "503" };
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+                "http readiness for expected {expected}: {response}"
+            );
+            assert_eq!(
+                scrape_node_ready(metrics_server.local_addr()),
+                Some(f64::from(expected)),
+                "sampled node.ready"
+            );
+            Ok(())
+        };
+
+        owner
+            .lifecycle
+            .store(make_engine(&canonical, IndexCapabilities::COMPACT_FILTERS)?);
+        ready(false)?;
+        let caught_up = make_engine(&canonical, enabled)?;
+        owner.lifecycle.store(Arc::clone(&caught_up));
+        ready(true)?;
+        owner.lifecycle.store(make_engine(&wrong, enabled)?);
+        ready(false)?;
+        owner.lifecycle.store(caught_up);
+        ready(true)?;
+        owner
+            .lifecycle
+            .store(make_engine(&canonical, IndexCapabilities::TX_LOOKUP)?);
+        ready(true)?;
+        owner
+            .runtime
+            .fail_compact_filters(&DerivedIndexWorkerError::Stopped);
+        ready(true)?;
+        owner
+            .runtime
+            .fail_tx_lookup(&DerivedIndexWorkerError::Stopped);
+        ready(false)?;
+
+        sampler.stop()?;
+        http.stop()??;
+        metrics_server.stop_and_join(Instant::now() + Duration::from_secs(10))?;
+        Ok(())
+    }
+
     // SYNC-03, SYNC-06
     #[test]
     fn foreground_submission_commits_while_the_real_index_open_is_paused() -> TestResult {
