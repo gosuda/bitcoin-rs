@@ -126,20 +126,30 @@ fn refuses_an_empty_archive_and_wrong_snapshot_anchor() -> Result<(), TestError>
 #[test]
 fn refuses_the_experimental_bip360_p2mr_rule_profile() -> Result<(), TestError> {
     let dir = tempdir()?;
-    let missing_scratch = dir.path().join("never-created");
     for profile in [BIP360_P2MR_PROFILE_NAME, "unknown"] {
         refused(
             command("200", BASE)
                 .args(["--rule-profile", profile])
                 .arg("--snapshot")
-                .arg(dir.path().join("missing-snapshot.dat"))
+                .arg(core())
                 .args(["--snapshot-format", "core-v2"])
                 .arg("--scratch-dir")
-                .arg(&missing_scratch)
+                .arg(dir.path())
                 .output()?,
         );
-        assert!(!missing_scratch.exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
     }
+    let accepted = report(
+        command("200", BASE)
+            .args(["--rule-profile", "bitcoin"])
+            .arg("--snapshot")
+            .arg(core())
+            .args(["--snapshot-format", "core-v2"])
+            .arg("--scratch-dir")
+            .arg(dir.path())
+            .output()?,
+    )?;
+    assert_eq!(accepted["total"]["outputs"], 200);
     Ok(())
 }
 
