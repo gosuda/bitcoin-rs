@@ -3123,6 +3123,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-09
     #[test]
     fn overdue_rpc_connection_allows_clean_shutdown_with_live_forwarder() -> Result<(), TestError> {
         struct HeldLogging {
@@ -3703,6 +3704,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn teardown_summary_names_rpc_io_and_pool_failures() -> Result<(), TestError> {
         if !enter_teardown_log_child("teardown_summary_names_rpc_io_and_pool_failures")? {
