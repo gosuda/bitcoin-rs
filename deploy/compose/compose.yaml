@@ -36,8 +36,8 @@ services:
       BITCOIN_RS_RPC_USER: ${BITCOIN_RS_RPC_USER:?Set BITCOIN_RS_RPC_USER in .env}
       BITCOIN_RS_RPC_PASSWORD: ${BITCOIN_RS_RPC_PASSWORD:?Set BITCOIN_RS_RPC_PASSWORD in .env}
     ports:
-      - "${NODE_P2P_HOST_IP:-0.0.0.0}:${NODE_P2P_PORT}:${NODE_P2P_PORT}"
-      - "127.0.0.1:${NODE_RPC_PORT}:${NODE_RPC_PORT}"
+      - "${NODE_P2P_HOST_IP:-0.0.0.0}:${NODE_P2P_HOST_PORT:-${NODE_P2P_PORT}}:${NODE_P2P_PORT}"
+      - "127.0.0.1:${NODE_RPC_HOST_PORT:-${NODE_RPC_PORT}}:${NODE_RPC_PORT}"
     volumes:
       - data:/data
     ulimits:

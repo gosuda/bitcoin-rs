@@ -99,21 +99,36 @@ pub(crate) fn getrawtransaction(ctx: &Arc<Context>, params: &Value) -> Result<Va
         return render_raw_transaction(ctx, tx.as_ref(), verbose, None, false, &view, None);
     }
     if let Some(derived_index) = ctx.indexes.derived_index.as_ref() {
-        let tx = derived_index.transaction(&txid).map_err(RpcError::from)?;
-        if let Some(tx) = tx {
-            let record = derived_index
-                .transaction_block(&txid)
+        if verbose == 0 {
+            let tx = derived_index
+                .transaction(&txid)
                 .map_err(RpcError::from)?
-                .and_then(|(_, identity)| {
-                    let height = identity.height;
-                    if verbose == 2 && ctx.chain.block_undo_source.is_some() {
-                        ctx.chain
-                            .block_hash_at_height_in_view(&view, height)
-                            .and_then(|hash| ctx.chain.header_record(hash))
-                    } else {
-                        ctx.chain.block_by_height_in_view(&view, height)
-                    }
+                .ok_or(RpcError::NotFound("transaction not found"))?;
+            return render_raw_transaction(ctx, &tx, verbose, None, false, &view, None);
+        }
+        let located = derived_index
+            .transaction_block(&txid)
+            .map_err(RpcError::from)?;
+        let tx_and_record = match located {
+            Some((tx, identity)) => {
+                let record = if verbose == 2 && ctx.chain.block_undo_source.is_some() {
+                    ctx.chain
+                        .block_hash_at_height_in_view(&view, identity.height)
+                        .and_then(|hash| ctx.chain.header_record(hash))
+                } else {
+                    ctx.chain.block_by_height_in_view(&view, identity.height)
+                }
+                .filter(|record| {
+                    record.height == identity.height && Hash256::from(record.hash) == identity.hash
                 });
+                Some((tx, record))
+            }
+            None => derived_index
+                .transaction(&txid)
+                .map_err(RpcError::from)?
+                .map(|tx| (tx, None)),
+        };
+        if let Some((tx, record)) = tx_and_record {
             if verbose == 2 && !tx.is_coinbase() {
                 let record = record.as_ref().ok_or_else(|| {
                     RpcError::Misc("transaction block changed during the query; retry".to_owned())
@@ -1981,6 +1996,275 @@ mod tests {
         assert_eq!(
             verbose.get("confirmations").and_then(Value::as_u64),
             Some(1)
+        );
+    }
+
+    struct CountingBlockQuery {
+        tx: Tx,
+        block: TransactionBlock,
+        transaction_calls: std::sync::atomic::AtomicUsize,
+        transaction_block_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DerivedIndexQuery for CountingBlockQuery {
+        fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError> {
+            self.transaction_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((self.tx.txid() == *txid).then(|| self.tx.clone()))
+        }
+
+        fn outpoint_value(&self, _outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError> {
+            Ok(None)
+        }
+
+        fn transaction_block(
+            &self,
+            txid: &Txid,
+        ) -> Result<Option<(Tx, TransactionBlock)>, TxQueryError> {
+            self.transaction_block_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((self.tx.txid() == *txid).then(|| (self.tx.clone(), self.block)))
+        }
+
+        fn index_info(&self) -> Result<crate::context::DerivedIndexInfo, TxQueryError> {
+            Ok(crate::context::DerivedIndexInfo {
+                synced: true,
+                best_block_height: self.block.height,
+                applied_height: self.block.height,
+                historical_height: self.block.height,
+                verified_height: self.block.height,
+                coverage_height: self.block.height,
+            })
+        }
+    }
+
+    #[test]
+    fn getrawtransaction_binds_verbose_reply_to_the_indexed_block_occurrence() {
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first().cloned() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let query = Arc::new(CountingBlockQuery {
+            tx: coinbase.clone(),
+            block: TransactionBlock {
+                height: 0,
+                hash: genesis.block_hash().into(),
+            },
+            transaction_calls: std::sync::atomic::AtomicUsize::new(0),
+            transaction_block_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut ctx = Context::new();
+        ctx.indexes.derived_index = Some(query.clone());
+        ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
+        let tip = {
+            let mut tree = ctx.chain.block_tree.write();
+            tree.insert_node(None, genesis.header, NodeStatus::Active)
+                .expect("genesis");
+            tree.tip().expect("genesis tip")
+        };
+        ctx.chain.applied_tip.store(Some(Arc::new((*tip).clone())));
+        let ctx = Arc::new(ctx);
+
+        let verbose = getrawtransaction(&ctx, &json!([txid.to_string(), true]))
+            .expect("verbose txindex lookup");
+
+        assert_eq!(
+            verbose["blockhash"].as_str(),
+            Some(genesis.block_hash().to_string().as_str())
+        );
+        assert_eq!(verbose["confirmations"].as_u64(), Some(1));
+        assert_eq!(
+            verbose["time"].as_u64(),
+            Some(u64::from(genesis.header.time))
+        );
+        assert_eq!(
+            query
+                .transaction_block_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            query
+                .transaction_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    // QRY-02
+    #[test]
+    fn getrawtransaction_never_attaches_view_confirmations_to_another_block_at_the_same_height() {
+        let active = fixture_genesis();
+        let indexed_block = block_with_two_txs(7);
+        let Some(indexed_tx) = indexed_block.txs.get(1).cloned() else {
+            panic!("indexed block has no spend");
+        };
+        let txid = indexed_tx.txid();
+        let query = Arc::new(CountingBlockQuery {
+            tx: indexed_tx.clone(),
+            block: TransactionBlock {
+                height: 0,
+                hash: indexed_block.block_hash().into(),
+            },
+            transaction_calls: std::sync::atomic::AtomicUsize::new(0),
+            transaction_block_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut ctx = Context::new();
+        ctx.indexes.derived_index = Some(query.clone());
+        ctx.chain.add_block(BlockRecord::from_block(0, &active));
+        let tip = {
+            let mut tree = ctx.chain.block_tree.write();
+            tree.insert_node(None, active.header, NodeStatus::Active)
+                .expect("genesis");
+            tree.tip().expect("genesis tip")
+        };
+        ctx.chain.applied_tip.store(Some(Arc::new((*tip).clone())));
+        let ctx = Arc::new(ctx);
+
+        let verbose = getrawtransaction(&ctx, &json!([txid.to_string(), true]))
+            .expect("verbose txindex lookup");
+        for field in ["blockhash", "confirmations", "time", "blocktime"] {
+            assert!(
+                verbose.get(field).is_none(),
+                "verbose reply must omit {field}: {verbose:?}"
+            );
+        }
+        assert_eq!(
+            verbose["hex"].as_str(),
+            Some(consensus_bytes(&indexed_tx).to_lower_hex_string().as_str())
+        );
+        assert_eq!(
+            query
+                .transaction_block_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            query
+                .transaction_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        let result = getrawtransaction(&ctx, &json!([txid.to_string(), 2]));
+        assert!(
+            matches!(
+                &result,
+                Err(RpcError::Misc(message))
+                    if message == "transaction block changed during the query; retry"
+            ),
+            "verbosity 2 must not attach another block's spends: {result:?}"
+        );
+
+        let raw =
+            getrawtransaction(&ctx, &json!([txid.to_string(), false])).expect("raw txindex lookup");
+        assert_eq!(
+            raw.as_str(),
+            Some(consensus_bytes(&indexed_tx).to_lower_hex_string().as_str())
+        );
+        assert_eq!(
+            query
+                .transaction_block_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            query
+                .transaction_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn getrawtransaction_preserves_transaction_only_index_adapters_without_location_data() {
+        struct TransactionOnlyQuery {
+            tx: Tx,
+        }
+
+        impl DerivedIndexQuery for TransactionOnlyQuery {
+            fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError> {
+                Ok((self.tx.txid() == *txid).then(|| self.tx.clone()))
+            }
+
+            fn outpoint_value(&self, _outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError> {
+                Ok(None)
+            }
+
+            fn index_info(&self) -> Result<crate::context::DerivedIndexInfo, TxQueryError> {
+                Ok(crate::context::DerivedIndexInfo {
+                    synced: true,
+                    best_block_height: 0,
+                    applied_height: 0,
+                    historical_height: 0,
+                    verified_height: 0,
+                    coverage_height: 0,
+                })
+            }
+        }
+
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first().cloned() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let expected = consensus_bytes(&coinbase).to_lower_hex_string();
+        let mut ctx = Context::new();
+        ctx.indexes.derived_index = Some(Arc::new(TransactionOnlyQuery { tx: coinbase }));
+        let ctx = Arc::new(ctx);
+
+        let verbose = getrawtransaction(&ctx, &json!([txid.to_string(), true]))
+            .expect("verbose transaction-only txindex lookup");
+        for field in ["blockhash", "confirmations", "time"] {
+            assert!(
+                verbose.get(field).is_none(),
+                "verbose reply must omit {field}: {verbose:?}"
+            );
+        }
+        assert_eq!(verbose["hex"].as_str(), Some(expected.as_str()));
+
+        let raw = getrawtransaction(&ctx, &json!([txid.to_string(), false]))
+            .expect("raw transaction-only txindex lookup");
+        assert_eq!(raw.as_str(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn getrawtransaction_keeps_stored_block_record_without_applied_tip() {
+        let genesis = fixture_genesis();
+        let Some(coinbase) = genesis.txs.first().cloned() else {
+            panic!("genesis has no transactions");
+        };
+        let txid = coinbase.txid();
+        let query = Arc::new(CountingBlockQuery {
+            tx: coinbase.clone(),
+            block: TransactionBlock {
+                height: 0,
+                hash: genesis.block_hash().into(),
+            },
+            transaction_calls: std::sync::atomic::AtomicUsize::new(0),
+            transaction_block_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut ctx = Context::new();
+        ctx.indexes.derived_index = Some(query.clone());
+        ctx.chain.add_block(BlockRecord::from_block(0, &genesis));
+        let ctx = Arc::new(ctx);
+
+        let verbose = getrawtransaction(&ctx, &json!([txid.to_string(), true]))
+            .expect("verbose txindex lookup");
+
+        assert_eq!(
+            verbose["blockhash"].as_str(),
+            Some(genesis.block_hash().to_string().as_str())
+        );
+        assert_eq!(verbose["confirmations"].as_i64(), Some(0));
+        assert!(verbose.get("time").is_none());
+        assert!(verbose.get("blocktime").is_none());
+        assert_eq!(
+            query
+                .transaction_block_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
     }
 
