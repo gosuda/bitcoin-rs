@@ -11993,9 +11993,10 @@ mod segment_recovery {
                 append_tail_block(&mut batch, block, &mut state)?;
                 store.write_durable(batch)?;
             }
+            let earlier_header = state.prev_filter_header;
             seal_tail_generation(&store, 1, 1, IndexCapabilities::ALL, scratch.path())?;
-            let mut state = TailWriterState::new();
-            state.next_ordinal = 2;
+            let mut state = bitcoin_rs_index::segment::tail::load(store.snapshot()?.as_ref())?;
+            assert_eq!(state.prev_filter_header, earlier_header);
             let mut batch = store.new_batch();
             append_tail_block(&mut batch, candidate, &mut state)?;
             store.write_durable(batch)?;
