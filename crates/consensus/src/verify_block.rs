@@ -558,51 +558,27 @@ pub(crate) fn merkle_root_and_mutation_borrowed(txids: &[Txid]) -> Option<(Txid,
     merkle_root_and_mutation_borrowed_with(txids, detect_kernel())
 }
 
-fn merkle_root_and_mutation_borrowed_with(
-    txids: &[Txid],
+fn merkle_root_and_mutation_slice<T>(
+    items: &[T],
+    txid_of: impl Fn(&T) -> Txid,
     kernel: Option<Kernel>,
 ) -> Option<(Txid, bool)> {
-    match txids.len() {
+    match items.len() {
         0 => None,
-        1 => Some((txids[0], false)),
+        1 => Some((txid_of(&items[0]), false)),
         leaf_count if !kernel_uses_batch(kernel, leaf_count) => {
-            merkle_root_spine(txids.iter().copied())
+            merkle_root_spine(items.iter().map(&txid_of))
         }
         leaf_count => {
-            let mut mutated = txids
+            let mut mutated = items
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .any(|pair| pair[0] == pair[1]);
-            let mut level = Vec::with_capacity(leaf_count.div_ceil(2));
-            fold_first_level(txids, |_, txid| *txid.as_bytes(), &mut level, kernel);
-            let (root, upper_mutated) = reduce_bytes_and_mutation(&mut level, kernel);
-            mutated |= upper_mutated;
-            Some((Txid(Hash256::from_le_bytes(&root)), mutated))
-        }
-    }
-}
-
-fn merkle_root_and_mutation_identities(
-    identities: &[TxIdentity],
-    kernel: Option<Kernel>,
-) -> Option<(Txid, bool)> {
-    match identities.len() {
-        0 => None,
-        1 => Some((identities[0].txid(), false)),
-        leaf_count if !kernel_uses_batch(kernel, leaf_count) => {
-            merkle_root_spine(identities.iter().map(TxIdentity::txid))
-        }
-        leaf_count => {
-            let mut mutated = identities
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|pair| pair[0].txid() == pair[1].txid());
+                .any(|pair| txid_of(&pair[0]) == txid_of(&pair[1]));
             let mut level = Vec::with_capacity(leaf_count.div_ceil(2));
             fold_first_level(
-                identities,
-                |_, identity| *identity.txid().as_bytes(),
+                items,
+                |_, item| *txid_of(item).as_bytes(),
                 &mut level,
                 kernel,
             );
@@ -611,6 +587,20 @@ fn merkle_root_and_mutation_identities(
             Some((Txid(Hash256::from_le_bytes(&root)), mutated))
         }
     }
+}
+
+fn merkle_root_and_mutation_borrowed_with(
+    txids: &[Txid],
+    kernel: Option<Kernel>,
+) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_slice(txids, |txid| *txid, kernel)
+}
+
+fn merkle_root_and_mutation_identities(
+    identities: &[TxIdentity],
+    kernel: Option<Kernel>,
+) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_slice(identities, TxIdentity::txid, kernel)
 }
 
 fn merkle_root_spine(txids: impl Iterator<Item = Txid>) -> Option<(Txid, bool)> {
@@ -1049,19 +1039,23 @@ pub(crate) fn compute_witness_merkle_root(wtxids: &[Wtxid]) -> Option<[u8; 32]> 
     compute_witness_merkle_root_with(wtxids, detect_kernel())
 }
 
-fn compute_witness_merkle_root_with(wtxids: &[Wtxid], kernel: Option<Kernel>) -> Option<[u8; 32]> {
-    match wtxids.len() {
+fn witness_merkle_root_slice<T>(
+    items: &[T],
+    wtxid_bytes: impl Fn(&T) -> [u8; 32],
+    kernel: Option<Kernel>,
+) -> Option<[u8; 32]> {
+    match items.len() {
         0 => None,
         1 => Some([0_u8; 32]),
         leaf_count => {
             let mut level = Vec::with_capacity(leaf_count.div_ceil(2));
             fold_first_level(
-                wtxids,
-                |index, wtxid| {
+                items,
+                |index, item| {
                     if index == 0 {
                         [0_u8; 32]
                     } else {
-                        *wtxid.as_bytes()
+                        wtxid_bytes(item)
                     }
                 },
                 &mut level,
@@ -1075,36 +1069,24 @@ fn compute_witness_merkle_root_with(wtxids: &[Wtxid], kernel: Option<Kernel>) ->
     }
 }
 
+fn compute_witness_merkle_root_with(wtxids: &[Wtxid], kernel: Option<Kernel>) -> Option<[u8; 32]> {
+    witness_merkle_root_slice(wtxids, |wtxid| *wtxid.as_bytes(), kernel)
+}
+
 fn witness_merkle_root_identities(
     identities: &[TxIdentity],
     kernel: Option<Kernel>,
 ) -> Option<[u8; 32]> {
-    match identities.len() {
-        0 => None,
-        1 => Some([0_u8; 32]),
-        leaf_count => {
-            let mut level = Vec::with_capacity(leaf_count.div_ceil(2));
-            fold_first_level(
-                identities,
-                |index, identity| {
-                    if index == 0 {
-                        [0_u8; 32]
-                    } else {
-                        *identity
-                            .wtxid()
-                            .map_or_else(|| identity.txid().0, |wtxid| wtxid.0)
-                            .as_byte_array()
-                    }
-                },
-                &mut level,
-                kernel,
-            );
-            while level.len() > 1 {
-                fold_bytes_in_place(&mut level, kernel);
-            }
-            Some(level[0])
-        }
-    }
+    witness_merkle_root_slice(
+        identities,
+        |identity| {
+            *identity
+                .wtxid()
+                .map_or_else(|| identity.txid().0, |wtxid| wtxid.0)
+                .as_byte_array()
+        },
+        kernel,
+    )
 }
 
 #[must_use]
