@@ -306,21 +306,46 @@ fn timestamp() -> std::io::Result<String> {
     Ok(timestamp)
 }
 
+fn diagnostic_fields<'a>(
+    record: &'a log::Record<'_>,
+) -> impl Iterator<Item = (&'static str, log::kv::Value<'a>)> {
+    ["addr", "surface"].into_iter().filter_map(move |key| {
+        record
+            .key_values()
+            .get(key.into())
+            .map(|value| (key, value))
+    })
+}
+
 fn write_terminal(record: &log::Record<'_>) -> std::io::Result<()> {
-    writeln!(
-        std::io::stderr(),
+    let mut stderr = std::io::stderr().lock();
+    write!(
+        stderr,
         "{} {} {}: {}",
         timestamp()?,
         record.level(),
         record.target(),
         record.args()
-    )
+    )?;
+    for (key, value) in diagnostic_fields(record) {
+        write!(stderr, " {key}={value}")?;
+    }
+    writeln!(stderr)
 }
 
 fn json_line(record: &log::Record<'_>) -> std::io::Result<Vec<u8>> {
-    #[derive(serde::Serialize)]
-    struct Fields<'a> {
-        message: &'a std::fmt::Arguments<'a>,
+    struct Fields<'a>(&'a log::Record<'a>);
+
+    impl serde::Serialize for Fields<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap as _;
+            let mut fields = serializer.serialize_map(None)?;
+            fields.serialize_entry("message", self.0.args())?;
+            for (key, value) in diagnostic_fields(self.0) {
+                fields.serialize_entry(key, &format_args!("{value}"))?;
+            }
+            fields.end()
+        }
     }
 
     #[derive(serde::Serialize)]
@@ -334,9 +359,7 @@ fn json_line(record: &log::Record<'_>) -> std::io::Result<Vec<u8>> {
     let mut bytes = sonic_rs::to_vec(&Diagnostic {
         timestamp: timestamp()?,
         level: record.level().as_str(),
-        fields: Fields {
-            message: record.args(),
-        },
+        fields: Fields(record),
         target: record.target(),
     })
     .map_err(std::io::Error::other)?;
@@ -421,6 +444,26 @@ mod tests {
         assert_eq!(line["fields"]["message"], "rejected \"share\"\nnext");
         assert_eq!(line["target"], "bitcoin_rs_node::pool");
         assert_eq!(line["level"], "WARN");
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_publish_only_the_bound_listener_fields() -> std::io::Result<()> {
+        let fields = [
+            ("addr", "[::1]:34967"),
+            ("surface", "Management"),
+            ("unrelated", "not a diagnostic field"),
+        ];
+        let record = log::Record::builder()
+            .args(format_args!("rpc listener bound"))
+            .key_values(&fields)
+            .build();
+        let line: sonic_rs::Value =
+            sonic_rs::from_slice(&json_line(&record)?).map_err(std::io::Error::other)?;
+        assert_eq!(
+            line["fields"],
+            sonic_rs::json!({"message":"rpc listener bound","addr":"[::1]:34967","surface":"Management"})
+        );
         Ok(())
     }
 
