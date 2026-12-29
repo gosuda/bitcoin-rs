@@ -85,8 +85,6 @@ def require_window(row: dict[str, object]) -> None:
 
 
 def require_replay(row: dict[str, object]) -> None:
-    if row.get("mode") not in ("local-no-index", "local-indexed", "scheduler-replay"):
-        raise ValueError("invalid workload mode")
     corpus = row.get("corpus")
     corpus_id = corpus.get("id") if isinstance(corpus, dict) else None
     if not isinstance(corpus_id, str) or not corpus_id.strip():
@@ -131,7 +129,12 @@ def validate_result(path: Path) -> None:
     if report.get("schema") != "ibd-harness-result-v1":
         raise ValueError("expected a harness result")
     validate_row = require_window if path.name == "smoke-window.json" else require_replay
-    for row in require_rows(report, "workloads"):
+    rows = require_rows(report, "workloads")
+    if path.name != "smoke-window.json":
+        modes = [row.get("mode") for row in rows]
+        if len(rows) != 3 or any(modes.count(mode) != 1 for mode in ("local-no-index", "local-indexed", "scheduler-replay")):
+            raise ValueError("expected one workload for each replay mode")
+    for row in rows:
         identity = row.get("identity")
         digest = identity.get("binary_sha256") if isinstance(identity, dict) else None
         if not isinstance(digest, str) or not digest.strip():

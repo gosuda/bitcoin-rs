@@ -74,6 +74,21 @@ for path in paths:
 '''
 
 
+def replay_report(*, corpus_id: str | None = None, tip_p50: int = 200_000_000) -> dict[str, object]:
+    if corpus_id is None:
+        report = _sample_report(tip_p50=tip_p50)
+    else:
+        report = _sample_report(corpus_id=corpus_id, tip_p50=tip_p50)
+    harness = report["harness_result"]
+    assert isinstance(harness, dict)
+    row = harness["workloads"][0]
+    harness["workloads"] = [
+        {**row, "mode": mode}
+        for mode in ("local-indexed", "local-no-index", "scheduler-replay")
+    ]
+    return report
+
+
 class IbdStageTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -89,11 +104,11 @@ class IbdStageTests(unittest.TestCase):
         cargo = self.root / "cargo"
         cargo.write_text('#!/bin/sh\nexec "$PYTHON" tools/benchmark-campaign/ibd_bench.py "$@"\n', encoding="utf-8")
         cargo.chmod(0o700)
-        (self.root / "candidate.json").write_text(json.dumps(_sample_report()), encoding="utf-8")
+        (self.root / "candidate.json").write_text(json.dumps(replay_report()), encoding="utf-8")
         self.caller = self.root / "caller"
         self.caller.mkdir()
         self.baseline = self.caller / "baseline.json"
-        self.baseline.write_text(json.dumps(_sample_report(tip_p50=400_000_000)), encoding="utf-8")
+        self.baseline.write_text(json.dumps(replay_report(tip_p50=400_000_000)), encoding="utf-8")
 
     def stage(self, *args: str, **faults: str) -> subprocess.CompletedProcess[str]:
         self.output = Path(tempfile.mkdtemp(prefix="IBD results ", dir=self.caller))
@@ -189,8 +204,31 @@ class IbdStageTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(name, result.stderr)
 
+    def test_missing_or_repeated_replay_modes_stop_before_comparison(self) -> None:
+        for args, name in (
+            (("smoke",), "smoke.json"),
+            (("measure",), "measure.json"),
+            (("measure", "baseline.json"), "measure.json"),
+        ):
+            for selection in ((0,), (0, 1, 1), (0, 1, 2, 2)):
+                with self.subTest(args=args, selection=selection):
+                    campaign = replay_report()
+                    harness = campaign["harness_result"]
+                    assert isinstance(harness, dict)
+                    workloads = harness["workloads"]
+                    harness["workloads"] = [workloads[index] for index in selection]
+                    result = self.stage(
+                        *args,
+                        CORRUPT=name,
+                        PAYLOAD=json.dumps(campaign if name == "measure.json" else harness),
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(name, result.stderr)
+                    self.assertFalse((self.output / "compare.json").exists())
+                    self.assertFalse((self.output / "compare.md").exists())
+
     def test_changed_workload_fails_before_any_ratio(self) -> None:
-        changed = _sample_report(corpus_id="other-corpus", tip_p50=400_000_000)
+        changed = replay_report(corpus_id="other-corpus", tip_p50=400_000_000)
         self.baseline.write_text(json.dumps(changed), encoding="utf-8")
         result = self.stage("measure", "baseline.json")
         self.assertEqual(result.returncode, 2, result.stderr)
