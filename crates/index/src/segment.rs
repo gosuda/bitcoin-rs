@@ -2593,7 +2593,7 @@ fn decode_seal_marker(bytes: &[u8]) -> Option<(u64, Coverage, IndexCapabilities,
     }
     let gen_id = u64::from_le_bytes(bytes[..8].try_into().ok()?);
     let coverage = Coverage::from_bytes(&bytes[8..48])?;
-    if coverage.first_height > coverage.last_height {
+    if gen_id == 0 || coverage.first_height > coverage.last_height {
         return None;
     }
     let capabilities = IndexCapabilities::from_mask(bytes[48]).ok()?;

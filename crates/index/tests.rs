@@ -12258,6 +12258,8 @@ mod segment_recovery {
         InvalidMaskStagingAlone,
         InvalidMaskPair,
         InvertedCoverageStagingAlone,
+        ZeroGenerationStagingAlone,
+        ZeroGenerationPair,
         OrphanCommitted,
         MismatchedGeneration,
         MismatchedCoverageFirstHeight,
@@ -12311,6 +12313,14 @@ mod segment_recovery {
                 staging[8..12].copy_from_slice(&2u32.to_le_bytes());
                 put_marker(store, STAGING_KEY, &staging)?;
             }
+            BadSealMarker::ZeroGenerationStagingAlone | BadSealMarker::ZeroGenerationPair => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[..8].fill(0);
+                put_marker(store, STAGING_KEY, &staging)?;
+                if matches!(case, BadSealMarker::ZeroGenerationPair) {
+                    put_marker(store, COMMITTED_KEY, &staging)?;
+                }
+            }
             BadSealMarker::OrphanCommitted => {
                 delete_marker(store, STAGING_KEY)?;
             }
@@ -12354,7 +12364,9 @@ mod segment_recovery {
     // PRJ-05, REO-04
     #[test]
     fn invalid_seal_markers_refuse_twice_without_mutation() -> Result<(), TestError> {
-        let cases: [(&str, SealFault, BadSealMarker); 15] = [
+        use bitcoin_rs_index::IndexWriter;
+
+        let cases = [
             (
                 "ShortStagingAlone",
                 SealFault::AfterStaging,
@@ -12396,6 +12408,16 @@ mod segment_recovery {
                 BadSealMarker::InvertedCoverageStagingAlone,
             ),
             (
+                "ZeroGenerationStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::ZeroGenerationStagingAlone,
+            ),
+            (
+                "ZeroGenerationPair",
+                SealFault::AfterCommitted,
+                BadSealMarker::ZeroGenerationPair,
+            ),
+            (
                 "OrphanCommitted",
                 SealFault::AfterCommitted,
                 BadSealMarker::OrphanCommitted,
@@ -12432,33 +12454,32 @@ mod segment_recovery {
             ),
         ];
         for (label, fault, case) in cases {
-            let (_dir, store) = interrupted_seal_store(fault)?;
+            let (dir, store) = interrupted_seal_store(fault)?;
+            let mut batch = store.new_batch();
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                bitcoin_rs_index::types::INDEX_FORMAT_VERSION_KEY,
+                &bitcoin_rs_index::types::INDEX_FORMAT_VERSION_VALUE,
+            );
+            store.write_durable(batch)?;
             tamper_seal_markers(&store, case)?;
             let before = store_dump(&store)?;
-            assert!(
-                matches!(
-                    recover_segments(&store),
-                    Err(bitcoin_rs_index::IndexError::InvalidSealMarker)
-                ),
-                "{label}: first recovery must refuse the invalid seal marker"
-            );
-            assert_eq!(
-                store_dump(&store)?,
-                before,
-                "{label}: first refused recovery must not mutate the store"
-            );
-            assert!(
-                matches!(
-                    recover_segments(&store),
-                    Err(bitcoin_rs_index::IndexError::InvalidSealMarker)
-                ),
-                "{label}: second recovery must refuse the invalid seal marker"
-            );
-            assert_eq!(
-                store_dump(&store)?,
-                before,
-                "{label}: second refused recovery must not mutate the store"
-            );
+            drop(store);
+            for attempt in 1..=2 {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                assert!(
+                    matches!(
+                        IndexWriter::open(Arc::clone(&store), 1),
+                        Err(bitcoin_rs_index::IndexError::InvalidSealMarker)
+                    ),
+                    "{label}: startup {attempt} must refuse the invalid seal marker"
+                );
+                assert_eq!(
+                    store_dump(store.as_ref())?,
+                    before,
+                    "{label}: refused startup {attempt} must not mutate the store"
+                );
+            }
         }
         Ok(())
     }
