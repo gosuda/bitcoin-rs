@@ -791,7 +791,7 @@ impl SpillSorter {
     }
 
     fn push_row(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), BulkBuilderError> {
-        let bytes = Self::row_bytes(&key &value);
+        let bytes = Self::row_bytes(&key, &value);
         match self.charge.take(bytes) {
             Ok(()) => {}
             Err(BudgetError::BudgetExhausted) => {
