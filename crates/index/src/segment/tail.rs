@@ -1299,10 +1299,17 @@ const TAIL_SEALED: [IndexCapability; 3] = [
     IndexCapability::CompactFilters,
 ];
 
+fn newest_sealed_for(
+    snapshot: &dyn KvSnapshot,
+    capability: IndexCapability,
+) -> Result<Option<SealedGen>, IndexError> {
+    Ok(sealed_generations(snapshot, capability)?.pop())
+}
+
 fn newest_tail_sealed(snapshot: &dyn KvSnapshot) -> Result<Option<SealedGen>, IndexError> {
     let mut newest: Option<SealedGen> = None;
     for capability in TAIL_SEALED {
-        if let Some(sealed) = sealed_generations(snapshot, capability)?.pop()
+        if let Some(sealed) = newest_sealed_for(snapshot, capability)?
             && newest.is_none_or(|current| sealed.gen_id > current.gen_id)
         {
             newest = Some(sealed);
@@ -1522,7 +1529,17 @@ pub(crate) fn filter_chain_head(snapshot: &dyn KvSnapshot) -> Result<[u8; 32], I
         return Ok(head);
     }
     let capability = IndexCapability::CompactFilters;
-    for record in sealed_generations(snapshot, capability)?.into_iter().rev() {
+    let Some(newest) = newest_sealed_for(snapshot, capability)? else {
+        return Ok([0; 32]);
+    };
+    if let Some(head) = header(newest.gen_id)? {
+        return Ok(head);
+    }
+    for record in sealed_generations(snapshot, capability)?
+        .into_iter()
+        .rev()
+        .skip(1)
+    {
         if let Some(head) = header(record.gen_id)? {
             return Ok(head);
         }
@@ -1850,6 +1867,39 @@ mod tests {
         assert!(matches!(
             plan_prefix_cut(store.snapshot()?.as_ref(), 1, None),
             Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn next_gen_id_rejects_malformed_older_sealed_generation_records()
+    -> Result<(), crate::portable::TestError> {
+        use super::{IndexCapability, IndexError, next_gen_id};
+        let store = MemoryKvStore::new();
+        publish_sealed(
+            &store,
+            2,
+            Coverage::new(2, 3, [20; 32]),
+            4,
+            IndexCapabilities::COMPACT_FILTERS,
+        )?;
+        let snapshot = store.snapshot()?;
+        assert_eq!(next_gen_id(snapshot.as_ref())?, 3);
+        drop(snapshot);
+
+        let mut batch = store.new_batch();
+        batch.put(
+            ColumnFamily::IdxMeta,
+            &super::super::sealed_gen_key(IndexCapability::CompactFilters, 1),
+            &[0_u8; 7],
+        );
+        store.write_durable(batch)?;
+
+        let snapshot = store.snapshot()?;
+        assert!(matches!(
+            next_gen_id(snapshot.as_ref()),
+            Err(IndexError::Storage(StorageError::IncompatibleData(message)))
+                if message.contains("malformed generation record")
         ));
         Ok(())
     }
