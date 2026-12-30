@@ -739,11 +739,36 @@ impl NodeState {
                 deadline,
             ) {
                 Ok(Some(report)) => {
-                    if report.limited != 0 {
-                        tracing::warn!(
-                            limited = report.limited,
-                            package_attempts = report.package_attempts,
-                            "mempool snapshot candidates not restored because bounded subset search did not complete"
+                    if report.limited_missing_facts != 0 {
+                        log::warn!(
+                            "mempool snapshot candidates not restored because admission chain facts were unavailable; limited={} limited_missing_facts={} package_attempts={}",
+                            report.limited,
+                            report.limited_missing_facts,
+                            report.package_attempts
+                        );
+                    }
+                    if report.limited_cluster_size != 0 {
+                        log::warn!(
+                            "mempool snapshot candidates not restored because a saved family exceeds the cluster limit; limited={} limited_cluster_size={} package_attempts={}",
+                            report.limited,
+                            report.limited_cluster_size,
+                            report.package_attempts
+                        );
+                    }
+                    if report.limited_retry_exhausted != 0 {
+                        log::warn!(
+                            "mempool snapshot candidates not restored because admission retry exhaustion stopped a family; limited={} limited_retry_exhausted={} package_attempts={}",
+                            report.limited,
+                            report.limited_retry_exhausted,
+                            report.package_attempts
+                        );
+                    }
+                    if report.limited_subset_budget != 0 {
+                        log::warn!(
+                            "mempool snapshot candidates not restored because bounded subset search did not complete; limited={} limited_subset_budget={} package_attempts={}",
+                            report.limited,
+                            report.limited_subset_budget,
+                            report.package_attempts
                         );
                     }
                     if report.timed_out {
@@ -755,20 +780,24 @@ impl NodeState {
                             "mempool snapshot restore deadline expired; consider raising --mempool-snapshot-restore-timeout-secs"
                         );
                     }
-                    tracing::info!(
-                        candidates = report.candidates,
-                        restored = report.restored,
-                        skipped = report.skipped,
-                        timed_out = report.timed_out,
-                        limited = report.limited,
-                        package_attempts = report.package_attempts,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        status = if report.skipped == 0 && !report.timed_out {
+                    log::info!(
+                        "mempool snapshot revalidation finished; candidates={} restored={} skipped={} timed_out={} limited={} limited_missing_facts={} limited_cluster_size={} limited_retry_exhausted={} limited_subset_budget={} package_attempts={} elapsed_ms={} status={}",
+                        report.candidates,
+                        report.restored,
+                        report.skipped,
+                        report.timed_out,
+                        report.limited,
+                        report.limited_missing_facts,
+                        report.limited_cluster_size,
+                        report.limited_retry_exhausted,
+                        report.limited_subset_budget,
+                        report.package_attempts,
+                        started.elapsed().as_millis(),
+                        if report.skipped == 0 && !report.timed_out {
                             "restored"
                         } else {
                             "partially_restored"
-                        },
-                        "mempool snapshot revalidation finished"
+                        }
                     );
                 }
                 Ok(None) => tracing::info!(
@@ -917,6 +946,7 @@ impl NodeState {
             snapshots,
             block_announce_rx: Mutex::new(Some(block_announce_rx)),
             shutdown,
+            rpc_listeners_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             _p2p_shutdown_guard: p2p_shutdown_guard,
             block_memory,
             mining_block_memory,
