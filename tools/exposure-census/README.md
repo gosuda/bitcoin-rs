@@ -2,7 +2,7 @@
 
 `exposure-census` counts unspent outputs and integer satoshis by output type,
 exposure level and source at one block height and hash. It implements the
-informational BIP 362 v0.8.0 draft. [Research issue #1894](https://github.com/gosuda/bitcoin-rs/issues/1894)
+informational BIP 362 v0.8.1 draft. [Research issue #1894](https://github.com/gosuda/bitcoin-rs/issues/1894)
 
 ## Run the regtest reference
 
@@ -66,7 +66,9 @@ operator choices, not evidence of theft. No signal changes transaction
 admission, mining or consensus.
 
 The driver connects only to loopback. It accepts at most height 100,000,
-256 MiB of block hex lines and 10,000 transactions in 32 MiB of mempool text.
+256 MiB of block hex lines and 10,000 transactions in 32 MiB of mempool text,
+and refuses a regtest node whose `getdeploymentinfo` `script_flags` activate
+`P2MR` or `P2MR_PQSIG`.
 `--timeout-seconds` sets one time budget for all RPC calls and the replay
 (default: 120 seconds). For offline replay, pair `--blocks`
 with `--dormant-blocks N --mempool FILE` on the census command. Supply one
@@ -83,6 +85,10 @@ only aggregate counts and satoshis by source.
   height and expected hash independently. The CLI checks genesis, parent links,
   transaction Merkle roots, witness commitments and the final hash. The source
   node supplies historical consensus validation, including scripts and proof of work.
+- `--rule-profile` defaults to `bitcoin` (`RuleProfile::BITCOIN`) and refuses
+  the regtest `bip360-p2mr-v0.13.0-pqsig` profile before opening any inputs or
+  scratch database, because BIP 362 v0.8.1 specifies pre-BIP-360,
+  pre-post-quantum disclosure rules.
 - During replay the tool uses the storage crate's block-change, spent-output and
   coin contracts in a fresh temporary database. This preserves prevouts spent
   earlier in the same block and excludes the genesis reward from the UTXO set.
@@ -110,11 +116,11 @@ only aggregate counts and satoshis by source.
 
 ## Pinned rules and verification
 
-The [draft](https://github.com/duncan0k/bips/blob/e6550b9fc0383959ad75ec54017d8ceda4a41b08/bip-0362.md)
-owns the four levels. The [reference implementation](https://github.com/duncan0k/pubkey-exposure-classification/tree/9e27fc7fecc0cd3fa0240a256e83901297d18f7a)
+The [draft](https://github.com/duncan0k/bips/blob/368072350c18c441693c096ec2b9e94089262413/bip-0362.md)
+owns the four levels. The [reference implementation](https://github.com/duncan0k/pubkey-exposure-classification/tree/735bb6fc7022ef3f644e7b27fe92083ddb5e60b7)
 specifies parsing conventions where the draft leaves a choice. The Rust test
-reads the unmodified CC0 [reference vectors](../../testdata/exposure-census/bip362-v0.8.0.json),
-SHA-256 `c9966ddf631f66039f925f6a858a0bd71373739c78b3bb8f640135e4df4883ca`.
+reads the unmodified CC0 [reference vectors](../../testdata/exposure-census/bip362-v0.8.1.json),
+SHA-256 `625d77388e292d5c11cb607824277b0bdfbf6031e76b16ff06ad2bd28b9edc9a`.
 It checks all 14 script, 20 history, 75 classification and 36 extraction
 vectors, including raw evidence, follow-on classifications and pre-activation flags.
 For the Python comparison, run `python3 -I -B exposure_classification.py` in a

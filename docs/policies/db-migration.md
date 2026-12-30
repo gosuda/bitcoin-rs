@@ -7,6 +7,8 @@
 | Empty directory | Create and sync the current epoch, then initialize the current schema |
 | Marker matches current epoch | Continue startup (no durable head yet starts cold) |
 | Missing marker (implicit epoch `0`), malformed marker, other epoch, or head referencing missing/corrupt bytes | Refuse open with `incompatible_schema`; never open, convert, reset, or repair in place |
+
+`rebuild-index` and `snapshot-export` require the same exact marker as startup: ASCII `9` followed by one LF. They reject `09` with LF, a missing LF, and CRLF before opening a backend. Neither command creates or repairs the marker. Conversion from historical epochs uses its separate reader.
 ## Rule profile marker
 `RULE_PROFILE` is an owner-local file in the datadir root. `initialize_data_dir` in `crates/chain/src/events.rs` owns it. It is not authoritative chainstate bytes, so it does not move `CURRENT_SCHEMA`. It records the consensus rule profile that validated the stored history. Only regtest accepts the `bip360-p2mr-v0.13.0-pqsig` profile. On each other network, startup refuses the profile before it opens the datadir. The node needs this record because a startup replay of blocks that the datadir already committed (`LocalReplay`) does not run scripts again. A cold replay (`ColdReplay`) runs scripts, but only under the configured profile.
 | Datadir state | Startup action |
@@ -165,7 +167,11 @@ For `rebuild-index` and snapshot import, the reader must be able to list the arc
 
 Each `blk*.dat` entry must use the unsigned 32-bit file number in decimal. Pad numbers shorter than five digits with leading zeros. For example, `blk00007.dat` and `blk100000.dat` are valid. The reader rejects extra leading zeros such as `blk000007.dat` even on an empty file. This prevents two names from selecting the same file number.
 
-`rebuild-index` stages rows in memory and in `txindex_rebuild_scratch`. It builds the script dictionary, postings and statistics and completes each sorted merge before it resets the index. RocksDB also writes its table files before the reset. Reserve space for the old index and the scratch files at the same time. If staging fails, the existing index stays intact. After reset, ingestion installs the RocksDB tables or reads the sorted rows into the other backends. A failure during reset, ingestion or publication can require another rebuild.
+`rebuild-index` stages rows in memory and in an exclusively created `txindex_rebuild_scratch/run-<id>` directory. Reserve space for the old index and the scratch files at the same time. The converter builds the script dictionary, postings and statistics, completes each sorted merge and, on RocksDB, writes the table files before reset. It removes only its own run directory and, if it created the parent, the empty parent. It never sweeps previous runs.
+
+Keep the node stopped until the rebuild finishes. A staging failure leaves the prior index intact. A reset error means the old index may already have been replaced. After reset, ingestion installs the RocksDB tables or reads the sorted rows into the other backends. Ingested rows alone do not publish a synced generation. A publication error can mean the write landed but its durability was not confirmed. After a reset, ingestion or publication error, correct the cause and rerun `rebuild-index` offline.
+
+A scratch cleanup warning names the leftover path separately from the rebuild result. If the index was published, do not repeat the reset for a cleanup warning. Inspect the reported path with the node stopped before removing any leftover files.
 
 [`IDX-05`](../contracts/indexing.md#idx-05-restart-reconciliation-and-schema-version-refusal) owns the `rebuild-index` rules for a pruned datadir: the coverage start at the executed prune frontier, the refusals, and the compact-filter rule.
 ## Current persisted formats

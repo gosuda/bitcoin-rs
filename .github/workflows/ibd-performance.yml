@@ -48,6 +48,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       TMPDIR: /var/tmp
       IBD_OUTPUT_DIR: target/benchmarks/ibd/${{ github.run_id }}-${{ github.run_attempt }}
@@ -57,6 +58,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Identify the compiler
+        id: compiler
+        env:
+          BUILD_INPUTS: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-ibd.sh', 'scripts/ci-setup.sh', '.github/workflows/ibd-performance.yml') }}
+        run: |
+          test -n "$BUILD_INPUTS"
+          version="$(rustc -vV)"
+          digest="$(sha256sum <<< "$version")"
+          printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-ibd-${{ steps.compiler.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-build-ibd-
       - run: bash scripts/ci-setup.sh apt
       - name: Download baseline evidence
         if: github.event_name == 'workflow_dispatch' && inputs.stage == 'measure' && inputs.baseline_run_id != ''
@@ -95,6 +121,17 @@ jobs:
             kind='incomplete, no qualified result'
           fi
           printf '### IBD %s: %s (%s)\n' "$IBD_STAGE" "$STAGE_OUTCOME" "$kind" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove workspace artifacts before caching
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-ibd-${{ steps.compiler.outputs.key }}
       - name: Upload IBD evidence
         if: always() && github.event_name == 'workflow_dispatch' && inputs.stage != 'check'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,17 +1,18 @@
 use crate::primitives::{
     Block, BlockImage, Hash256, Network, TransactionView, Tx, Txid, Wtxid, encode::double_sha256,
+    layout::TxIdentity,
 };
 
 use crate::ConsensusError;
 use crate::bip9::SoftforkState;
 use crate::block_view::{BlockFacts, HEADER_LEN};
-use crate::sha256d64::{self, Avx2Sha256d64, detect_avx2};
+use crate::sha256d64::{self, Kernel, detect_kernel};
 
 const WITNESS_COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
 
 const MINIMUM_WITNESS_COMMITMENT: usize = 38;
 
-const AVX2_MERKLE_MIN_LEAVES: usize = sha256d64::LANES * 2;
+const AVX2_MERKLE_MIN_LEAVES: usize = sha256d64::AVX2_LANES * 2;
 
 pub const MAX_BLOCK_WEIGHT: u64 = 4_000_000;
 
@@ -323,12 +324,15 @@ fn verify_image_witness_rules(
     facts: &BlockFacts,
 ) -> Result<(), ConsensusError> {
     if let Some(wtxids) = facts.wtxids() {
-        return check_image_witness_malleation(
-            image,
-            context,
-            wtxids,
-            facts.witness_merkle_root().as_ref(),
-        );
+        let cached = facts.witness_merkle_root();
+        return check_image_witness_malleation(image, context, || {
+            if wtxids.len() != image.tx_count() {
+                return None;
+            }
+            cached
+                .map(|root| *root.as_bytes())
+                .or_else(|| compute_witness_merkle_root(wtxids))
+        });
     }
     if context.segwit_active && image_witness_commitment(image).is_some() {
         return Err(ConsensusError::WitnessNonceSize);
@@ -360,8 +364,7 @@ pub(crate) fn image_witness_commitment_index(coinbase: &TransactionView<'_>) -> 
 fn check_image_witness_malleation(
     image: &BlockImage,
     context: BlockRuleContext,
-    wtxids: &[Wtxid],
-    witness_root: Option<&Txid>,
+    witness_root: impl FnOnce() -> Option<[u8; 32]>,
 ) -> Result<(), ConsensusError> {
     if context.segwit_active {
         if let Some(commitment) = image_witness_commitment(image) {
@@ -372,13 +375,10 @@ fn check_image_witness_malleation(
             if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
                 return Err(ConsensusError::WitnessNonceSize);
             }
-            if !image_witness_commitment_hash_matches(
-                image,
-                wtxids,
-                witness_root,
-                commitment,
-                coinbase.witness_item(0, 0),
-            ) {
+            let matches = witness_root().is_some_and(|root| {
+                commitment_matches_root(commitment, &root, coinbase.witness_item(0, 0))
+            });
+            if !matches {
                 return Err(ConsensusError::WitnessCommitment);
             }
             return Ok(());
@@ -388,36 +388,6 @@ fn check_image_witness_malleation(
         return Err(ConsensusError::UnexpectedWitness);
     }
     Ok(())
-}
-
-fn image_witness_commitment_hash_matches(
-    image: &BlockImage,
-    wtxids: &[Wtxid],
-    witness_root: Option<&Txid>,
-    commitment: &[u8],
-    reserved: &[u8],
-) -> bool {
-    if wtxids.len() != image.tx_count() {
-        return false;
-    }
-    let root = match witness_root {
-        Some(root) => *root.as_bytes(),
-        None => {
-            let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(image.tx_count());
-            for (index, wtxid) in wtxids.iter().enumerate() {
-                leaves.push(if index == 0 {
-                    [0_u8; 32]
-                } else {
-                    *wtxid.as_bytes()
-                });
-            }
-            let Some(root) = compute_merkle_root(&mut leaves) else {
-                return false;
-            };
-            root
-        }
-    };
-    commitment_matches_root(commitment, &root, reserved)
 }
 
 fn verify_block_merkle_and_size(block: &Block, facts: &BlockFacts) -> Result<(), ConsensusError> {
@@ -476,7 +446,9 @@ fn verify_block_witness_rules(
     facts: &BlockFacts,
 ) -> Result<(), ConsensusError> {
     if let Some(wtxids) = facts.wtxids() {
-        return check_witness_malleation(block, context, wtxids);
+        return check_witness_malleation(block, context, || {
+            witness_merkle_root_for_block(block, wtxids)
+        });
     }
     if context.segwit_active && witness_commitment(block).is_some() {
         return Err(ConsensusError::WitnessNonceSize);
@@ -553,17 +525,61 @@ fn hash_merkle_bytes(left: &[u8; 32], right: &[u8; 32]) -> Hash256 {
     double_sha256(&pair)
 }
 
-pub(crate) fn merkle_root_and_mutation_borrowed(txids: &[Txid]) -> Option<(Txid, bool)> {
-    merkle_root_and_mutation_iter(txids.iter().copied())
+const fn kernel_uses_batch(kernel: Option<Kernel>, leaf_count: usize) -> bool {
+    match kernel {
+        Some(Kernel::ShaNi(_)) => leaf_count >= 2,
+        Some(Kernel::Avx2(_)) => leaf_count >= AVX2_MERKLE_MIN_LEAVES,
+        None => false,
+    }
 }
 
-fn merkle_root_and_mutation_iter(
-    txids: impl ExactSizeIterator<Item = Txid>,
+pub(crate) fn merkle_root_and_mutation_borrowed(txids: &[Txid]) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_borrowed_with(txids, detect_kernel())
+}
+
+fn merkle_root_and_mutation_slice<T>(
+    items: &[T],
+    txid_of: impl Fn(&T) -> Txid,
+    kernel: Option<Kernel>,
 ) -> Option<(Txid, bool)> {
-    if txids.len() >= AVX2_MERKLE_MIN_LEAVES && detect_avx2().is_some() {
-        return merkle_root_and_mutation(&mut txids.collect());
+    match items.len() {
+        0 => None,
+        1 => Some((txid_of(&items[0]), false)),
+        leaf_count if !kernel_uses_batch(kernel, leaf_count) => {
+            merkle_root_spine(items.iter().map(&txid_of))
+        }
+        leaf_count => {
+            let mut mutated = items
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| txid_of(&pair[0]) == txid_of(&pair[1]));
+            let mut level = Vec::with_capacity(leaf_count.div_ceil(2));
+            fold_first_level(
+                items,
+                |_, item| *txid_of(item).as_bytes(),
+                &mut level,
+                kernel,
+            );
+            let (root, upper_mutated) = reduce_bytes_and_mutation(&mut level, kernel);
+            mutated |= upper_mutated;
+            Some((Txid(Hash256::from_le_bytes(&root)), mutated))
+        }
     }
-    merkle_root_spine(txids)
+}
+
+fn merkle_root_and_mutation_borrowed_with(
+    txids: &[Txid],
+    kernel: Option<Kernel>,
+) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_slice(txids, |txid| *txid, kernel)
+}
+
+fn merkle_root_and_mutation_identities(
+    identities: &[TxIdentity],
+    kernel: Option<Kernel>,
+) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_slice(identities, TxIdentity::txid, kernel)
 }
 
 fn merkle_root_spine(txids: impl Iterator<Item = Txid>) -> Option<(Txid, bool)> {
@@ -605,14 +621,22 @@ fn merkle_root_spine(txids: impl Iterator<Item = Txid>) -> Option<(Txid, bool)> 
     Some((root, mutated))
 }
 
+#[cfg(test)]
 fn merkle_root_and_mutation(hashes: &mut Vec<Txid>) -> Option<(Txid, bool)> {
+    merkle_root_and_mutation_with(hashes, detect_kernel())
+}
+
+#[cfg(test)]
+fn merkle_root_and_mutation_with(
+    hashes: &mut Vec<Txid>,
+    kernel: Option<Kernel>,
+) -> Option<(Txid, bool)> {
     if hashes.is_empty() {
         return None;
     }
     if hashes.len() == 1 {
         return Some((hashes[0], false));
     }
-    let kernel = detect_avx2();
     let mut mutated = false;
     while hashes.len() > 1 {
         mutated |= hashes
@@ -620,64 +644,149 @@ fn merkle_root_and_mutation(hashes: &mut Vec<Txid>) -> Option<(Txid, bool)> {
             .0
             .iter()
             .any(|pair| pair[0] == pair[1]);
-        next_merkle_level(hashes, kernel.as_ref());
+        fold_level_in_place(hashes, kernel, Txid::as_bytes, |bytes| {
+            Txid(Hash256::from_le_bytes(&bytes))
+        });
     }
     Some((hashes[0], mutated))
 }
 
-fn next_merkle_level(level: &mut Vec<Txid>, kernel: Option<&Avx2Sha256d64>) {
-    fold_parent_level(level, kernel, Txid::as_bytes, Txid::from);
+fn reduce_bytes_and_mutation(
+    level: &mut Vec<[u8; 32]>,
+    kernel: Option<Kernel>,
+) -> ([u8; 32], bool) {
+    let mut mutated = false;
+    while level.len() > 1 {
+        mutated |= level
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == pair[1]);
+        fold_bytes_in_place(level, kernel);
+    }
+    (level[0], mutated)
 }
 
-fn next_bytes_level(level: &mut Vec<[u8; 32]>, kernel: Option<&Avx2Sha256d64>) {
-    fold_parent_level(level, kernel, |node| node, Hash256::to_le_bytes);
+fn fold_first_level<T>(
+    items: &[T],
+    leaf_at: impl Fn(usize, &T) -> [u8; 32],
+    out: &mut Vec<[u8; 32]>,
+    kernel: Option<Kernel>,
+) {
+    let original_len = items.len();
+    let new_len = original_len.div_ceil(2);
+    let pair_count = original_len / 2;
+    out.clear();
+    out.reserve(new_len);
+    let mut idx = 0;
+    match kernel {
+        Some(Kernel::ShaNi(shani)) => {
+            while idx + sha256d64::SHANI_LANES <= pair_count {
+                let base = 2 * idx;
+                let left0 = leaf_at(base, &items[base]);
+                let right0 = leaf_at(base + 1, &items[base + 1]);
+                let left1 = leaf_at(base + 2, &items[base + 2]);
+                let right1 = leaf_at(base + 3, &items[base + 3]);
+                let (digest0, digest1) = shani.transform_2way(&left0, &right0, &left1, &right1);
+                out.push(digest0);
+                out.push(digest1);
+                idx += sha256d64::SHANI_LANES;
+            }
+            for pos in idx..new_len {
+                let left_idx = 2 * pos;
+                let right_idx = (left_idx + 1).min(original_len - 1);
+                let left = leaf_at(left_idx, &items[left_idx]);
+                let right = leaf_at(right_idx, &items[right_idx]);
+                out.push(shani.transform_1way(&left, &right));
+            }
+            return;
+        }
+        Some(Kernel::Avx2(avx2)) if original_len >= AVX2_MERKLE_MIN_LEAVES => {
+            let mut output = [[0_u8; 32]; sha256d64::AVX2_LANES];
+            while idx + sha256d64::AVX2_LANES <= pair_count {
+                let pairs: [([u8; 32], [u8; 32]); sha256d64::AVX2_LANES] =
+                    core::array::from_fn(|lane| {
+                        let base = 2 * (idx + lane);
+                        (
+                            leaf_at(base, &items[base]),
+                            leaf_at(base + 1, &items[base + 1]),
+                        )
+                    });
+                let refs = core::array::from_fn(|lane| (&pairs[lane].0, &pairs[lane].1));
+                avx2.transform_8way_pairs(refs, &mut output);
+                out.extend_from_slice(&output);
+                idx += sha256d64::AVX2_LANES;
+            }
+        }
+        _ => {}
+    }
+    for pos in idx..new_len {
+        let left_idx = 2 * pos;
+        let right_idx = (left_idx + 1).min(original_len - 1);
+        let left = leaf_at(left_idx, &items[left_idx]);
+        let right = leaf_at(right_idx, &items[right_idx]);
+        out.push(hash_merkle_bytes(&left, &right).to_le_bytes());
+    }
 }
 
-fn fold_parent_level<T: Copy>(
+fn fold_bytes_in_place(level: &mut Vec<[u8; 32]>, kernel: Option<Kernel>) {
+    fold_level_in_place(level, kernel, |node| node, |bytes| bytes);
+}
+
+fn fold_level_in_place<T: Copy>(
     level: &mut Vec<T>,
-    kernel: Option<&Avx2Sha256d64>,
+    kernel: Option<Kernel>,
     as_bytes: impl Fn(&T) -> &[u8; 32],
-    from_hash: impl Fn(Hash256) -> T,
+    from_bytes: impl Fn([u8; 32]) -> T,
 ) {
     let original_len = level.len();
     let new_len = original_len.div_ceil(2);
     let pair_count = original_len / 2;
-    let start = match kernel {
-        Some(kernel) => hash_avx2_parent_batches(level, pair_count, kernel, &as_bytes, &from_hash),
-        None => 0,
-    };
-    for pos in start..new_len {
+    let mut idx = 0;
+    match kernel {
+        Some(Kernel::ShaNi(shani)) => {
+            while idx + sha256d64::SHANI_LANES <= pair_count {
+                let base = 2 * idx;
+                let (digest0, digest1) = shani.transform_2way(
+                    as_bytes(&level[base]),
+                    as_bytes(&level[base + 1]),
+                    as_bytes(&level[base + 2]),
+                    as_bytes(&level[base + 3]),
+                );
+                level[idx] = from_bytes(digest0);
+                level[idx + 1] = from_bytes(digest1);
+                idx += sha256d64::SHANI_LANES;
+            }
+            for pos in idx..new_len {
+                let left = as_bytes(&level[2 * pos]);
+                let right = as_bytes(&level[(2 * pos + 1).min(original_len - 1)]);
+                level[pos] = from_bytes(shani.transform_1way(left, right));
+            }
+            level.truncate(new_len);
+            return;
+        }
+        Some(Kernel::Avx2(avx2)) if original_len >= AVX2_MERKLE_MIN_LEAVES => {
+            let mut output = [[0_u8; 32]; sha256d64::AVX2_LANES];
+            while idx + sha256d64::AVX2_LANES <= pair_count {
+                let pairs = core::array::from_fn(|lane| {
+                    let base = 2 * (idx + lane);
+                    (as_bytes(&level[base]), as_bytes(&level[base + 1]))
+                });
+                avx2.transform_8way_pairs(pairs, &mut output);
+                for (lane, digest) in output.into_iter().enumerate() {
+                    level[idx + lane] = from_bytes(digest);
+                }
+                idx += sha256d64::AVX2_LANES;
+            }
+        }
+        _ => {}
+    }
+    for pos in idx..new_len {
         let left = as_bytes(&level[2 * pos]);
         let right = as_bytes(&level[(2 * pos + 1).min(original_len - 1)]);
-        level[pos] = from_hash(hash_merkle_bytes(left, right));
+        level[pos] = from_bytes(hash_merkle_bytes(left, right).to_le_bytes());
     }
     level.truncate(new_len);
-}
-
-fn hash_avx2_parent_batches<T: Copy>(
-    level: &mut [T],
-    pair_count: usize,
-    kernel: &Avx2Sha256d64,
-    as_bytes: impl Fn(&T) -> &[u8; 32],
-    from_hash: impl Fn(Hash256) -> T,
-) -> usize {
-    let mut input = [[0u8; 64]; sha256d64::LANES];
-    let mut output = [[0u8; 32]; sha256d64::LANES];
-    let mut idx = 0;
-    while idx + sha256d64::LANES <= pair_count {
-        for lane in 0..sha256d64::LANES {
-            let left = as_bytes(&level[2 * (idx + lane)]);
-            let right = as_bytes(&level[2 * (idx + lane) + 1]);
-            input[lane][..32].copy_from_slice(left);
-            input[lane][32..].copy_from_slice(right);
-        }
-        kernel.transform_8way(&input, &mut output);
-        for lane in 0..sha256d64::LANES {
-            level[idx + lane] = from_hash(Hash256::from_le_bytes(&output[lane]));
-        }
-        idx += sha256d64::LANES;
-    }
-    idx
 }
 
 pub(crate) fn witness_commitment_index(coinbase: &Tx) -> Option<usize> {
@@ -700,7 +809,7 @@ fn witness_commitment(block: &Block) -> Option<&[u8]> {
 fn check_witness_malleation(
     block: &Block,
     context: BlockRuleContext,
-    wtxids: &[Wtxid],
+    witness_root: impl FnOnce() -> Option<[u8; 32]>,
 ) -> Result<(), ConsensusError> {
     if context.segwit_active {
         if let Some(commitment) = witness_commitment(block) {
@@ -710,7 +819,9 @@ fn check_witness_malleation(
             if input.witness.len() != 1 || input.witness[0].len() != 32 {
                 return Err(ConsensusError::WitnessNonceSize);
             }
-            if !witness_commitment_hash_matches(block, wtxids, commitment, &input.witness[0]) {
+            let matches = witness_root()
+                .is_some_and(|root| commitment_matches_root(commitment, &root, &input.witness[0]));
+            if !matches {
                 return Err(ConsensusError::WitnessCommitment);
             }
             return Ok(());
@@ -729,7 +840,7 @@ pub fn block_witness_commitment_matches(block: &Block, wtxids: &[Wtxid]) -> bool
         BlockRuleContext {
             segwit_active: true,
         },
-        wtxids,
+        || witness_merkle_root_for_block(block, wtxids),
     )
     .is_ok()
 }
@@ -787,15 +898,7 @@ pub fn block_image_witness_commitment_matches(image: &BlockImage, wtxids: &[Wtxi
         ImageWitnessBinding::Absent => return !image.has_witness(),
         ImageWitnessBinding::Malformed => return false,
     };
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
-    for (index, wtxid) in wtxids.iter().enumerate() {
-        leaves.push(if index == 0 {
-            [0_u8; 32]
-        } else {
-            *wtxid.as_bytes()
-        });
-    }
-    let Some(root) = compute_merkle_root(&mut leaves) else {
+    let Some(root) = compute_witness_merkle_root(wtxids) else {
         return false;
     };
     commitment_matches_root(commitment, &root, nonce)
@@ -813,6 +916,7 @@ pub fn block_image_witness_commitment_matches_root(image: &BlockImage, root: &Tx
     };
     commitment_matches_root(commitment, root.as_bytes(), nonce)
 }
+
 pub fn check_block_body_binding(
     block: &Block,
     context: BlockRuleContext,
@@ -822,27 +926,15 @@ pub fn check_block_body_binding(
     if is_sixty_four_byte_mutation(&block.txs) {
         return Err(ConsensusError::SixtyFourByteMutation);
     }
-
-    let commitment = witness_commitment(block);
-    if commitment.is_none() && !block.txs.iter().any(Tx::has_witness) {
-        return Ok(());
-    }
-    if context.segwit_active && commitment.is_some() {
-        let Some(input) = block.txs.first().and_then(|tx| tx.inputs.first()) else {
-            return Err(ConsensusError::WitnessNonceSize);
-        };
-        if input.witness.len() != 1 || input.witness[0].len() != 32 {
-            return Err(ConsensusError::WitnessNonceSize);
-        }
-    }
-    let wtxids: Vec<Wtxid> = block.txs.iter().map(Tx::wtxid).collect();
-    check_witness_malleation(block, context, &wtxids)
+    check_witness_malleation(block, context, || {
+        witness_merkle_root_slice(&block.txs, |tx| *tx.wtxid().as_bytes(), detect_kernel())
+    })
 }
 
 /// Checks the header commitment to the non-witness transactions without checking witness data.
 pub fn check_image_transaction_commitment(image: &BlockImage) -> Result<(), ConsensusError> {
-    let txids = image.identities().iter().map(|identity| identity.txid());
-    let (root, mutated) = merkle_root_and_mutation_iter(txids).ok_or(ConsensusError::MerkleRoot)?;
+    let (root, mutated) = merkle_root_and_mutation_identities(image.identities(), detect_kernel())
+        .ok_or(ConsensusError::MerkleRoot)?;
     if image.header().merkle_root != Hash256::from(root) {
         return Err(ConsensusError::MerkleRoot);
     }
@@ -863,67 +955,92 @@ pub fn check_image_body_binding(
     context: BlockRuleContext,
 ) -> Result<(), ConsensusError> {
     check_image_transaction_commitment(image)?;
-
-    let commitment = image_witness_commitment(image);
-    if commitment.is_none() && !image.has_witness() {
-        return Ok(());
-    }
-    if context.segwit_active && commitment.is_some() {
-        let coinbase = image.tx(0);
-        if coinbase.input_count() == 0 {
-            return Err(ConsensusError::WitnessNonceSize);
-        }
-        if coinbase.witness_item_count(0) != 1 || coinbase.witness_item(0, 0).len() != 32 {
-            return Err(ConsensusError::WitnessNonceSize);
-        }
-    }
-    let wtxids: Vec<Wtxid> = image
-        .identities()
-        .iter()
-        .map(|identity| identity.wtxid().unwrap_or_else(|| Wtxid(identity.txid().0)))
-        .collect();
-    check_image_witness_malleation(image, context, &wtxids, None)
+    check_image_witness_malleation(image, context, || {
+        witness_merkle_root_identities(image.identities(), detect_kernel())
+    })
 }
 
-fn witness_commitment_hash_matches(
-    block: &Block,
-    wtxids: &[Wtxid],
-    commitment: &[u8],
-    reserved: &[u8],
-) -> bool {
+fn witness_merkle_root_for_block(block: &Block, wtxids: &[Wtxid]) -> Option<[u8; 32]> {
     if wtxids.len() != block.txs.len() {
-        return false;
+        return None;
     }
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(block.txs.len());
-    for (index, wtxid) in wtxids.iter().enumerate() {
-        leaves.push(if index == 0 {
-            [0_u8; 32]
-        } else {
-            *wtxid.as_bytes()
-        });
-    }
-    let Some(root) = compute_merkle_root(&mut leaves) else {
-        return false;
-    };
+    compute_witness_merkle_root(wtxids)
+}
 
-    let mut buffer = [0_u8; 64];
-    buffer[..32].copy_from_slice(&root);
-    buffer[32..].copy_from_slice(reserved);
-    &double_sha256(&buffer).to_le_bytes()[..] == commitment
+#[must_use]
+pub(crate) fn compute_witness_merkle_root(wtxids: &[Wtxid]) -> Option<[u8; 32]> {
+    compute_witness_merkle_root_with(wtxids, detect_kernel())
+}
+
+fn witness_merkle_root_slice<T>(
+    items: &[T],
+    wtxid_bytes: impl Fn(&T) -> [u8; 32],
+    kernel: Option<Kernel>,
+) -> Option<[u8; 32]> {
+    match items.len() {
+        0 => None,
+        1 => Some([0_u8; 32]),
+        leaf_count => {
+            let mut level = Vec::with_capacity(leaf_count.div_ceil(2));
+            fold_first_level(
+                items,
+                |index, item| {
+                    if index == 0 {
+                        [0_u8; 32]
+                    } else {
+                        wtxid_bytes(item)
+                    }
+                },
+                &mut level,
+                kernel,
+            );
+            while level.len() > 1 {
+                fold_bytes_in_place(&mut level, kernel);
+            }
+            Some(level[0])
+        }
+    }
+}
+
+fn compute_witness_merkle_root_with(wtxids: &[Wtxid], kernel: Option<Kernel>) -> Option<[u8; 32]> {
+    witness_merkle_root_slice(wtxids, |wtxid| *wtxid.as_bytes(), kernel)
+}
+
+fn witness_merkle_root_identities(
+    identities: &[TxIdentity],
+    kernel: Option<Kernel>,
+) -> Option<[u8; 32]> {
+    witness_merkle_root_slice(
+        identities,
+        |identity| {
+            *identity
+                .wtxid()
+                .map_or_else(|| identity.txid().0, |wtxid| wtxid.0)
+                .as_byte_array()
+        },
+        kernel,
+    )
 }
 
 #[must_use]
 pub fn compute_merkle_root(leaves: &mut Vec<[u8; 32]>) -> Option<[u8; 32]> {
+    compute_merkle_root_with(leaves, detect_kernel())
+}
+
+fn compute_merkle_root_with(
+    leaves: &mut Vec<[u8; 32]>,
+    kernel: Option<Kernel>,
+) -> Option<[u8; 32]> {
     if leaves.is_empty() {
         return None;
     }
-    let kernel = if leaves.len() >= AVX2_MERKLE_MIN_LEAVES {
-        detect_avx2()
+    let active_kernel = if kernel_uses_batch(kernel, leaves.len()) {
+        kernel
     } else {
         None
     };
     while leaves.len() > 1 {
-        next_bytes_level(leaves, kernel.as_ref());
+        fold_bytes_in_place(leaves, active_kernel);
     }
     Some(leaves[0])
 }
@@ -938,15 +1055,20 @@ mod tests {
     use super::{
         BlockRuleContext, RuleProfile, WITNESS_COMMITMENT_PREFIX, block_image_legacy_sigop_cost,
         block_merkle_root_matches_txids, check_block_body_binding, compute_merkle_root,
-        is_sixty_four_byte_mutation, merkle_root_and_mutation, merkle_root_and_mutation_borrowed,
-        merkle_root_spine, verify_block_image_rules, verify_block_image_rules_proven,
-        verify_block_non_contextual, verify_block_rules, verify_block_rules_precomputed,
-        verify_flags, verify_merkle_root_with_txids,
+        compute_merkle_root_with, compute_witness_merkle_root_with, is_sixty_four_byte_mutation,
+        merkle_root_and_mutation, merkle_root_and_mutation_borrowed,
+        merkle_root_and_mutation_borrowed_with, merkle_root_and_mutation_identities,
+        merkle_root_and_mutation_with, merkle_root_spine, verify_block_image_rules,
+        verify_block_image_rules_proven, verify_block_non_contextual, verify_block_rules,
+        verify_block_rules_precomputed, verify_flags, verify_merkle_root_with_txids,
+        witness_merkle_root_identities,
     };
     use crate::ConsensusError;
     use crate::bip9::SoftforkState;
     use crate::block_view::BlockFacts;
+    use crate::primitives::{Wtxid, layout::TxIdentity};
     use crate::script::{PreparedTransaction, ScriptErrCode, ScriptError, VerifyFlags};
+    use crate::sha256d64::{Kernel, detect_avx2, detect_shani};
 
     type BindingCase = (Vec<[u8; 32]>, Vec<Vec<u8>>, Result<(), ConsensusError>);
 
@@ -1958,6 +2080,11 @@ mod tests {
 
     #[test]
     fn every_merkle_reducer_agrees_with_the_oracle_and_on_mutation() {
+        let kernels = [
+            ("scalar", None),
+            ("avx2", detect_avx2().map(Kernel::Avx2)),
+            ("shani", detect_shani().map(Kernel::ShaNi)),
+        ];
         let sizes = (0..=130usize).chain([255, 256, 257, 264, 1000]);
         for leaf_count in sizes {
             for tail in 0..=2usize {
@@ -1968,25 +2095,79 @@ mod tests {
                     }
                 }
                 let label = format!("leaf count {leaf_count} tail {tail}");
-                let mut in_place = leaves.clone();
                 let spine = merkle_root_spine(leaves.iter().copied());
-                assert_eq!(merkle_root_and_mutation(&mut in_place), spine, "{label}");
+                let expected_root = oracle_root(&leaves);
+                assert_eq!(
+                    spine.map(|(root, _)| *root.as_bytes()),
+                    expected_root,
+                    "{label} against rust-bitcoin"
+                );
                 assert_eq!(
                     merkle_root_and_mutation_borrowed(&leaves),
                     spine,
                     "{label} production dispatch"
                 );
+                let mut default_bytes: Vec<[u8; 32]> =
+                    leaves.iter().map(|leaf| *leaf.as_bytes()).collect();
                 assert_eq!(
-                    spine.map(|(root, _)| *root.as_bytes()),
-                    oracle_root(&leaves),
-                    "{label} against rust-bitcoin"
+                    compute_merkle_root(&mut default_bytes),
+                    expected_root,
+                    "{label} default byte fold"
                 );
-                let mut bytes: Vec<[u8; 32]> = leaves.iter().map(|leaf| *leaf.as_bytes()).collect();
-                assert_eq!(
-                    compute_merkle_root(&mut bytes),
-                    oracle_root(&leaves),
-                    "{label} byte fold"
-                );
+
+                let wtxids: Vec<Wtxid> = leaves.iter().map(|leaf| Wtxid(leaf.0)).collect();
+                let identities: Vec<TxIdentity> = leaves
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, leaf)| {
+                        let wtxid = (idx % 2 == 1).then_some(Wtxid(leaf.0));
+                        TxIdentity::new(*leaf, wtxid, 64, 64)
+                    })
+                    .collect();
+                let mut witness_leaves = leaves.clone();
+                if let Some(first) = witness_leaves.first_mut() {
+                    *first = Txid(Hash256::from_le_bytes(&[0_u8; 32]));
+                }
+                let expected_witness_root = oracle_root(&witness_leaves);
+
+                for (name, kernel) in kernels {
+                    if name != "scalar" && kernel.is_none() {
+                        continue;
+                    }
+                    let mut in_place = leaves.clone();
+                    assert_eq!(
+                        merkle_root_and_mutation_with(&mut in_place, kernel),
+                        spine,
+                        "{label} in-place {name}"
+                    );
+                    assert_eq!(
+                        merkle_root_and_mutation_borrowed_with(&leaves, kernel),
+                        spine,
+                        "{label} borrowed {name}"
+                    );
+                    assert_eq!(
+                        merkle_root_and_mutation_identities(&identities, kernel),
+                        spine,
+                        "{label} identities {name}"
+                    );
+                    let mut bytes: Vec<[u8; 32]> =
+                        leaves.iter().map(|leaf| *leaf.as_bytes()).collect();
+                    assert_eq!(
+                        compute_merkle_root_with(&mut bytes, kernel),
+                        expected_root,
+                        "{label} byte fold {name}"
+                    );
+                    assert_eq!(
+                        compute_witness_merkle_root_with(&wtxids, kernel),
+                        expected_witness_root,
+                        "{label} witness fold {name}"
+                    );
+                    assert_eq!(
+                        witness_merkle_root_identities(&identities, kernel),
+                        expected_witness_root,
+                        "{label} witness identities {name}"
+                    );
+                }
             }
         }
     }
