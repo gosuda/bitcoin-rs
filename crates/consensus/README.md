@@ -16,8 +16,9 @@ Rule checks live in `verify_tx` and `verify_block` with per-subject helpers
 `verify_block` enforces shared transaction structure and the legacy block sigop
 budget, distinguishing them from contextual, input-dependent sigop budgets
 evaluated during block connection.
-`compute_merkle_root` is the sole pairwise SHA-256d fold (AVX2 or spine) used by
-block rules, witness-commitment checks, and mining candidate assembly.
+`compute_merkle_root` and its borrowed block and witness folds run pairwise
+SHA-256d across SHA-NI, AVX2, and scalar backends for block rules,
+witness-commitment checks, and mining candidate assembly.
 `check_signet_block_solution` verifies a signet block's BIP325 solution; it is
 not part of `verify_block_rules`, so the caller that commits a block runs it
 and a proposal does not.
