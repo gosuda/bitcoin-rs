@@ -1152,6 +1152,18 @@ impl PeerTable {
     }
 
     #[must_use]
+    pub fn source_inbound_or_manual(&self, source: PeerSource) -> bool {
+        self.entries
+            .read()
+            .get(&PeerRemote::from(source))
+            .is_some_and(|entry| {
+                entry.lease.is_current(source)
+                    && !entry.lease.is_cancelled()
+                    && (entry.lease.is_inbound() || entry.lease.is_manual())
+            })
+    }
+
+    #[must_use]
     pub fn sessions(&self) -> Vec<PeerSession> {
         let entries = self.entries.read();
         let mut sessions: Vec<PeerSession> = entries
@@ -2674,6 +2686,25 @@ mod tests {
             (2, 1),
             "two automatic full-relay and one automatic block-relay connection"
         );
+    }
+
+    // P2P-10
+    #[test]
+    fn source_inbound_or_manual_identifies_protected_sources() {
+        let table = PeerTable::new();
+        let (automatic_tx, _automatic_rx) = crossbeam_channel::unbounded();
+        let automatic = PeerLease::new(automatic_tx);
+        table.register(addr(1), automatic.clone());
+        let (inbound_tx, _inbound_rx) = crossbeam_channel::unbounded();
+        let inbound = PeerLease::new_inbound(inbound_tx);
+        table.register(addr(2), inbound.clone());
+        let (manual_tx, _manual_rx) = crossbeam_channel::unbounded();
+        let manual = PeerLease::new_manual(manual_tx, crate::peer_info::PeerRole::FullRelay);
+        table.register(addr(3), manual.clone());
+
+        assert!(!table.source_inbound_or_manual(automatic.source(Some(addr(1)))));
+        assert!(table.source_inbound_or_manual(inbound.source(Some(addr(2)))));
+        assert!(table.source_inbound_or_manual(manual.source(Some(addr(3)))));
     }
 
     #[test]
