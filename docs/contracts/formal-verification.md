@@ -114,7 +114,6 @@ The script adds contracts to a temporary copy of these model functions.
 The script requires 1,000 generated inputs per contract before Verificable replays the three proofs with Lean 4.36.0.
 Lean 4.35.0 checks the separate arithmetic model in `Primitives/VerifyTx.lean`.
 These proofs cover the models. The comparisons with the implementation cover only the test inputs.
-The Verificable workflow caches the tools and repeats the checks when the transaction rules change.
 
 `env -C docs/lean lake build` checks the independent models, `Extracted/`, and `Bridges/`.
 Lake pins the Aeneas Lean library to the revision in the table above.
