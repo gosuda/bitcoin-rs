@@ -108,11 +108,17 @@ class ObservationTests(unittest.TestCase):
             node = Replay(script_flags=flags)
             with (
                 self.subTest(flags=flags),
+                patch.object(
+                    tempfile,
+                    "TemporaryDirectory",
+                    side_effect=AssertionError("scratch directory must not open"),
+                ) as scratch,
                 patch.object(subprocess, "run", node.replay),
                 redirect_stdout(io.StringIO()) as stdout,
             ):
                 with self.assertRaises(ValueError):
                     observer.observe(node, Path("census"), 144, 3)
+                scratch.assert_not_called()
                 self.assertEqual(node.export_rpcs, [])
                 self.assertFalse(node.replayed)
                 self.assertEqual(stdout.getvalue(), "")
