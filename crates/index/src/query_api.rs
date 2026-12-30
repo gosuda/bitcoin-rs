@@ -244,6 +244,7 @@ pub struct TransactionBlock {
 pub trait DerivedIndexQuery: Send + Sync {
     fn transaction(&self, txid: &Txid) -> Result<Option<Tx>, TxQueryError>;
     fn outpoint_value(&self, outpoint: &OutPoint) -> Result<Option<u64>, TxQueryError>;
+
     fn transaction_block(
         &self,
         txid: &Txid,

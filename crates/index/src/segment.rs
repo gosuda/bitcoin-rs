@@ -88,7 +88,10 @@ mod tests {
         rows.push((
             Family::ScriptPost,
             encode_script_post_key(0, 2, 1).to_vec(),
-            vec![18, POSTING_FLAG_SPENDING, 0x80],
+            encode_posting_items(&[PostingItem {
+                delta_ordinal: 18,
+                flags: POSTING_FLAG_SPENDING,
+            }]),
         ));
         let plan = PrefixCut {
             next_ordinal: 2049,
@@ -100,7 +103,9 @@ mod tests {
             ..PrefixCut::default()
         };
 
-        let sealed = super::sealed_rows(&plan, 7);
+        let Ok(sealed) = super::sealed_rows(&plan, 7) else {
+            panic!("valid postings must seal");
+        };
         for rows in [&sealed.dict, &sealed.stats, &sealed.post] {
             assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
         }
@@ -121,8 +126,351 @@ mod tests {
         assert_eq!(decode_chunk_postings(0, &sealed.post[1].1), Some(earlier));
         assert_eq!(
             decode_chunk_postings(17, &sealed.post[2].1),
-            Some(vec![(17, POSTING_FLAG_FUNDING)])
+            Some(vec![
+                (17, POSTING_FLAG_FUNDING),
+                (18, POSTING_FLAG_SPENDING)
+            ])
         );
+    }
+
+    // PRJ-05, PRJ-08
+    #[test]
+    fn sealed_rows_rejects_an_incomplete_tail_posting() {
+        use super::tail::{Family, PrefixCut};
+
+        let plan = PrefixCut {
+            rows: vec![
+                (
+                    Family::ScriptPost,
+                    encode_script_post_key(0, 2, 0).to_vec(),
+                    encode_posting_items(&[PostingItem {
+                        delta_ordinal: 17,
+                        flags: POSTING_FLAG_FUNDING,
+                    }]),
+                ),
+                (
+                    Family::ScriptPost,
+                    encode_script_post_key(0, 91, 0).to_vec(),
+                    vec![18, POSTING_FLAG_SPENDING, 0x80],
+                ),
+            ],
+            script_hashes: [(2, [2; 32]), (91, [1; 32])].into_iter().collect(),
+            prefix_stats: [(2, ScriptStats::default()), (91, ScriptStats::default())]
+                .into_iter()
+                .collect(),
+            ..PrefixCut::default()
+        };
+
+        assert!(matches!(
+            super::sealed_rows(&plan, 7),
+            Err(crate::IndexError::CorruptTailPosting {
+                gen_id: 7,
+                script_id: 91
+            })
+        ));
+    }
+
+    type SavedPosting = (Vec<u8>, Vec<u8>);
+
+    #[expect(clippy::expect_used)]
+    fn damage_one_posting<S: bitcoin_rs_storage::KvStore>(store: &S) -> (SavedPosting, u32) {
+        use bitcoin_rs_storage::ColumnFamily;
+
+        let snapshot = store.snapshot().expect("snapshot");
+        let mut postings = snapshot
+            .iter_prefix(ColumnFamily::ScriptPost, &0_u64.to_be_bytes())
+            .expect("script post rows");
+        let row = postings.next().expect("first posting").expect("row");
+        let (_, script_id, _) = decode_script_post_key(&row.0).expect("posting key");
+        let other = postings
+            .next()
+            .expect("valid sibling posting")
+            .expect("sibling");
+        assert_ne!(row.0, other.0);
+        drop(postings);
+        drop(snapshot);
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::ScriptPost, &row.0, &[0x80]);
+        store.write_durable(batch).expect("write corrupted row");
+        (row, script_id)
+    }
+
+    #[expect(clippy::expect_used)]
+    fn restore_posting<S: bitcoin_rs_storage::KvStore>(store: &S, (key, value): &SavedPosting) {
+        use bitcoin_rs_storage::ColumnFamily;
+
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::ScriptPost, key, value);
+        store.write_durable(batch).expect("restore script posting");
+    }
+
+    #[expect(clippy::expect_used)]
+    fn descriptors_and_watermarks<S: bitcoin_rs_storage::KvStore>(
+        store: &S,
+    ) -> Vec<(
+        crate::IndexCapability,
+        Option<Vec<u8>>,
+        Option<crate::IndexWatermark>,
+    )> {
+        use bitcoin_rs_storage::ColumnFamily;
+
+        let snapshot = store.snapshot().expect("snapshot");
+        crate::IndexCapability::ALL
+            .into_iter()
+            .map(|capability| {
+                (
+                    capability,
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, &super::meta_gen_key(capability))
+                        .expect("descriptor"),
+                    crate::IndexWatermark::read_from_snapshot(snapshot.as_ref(), capability)
+                        .expect("watermark"),
+                )
+            })
+            .collect()
+    }
+
+    #[expect(clippy::expect_used)]
+    fn assert_sealed_history_matches_bulk<S: bitcoin_rs_storage::KvStore>(
+        store: &S,
+        blocks: &[bitcoin_rs_storage::CommittedBlock],
+    ) {
+        use super::bulk_builder::BulkSegmentBuilder;
+        use super::read::SegmentSnapshot;
+        use bitcoin_rs_storage::KvStore as _;
+
+        let bulk_dir = tempfile::tempdir().expect("bulk dir");
+        let bulk_scratch = tempfile::tempdir().expect("bulk scratch");
+        let bulk = bitcoin_rs_storage::RocksDbStore::open(bulk_dir.path()).expect("bulk store");
+        let builder = BulkSegmentBuilder::new(
+            std::sync::Arc::new(bitcoin_rs_storage::budget::UnboundedBudget),
+            None,
+            bulk_scratch.path().to_path_buf(),
+        );
+        let coverage = builder
+            .build_and_ingest(&bulk, 1, blocks)
+            .expect("bulk build");
+        let next_ordinal = blocks
+            .iter()
+            .map(|block| u32::try_from(block.txs.len()).expect("tx count"))
+            .sum();
+        super::publish_sealed(
+            &bulk,
+            1,
+            coverage,
+            next_ordinal,
+            crate::IndexCapabilities::HISTORICAL,
+        )
+        .expect("publish bulk");
+        let live_view =
+            SegmentSnapshot::open(store.snapshot().expect("live snapshot")).expect("live view");
+        let bulk_view =
+            SegmentSnapshot::open(bulk.snapshot().expect("bulk snapshot")).expect("bulk view");
+        for script in [0x51, 0x52] {
+            let hash = crate::ScriptHash::from_script_bytes(&[script]);
+            let live_history = live_view
+                .history_answer_for_test(hash)
+                .expect("live history");
+            assert!(
+                !live_history.is_empty(),
+                "the shared script has history occurrences"
+            );
+            assert_eq!(
+                live_history,
+                bulk_view
+                    .history_answer_for_test(hash)
+                    .expect("bulk history"),
+                "the restored seal equals the bulk build"
+            );
+        }
+    }
+
+    // PRJ-05
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn seal_tail_generation_refuses_an_incomplete_tail_posting_and_keeps_the_tail() {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore as _};
+
+        let mut blocks = shared_script_blocks(3);
+        for block in &mut blocks {
+            block.txs[1].outputs[0].script =
+                bitcoin_rs_storage::FactsScript::copy_from_slice(&[0x52]);
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store =
+            std::sync::Arc::new(bitcoin_rs_storage::RocksDbStore::open(dir.path()).expect("store"));
+        let mut writer = crate::IndexWriter::open(std::sync::Arc::clone(&store), 1)
+            .expect("writer")
+            .with_seal_scratch(scratch.path().to_path_buf());
+        for block in &blocks {
+            commit_from_facts(&mut writer, crate::IndexCapabilities::ALL, block).expect("commit");
+        }
+        let (row, script_id) = damage_one_posting(store.as_ref());
+        let before = descriptors_and_watermarks(store.as_ref());
+        assert!(
+            before
+                .iter()
+                .any(|(_, descriptor, watermark)| descriptor.is_some() || watermark.is_some()),
+            "the fixture carries descriptors or watermarks"
+        );
+
+        let result = super::seal_tail_generation(
+            store.as_ref(),
+            1,
+            2,
+            crate::IndexCapabilities::ALL,
+            scratch.path(),
+        );
+        assert!(result.as_ref().is_err_and(|error| {
+            let diagnostic = error.to_string();
+            diagnostic.contains("cannot seal generation 1:")
+                && diagnostic.contains(&format!("tail script {script_id}"))
+        }));
+        assert!(matches!(
+            result,
+            Err(crate::IndexError::CorruptTailPosting {
+                gen_id: 1,
+                script_id: failed
+            }) if failed == script_id
+        ));
+        let snapshot = store.snapshot().expect("snapshot");
+        assert!(
+            snapshot
+                .get(ColumnFamily::IdxMeta, super::SEAL_STAGING_KEY)
+                .expect("read staging marker")
+                .is_none(),
+            "the refused seal writes no staging marker"
+        );
+        assert_eq!(
+            super::tail::next_gen_id(snapshot.as_ref()).expect("next id"),
+            1
+        );
+        assert!(
+            super::sealed_generations(snapshot.as_ref(), crate::IndexCapability::ScriptHistory)
+                .expect("sealed generations")
+                .is_empty()
+        );
+        assert_eq!(
+            snapshot
+                .get(ColumnFamily::ScriptPost, &row.0)
+                .expect("read corrupted row"),
+            Some(vec![0x80_u8])
+        );
+        drop(snapshot);
+        assert_eq!(
+            descriptors_and_watermarks(store.as_ref()),
+            before,
+            "descriptors and watermarks are unchanged"
+        );
+
+        restore_posting(store.as_ref(), &row);
+        super::seal_tail_generation(
+            store.as_ref(),
+            1,
+            2,
+            crate::IndexCapabilities::ALL,
+            scratch.path(),
+        )
+        .expect("seal restored tail");
+        assert_sealed_history_matches_bulk(store.as_ref(), &blocks);
+    }
+
+    // PRJ-05
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn warm_seal_refuses_an_incomplete_tail_posting_and_keeps_the_state() {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore as _};
+
+        let mut blocks = shared_script_blocks(3);
+        for block in &mut blocks {
+            block.txs[1].outputs[0].script =
+                bitcoin_rs_storage::FactsScript::copy_from_slice(&[0x52]);
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store =
+            std::sync::Arc::new(bitcoin_rs_storage::RocksDbStore::open(dir.path()).expect("store"));
+        let mut writer = crate::IndexWriter::open(std::sync::Arc::clone(&store), 1)
+            .expect("writer")
+            .with_seal_scratch(scratch.path().to_path_buf());
+        for block in &blocks {
+            commit_from_facts(&mut writer, crate::IndexCapabilities::ALL, block).expect("commit");
+        }
+        let mut state = tail_state(store.as_ref());
+        let (row, script_id) = damage_one_posting(store.as_ref());
+        let before = descriptors_and_watermarks(store.as_ref());
+        assert!(
+            before
+                .iter()
+                .any(|(_, descriptor, watermark)| descriptor.is_some() || watermark.is_some()),
+            "the fixture carries descriptors or watermarks"
+        );
+        let (next_gen_id, next_ordinal) = (state.next_gen_id, state.next_ordinal);
+        assert_eq!(next_gen_id, 1);
+        assert!(state.sealed.is_empty());
+
+        let snapshot = store.snapshot().expect("snapshot");
+        let mut batch = store.new_batch();
+        let result = super::stage_warm_seal(
+            snapshot.as_ref(),
+            &mut batch,
+            &mut state,
+            2,
+            crate::IndexCapabilities::SCRIPT_HISTORY,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::IndexError::CorruptTailPosting {
+                gen_id: 1,
+                script_id: failed
+            }) if failed == script_id
+        ));
+        assert_eq!(state.next_gen_id, next_gen_id);
+        assert_eq!(state.next_ordinal, next_ordinal);
+        assert!(state.sealed.is_empty());
+        assert!(
+            super::sealed_generations(snapshot.as_ref(), crate::IndexCapability::ScriptHistory)
+                .expect("sealed generations")
+                .is_empty()
+        );
+        assert_eq!(
+            snapshot
+                .get(ColumnFamily::ScriptPost, &row.0)
+                .expect("read corrupted row"),
+            Some(vec![0x80_u8])
+        );
+        drop(snapshot);
+        drop(batch);
+        assert_eq!(
+            descriptors_and_watermarks(store.as_ref()),
+            before,
+            "descriptors and watermarks are unchanged"
+        );
+
+        restore_posting(store.as_ref(), &row);
+        let snapshot = store.snapshot().expect("snapshot");
+        let mut batch = store.new_batch();
+        super::stage_warm_seal(
+            snapshot.as_ref(),
+            &mut batch,
+            &mut state,
+            2,
+            crate::IndexCapabilities::SCRIPT_HISTORY,
+        )
+        .expect("warm seal");
+        store.write_durable(batch).expect("write warm seal");
+        assert_eq!(state.next_gen_id, 2);
+        assert_eq!(state.sealed.len(), 1);
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(
+            super::sealed_generations(snapshot.as_ref(), crate::IndexCapability::ScriptHistory)
+                .expect("sealed generations")
+                .len(),
+            1
+        );
+        drop(snapshot);
+        assert_sealed_history_matches_bulk(store.as_ref(), &blocks);
     }
 
     // PRJ-08, IDX-12
@@ -2430,6 +2778,105 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn index_writer_open_refuses_invalid_seal_markers_across_reopen_without_mutating_tail()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+        use std::sync::Arc;
+
+        type CfRows = Vec<(Vec<u8>, Vec<u8>)>;
+        type StoreDump = Vec<(ColumnFamily, CfRows)>;
+
+        fn dump_store(store: &RocksDbStore) -> Result<StoreDump, crate::portable::TestError> {
+            let cfs = [
+                ColumnFamily::UtxoMeta,
+                ColumnFamily::IdxMeta,
+                ColumnFamily::TxDir,
+                ColumnFamily::ScriptDict,
+                ColumnFamily::ScriptPost,
+                ColumnFamily::SpendDir,
+                ColumnFamily::ScriptStats,
+                ColumnFamily::Filters,
+                ColumnFamily::ScriptLive,
+            ];
+            let snapshot = store.snapshot()?;
+            let mut out = Vec::with_capacity(cfs.len());
+            for cf in cfs {
+                let rows = snapshot
+                    .iter_prefix(cf, &[])?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push((cf, rows));
+            }
+            Ok(out)
+        }
+
+        let cov = super::Coverage::new(0, 0, [7; 32]);
+        let gen0_marker =
+            super::seal_marker_value(0, &cov, crate::IndexCapabilities::ALL, 1).to_vec();
+        let gen1_marker =
+            super::seal_marker_value(1, &cov, crate::IndexCapabilities::ALL, 1).to_vec();
+        type SealCase = (&'static str, Option<Vec<u8>>, Option<Vec<u8>>);
+        let cases: [SealCase; 4] = [
+            ("gen0_staging_only", Some(gen0_marker.clone()), None),
+            (
+                "gen0_matching_pair",
+                Some(gen0_marker.clone()),
+                Some(gen0_marker),
+            ),
+            ("truncated_staging", Some(b"short".to_vec()), None),
+            ("orphan_committed", None, Some(gen1_marker)),
+        ];
+
+        let block = dense_block(0, [0; 32], 2);
+        for (label, staging, committed) in cases {
+            let dir = tempfile::tempdir()?;
+            {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+                commit_from_facts(&mut writer, crate::IndexCapabilities::ALL, &block)?;
+                let mut batch = store.new_batch();
+                if let Some(bytes) = &staging {
+                    batch.put(ColumnFamily::IdxMeta, super::SEAL_STAGING_KEY, bytes);
+                }
+                if let Some(bytes) = &committed {
+                    batch.put(ColumnFamily::IdxMeta, super::SEAL_COMMITTED_KEY, bytes);
+                }
+                store.write_durable(batch)?;
+            }
+
+            let before = {
+                let store = RocksDbStore::open(dir.path())?;
+                let dump = dump_store(&store)?;
+                let tx_rows = store
+                    .snapshot()?
+                    .iter_prefix(ColumnFamily::TxDir, &0u64.to_be_bytes())?
+                    .count();
+                assert!(
+                    tx_rows > 0,
+                    "{label}: live generation-0 tail rows must exist"
+                );
+                dump
+            };
+
+            for attempt in [1_u8, 2_u8] {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                assert!(
+                    matches!(
+                        crate::IndexWriter::open(Arc::clone(&store), 1),
+                        Err(crate::IndexError::InvalidSealMarker)
+                    ),
+                    "{label}: reopen attempt {attempt} must fail with InvalidSealMarker"
+                );
+                assert_eq!(
+                    dump_store(store.as_ref())?,
+                    before,
+                    "{label}: reopen attempt {attempt} must leave store rows unchanged"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 use crate::{IndexCapabilities, IndexCapability};
@@ -2738,11 +3185,14 @@ fn seal_marker_value(
 }
 
 fn decode_seal_marker(bytes: &[u8]) -> Option<(u64, Coverage, IndexCapabilities, u32)> {
-    if bytes.len() < SEAL_MARKER_LEN {
+    if bytes.len() != SEAL_MARKER_LEN {
         return None;
     }
     let gen_id = u64::from_le_bytes(bytes[..8].try_into().ok()?);
     let coverage = Coverage::from_bytes(&bytes[8..48])?;
+    if gen_id == 0 || coverage.first_height > coverage.last_height {
+        return None;
+    }
     let capabilities = IndexCapabilities::from_mask(bytes[48]).ok()?;
     let next_ordinal = u32::from_le_bytes(bytes[49..53].try_into().ok()?);
     Some((gen_id, coverage, capabilities, next_ordinal))
@@ -2920,7 +3370,7 @@ fn rekey_generation(key: &[u8], gen_id: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
+fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> Result<SealedRows, crate::IndexError> {
     let mut out = SealedRows {
         tx_dir: Vec::new(),
         spend_dir: Vec::new(),
@@ -2954,7 +3404,12 @@ fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
                 if let Some((_, old_id, _)) = format::decode_script_post_key(key)
                     && let Some(&slot) = positions.get(&old_id)
                 {
-                    format::append_tail_postings(value, &mut posts[slot]);
+                    format::append_tail_postings(value, &mut posts[slot]).ok_or(
+                        crate::IndexError::CorruptTailPosting {
+                            gen_id,
+                            script_id: old_id,
+                        },
+                    )?;
                 }
             }
             (_, Some(rows)) => {
@@ -3004,7 +3459,7 @@ fn sealed_rows(plan: &tail::PrefixCut, gen_id: u64) -> SealedRows {
         }
         out.post[first_chunk..].reverse();
     }
-    out
+    Ok(out)
 }
 
 // PRJ-03, PRJ-05, PRJ-09, REO-04
@@ -3099,7 +3554,7 @@ fn ingest_cut<S: bitcoin_rs_storage::KvStore>(
     scratch: &std::path::Path,
 ) -> Result<(), crate::IndexError> {
     let coverage = Coverage::new(plan.first, plan.cut, plan.cut_hash);
-    let mut rows = sealed_rows(&plan, gen_id);
+    let mut rows = sealed_rows(&plan, gen_id)?;
     for list in [&mut rows.tx_dir, &mut rows.spend_dir, &mut rows.filters] {
         list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
@@ -3218,7 +3673,7 @@ pub(crate) fn stage_warm_seal(
     let plan = tail::plan_prefix_cut(snapshot, cut, Some(state))?;
     let owners = seal_owners(snapshot, &plan, capabilities)?;
     let coverage = Coverage::new(plan.first, plan.cut, plan.cut_hash);
-    let rows = sealed_rows(&plan, gen_id);
+    let rows = sealed_rows(&plan, gen_id)?;
     seal_fault(SealFault::AfterStaging)?;
     for (family, records) in [
         (ColumnFamily::TxDir, rows.tx_dir),
@@ -3378,49 +3833,58 @@ fn remove_seal_markers<S: bitcoin_rs_storage::KvStore>(store: &S) -> Result<(), 
 /// tombstoned retirement. A seal staged without its committed marker rolls
 /// back to the intact tail; once the committed marker exists the sealed
 /// rows win and the tail clears, descriptors publish, and markers remove.
+/// The staging/committed marker pair is validated before any mutation:
+/// only no markers, a staging marker alone, or a matching committed pair
+/// are accepted. Any other state (short, overlong or undecodable marker,
+/// orphan committed marker, mismatched pair) returns
+/// `InvalidSealMarker` with the store untouched.
 // PRJ-05, REO-04
 pub fn recover_segments<S: bitcoin_rs_storage::KvStore>(
     store: &S,
 ) -> Result<(), crate::IndexError> {
     let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-    let staging = snapshot
-        .get(bitcoin_rs_storage::ColumnFamily::IdxMeta, SEAL_STAGING_KEY)?
-        .filter(|bytes| bytes.len() >= SEAL_MARKER_LEN);
-    let committed = snapshot
-        .get(
-            bitcoin_rs_storage::ColumnFamily::IdxMeta,
-            SEAL_COMMITTED_KEY,
-        )?
-        .filter(|bytes| bytes.len() >= SEAL_MARKER_LEN);
+    let staging = snapshot.get(bitcoin_rs_storage::ColumnFamily::IdxMeta, SEAL_STAGING_KEY)?;
+    let committed = snapshot.get(
+        bitcoin_rs_storage::ColumnFamily::IdxMeta,
+        SEAL_COMMITTED_KEY,
+    )?;
     drop(snapshot);
 
-    let staged = staging.as_deref().map_or_else(
-        || Err(crate::IndexError::InvalidSealMarker),
-        |bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker),
-    );
-    if let Some(bytes) = committed.as_deref() {
-        let (gen_id, coverage, capabilities, _next_ordinal) =
-            decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker)?;
-        let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-        let landed = snapshot
-            .get(
-                bitcoin_rs_storage::ColumnFamily::IdxMeta,
-                &tail::log_key(coverage.first_height),
-            )?
-            .is_none();
-        drop(snapshot);
-        if !landed {
+    let staged = staging
+        .as_deref()
+        .map(|bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker))
+        .transpose()?;
+    let committed = committed
+        .as_deref()
+        .map(|bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker))
+        .transpose()?;
+
+    match (staged, committed) {
+        (None, None) => {}
+        (Some(staged), None) => {
+            rollback_seal(store, staged.0)?;
+        }
+        (Some(staged), Some(committed)) if staged == committed => {
+            let gen_id = committed.0;
+            let coverage = committed.1;
+            let capabilities = committed.2;
             let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-            let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
+            let landed = snapshot
+                .get(
+                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                    &tail::log_key(coverage.first_height),
+                )?
+                .is_none();
             drop(snapshot);
-            commit_cut(store, &plan, gen_id, coverage, capabilities)?;
+            if !landed {
+                let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
+                let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
+                drop(snapshot);
+                commit_cut(store, &plan, gen_id, coverage, capabilities)?;
+            }
+            remove_seal_markers(store)?;
         }
-        remove_seal_markers(store)?;
-        if staged.is_err() {
-            return Err(crate::IndexError::InvalidSealMarker);
-        }
-    } else if let Ok((gen_id, _coverage, _capabilities, _next)) = staged {
-        rollback_seal(store, gen_id)?;
+        _ => return Err(crate::IndexError::InvalidSealMarker),
     }
     recover_retirements(store)
 }

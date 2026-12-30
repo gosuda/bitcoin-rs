@@ -7311,6 +7311,7 @@ mod portable_bundle {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use arc_swap::{ArcSwap, ArcSwapOption};
@@ -7581,10 +7582,14 @@ mod portable_bundle {
         trip: Option<Arc<LatchWriter>>,
         witness: Option<(PathBuf, Arc<AtomicBool>)>,
         loads: Option<Arc<BodyLoadCounter>>,
+        export_gate: Option<Arc<ExportGate>>,
     }
 
     impl SourceBodies {
         fn body(&self, height: u32, hash: BlockHash) -> Option<&[u8]> {
+            if let Some(gate) = &self.export_gate {
+                gate.wait_once();
+            }
             if let Some((path, seen)) = &self.witness {
                 if path.exists() {
                     seen.store(true, Ordering::Release);
@@ -7868,6 +7873,26 @@ mod portable_bundle {
         NoSource,
     }
 
+    struct ExportGate {
+        entered: mpsc::Sender<()>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ExportGate {
+        fn wait_once(&self) {
+            let release = self.release.lock().expect("export gate lock").take();
+            if let Some(release) = release
+                && self.entered.send(()).is_ok()
+            {
+                assert_ne!(
+                    release.recv_timeout(Duration::from_secs(30)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "export did not receive the release signal"
+                );
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Start {
         bundle: IndexBundleDirective,
@@ -7878,6 +7903,7 @@ mod portable_bundle {
         crash_after_bulk_import: bool,
         witness: Option<(PathBuf, Arc<AtomicBool>)>,
         body_loads: Option<Arc<BodyLoadCounter>>,
+        export_gate: Option<Arc<ExportGate>>,
     }
 
     struct Node {
@@ -7885,6 +7911,7 @@ mod portable_bundle {
         lifecycle: Arc<ArcSwap<DerivedIndexLifecycle>>,
         adapter: DerivedIndexQueryAdapter,
         probe: Arc<Probe>,
+        tip: Arc<ArcSwapOption<TipSnapshot>>,
         worker: Option<DerivedIndexWorker>,
     }
 
@@ -7970,16 +7997,18 @@ mod portable_bundle {
                     trip: start.cancel_on_body_read.then(|| Arc::clone(&shutdown)),
                     witness: start.witness,
                     loads: start.body_loads,
+                    export_gate: start.export_gate,
                 })),
             };
             let chain_events: Arc<dyn ChainCursorSource> = probe.clone();
             let index_ahead: Arc<dyn IndexAheadSink> = Arc::new(NoIndexAhead);
+            let tip_cell = Arc::new(ArcSwapOption::new(Some(Arc::clone(&fixture.tip))));
             let worker = DerivedIndexWorker::spawn_with_open(
                 Arc::clone(&runtime),
                 spec,
                 Arc::clone(&lifecycle),
                 Generation::new(epoch),
-                TipReader::new(Arc::new(ArcSwapOption::new(Some(Arc::clone(&fixture.tip))))),
+                TipReader::new(Arc::clone(&tip_cell)),
                 BlockTreeReader::new(Arc::clone(&fixture.tree)),
                 Some(body_store),
                 HistoryAccess::new(
@@ -7998,6 +8027,7 @@ mod portable_bundle {
                 lifecycle,
                 adapter,
                 probe,
+                tip: tip_cell,
                 worker: Some(worker),
             }
         }
@@ -8144,9 +8174,9 @@ mod portable_bundle {
         let mut files: Vec<_> = fs::read_dir(dir)
             .expect("list bundle directory")
             .map(|entry| {
-                let path = entry.expect("directory entry").path();
-                let bytes = fs::read(&path).expect("read bundle file");
-                (path, bytes)
+                let entry = entry.expect("directory entry");
+                let bytes = fs::read(entry.path()).expect("read bundle file");
+                (PathBuf::from(entry.file_name()), bytes)
             })
             .collect();
         files.sort();
@@ -8869,6 +8899,261 @@ mod portable_bundle {
             node.stop();
             assert_eq!(durable(&receiver), source_state, "{name}: backfill differs");
         }
+    }
+
+    const RECEIVER_ROOT: &str = "BITCOIN_RS_PAUSED_EXPORT_RECEIVER_ROOT";
+
+    fn same_transactions_on_sibling_tips() -> (ChainFixture, Arc<TipSnapshot>) {
+        let mut fixture = ChainFixture::new(5, 20);
+        let height = fixture.tip.height;
+        let body = &fixture.bodies[&(height, fixture.tip.hash.to_le_bytes())];
+        let mut sibling: bitcoin::Block =
+            bitcoin::consensus::deserialize(body).expect("decode captured tip");
+        sibling.header.time += 1;
+        while sibling
+            .header
+            .validate_pow(sibling.header.target())
+            .is_err()
+        {
+            sibling.header.nonce = sibling.header.nonce.wrapping_add(1);
+        }
+        let header = bitcoin_rs_consensus::primitives::deserialize(&serialize(&sibling.header))
+            .expect("decode sibling header");
+        let tip = {
+            let mut tree = fixture.tree.write();
+            let tip_id = tree
+                .insert_header(header, NodeStatus::HeaderValid)
+                .expect("sibling links to the same parent");
+            tree.record_applied_tx_count(
+                tip_id,
+                u64::try_from(sibling.txdata.len()).expect("transaction count fits u64"),
+            )
+            .expect("sibling node exists");
+            let node = tree.node(tip_id).expect("sibling tip");
+            Arc::new(TipSnapshot {
+                tip_id,
+                height: node.height,
+                chainwork: node.chainwork,
+                hash: node.hash,
+                chain_tx_count: node.chain_tx_count,
+            })
+        };
+        Arc::make_mut(&mut fixture.bodies)
+            .insert((height, tip.hash.to_le_bytes()), serialize(&sibling));
+        assert_eq!(fixture.tip.height, tip.height);
+        assert_ne!(fixture.tip.hash, tip.hash);
+        (fixture, tip)
+    }
+
+    fn run_independent_bundle_receiver(root: &Path) {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "portable_bundle::branch_switch_during_paused_export_never_publishes_a_mixed_bundle",
+            ])
+            .env(RECEIVER_ROOT, root)
+            .spawn()
+            .expect("start independent bundle receiver");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll bundle receiver") {
+                assert!(
+                    status.success(),
+                    "independent receiver exited with {status}"
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("stop timed-out receiver");
+                child.wait().expect("reap timed-out receiver");
+                panic!("independent bundle receiver timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn restore_captured_bundle(root: &Path, mut fixture: ChainFixture, sibling: Arc<TipSnapshot>) {
+        use bitcoin_rs_index::{RetryReason, TxQueryError, TxUnavailableCause};
+
+        let bundle = root.join("bundle");
+        let original = Arc::clone(&fixture.tip);
+        for (name, tip, bodies) in [
+            ("changed-branch", sibling, Bodies::All),
+            ("missing-body", Arc::clone(&original), Bodies::Hidden(3)),
+        ] {
+            fixture.tip = tip;
+            let receiver = root.join(format!("receiver-{name}"));
+            let loads = Arc::new(BodyLoadCounter::default());
+            let node = Node::start(
+                &fixture,
+                &receiver,
+                Start {
+                    bundle: restore(&bundle),
+                    bodies,
+                    body_loads: Some(Arc::clone(&loads)),
+                    ..Start::default()
+                },
+            );
+            node.wait_reconciling();
+            assert!(
+                !node.adapter.index_info().expect("receiver status").synced,
+                "{name}"
+            );
+            let probe_height = if let Bodies::Hidden(height) = bodies {
+                assert!(
+                    loads
+                        .per_height
+                        .lock()
+                        .expect("body loads")
+                        .contains_key(&height),
+                    "restore never requested the missing body"
+                );
+                height
+            } else {
+                assert_eq!(
+                    loads.total.load(Ordering::SeqCst),
+                    0,
+                    "off-chain base passed identity validation and reached locator checks"
+                );
+                original.height
+            };
+            let (txid, _) = fixture
+                .txids
+                .iter()
+                .find(|(_, height)| *height == probe_height)
+                .expect("transaction in the affected block");
+            let answer = node.adapter.transaction_block(txid);
+            assert!(
+                matches!(
+                    &answer,
+                    Err(TxQueryError::Unavailable(
+                        TxUnavailableCause::CapabilityUnpublished(IndexCapability::TxLookup)
+                    )) | Err(TxQueryError::Retry(RetryReason::PendingCapabilityCoverage(
+                        IndexCapability::TxLookup
+                    )))
+                ),
+                "{name}: expected unpublished tx lookup at {probe_height}, got {answer:?}"
+            );
+            node.stop();
+            assert_eq!(
+                durable(&receiver),
+                Durable {
+                    tx_confirmed: Vec::new(),
+                    headers: Vec::new(),
+                    watermark: None,
+                    floor: None,
+                },
+                "{name}: rejected restore published partial state"
+            );
+        }
+
+        fixture.tip = original;
+        let receiver = root.join("receiver-compatible");
+        let node = Node::start(
+            &fixture,
+            &receiver,
+            Start {
+                bundle: restore(&bundle),
+                ..Start::default()
+            },
+        );
+        node.wait_synced(fixture.tip.height);
+        for (txid, height) in &fixture.txids {
+            let (tx, block) = node
+                .adapter
+                .transaction_block(txid)
+                .expect("restored lookup")
+                .expect("restored transaction");
+            assert_eq!(tx.txid(), *txid);
+            assert_eq!(block.height, *height);
+            assert_eq!(
+                block.hash,
+                fixture.block_hashes[usize::try_from(*height).expect("fixture height fits usize")]
+            );
+        }
+        node.stop();
+    }
+
+    // IDX-11
+    #[test]
+    fn branch_switch_during_paused_export_never_publishes_a_mixed_bundle() {
+        let (fixture_a, tip_b) = same_transactions_on_sibling_tips();
+        if let Some(root) = std::env::var_os(RECEIVER_ROOT) {
+            return restore_captured_bundle(Path::new(&root), fixture_a, tip_b);
+        }
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = root.path().join("source");
+        let source_state = backfilled_source(&fixture_a, &source);
+        let reference = root.path().join("bundle-reference");
+        exported_bundle(&fixture_a, &source, &reference);
+        let reference_files = read_dir_files(&reference);
+        let bundle = root.path().join("bundle");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(ExportGate {
+            entered: entered_tx,
+            release: Mutex::new(Some(release_rx)),
+        });
+        let node = Node::start(
+            &fixture_a,
+            &source,
+            Start {
+                bundle: export(&bundle),
+                backfill: true,
+                export_gate: Some(gate),
+                ..Start::default()
+            },
+        );
+        let resume_export = release_tx;
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("export captured its base and reached the first body resolve");
+        assert!(bundle.join(ARTIFACT).is_file());
+        assert!(
+            !bundle.join(MANIFEST).exists(),
+            "manifest published before export completed"
+        );
+        node.tip.store(Some(tip_b));
+        resume_export
+            .send(())
+            .expect("export still paused during the branch switch");
+        node.wait_reconciling();
+        node.stop();
+        assert!(
+            bundle.join(MANIFEST).is_file() && bundle.join(ARTIFACT).is_file(),
+            "paused export published no complete bundle"
+        );
+        assert_eq!(
+            read_dir_files(&bundle),
+            reference_files,
+            "branch switch during paused export changed the captured bundle"
+        );
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            base: Base,
+        }
+        #[derive(serde::Deserialize)]
+        struct Base {
+            height: u32,
+            hash: String,
+        }
+        let manifest: Manifest =
+            sonic_rs::from_slice(&fs::read(bundle.join(MANIFEST)).expect("read manifest"))
+                .expect("decode declared base");
+        assert_eq!(manifest.base.height, fixture_a.tip.height);
+        assert_eq!(manifest.base.hash, fixture_a.tip.hash.to_string_be());
+
+        run_independent_bundle_receiver(root.path());
+        assert_eq!(
+            durable(&root.path().join("receiver-compatible")),
+            source_state,
+            "independent restore differs from backfill at the captured base"
+        );
+        assert_eq!(
+            read_dir_files(&bundle),
+            reference_files,
+            "restore mutated the bundle"
+        );
     }
 
     #[test]
@@ -12025,6 +12310,462 @@ mod segment_recovery {
                 .get(ColumnFamily::IdxMeta, b"seal/staging")?
                 .is_none()
         );
+        Ok(())
+    }
+
+    const STAGING_KEY: &[u8] = b"seal/staging";
+    const COMMITTED_KEY: &[u8] = b"seal/committed";
+
+    type StoredRow = (ColumnFamily, Vec<u8>, Vec<u8>);
+
+    fn store_dump(store: &RocksDbStore) -> Result<Vec<StoredRow>, TestError> {
+        let snapshot = store.snapshot()?;
+        let mut rows = Vec::new();
+        for &cf in ColumnFamily::ALL {
+            for item in snapshot.iter_prefix(cf, b"")? {
+                let (key, value) = item?;
+                rows.push((cf, key, value));
+            }
+        }
+        Ok(rows)
+    }
+
+    fn reopen_store(dir: &TempDir, store: RocksDbStore) -> Result<RocksDbStore, TestError> {
+        drop(store);
+        Ok(RocksDbStore::open(dir.path())?)
+    }
+
+    fn interrupted_seal_store(fault: SealFault) -> Result<(TempDir, RocksDbStore), TestError> {
+        let blocks = one_spend_generation();
+        let (dir, store) = tail_only_store(&blocks)?;
+        arm_seal_fault(Some(fault));
+        let sealed = seal_tail_generation(&store, 1, 1, IndexCapabilities::ALL, tempdir()?.path());
+        arm_seal_fault(None);
+        assert!(sealed.is_err(), "injected fault must abort the seal");
+        Ok((dir, store))
+    }
+
+    fn required_marker(store: &RocksDbStore, key: &[u8]) -> Result<Vec<u8>, TestError> {
+        let marker = store
+            .snapshot()?
+            .get(ColumnFamily::IdxMeta, key)?
+            .ok_or("seal marker must exist")?;
+        assert_eq!(marker.len(), 53, "seal marker must be exactly 53 bytes");
+        Ok(marker)
+    }
+
+    fn put_marker(store: &RocksDbStore, key: &[u8], value: &[u8]) -> Result<(), TestError> {
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::IdxMeta, key, value);
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    fn delete_marker(store: &RocksDbStore, key: &[u8]) -> Result<(), TestError> {
+        let mut batch = store.new_batch();
+        batch.delete(ColumnFamily::IdxMeta, key);
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn no_seal_markers_reopen_twice_without_changes() -> Result<(), TestError> {
+        let blocks = one_spend_generation();
+        let (dir, store) = tail_only_store(&blocks)?;
+        {
+            let snapshot = store.snapshot()?;
+            assert!(
+                snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_none(),
+                "staging marker must be absent from a tail-only store"
+            );
+            assert!(
+                snapshot
+                    .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                    .is_none(),
+                "committed marker must be absent from a tail-only store"
+            );
+        }
+        let before = store_dump(&store)?;
+        let store = reopen_store(&dir, store)?;
+        recover_segments(&store)?;
+        assert_eq!(
+            store_dump(&store)?,
+            before,
+            "first recovery changed stored rows"
+        );
+        let store = reopen_store(&dir, store)?;
+        assert_eq!(
+            store_dump(&store)?,
+            before,
+            "stored rows changed across reopen"
+        );
+        recover_segments(&store)?;
+        assert_eq!(
+            store_dump(&store)?,
+            before,
+            "reopening with no seal markers must not change stored rows"
+        );
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn staging_alone_rolls_back_and_second_reopen_is_noop() -> Result<(), TestError> {
+        for fault in [SealFault::AfterStaging, SealFault::AfterIngest] {
+            let (dir, store) = interrupted_seal_store(fault)?;
+            {
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_some(),
+                    "staging marker must be present before recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                        .is_none(),
+                    "committed marker must be absent before recovery"
+                );
+            }
+            let store = reopen_store(&dir, store)?;
+            recover_segments(&store)?;
+            for cf in SEGMENT_CFS {
+                assert_eq!(
+                    family_rows(&store, cf, &gen_prefix())?,
+                    0,
+                    "{cf:?} gen rows must roll back"
+                );
+                assert!(
+                    family_rows(&store, cf, &tail_prefix())? > 0,
+                    "{cf:?} tail rows must survive the rollback"
+                );
+            }
+            {
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_none(),
+                    "staging marker must clear during recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                        .is_none(),
+                    "committed marker must stay absent after recovery"
+                );
+            }
+            let before = store_dump(&store)?;
+            let store = reopen_store(&dir, store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "staging rollback must persist before the next recovery"
+            );
+            recover_segments(&store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "a second reopen after staging rollback must not change stored rows"
+            );
+        }
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn matching_committed_pair_completes_and_second_reopen_is_noop() -> Result<(), TestError> {
+        for fault in [SealFault::AfterCommitted, SealFault::AfterPublish] {
+            let (dir, store) = interrupted_seal_store(fault)?;
+            let staging = required_marker(&store, STAGING_KEY)?;
+            let committed = required_marker(&store, COMMITTED_KEY)?;
+            assert_eq!(
+                staging, committed,
+                "staging and committed markers must match before recovery"
+            );
+            let store = reopen_store(&dir, store)?;
+            recover_segments(&store)?;
+            for cf in SEGMENT_CFS {
+                assert_eq!(
+                    family_rows(&store, cf, &tail_prefix())?,
+                    0,
+                    "{cf:?} tail must clear on completion"
+                );
+                assert!(
+                    family_rows(&store, cf, &gen_prefix())? > 0,
+                    "{cf:?} gen rows must publish on completion"
+                );
+            }
+            {
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot.get(ColumnFamily::IdxMeta, STAGING_KEY)?.is_none(),
+                    "staging marker must clear during recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, COMMITTED_KEY)?
+                        .is_none(),
+                    "committed marker must clear during recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(
+                            ColumnFamily::IdxMeta,
+                            &meta_gen_key(IndexCapability::TxLookup)
+                        )?
+                        .is_some(),
+                    "TxLookup descriptor must publish on completion"
+                );
+            }
+            let before = store_dump(&store)?;
+            let store = reopen_store(&dir, store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "committed publication must persist before the next recovery"
+            );
+            recover_segments(&store)?;
+            assert_eq!(
+                store_dump(&store)?,
+                before,
+                "a second reopen after committed completion must not change stored rows"
+            );
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum BadSealMarker {
+        ShortStagingAlone,
+        ShortCommittedAlone,
+        ShortStagingWithValidCommitted,
+        OverlongStagingAlone,
+        OverlongCommittedPair,
+        InvalidMaskStagingAlone,
+        InvalidMaskPair,
+        InvertedCoverageStagingAlone,
+        ZeroGenerationStagingAlone,
+        ZeroGenerationPair,
+        OrphanCommitted,
+        MismatchedGeneration,
+        MismatchedCoverageFirstHeight,
+        MismatchedCoverageLastHeight,
+        MismatchedCoverageHash,
+        MismatchedOwnerMask,
+        MismatchedNextOrdinal,
+    }
+
+    fn tamper_seal_markers(store: &RocksDbStore, case: BadSealMarker) -> Result<(), TestError> {
+        match case {
+            BadSealMarker::ShortStagingAlone | BadSealMarker::ShortStagingWithValidCommitted => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging.truncate(10);
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::ShortCommittedAlone => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed.truncate(10);
+                put_marker(store, COMMITTED_KEY, &committed)?;
+                delete_marker(store, STAGING_KEY)?;
+            }
+            BadSealMarker::OverlongStagingAlone => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging.push(0);
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::OverlongCommittedPair => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging.push(0);
+                put_marker(store, STAGING_KEY, &staging)?;
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed.push(0);
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::InvalidMaskStagingAlone => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[48] = 0;
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::InvalidMaskPair => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[48] = 0;
+                put_marker(store, STAGING_KEY, &staging)?;
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[48] = 0;
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::InvertedCoverageStagingAlone => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[8..12].copy_from_slice(&2u32.to_le_bytes());
+                put_marker(store, STAGING_KEY, &staging)?;
+            }
+            BadSealMarker::ZeroGenerationStagingAlone | BadSealMarker::ZeroGenerationPair => {
+                let mut staging = required_marker(store, STAGING_KEY)?;
+                staging[..8].fill(0);
+                put_marker(store, STAGING_KEY, &staging)?;
+                if matches!(case, BadSealMarker::ZeroGenerationPair) {
+                    put_marker(store, COMMITTED_KEY, &staging)?;
+                }
+            }
+            BadSealMarker::OrphanCommitted => {
+                delete_marker(store, STAGING_KEY)?;
+            }
+            BadSealMarker::MismatchedGeneration => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[0..8].copy_from_slice(&2u64.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedCoverageFirstHeight => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[8..12].copy_from_slice(&0u32.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedCoverageLastHeight => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[12..16].copy_from_slice(&2u32.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedCoverageHash => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[16] ^= 0xFF;
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedOwnerMask => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                committed[48] = 0b0001;
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+            BadSealMarker::MismatchedNextOrdinal => {
+                let mut committed = required_marker(store, COMMITTED_KEY)?;
+                let mut next_ordinal_raw = [0u8; 4];
+                next_ordinal_raw.copy_from_slice(&committed[49..53]);
+                let next_ordinal = u32::from_le_bytes(next_ordinal_raw) + 1;
+                committed[49..53].copy_from_slice(&next_ordinal.to_le_bytes());
+                put_marker(store, COMMITTED_KEY, &committed)?;
+            }
+        }
+        Ok(())
+    }
+
+    // PRJ-05, REO-04
+    #[test]
+    fn invalid_seal_markers_refuse_twice_without_mutation() -> Result<(), TestError> {
+        use bitcoin_rs_index::IndexWriter;
+
+        let cases = [
+            (
+                "ShortStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::ShortStagingAlone,
+            ),
+            (
+                "ShortCommittedAlone",
+                SealFault::AfterCommitted,
+                BadSealMarker::ShortCommittedAlone,
+            ),
+            (
+                "ShortStagingWithValidCommitted",
+                SealFault::AfterCommitted,
+                BadSealMarker::ShortStagingWithValidCommitted,
+            ),
+            (
+                "OverlongStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::OverlongStagingAlone,
+            ),
+            (
+                "OverlongCommittedPair",
+                SealFault::AfterCommitted,
+                BadSealMarker::OverlongCommittedPair,
+            ),
+            (
+                "InvalidMaskStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::InvalidMaskStagingAlone,
+            ),
+            (
+                "InvalidMaskPair",
+                SealFault::AfterCommitted,
+                BadSealMarker::InvalidMaskPair,
+            ),
+            (
+                "InvertedCoverageStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::InvertedCoverageStagingAlone,
+            ),
+            (
+                "ZeroGenerationStagingAlone",
+                SealFault::AfterStaging,
+                BadSealMarker::ZeroGenerationStagingAlone,
+            ),
+            (
+                "ZeroGenerationPair",
+                SealFault::AfterCommitted,
+                BadSealMarker::ZeroGenerationPair,
+            ),
+            (
+                "OrphanCommitted",
+                SealFault::AfterCommitted,
+                BadSealMarker::OrphanCommitted,
+            ),
+            (
+                "MismatchedGeneration",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedGeneration,
+            ),
+            (
+                "MismatchedCoverageFirstHeight",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedCoverageFirstHeight,
+            ),
+            (
+                "MismatchedCoverageLastHeight",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedCoverageLastHeight,
+            ),
+            (
+                "MismatchedCoverageHash",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedCoverageHash,
+            ),
+            (
+                "MismatchedOwnerMask",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedOwnerMask,
+            ),
+            (
+                "MismatchedNextOrdinal",
+                SealFault::AfterCommitted,
+                BadSealMarker::MismatchedNextOrdinal,
+            ),
+        ];
+        for (label, fault, case) in cases {
+            let (dir, store) = interrupted_seal_store(fault)?;
+            let mut batch = store.new_batch();
+            batch.put(
+                ColumnFamily::UtxoMeta,
+                bitcoin_rs_index::types::INDEX_FORMAT_VERSION_KEY,
+                &bitcoin_rs_index::types::INDEX_FORMAT_VERSION_VALUE,
+            );
+            store.write_durable(batch)?;
+            tamper_seal_markers(&store, case)?;
+            let before = store_dump(&store)?;
+            drop(store);
+            for attempt in 1..=2 {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                assert!(
+                    matches!(
+                        IndexWriter::open(Arc::clone(&store), 1),
+                        Err(bitcoin_rs_index::IndexError::InvalidSealMarker)
+                    ),
+                    "{label}: startup {attempt} must refuse the invalid seal marker"
+                );
+                assert_eq!(
+                    store_dump(store.as_ref())?,
+                    before,
+                    "{label}: refused startup {attempt} must not mutate the store"
+                );
+            }
+        }
         Ok(())
     }
 

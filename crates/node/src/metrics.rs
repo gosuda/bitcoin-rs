@@ -265,7 +265,7 @@ fn describe_node_metrics() {
     );
     metrics::describe_gauge!(
         NODE_READINESS_GAUGE,
-        "1 when the durable chain, its script attestation, and each required index cover the selected tip; 0 during initial block download or after shutdown begins"
+        "1 when the durable chain, its script attestation, and each required index cover the selected tip, and every required RPC listener has started; 0 during initial block download, after a required listener exits, or after shutdown begins"
     );
     metrics::describe_histogram!(
         "index.family_planned_write_bytes",
@@ -612,6 +612,15 @@ pub(crate) const NODE_READINESS_GAUGE: &str = "node.ready";
 
 const READINESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
+enum ReadinessSchedule {
+    Interval(Duration),
+    #[cfg(all(test, feature = "test-seam"))]
+    Stepped {
+        requested: crossbeam_channel::Receiver<()>,
+        completed: crossbeam_channel::Sender<()>,
+    },
+}
+
 pub(crate) fn publish_txindex_readiness(source: &dyn DerivedIndexCapabilitySource) {
     let status = source.capability();
     let active = status.state.wire_name();
@@ -630,26 +639,46 @@ pub(crate) fn spawn_readiness_sampler(
     readiness: crate::state::Readiness,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
 ) -> Result<JoinHandle<()>, RunError> {
-    spawn_readiness_sampler_polling(source, Some(readiness), shutdown, READINESS_SAMPLE_INTERVAL)
+    spawn_readiness_sampler_polling(
+        source,
+        Some(readiness),
+        shutdown,
+        ReadinessSchedule::Interval(READINESS_SAMPLE_INTERVAL),
+    )
 }
 
 fn spawn_readiness_sampler_polling(
     source: Arc<dyn DerivedIndexCapabilitySource>,
     readiness: Option<crate::state::Readiness>,
     shutdown: bitcoin_rs_consensus::latch::LatchReader,
-    interval: Duration,
+    schedule: ReadinessSchedule,
 ) -> Result<JoinHandle<()>, RunError> {
     std::thread::Builder::new()
         .name("bitcoin-rs-metrics-readiness".into())
         .spawn(move || {
             while !shutdown.is_triggered() {
+                #[cfg(all(test, feature = "test-seam"))]
+                if let ReadinessSchedule::Stepped { requested, .. } = &schedule {
+                    crossbeam_channel::select! {
+                        recv(shutdown.closed()) -> _ => break,
+                        recv(requested) -> request => if request.is_err() { break; },
+                    }
+                }
                 publish_txindex_readiness(source.as_ref());
                 if let Some(readiness) = &readiness {
                     publish_node_readiness(readiness);
                 }
-                crossbeam_channel::select! {
-                    recv(shutdown.closed()) -> _ => break,
-                    recv(crossbeam_channel::after(interval)) -> _ => {}
+                match &schedule {
+                    ReadinessSchedule::Interval(interval) => crossbeam_channel::select! {
+                        recv(shutdown.closed()) -> _ => break,
+                        recv(crossbeam_channel::after(*interval)) -> _ => {}
+                    },
+                    #[cfg(all(test, feature = "test-seam"))]
+                    ReadinessSchedule::Stepped { completed, .. } => {
+                        if completed.try_send(()).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             if readiness.is_some() {
@@ -660,7 +689,7 @@ fn spawn_readiness_sampler_polling(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
@@ -676,16 +705,50 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::{
-        CorpusIdentity, EvidenceIdentity, MetricsServer, PROMETHEUS_HANDLE, Sha256Hex,
-        TXINDEX_READINESS_GAUGE, publish_txindex_readiness, spawn_readiness_sampler_polling,
-        start_metrics,
+        CorpusIdentity, EvidenceIdentity, MetricsServer, PROMETHEUS_HANDLE, ReadinessSchedule,
+        Sha256Hex, TXINDEX_READINESS_GAUGE, publish_txindex_readiness,
+        spawn_readiness_sampler_polling, start_metrics,
     };
 
     use crate::config::ScriptIndexMode;
     use crate::state::NodeState;
     use crate::test_support::TestResult;
 
-    pub(super) static SERVER_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static SERVER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "test-seam")]
+    pub(crate) fn spawn_stepped_readiness_sampler(
+        state: &NodeState,
+        shutdown: bitcoin_rs_consensus::latch::LatchReader,
+    ) -> Result<(thread::JoinHandle<()>, impl Fn() -> TestResult + use<>), crate::run::RunError>
+    {
+        let (request, requested) = crossbeam_channel::bounded(1);
+        let (completed, completion) = crossbeam_channel::bounded(1);
+        let worker = spawn_readiness_sampler_polling(
+            state.derived_index_status(),
+            Some(state.readiness()),
+            shutdown,
+            ReadinessSchedule::Stepped {
+                requested,
+                completed,
+            },
+        )?;
+        let tick = move || {
+            request.try_send(()).map_err(|_| {
+                crate::test_support::TestError::ChannelSend("readiness sampler tick")
+            })?;
+            completion.recv_timeout(Duration::from_secs(10))?;
+            Ok(())
+        };
+        Ok((worker, tick))
+    }
+
+    #[cfg(feature = "test-seam")]
+    pub(crate) fn scrape_node_ready(addr: SocketAddr) -> Option<f64> {
+        let (status, body) = scrape(addr);
+        assert_eq!(status, 200, "metrics scrape: {body}");
+        node_ready_sample(&body)
+    }
 
     impl MetricsServer {
         pub(crate) fn with_worker_for_test(worker: thread::JoinHandle<()>) -> Self {
@@ -701,7 +764,7 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
     }
 
-    pub(super) fn identity() -> EvidenceIdentity {
+    pub(crate) fn identity() -> EvidenceIdentity {
         EvidenceIdentity {
             binary_sha256: Sha256Hex([1; 32]),
             version: "test".into(),
@@ -1110,9 +1173,13 @@ mod tests {
         let writer = bitcoin_rs_consensus::latch::LatchWriter::new();
         let reader = writer.reader();
         let source = Arc::new(FixedSource::enabled(CapabilityState::Ready));
-        let worker =
-            spawn_readiness_sampler_polling(source, None, reader, Duration::from_secs(3600))
-                .unwrap_or_else(|error| panic!("spawn readiness sampler: {error}"));
+        let worker = spawn_readiness_sampler_polling(
+            source,
+            None,
+            reader,
+            ReadinessSchedule::Interval(Duration::from_secs(3600)),
+        )
+        .unwrap_or_else(|error| panic!("spawn readiness sampler: {error}"));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let handle = std::thread::spawn(move || {
             let _ = worker.join();
@@ -1158,7 +1225,7 @@ mod tests {
             source,
             Some(readiness),
             sampler_shutdown.reader(),
-            Duration::from_secs(3600),
+            ReadinessSchedule::Interval(Duration::from_secs(3600)),
         )?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

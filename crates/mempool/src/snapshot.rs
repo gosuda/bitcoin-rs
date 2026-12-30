@@ -49,6 +49,10 @@ pub struct RestoreReport {
     pub skipped: usize,
     pub timed_out: bool,
     pub limited: usize,
+    pub limited_missing_facts: usize,
+    pub limited_cluster_size: usize,
+    pub limited_retry_exhausted: usize,
+    pub limited_subset_budget: usize,
     pub package_attempts: u64,
 }
 
@@ -128,6 +132,7 @@ pub struct ImportOptions<'a> {
 #[derive(Debug)]
 pub struct ImportReport {
     pub candidates: usize,
+    /// New commits from this import call; a concurrent removal after a commit does not reduce it. Membership is observed separately.
     pub imported: usize,
     pub skipped: usize,
     pub limited: usize,
@@ -261,7 +266,7 @@ impl Snapshot {
                     tx: Arc::clone(&entry.tx),
                     txid: entry.txid,
                     time: entry.time,
-                    unbroadcast: entry.unbroadcast,
+                    unbroadcast: entry.broadcast_pending && !entry.broadcast_done,
                     sigop_cost: entry.sigop_cost,
                 });
             }
@@ -781,6 +786,7 @@ fn build_restore_graph(
             )
         };
         chain.snapshot(&row.tx).ok_or_else(unavailable)?;
+        check_deadline(deadline)?;
         if chain.is_confirmed(row.txid).ok_or_else(unavailable)? {
             graph.confirmed.insert(row.txid);
         }
@@ -830,7 +836,8 @@ fn collect_saved_family(
 enum FamilyRestore {
     Accepted(MutationResult),
     Rejected,
-    Limited,
+    LimitedRetryExhausted,
+    LimitedSubsetBudget,
 }
 
 fn restore_family(
@@ -847,7 +854,7 @@ fn restore_family(
         loop {
             check_deadline(deadline)?;
             if attempts == MAX_SUBSET_ATTEMPTS {
-                return Ok(FamilyRestore::Limited);
+                return Ok(FamilyRestore::LimitedSubsetBudget);
             }
             attempts += 1;
             *package_attempts += 1;
@@ -857,7 +864,9 @@ fn restore_family(
                 .collect();
             match gateway.submit_snapshot_cluster(&package, |tx| times[&tx.txid()], chain) {
                 Ok(result) => return Ok(FamilyRestore::Accepted(result)),
-                Err(crate::SubmitError::RetryExhausted) => return Ok(FamilyRestore::Limited),
+                Err(crate::SubmitError::RetryExhausted) => {
+                    return Ok(FamilyRestore::LimitedRetryExhausted);
+                }
                 Err(crate::SubmitError::Policy(_) | crate::SubmitError::Consensus) => {}
             }
             let Some(position) = (0..count)
@@ -905,6 +914,10 @@ fn restore_candidates(
         skipped: snapshot.transactions.len(),
         timed_out: false,
         limited: 0,
+        limited_missing_facts: 0,
+        limited_cluster_size: 0,
+        limited_retry_exhausted: 0,
+        limited_subset_budget: 0,
         package_attempts: 0,
     };
     let graph = match build_restore_graph(snapshot, &positions, chain, deadline) {
@@ -914,6 +927,7 @@ fn restore_candidates(
                 report.timed_out = true;
             } else {
                 report.limited = report.candidates;
+                report.limited_missing_facts = report.candidates;
             }
             return Ok(report);
         }
@@ -941,6 +955,7 @@ fn restore_candidates(
             .count();
         if family.len() > max_members {
             report.limited += newly_processed;
+            report.limited_cluster_size += newly_processed;
             continue;
         }
         let mut candidates: Vec<_> = family
@@ -966,7 +981,14 @@ fn restore_candidates(
                     }
                 }
             }
-            Ok(FamilyRestore::Limited) => report.limited += candidates.len(),
+            Ok(FamilyRestore::LimitedRetryExhausted) => {
+                report.limited += candidates.len();
+                report.limited_retry_exhausted += candidates.len();
+            }
+            Ok(FamilyRestore::LimitedSubsetBudget) => {
+                report.limited += candidates.len();
+                report.limited_subset_budget += candidates.len();
+            }
             Ok(FamilyRestore::Rejected) => {}
             Err(_) => {
                 report.timed_out = true;
@@ -1279,6 +1301,16 @@ mod tests {
                             0
                         }
                     );
+                    assert_eq!(
+                        report.limited_subset_budget,
+                        if count == 9 { count } else { 0 }
+                    );
+                    assert_eq!(
+                        report.limited_cluster_size,
+                        if count == 65 { count } else { 0 }
+                    );
+                    assert_eq!(report.limited_missing_facts, 0);
+                    assert_eq!(report.limited_retry_exhausted, 0);
                 }
             }
             Ok(())
@@ -1294,6 +1326,7 @@ mod tests {
             let sequence = target.read().sequence_number();
             let chain = AncestorReads {
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                confirmation_calls: std::sync::atomic::AtomicUsize::new(0),
                 entered: None,
                 release: Mutex::new(None),
             };
@@ -1797,6 +1830,179 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn live_save_preserves_pending_intent_while_sends_are_in_flight() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, _) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        source.mark_broadcast(parent.wtxid());
+        source.mark_broadcast(parent.wtxid());
+        save(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        source.restore_unbroadcast(parent.wtxid());
+        source.restore_unbroadcast(parent.wtxid());
+        assert!(
+            source
+                .read()
+                .entry_by_txid(&parent.txid())
+                .ok_or("missing parent")?
+                .unbroadcast
+        );
+        let restored = gateway(MempoolLimits::default(), None);
+        restore(
+            dir.path(),
+            &restored,
+            Network::Regtest,
+            &chain,
+            NOW,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?
+        .ok_or("missing snapshot")?;
+        let pending: Vec<_> = restored
+            .read()
+            .unbroadcast_transactions()
+            .map(|(txid, _, _)| txid)
+            .collect();
+        assert_eq!(pending, [parent.txid()]);
+        Ok(())
+    }
+
+    #[test]
+    fn live_save_after_a_committed_send_or_for_a_peer_entry_restores_no_pending() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, _) = family();
+        let local = gateway(MempoolLimits::default(), None);
+        admit(&local, &parent, &chain)?;
+        local.mark_broadcast(parent.wtxid());
+        local.commit_broadcast(parent.wtxid());
+        save(
+            dir.path(),
+            &local,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let restored = gateway(MempoolLimits::default(), None);
+        restore(
+            dir.path(),
+            &restored,
+            Network::Regtest,
+            &chain,
+            NOW,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?
+        .ok_or("missing snapshot")?;
+        assert_eq!(restored.read().unbroadcast_transactions().count(), 0);
+        let peer_dir = tempfile::tempdir()?;
+        let peer_source = gateway(MempoolLimits::default(), None);
+        peer_source.submit_transaction(
+            Arc::new(parent.clone()),
+            AdmissionOrigin::Peer(crate::PeerToken {
+                endpoint: None,
+                addr: None,
+                connection_id: 1,
+            }),
+            None,
+            NOW - 10,
+            &chain,
+        )?;
+        peer_source.mark_broadcast(parent.wtxid());
+        peer_source.mark_broadcast(parent.wtxid());
+        save(
+            peer_dir.path(),
+            &peer_source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let peer_restored = gateway(MempoolLimits::default(), None);
+        restore(
+            peer_dir.path(),
+            &peer_restored,
+            Network::Regtest,
+            &chain,
+            NOW,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?
+        .ok_or("missing snapshot")?;
+        assert_eq!(peer_restored.read().unbroadcast_transactions().count(), 0);
+        Ok(())
+    }
+
+    struct ExpireCommittedTarget {
+        gateway: std::sync::OnceLock<Arc<MempoolGateway>>,
+        target: Txid,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::MempoolObserver for ExpireCommittedTarget {
+        fn on_mutation(&self, batch: &crate::MutationEnvelope) {
+            if !batch
+                .result
+                .changes
+                .iter()
+                .any(|change| Txid(change.txid) == self.target)
+            {
+                return;
+            }
+            if self.fired.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if let Some(gateway) = self.gateway.get() {
+                let _ = gateway.expire(
+                    AdmissionOrigin::Rpc,
+                    NOW + crate::policy::MEMPOOL_EXPIRY_SECS + 1,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn import_counts_a_commit_removed_by_a_separate_mutation() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (chain, parent, _) = family();
+        let source = gateway(MempoolLimits::default(), None);
+        admit(&source, &parent, &chain)?;
+        save(
+            dir.path(),
+            &source,
+            Network::Regtest,
+            DEFAULT_MAX_BYTES,
+            deadline(),
+        )?;
+        let observer = Arc::new(ExpireCommittedTarget {
+            gateway: std::sync::OnceLock::new(),
+            target: parent.txid(),
+            fired: std::sync::atomic::AtomicBool::new(false),
+        });
+        let leg: Arc<dyn crate::MempoolObserver> = observer.clone();
+        let target = Arc::new(MempoolGateway::new(
+            Arc::new(RwLock::new(Mempool::new(MempoolLimits::default()))),
+            Some((leg, crate::BodyInterest::Metadata)),
+            ValidationEngine::Native,
+            None,
+        ));
+        observer.gateway.set(Arc::clone(&target)).ok();
+        let report =
+            import(dir.path(), &target, &chain, import_options())?.ok_or("missing snapshot")?;
+        assert!(observer.fired.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            (report.candidates, report.imported, report.skipped),
+            (1, 1, 0)
+        );
+        assert!(!target.read().contains_txid(&parent.txid()));
+        Ok(())
+    }
+
     // MPL-04
     #[test]
     fn live_import_reports_unavailable_facts_and_closed_admission_without_mutation() -> TestResult {
@@ -2109,6 +2315,15 @@ mod tests {
                 let batches = seen.0.lock();
                 if limit < count {
                     assert_eq!((report.limited, report.package_attempts), (ids.len(), 0));
+                    assert_eq!(
+                        (
+                            report.limited_cluster_size,
+                            report.limited_missing_facts,
+                            report.limited_subset_budget,
+                            report.limited_retry_exhausted
+                        ),
+                        (ids.len(), 0, 0, 0)
+                    );
                     assert!(target.read().is_empty() && batches.is_empty());
                     continue;
                 }
@@ -3339,12 +3554,15 @@ mod tests {
 
     struct AncestorReads {
         calls: std::sync::atomic::AtomicUsize,
+        confirmation_calls: std::sync::atomic::AtomicUsize,
         entered: Option<std::sync::mpsc::Sender<ReadSignal>>,
         release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl AdmissionChain for AncestorReads {
         fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            self.confirmation_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(false)
         }
         fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
@@ -3480,6 +3698,7 @@ mod tests {
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let chain = AncestorReads {
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                confirmation_calls: std::sync::atomic::AtomicUsize::new(0),
                 entered: Some(signal_tx.clone()),
                 release: Mutex::new(Some(release_rx)),
             };
@@ -3512,6 +3731,12 @@ mod tests {
             let calls = chain.calls.load(std::sync::atomic::Ordering::Relaxed);
             if entered {
                 assert_eq!(calls, 1);
+                assert_eq!(
+                    chain
+                        .confirmation_calls
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    0
+                );
                 return Ok(());
             }
             assert_eq!(
@@ -3550,6 +3775,291 @@ mod tests {
             .err()
             .ok_or("unreadable confirmation must stop graph construction")?;
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[test]
+    fn graph_build_with_time_left_reads_snapshot_and_confirmation_once_each() -> TestResult {
+        let snapshot = Snapshot {
+            transactions: saved_ancestor_chain(1),
+            deltas: Vec::new(),
+        };
+        let positions = snapshot
+            .transactions
+            .iter()
+            .map(|row| (row.txid, row))
+            .collect();
+        let chain = AncestorReads {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            confirmation_calls: std::sync::atomic::AtomicUsize::new(0),
+            entered: None,
+            release: Mutex::new(None),
+        };
+        build_restore_graph(&snapshot, &positions, &chain, deadline())?;
+        assert_eq!(chain.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            chain
+                .confirmation_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_report_attributes_unreadable_confirmation_to_missing_facts() -> TestResult {
+        let snapshot = Snapshot {
+            transactions: saved_ancestor_chain(3),
+            deltas: Vec::new(),
+        };
+        let target = gateway(MempoolLimits::default(), None);
+        let report =
+            restore_candidates(&snapshot, &target, &UnreadableConfirmation, NOW, deadline())?;
+        assert_eq!(report.package_attempts, 0);
+        assert_eq!((report.limited, report.limited_missing_facts), (3, 3));
+        assert_eq!(
+            (
+                report.limited_cluster_size,
+                report.limited_retry_exhausted,
+                report.limited_subset_budget,
+                report.restored
+            ),
+            (0, 0, 0, 0)
+        );
+        Ok(())
+    }
+
+    struct FactsUnavailableAfterGraphReads {
+        graph_reads: usize,
+        snapshot_calls: std::sync::atomic::AtomicUsize,
+        confirmation_calls: std::sync::atomic::AtomicUsize,
+        coins: Coins,
+    }
+
+    impl AdmissionChain for FactsUnavailableAfterGraphReads {
+        fn snapshot(&self, tx: &Tx) -> Option<ChainAdmissionSnapshot> {
+            let call = self
+                .snapshot_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if call <= self.graph_reads {
+                self.coins.snapshot(tx)
+            } else {
+                None
+            }
+        }
+
+        fn is_confirmed(&self, txid: Txid) -> Option<bool> {
+            self.confirmation_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.coins.is_confirmed(txid)
+        }
+    }
+
+    #[test]
+    fn restore_report_attributes_post_graph_fact_loss_to_retry_exhaustion() -> TestResult {
+        let funding = OutPoint::new(Txid(Hash256::from_le_bytes(&[32; 32])), 0);
+        let mut point = funding;
+        let mut transactions = Vec::new();
+        for _ in 0..3 {
+            let tx = Arc::new(spend(point, 90_000));
+            point = OutPoint::new(tx.txid(), 0);
+            transactions.push(SavedTransaction {
+                txid: tx.txid(),
+                tx,
+                time: NOW,
+                unbroadcast: false,
+                sigop_cost: 0,
+            });
+        }
+        let snapshot = Snapshot {
+            transactions,
+            deltas: Vec::new(),
+        };
+        let coins = Coins {
+            outputs: vec![(funding, output(100_000))],
+            height: 100,
+            coinbase: false,
+        };
+        let control = gateway(MempoolLimits::default(), None);
+        let report = restore_candidates(&snapshot, &control, &coins, NOW, deadline())?;
+        assert_eq!(report.restored, 3);
+        assert_eq!(report.package_attempts, 1);
+        assert!(!report.timed_out);
+        assert_eq!(
+            (
+                report.limited,
+                report.limited_missing_facts,
+                report.limited_cluster_size,
+                report.limited_retry_exhausted,
+                report.limited_subset_budget
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(control.read().len(), 3);
+        let target = gateway(MempoolLimits::default(), None);
+        let chain = FactsUnavailableAfterGraphReads {
+            graph_reads: 3,
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            confirmation_calls: std::sync::atomic::AtomicUsize::new(0),
+            coins,
+        };
+        let report = restore_candidates(&snapshot, &target, &chain, NOW, deadline())?;
+        assert_eq!(report.limited, 3);
+        assert_eq!(report.limited_retry_exhausted, 3);
+        assert_eq!(
+            (
+                report.limited_missing_facts,
+                report.limited_cluster_size,
+                report.limited_subset_budget
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(report.package_attempts, 1);
+        assert_eq!(report.restored, 0);
+        assert!(!report.timed_out);
+        assert!(target.read().is_empty());
+        assert_eq!(target.read().sequence_number(), 0);
+        assert_eq!(
+            chain
+                .snapshot_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3 + crate::admission::MAX_ADMISSION_RETRIES
+        );
+        assert_eq!(
+            chain
+                .confirmation_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_report_limits_a_65_member_family_but_restores_64_at_the_cluster_limit() -> TestResult
+    {
+        for count in [64, 65] {
+            let funding = OutPoint::new(Txid(Hash256::from_le_bytes(&[32; 32])), 0);
+            let mut point = funding;
+            let mut transactions = Vec::new();
+            for _ in 0..count {
+                let tx = Arc::new(spend(point, 90_000));
+                point = OutPoint::new(tx.txid(), 0);
+                transactions.push(SavedTransaction {
+                    txid: tx.txid(),
+                    tx,
+                    time: NOW,
+                    unbroadcast: false,
+                    sigop_cost: 0,
+                });
+            }
+            let snapshot = Snapshot {
+                transactions,
+                deltas: Vec::new(),
+            };
+            let chain = Coins {
+                outputs: vec![(funding, output(100_000))],
+                height: 100,
+                coinbase: false,
+            };
+            let target = gateway(MempoolLimits::default(), None);
+            let report = restore_candidates(&snapshot, &target, &chain, NOW, deadline())?;
+            assert!(!report.timed_out);
+            if count == 64 {
+                assert_eq!(report.restored, 64);
+                assert_eq!(report.package_attempts, 1);
+                assert_eq!(
+                    (
+                        report.limited,
+                        report.limited_missing_facts,
+                        report.limited_cluster_size,
+                        report.limited_retry_exhausted,
+                        report.limited_subset_budget
+                    ),
+                    (0, 0, 0, 0, 0)
+                );
+                assert_eq!(target.read().len(), 64);
+            } else {
+                assert_eq!(report.candidates, 65);
+                assert_eq!(report.restored, 0);
+                assert_eq!(report.package_attempts, 0);
+                assert_eq!(report.limited, 65);
+                assert_eq!(report.limited_cluster_size, 65);
+                assert_eq!(
+                    (
+                        report.limited_missing_facts,
+                        report.limited_retry_exhausted,
+                        report.limited_subset_budget
+                    ),
+                    (0, 0, 0)
+                );
+                assert!(target.read().is_empty());
+                assert_eq!(target.read().sequence_number(), 0);
+            }
+        }
+        Ok(())
+    }
+
+    struct SnapshotReturnsAfterDeadline {
+        snapshot_calls: std::sync::atomic::AtomicUsize,
+        confirmation_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AdmissionChain for SnapshotReturnsAfterDeadline {
+        fn snapshot(&self, _: &Tx) -> Option<ChainAdmissionSnapshot> {
+            self.snapshot_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1000));
+            Some(ChainAdmissionSnapshot::default())
+        }
+
+        fn is_confirmed(&self, _txid: Txid) -> Option<bool> {
+            self.confirmation_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(false)
+        }
+    }
+
+    #[test]
+    fn restore_report_times_out_without_confirmation_when_snapshot_returns_after_deadline()
+    -> TestResult {
+        let snapshot = Snapshot {
+            transactions: saved_ancestor_chain(1),
+            deltas: vec![],
+        };
+        let target = gateway(MempoolLimits::default(), None);
+        let chain = SnapshotReturnsAfterDeadline {
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
+            confirmation_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let expires = Instant::now() + Duration::from_millis(500);
+        let report = restore_candidates(&snapshot, &target, &chain, NOW, expires)?;
+        assert!(report.timed_out);
+        assert_eq!(report.candidates, 1);
+        assert_eq!(report.restored, 0);
+        assert_eq!(report.package_attempts, 0);
+        assert_eq!(report.limited, 0);
+        assert_eq!(
+            (
+                report.limited_missing_facts,
+                report.limited_cluster_size,
+                report.limited_retry_exhausted,
+                report.limited_subset_budget
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            chain
+                .snapshot_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            chain
+                .confirmation_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         Ok(())
     }
 }

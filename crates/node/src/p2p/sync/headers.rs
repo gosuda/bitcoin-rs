@@ -40,6 +40,24 @@ pub(super) const MAX_HEADER_BATCHES_PER_TICK: usize = 32;
 /// A final protocol-bounded batch can exceed this by at most 1,999 headers.
 pub(super) const MAX_HEADERS_PER_TICK: usize = 2 * bitcoin_rs_p2p::wire::MAX_HEADERS_MESSAGE_COUNT;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TrackedGetheadersOutcome {
+    Sent,
+    Suppressed,
+    Failed,
+    Saturated,
+}
+
+impl TrackedGetheadersOutcome {
+    fn outcome(self) -> GetheadersOutcome {
+        match self {
+            Self::Sent => GetheadersOutcome::Sent,
+            Self::Suppressed => GetheadersOutcome::Suppressed,
+            Self::Failed | Self::Saturated => GetheadersOutcome::Failed,
+        }
+    }
+}
+
 struct PresyncOutcome {
     failure: Option<HeaderSyncError>,
     request_more: bool,
@@ -308,12 +326,13 @@ impl BlockSync {
                         .and_then(|owned| owned.request)
                         .is_some_and(|request| request.is_live(now))
             };
-            if pending {
+            if pending
+                || self.request_headers_from(Some(source)) == TrackedGetheadersOutcome::Saturated
+            {
                 deferred.push((source, announcement));
-            } else {
-                self.request_headers_from(Some(source));
             }
         }
+        deferred.retain(|(source, _)| self.peer_table.is_current(*source));
         if !deferred.is_empty() {
             let mut announcements = self.block_announcements.lock();
             for (source, earlier) in deferred {
@@ -581,9 +600,9 @@ impl BlockSync {
             })
     }
 
-    fn request_headers_from(&self, source: Option<PeerSource>) {
+    fn request_headers_from(&self, source: Option<PeerSource>) -> TrackedGetheadersOutcome {
         let Some(source) = source else {
-            return;
+            return TrackedGetheadersOutcome::Failed;
         };
         let header_height = self.chain.chain_tip().map_or(0, |tip| tip.height);
         let target_height = self
@@ -594,7 +613,13 @@ impl BlockSync {
             .map_or(i32::MAX, |session| {
                 headers_target_height(session.headers_horizon, session.info.as_ref())
             });
-        self.send_getheaders(source, header_height, target_height, self.build_locator());
+        self.send_getheaders_tracked(
+            source,
+            header_height,
+            target_height,
+            self.build_locator(),
+            HeaderRequestKind::Frontier,
+        )
     }
 
     pub(super) fn request_ready_headers(
@@ -805,13 +830,13 @@ impl BlockSync {
             locator,
             HeaderRequestKind::ChainSyncProbe,
         );
-        if outcome == GetheadersOutcome::Sent {
+        if outcome == TrackedGetheadersOutcome::Sent {
             tracing::debug!(
                 peer_addr = ?source.endpoint,
                 "block sync: sent chain-sync eviction probe"
             );
         }
-        outcome
+        outcome.outcome()
     }
 
     fn applied_frontier_probe(&self, frontier: &SyncFrontier) -> Option<(u32, i32, Vec<Hash256>)> {
@@ -842,6 +867,7 @@ impl BlockSync {
             locator,
             HeaderRequestKind::Frontier,
         )
+        .outcome()
     }
 
     fn send_getheaders_tracked(
@@ -851,9 +877,9 @@ impl BlockSync {
         target_height: i32,
         locator: Vec<Hash256>,
         kind: HeaderRequestKind,
-    ) -> GetheadersOutcome {
+    ) -> TrackedGetheadersOutcome {
         let Some(locator_tip_hash) = locator.first().copied() else {
-            return GetheadersOutcome::Failed;
+            return TrackedGetheadersOutcome::Failed;
         };
         let target_height = u32::try_from(target_height).unwrap_or(0);
         let now = Instant::now();
@@ -864,7 +890,7 @@ impl BlockSync {
                 target_height,
                 "block sync: getheaders already pending",
             );
-            return GetheadersOutcome::Suppressed;
+            return TrackedGetheadersOutcome::Suppressed;
         }
         let locator_hashes: Vec<bitcoin::BlockHash> = locator
             .into_iter()
@@ -906,7 +932,7 @@ impl BlockSync {
                     peer_addr = ?source.endpoint,
                     "block sync: getheaders deferred; node outbound budget is full"
                 );
-                return GetheadersOutcome::Failed;
+                return TrackedGetheadersOutcome::Saturated;
             }
             Err(OutboundRefusal::Closed(_)) => {
                 tracing::warn!(
@@ -915,7 +941,7 @@ impl BlockSync {
                 );
                 self.peer_table.disconnect_source(source);
                 self.scheduler.lock().clear_headers_sync_for(source);
-                return GetheadersOutcome::Failed;
+                return TrackedGetheadersOutcome::Failed;
             }
         }
         tracing::debug!(
@@ -925,7 +951,7 @@ impl BlockSync {
             getheaders_version,
             "block sync: sent getheaders"
         );
-        GetheadersOutcome::Sent
+        TrackedGetheadersOutcome::Sent
     }
 
     fn has_pending_getheaders(
@@ -1357,6 +1383,24 @@ mod stale_tip_routing_tests {
         (lease.source_ip(addr), rx)
     }
 
+    fn budgeted_peer(
+        peers: &Arc<bitcoin_rs_p2p::PeerTable>,
+        aggregate: &Arc<bitcoin_rs_p2p::connection::SharedOutboundBudget>,
+        port: u16,
+    ) -> (
+        bitcoin_rs_p2p::PeerSource,
+        bitcoin_rs_p2p::test_support::MessageReceiver,
+    ) {
+        use bitcoin_rs_p2p::test_support::{message_channel, synthetic_peer};
+
+        let (tx, rx) = message_channel();
+        let lease = bitcoin_rs_p2p::PeerLease::new(tx).with_shared_budget(aggregate);
+        let endpoint = bitcoin_rs_p2p::PeerEndpoint::Ip(([127, 0, 0, 1], port).into());
+        peers.register(endpoint, lease.clone());
+        peers.publish_info(endpoint, &lease, synthetic_peer(endpoint.into(), 2));
+        (lease.source(Some(endpoint)), rx)
+    }
+
     fn regtest_tree_with_main() -> BlockTree {
         let mut tree = BlockTree::new();
         let genesis = Network::Regtest.genesis_block();
@@ -1620,6 +1664,46 @@ mod stale_tip_routing_tests {
         Ok(())
     }
 
+    // P2P-07, SYNC-04
+    #[test]
+    fn saturated_announcement_retries_on_next_drain_without_new_inventory() -> TestResult {
+        use bitcoin_rs_p2p::connection::SharedOutboundBudget;
+        use bitcoin_rs_p2p::test_support::hog;
+        let floor = ChainWork::from_be_bytes(Network::Regtest.minimum_chain_work());
+        let (sync, peers, headers_tx) = routing_sync(regtest_tree_with_main(), floor);
+        let aggregate = Arc::new(SharedOutboundBudget::with_limits(512, 0));
+        let (source, rx) = budgeted_peer(&peers, &aggregate, 18456);
+        sync.on_peer_ready(source);
+        sync.tick();
+        assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
+        headers_tx.send(InboundHeaders {
+            headers: vec![],
+            source: Some(source),
+            wire_response: true,
+        })?;
+        sync.tick();
+        sync.clear_header_request_for(source);
+        let known = Hash256::from(Network::Regtest.genesis_block().block_hash());
+        let hold = hog(&aggregate, 512);
+        sync.announce_block(source, known);
+        sync.announce_block(source, Hash256::from_le_bytes(&[42; 32]));
+        sync.drain_block_announcements();
+        assert!(rx.is_empty());
+        assert_eq!(sync.block_announcements.lock().len(), 1);
+        sync.announce_block(source, Hash256::from_le_bytes(&[43; 32]));
+        sync.drain_block_announcements();
+        assert!(rx.is_empty());
+        assert_eq!(sync.block_announcements.lock().len(), 1);
+        drop(hold);
+        sync.drain_block_announcements();
+        assert!(matches!(rx.try_recv()?, Message::GetHeaders(_)));
+        assert!(rx.is_empty());
+        assert!(sync.block_announcements.lock().is_empty());
+        sync.drain_block_announcements();
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
     // P2P-07
     #[test]
     fn known_block_does_not_hide_a_new_announcement_before_the_drain() {
@@ -1641,6 +1725,25 @@ mod stale_tip_routing_tests {
 
     // P2P-07
     #[test]
+    fn known_only_announcement_under_saturation_never_sends_after_release() {
+        use bitcoin_rs_p2p::connection::SharedOutboundBudget;
+        use bitcoin_rs_p2p::test_support::hog;
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let aggregate = Arc::new(SharedOutboundBudget::with_limits(512, 0));
+        let (source, rx) = budgeted_peer(&peers, &aggregate, 18457);
+        let known = Hash256::from(Network::Regtest.genesis_block().block_hash());
+        let hold = hog(&aggregate, 512);
+        sync.announce_block(source, known);
+        sync.drain_block_announcements();
+        assert!(rx.is_empty());
+        assert!(sync.block_announcements.lock().is_empty());
+        drop(hold);
+        sync.drain_block_announcements();
+        assert!(rx.is_empty());
+    }
+
+    // P2P-07
+    #[test]
     fn duplicate_known_block_only_credits_the_peer() {
         let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
         let (source, rx) = connected_peer(&peers, 18448, 2);
@@ -1656,6 +1759,27 @@ mod stale_tip_routing_tests {
                 .iter()
                 .any(|p| p.all_demonstrated_tips().contains(&known))
         );
+        assert!(sync.block_announcements.lock().is_empty());
+    }
+
+    // P2P-07, SYNC-04
+    #[test]
+    fn saturated_announcement_is_discarded_for_a_replaced_session() {
+        use bitcoin_rs_p2p::connection::SharedOutboundBudget;
+        use bitcoin_rs_p2p::test_support::hog;
+        let (sync, peers, _headers_tx) = routing_sync(regtest_tree_with_main(), ChainWork::ZERO);
+        let aggregate = Arc::new(SharedOutboundBudget::with_limits(512, 0));
+        let (source, rx) = budgeted_peer(&peers, &aggregate, 18458);
+        let known = Hash256::from(Network::Regtest.genesis_block().block_hash());
+        let hold = hog(&aggregate, 512);
+        sync.announce_block(source, known);
+        sync.announce_block(source, Hash256::from_le_bytes(&[43; 32]));
+        sync.drain_block_announcements();
+        assert_eq!(sync.block_announcements.lock().len(), 1);
+        let (_replacement, replacement_rx) = budgeted_peer(&peers, &aggregate, 18458);
+        drop(hold);
+        sync.drain_block_announcements();
+        assert!(rx.is_empty() && replacement_rx.is_empty());
         assert!(sync.block_announcements.lock().is_empty());
     }
 
