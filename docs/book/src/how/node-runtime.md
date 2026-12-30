@@ -113,7 +113,7 @@ When the pool service is compiled and configured, `PoolService::prepare` opens t
 
 The same five-second deadline also covers the RPC listeners, metrics, readiness sampler, P2P workers, transaction ingress, package claims, relay and block announcements, then bootstrap, maintenance, the shutdown forwarder, and signal handling. Teardown keeps the first error while it continues cleanup.
 
-A clean checkpoint requires `CleanShutdown`, a settled chain, no earlier error, and no recovery closure. Once commit producers have stopped, the node saves fee-estimator history even on startup abort. With persistence enabled, an error-free clean shutdown outside recovery also gives the mempool snapshot worker a ten-second staging budget.
+A clean checkpoint requires `CleanShutdown`, a settled chain, no earlier error, and no recovery closure. Once commit producers have stopped, a clean shutdown saves the current fee-estimator history regardless of `persist_mempool`; a startup abort leaves any existing fee-estimator history file unchanged and creates none when none exists. With persistence enabled, an error-free clean shutdown outside recovery also gives the mempool snapshot worker a ten-second staging budget.
 
 The full trace from the regtest run (SIGTERM at 20:22:48, idle keep-alive RPC connection open, everything drained within 12 ms):
 

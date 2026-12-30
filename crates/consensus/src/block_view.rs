@@ -2,7 +2,7 @@ use crate::primitives::{
     BlockImage, Hash256, Header, Tx, TxOut, TxView, Txid, Wtxid, layout::ParsedBlock, varint,
 };
 
-use crate::verify_block::{compute_merkle_root, merkle_root_and_mutation_borrowed};
+use crate::verify_block::{compute_witness_merkle_root, merkle_root_and_mutation_borrowed};
 
 #[expect(
     clippy::as_conversions,
@@ -376,13 +376,7 @@ fn merkle_root_and_mutation(txids: &[Txid]) -> (Option<Txid>, bool) {
 }
 
 fn witness_merkle_root_of(wtxids: &[Wtxid]) -> Option<Txid> {
-    if wtxids.is_empty() {
-        return None;
-    }
-    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(wtxids.len());
-    leaves.push([0_u8; 32]);
-    leaves.extend(wtxids.iter().skip(1).map(|wtxid| *wtxid.as_bytes()));
-    compute_merkle_root(&mut leaves).map(|root| Txid(Hash256::from_le_bytes(&root)))
+    compute_witness_merkle_root(wtxids).map(|root| Txid(Hash256::from_le_bytes(&root)))
 }
 
 fn len_u64(len: usize) -> u64 {

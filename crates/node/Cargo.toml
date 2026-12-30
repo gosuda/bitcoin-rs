@@ -73,7 +73,7 @@ compact_str.workspace = true
 signal-hook = { workspace = true, features = ["iterator"] }
 cap-fs-ext.workspace = true
 cap-std.workspace = true
-log = { workspace = true, features = ["std"] }
+log = { workspace = true, features = ["std", "kv"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 metrics.workspace = true

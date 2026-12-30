@@ -24,7 +24,8 @@ const MAX_CONNECTION_REQUESTS: usize = 1_000;
 const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1_024 * 1_024;
-pub(crate) const JSON_RPC_ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
+const MAX_HTTP_UPDATED_PSBT_BYTES: usize =
+    MAX_BODY_BYTES - r#"{"jsonrpc":"2.0","id":1,"method":"utxoupdatepsbt","params":[""]}"#.len();
 
 pub(crate) const MAX_BROADCAST_BODY_BYTES: usize = 800_000;
 
@@ -71,6 +72,20 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const CONNECTION_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const LISTENER_TOKEN: mio::Token = mio::Token(0);
 const WAKER_TOKEN: mio::Token = mio::Token(1);
+
+#[cfg(any(test, feature = "test-seam"))]
+static REGISTRATION_FAILURES: Mutex<std::collections::BTreeSet<SocketAddr>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(test, feature = "test-seam"))]
+struct AcceptFailure {
+    kind: io::ErrorKind,
+    observed: crossbeam_channel::Sender<()>,
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+static ACCEPT_FAILURES: Mutex<std::collections::BTreeMap<SocketAddr, AcceptFailure>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 const PUBLIC_ESPLORA_METHODS: &[&str] = &["GET", "POST", "OPTIONS"];
 
@@ -236,6 +251,50 @@ impl RpcServer {
         self.serve_accept_loop(&shutdown.into(), surface, mio::net::TcpListener::accept)
     }
 
+    pub fn serve_surface_with_startup_acknowledgement(
+        self,
+        shutdown: impl Into<bitcoin_rs_consensus::latch::LatchReader>,
+        surface: RpcSurface,
+        started: crossbeam_channel::Sender<()>,
+    ) -> io::Result<()> {
+        self.serve_accept_loop_with_connections(
+            &shutdown.into(),
+            surface,
+            |listener| {
+                #[cfg(any(test, feature = "test-seam"))]
+                {
+                    let failure = ACCEPT_FAILURES.lock().remove(&listener.local_addr()?);
+                    if let Some(failure) = failure {
+                        if failure.observed.try_send(()).is_err() {
+                            log::debug!("accept failure observer disconnected");
+                        }
+                        return Err(io::Error::new(failure.kind, "injected accept failure"));
+                    }
+                }
+                listener.accept()
+            },
+            Arc::new(ConnectionTracker::default()),
+            Some(started),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn inject_poll_registration_failure_at(address: SocketAddr) {
+        REGISTRATION_FAILURES.lock().insert(address);
+    }
+
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn inject_accept_failure_at(
+        address: SocketAddr,
+        kind: io::ErrorKind,
+    ) -> crossbeam_channel::Receiver<()> {
+        let (observed, receiver) = crossbeam_channel::bounded(1);
+        ACCEPT_FAILURES
+            .lock()
+            .insert(address, AcceptFailure { kind, observed });
+        receiver
+    }
+
     fn serve_accept_loop(
         self,
         shutdown: &bitcoin_rs_consensus::latch::LatchReader,
@@ -247,6 +306,7 @@ impl RpcServer {
             surface,
             accept,
             Arc::new(ConnectionTracker::default()),
+            None,
         )
     }
 
@@ -258,7 +318,7 @@ impl RpcServer {
         accept: impl FnMut(&mio::net::TcpListener) -> io::Result<(mio::net::TcpStream, SocketAddr)>,
         connections: Arc<ConnectionTracker>,
     ) -> io::Result<()> {
-        self.serve_accept_loop_with_connections(shutdown, surface, accept, connections)
+        self.serve_accept_loop_with_connections(shutdown, surface, accept, connections, None)
     }
 
     fn serve_accept_loop_with_connections(
@@ -267,8 +327,10 @@ impl RpcServer {
         surface: RpcSurface,
         mut accept: impl FnMut(&mio::net::TcpListener) -> io::Result<(mio::net::TcpStream, SocketAddr)>,
         connections: Arc<ConnectionTracker>,
+        started: Option<crossbeam_channel::Sender<()>>,
     ) -> io::Result<()> {
-        let stop = RpcStop(Arc::clone(&self.handler));
+        let listener_shutdown = shutdown.child();
+        let listener_shutdown_reader = listener_shutdown.reader();
         let handler_clone = Arc::clone(&self.handler);
         let _handler_guard = shutdown.on_cancel(move || {
             handler_clone.stop();
@@ -279,27 +341,45 @@ impl RpcServer {
         let listener = self.listener.try_clone()?;
         listener.set_nonblocking(true)?;
         let mut listener = mio::net::TcpListener::from_std(listener);
+        #[cfg(any(test, feature = "test-seam"))]
+        if REGISTRATION_FAILURES.lock().remove(&listener.local_addr()?) {
+            return Err(io::Error::other("injected poll registration failure"));
+        }
         readiness
             .registry()
             .register(&mut listener, LISTENER_TOKEN, mio::Interest::READABLE)?;
         let waker = Arc::new(mio::Waker::new(readiness.registry(), WAKER_TOKEN)?);
         let waker_cancel = Arc::clone(&waker);
-        let _cancel_guard = shutdown.on_cancel(move || {
+        let _cancel_guard = listener_shutdown_reader.on_cancel(move || {
             let _ = waker_cancel.wake();
         });
         let connection_waker = Arc::clone(&connections);
-        let _connection_guard = shutdown.on_cancel(move || {
+        let _connection_guard = listener_shutdown_reader.on_cancel(move || {
             connection_waker.begin_drain();
         });
         let mut events = mio::Events::with_capacity(2);
         let context = AcceptContext {
             active: Arc::new(Mutex::new(ActiveConnections::default())),
             connections: Arc::clone(&connections),
-            shutdown: shutdown.clone(),
+            shutdown: listener_shutdown_reader.clone(),
             surface,
         };
+        if let Some(started) = started {
+            crossbeam_channel::select_biased! {
+                recv(listener_shutdown_reader.closed()) -> _ => return Ok(()),
+                send(started, ()) -> result => result.map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "rpc startup receiver disconnected")
+                })?,
+                default(Duration::from_secs(5)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "rpc startup acknowledgement timed out",
+                    ));
+                }
+            }
+        }
         let mut outcome = Ok(());
-        while !shutdown.is_triggered() {
+        while !listener_shutdown_reader.is_triggered() {
             match accept(&listener) {
                 Ok((stream, addr)) => {
                     let stream: TcpStream = stream.into();
@@ -311,9 +391,11 @@ impl RpcServer {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(error) =
-                        wait_for_accept_readiness(shutdown, &mut readiness, &mut events)
-                    {
+                    if let Err(error) = wait_for_accept_readiness(
+                        &listener_shutdown_reader,
+                        &mut readiness,
+                        &mut events,
+                    ) {
                         outcome = Err(error);
                         break;
                     }
@@ -330,14 +412,14 @@ impl RpcServer {
                     }
                     _ => {
                         log::warn!("rpc accept failed; retrying after backoff: {error}");
-                        if !wait_accept_backoff(shutdown) {
+                        if !wait_accept_backoff(&listener_shutdown_reader) {
                             break;
                         }
                     }
                 },
             }
         }
-        drop(stop);
+        listener_shutdown.trigger();
         let deadline = connections.begin_drain();
         drain_connections(&connections, deadline);
         outcome
@@ -436,6 +518,7 @@ impl RpcServer {
                     drop(current.slot);
                     current = crossbeam_channel::select_biased! {
                         recv(stop.closed()) -> _ => break,
+                        recv(shutdown.closed()) -> _ => break,
                         recv(next) -> job => match job {
                             Ok(job) => job,
                             Err(_) => break,
@@ -669,8 +752,6 @@ fn drain_connections(connections: &ConnectionTracker, deadline: Instant) {
     }
 }
 
-struct RpcStop(Arc<Handler>);
-
 struct RequestTimer {
     started: Instant,
     surface: RpcSurface,
@@ -685,12 +766,6 @@ impl Drop for RequestTimer {
             "route" => self.route,
         )
         .record(self.started.elapsed().as_secs_f64());
-    }
-}
-
-impl Drop for RpcStop {
-    fn drop(&mut self) {
-        self.0.stop();
     }
 }
 
@@ -1913,6 +1988,18 @@ fn handle_single_json(
             pre_reservation_refusal,
         };
     }
+    let result = result.and_then(|value| {
+        if method == "utxoupdatepsbt"
+            && value
+                .as_str()
+                .is_some_and(|text| text.len() > MAX_HTTP_UPDATED_PSBT_BYTES)
+        {
+            return Err(RpcError::InvalidParameter(
+                "PSBT update exceeds size limit".into(),
+            ));
+        }
+        Ok(value)
+    });
     match result {
         Ok(result) => CallResponse::reply(version.success_response(result, &id), version, None),
         Err(error) => {
@@ -2347,6 +2434,67 @@ struct ResponseHead<'a> {
 mod tests {
     mod listeners {
         use super::*;
+
+        #[test]
+        fn http_updated_psbt_round_trips_at_the_last_compact_envelope_quantum() -> io::Result<()> {
+            use crate::handlers::tx::psbt::tests::{
+                decoded, live_coin_handler, padded_updater_pair,
+            };
+            use bitcoin::hashes::Hash as _;
+
+            let coin = bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(35),
+                script_pubkey: bitcoin::ScriptBuf::new_p2wpkh(
+                    &bitcoin::WPubkeyHash::from_byte_array([7; 20]),
+                ),
+            };
+            let rpc = live_coin_handler(&coin);
+            let server = RunningServer::start(rpc.context(), RpcSurface::Shared, 16)?;
+            let update = |text: &str| -> io::Result<Value> {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"utxoupdatepsbt","params":["{text}"]}}"#
+                );
+                assert_eq!(body.len(), text.len() + 64);
+                assert!(body.len() <= 16_777_216);
+                let mut stream = server.connect()?;
+                stream.write_all(&json_rpc_head(Some(GOOD_TOKEN), body.len()))?;
+                stream.write_all(body.as_bytes())?;
+                drop(body);
+                let mut response = String::new();
+                stream.read_to_string(&mut response)?;
+                let (head, json) = response.split_once("\r\n\r\n").expect("HTTP response");
+                assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+                let reply: Value = sonic_rs::from_str(json).expect("JSON-RPC response");
+                assert_eq!(reply["id"].as_u64(), Some(1));
+                Ok(reply)
+            };
+
+            const LAST: usize = 16_777_152;
+            {
+                let (input, expected) = padded_updater_pair(LAST / 4 * 3, coin.clone());
+                assert!(input.len() < LAST);
+                let updated = update(&input)?;
+                drop(input);
+                let text = updated["result"].as_str().expect("updated PSBT");
+                assert_eq!(text.len(), LAST);
+                assert_eq!(decoded(&updated["result"]), expected);
+                let again = update(text)?;
+                assert_eq!(again["result"].as_str().expect("reused PSBT").len(), LAST);
+                assert_eq!(decoded(&again["result"]), expected);
+            }
+            let (input, expected) = padded_updater_pair(LAST / 4 * 3 + 1, coin);
+            assert!(input.len() < LAST);
+            assert_eq!(crate::base64::encode(&expected.serialize()).len(), LAST + 4);
+            let direct = rpc
+                .dispatch("utxoupdatepsbt", &sonic_rs::json!([input.as_str()]))
+                .expect("the same update fits without the HTTP envelope");
+            assert_eq!(decoded(&direct), expected);
+            drop(direct);
+            let rejected = update(&input)?;
+            assert_eq!(rejected["error"]["code"].as_i64(), Some(-8));
+            assert!(rejected.get("result").is_none());
+            Ok(())
+        }
 
         // API-10
         #[test]
@@ -5673,6 +5821,225 @@ mod tests {
             assert_eq!(result.expect_err("fatal listener error").kind(), kind);
             assert_eq!(attempts, 1);
         }
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn public_accept_failure_joins_idle_worker_and_releases_port_before_shutdown() -> io::Result<()>
+    {
+        const WAIT: Duration = Duration::from_secs(5);
+        let server = accept_test_server()?;
+        let addr = server.local_addr()?;
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let connections = Arc::new(ConnectionTracker::default());
+        let observed = Arc::clone(&connections);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (fail_next_accept, worker_parked) = crossbeam_channel::bounded(0);
+        let (returned_tx, returned_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new().spawn(move || {
+            let mut accepted = false;
+            let result = server.serve_accept_loop_with_connections(
+                &reader,
+                RpcSurface::Public,
+                |listener| {
+                    if accepted {
+                        worker_parked
+                            .recv_timeout(WAIT)
+                            .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    let connection = listener.accept()?;
+                    accepted = true;
+                    Ok(connection)
+                },
+                observed,
+                Some(started_tx),
+            );
+            returned_tx.try_send(result).map_err(io::Error::other)
+        })?;
+
+        let exchange = (|| -> io::Result<_> {
+            started_rx.recv_timeout(WAIT).map_err(io::Error::other)?;
+            let mut client = TcpStream::connect_timeout(&addr, WAIT)?;
+            client.set_read_timeout(Some(WAIT))?;
+            client.set_write_timeout(Some(WAIT))?;
+            client.write_all(
+                b"GET /api/blocks/tip/height HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )?;
+            let mut response = String::new();
+            client.read_to_string(&mut response)?;
+            drop(client);
+            if !connections.wait_for_drain(Instant::now() + WAIT)
+                || connections.live_count() != 0
+                || connections.idle_threads() != 1
+            {
+                return Err(io::Error::other("public connection worker did not park"));
+            }
+            fail_next_accept
+                .send_timeout((), WAIT)
+                .map_err(io::Error::other)?;
+            let result = returned_rx.recv_timeout(WAIT).map_err(|error| {
+                io::Error::other(format!(
+                    "public listener did not return before shutdown: {error}"
+                ))
+            })?;
+            let _rebound = TcpListener::bind(addr)?;
+            Ok((response, result, shutdown.reader().is_triggered()))
+        })();
+        drop(fail_next_accept);
+        shutdown.trigger();
+        await_rpc_worker(handle, &shutdown)?;
+        let (response, result, was_shutdown) = exchange?;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(!was_shutdown);
+        assert_eq!(
+            result.expect_err("terminal accept failure").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(connections.retained_threads(), 0);
+        Ok(())
+    }
+
+    fn await_rpc_worker(
+        handle: thread::JoinHandle<io::Result<()>>,
+        shutdown: &LatchWriter,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                shutdown.trigger();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "rpc worker did not exit",
+                ));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle
+            .join()
+            .map_err(|_| io::Error::other("rpc worker panicked"))?
+    }
+
+    fn request_without_auth(addr: SocketAddr) -> io::Result<String> {
+        let timeout = Duration::from_secs(5);
+        let mut client = TcpStream::connect_timeout(&addr, timeout)?;
+        client.set_read_timeout(Some(timeout))?;
+        client.set_write_timeout(Some(timeout))?;
+        client.write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )?;
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    // EMB-01
+    #[test]
+    fn startup_acknowledgement_follows_registration_and_then_serves() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let addr = server.local_addr()?;
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new().spawn(move || {
+            server.serve_surface_with_startup_acknowledgement(
+                reader,
+                RpcSurface::Shared,
+                started_tx,
+            )
+        })?;
+        let response = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)
+            .and_then(|()| request_without_auth(addr));
+        shutdown.trigger();
+        await_rpc_worker(handle, &shutdown)?;
+        let response = response?;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn cancelled_listener_never_acknowledges_startup() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let shutdown = LatchWriter::new();
+        shutdown.trigger();
+        let (started, acknowledgement) = crossbeam_channel::bounded(1);
+        server.serve_surface_with_startup_acknowledgement(
+            shutdown.reader(),
+            RpcSurface::Shared,
+            started,
+        )?;
+        assert_eq!(
+            acknowledgement.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        );
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn registration_failure_withholds_startup_acknowledgement() -> io::Result<()> {
+        let server = accept_test_server()?;
+        RpcServer::inject_poll_registration_failure_at(server.local_addr()?);
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let handle = thread::Builder::new().spawn(move || {
+            server.serve_surface_with_startup_acknowledgement(
+                reader,
+                RpcSurface::Shared,
+                started_tx,
+            )
+        })?;
+        let acknowledgement = started_rx.recv_timeout(Duration::from_secs(5));
+        shutdown.trigger();
+        let result = await_rpc_worker(handle, &shutdown);
+        assert_eq!(
+            acknowledgement,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        let error = result.expect_err("registration failure must be returned");
+        assert!(
+            error
+                .to_string()
+                .contains("injected poll registration failure"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn terminal_accept_error_after_first_request_is_returned() -> io::Result<()> {
+        let server = accept_test_server()?;
+        let addr = server.local_addr()?;
+        let shutdown = LatchWriter::new();
+        let reader = shutdown.reader();
+        let armed = Arc::new(AtomicBool::new(false));
+        let arm_for_worker = Arc::clone(&armed);
+        let handle = thread::Builder::new().spawn(move || {
+            server.serve_accept_loop(&reader, RpcSurface::Shared, move |listener| {
+                if arm_for_worker.swap(false, Ordering::AcqRel) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "injected terminal accept failure",
+                    ));
+                }
+                listener.accept()
+            })
+        })?;
+        let response = request_without_auth(addr);
+        armed.store(true, Ordering::Release);
+        let _probe = TcpStream::connect_timeout(&addr, Duration::from_secs(5));
+        let result = await_rpc_worker(handle, &shutdown);
+        let response = response?;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        let error = result.expect_err("terminal accept error must be returned");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
 

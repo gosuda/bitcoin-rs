@@ -10,6 +10,7 @@ use signet_libmdbx::{
 };
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MDBX_MARKER: &str = "mdbx.dat";
 pub const MAX_KEY_SIZE: usize = 1024;
@@ -113,6 +114,7 @@ pub struct MdbxStore {
     env: Environment,
     dbs: [Database; ColumnFamily::ALL.len()],
     write_lock: parking_lot::Mutex<()>,
+    body_locator_generation: AtomicU64,
     #[cfg(any(test, feature = "test-seam"))]
     faults: crate::trait_::PersistFaultSlot,
     guard: Option<crate::StoreGuard>,
@@ -169,6 +171,7 @@ impl MdbxStore {
             env,
             dbs,
             write_lock: parking_lot::Mutex::new(()),
+            body_locator_generation: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-seam"))]
             faults: crate::trait_::PersistFaultSlot::default(),
             guard: None,
@@ -204,6 +207,7 @@ impl MdbxStore {
     }
 
     fn write_batch(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
+        let touches_body_locator = batch.touches_block_body_locator();
         let ops = batch.into_ops();
         for op in &ops {
             validate_batch_op(op)?;
@@ -214,6 +218,9 @@ impl MdbxStore {
             apply_batch_op(self, &tx, op)?;
         }
         tx.commit().map_err(StorageError::backend)?;
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -274,6 +281,9 @@ impl MdbxStore {
             {
                 if let Some(t) = tx.take() {
                     t.commit().map_err(StorageError::backend)?;
+                    if cf == crate::pruning::BLOCK_DATA_CF {
+                        self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 batch_bytes = 0;
             }
@@ -294,6 +304,9 @@ impl MdbxStore {
             if is_oversized {
                 if let Some(t) = tx.take() {
                     t.commit().map_err(StorageError::backend)?;
+                    if cf == crate::pruning::BLOCK_DATA_CF {
+                        self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 batch_bytes = 0;
             } else {
@@ -303,8 +316,10 @@ impl MdbxStore {
 
         if let Some(t) = tx.take() {
             t.commit().map_err(StorageError::backend)?;
+            if cf == crate::pruning::BLOCK_DATA_CF {
+                self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
-
         Ok(count)
     }
 
@@ -326,6 +341,9 @@ impl MdbxStore {
         delete_range_cursor(&mut cursor, start, end)?;
         drop(cursor);
         tx.commit().map_err(StorageError::backend)?;
+        if cf == crate::pruning::BLOCK_DATA_CF {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -429,6 +447,10 @@ impl KvStore for MdbxStore {
         BufferedWriteBatch::default()
     }
 
+    fn block_body_locator_generation(&self) -> Option<u64> {
+        Some(self.body_locator_generation.load(Ordering::Acquire))
+    }
+
     fn put(&self, cf: ColumnFamily, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         check_key(key)?;
         check_value(value)?;
@@ -438,6 +460,9 @@ impl KvStore for MdbxStore {
         tx.put(db, key, value, WriteFlags::empty())
             .map_err(StorageError::backend)?;
         tx.commit().map_err(StorageError::backend)?;
+        if crate::pruning::is_block_body_locator_key(cf, key) {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -465,6 +490,7 @@ impl KvStore for MdbxStore {
         for condition in conditions {
             validate_condition(condition)?;
         }
+        let touches_body_locator = batch.touches_block_body_locator();
         let ops = batch.into_ops();
         for op in &ops {
             validate_batch_op(op)?;
@@ -483,6 +509,9 @@ impl KvStore for MdbxStore {
             apply_batch_op(self, &tx, op)?;
         }
         tx.commit().map_err(StorageError::backend)?;
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(true)
     }
 
