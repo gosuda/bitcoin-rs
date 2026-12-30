@@ -183,7 +183,7 @@
     },
     {
       "id": "S13",
-      "description": "Witness v2, 16-byte program \\u2014 valid per BIP 350, semantics unassigned",
+      "description": "Witness v2, 16-byte program \u2014 valid per BIP 350, semantics unassigned",
       "script_pubkey": "5210751e76e8199196d454941c45d1b3a323",
       "evidence": {
         "published_keys": [],
@@ -198,7 +198,7 @@
     },
     {
       "id": "S14",
-      "description": "Witness v16, 40-byte program \\u2014 valid per BIP 350, semantics unassigned",
+      "description": "Witness v16, 40-byte program \u2014 valid per BIP 350, semantics unassigned",
       "script_pubkey": "60285fbf4c95ba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1cba1c",
       "evidence": {
         "published_keys": [],
