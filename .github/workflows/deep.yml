@@ -15,6 +15,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
   RUST_BACKTRACE: "1"
   RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
@@ -32,9 +33,45 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Identify the compiler
+        id: compiler
+        env:
+          BUILD_INPUTS: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-pr.sh', 'scripts/ci-setup.sh', '.github/workflows/deep.yml') }}
+        run: |
+          test -n "$BUILD_INPUTS"
+          version="$(rustc -vV)"
+          digest="$(sha256sum <<< "$version")"
+          printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-deep-${{ matrix.lane }}-${{ steps.compiler.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-build-deep-${{ matrix.lane }}-
       - run: bash scripts/ci-setup.sh apt nextest corpus
       - run: bash scripts/provision-ci-reference-fixtures.sh core
       - run: ./scripts/ci-pr.sh ${{ matrix.lane }}
+      - name: Remove workspace artifacts before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-deep-${{ matrix.lane }}-${{ steps.compiler.outputs.key }}
 
   book:
     runs-on: depot-ubuntu-24.04
@@ -54,6 +91,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Identify the compiler
+        id: compiler
+        env:
+          BUILD_INPUTS: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-pr.sh', 'scripts/ci-setup.sh', '.github/workflows/deep.yml') }}
+        run: |
+          test -n "$BUILD_INPUTS"
+          version="$(rustc -vV)"
+          digest="$(sha256sum <<< "$version")"
+          printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-deep-kernel-${{ steps.compiler.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-build-deep-kernel-
       - run: bash scripts/ci-setup.sh apt nextest
       - if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: bash scripts/ci-setup.sh corpus
@@ -81,6 +143,17 @@ jobs:
           scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/bitcoin-rs-g17.XXXXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
           BITCOIN_RS_G17_TARGET="$scratch/target" cargo nextest run --locked --no-fail-fast -p bitcoin-rs --no-default-features --features kernel
+      - name: Remove workspace artifacts before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-deep-kernel-${{ steps.compiler.outputs.key }}
 
   # main-only lanes pinned to Rust 1.99.0.
   pinned:
