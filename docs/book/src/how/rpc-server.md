@@ -51,7 +51,7 @@ Authenticated HTTP/1.1 JSON-RPC requests and readiness probes keep the connectio
 
 `GET /healthz` and `GET /readyz` run the same readiness check on each request. Neither is a process-only liveness check. With valid RPC credentials, both return `200 OK` when ready or `503 Service Unavailable` otherwise, with an empty body and `Cache-Control: no-store`. Missing or invalid credentials return 401.
 
-`Readiness::is_ready` (`crates/node/src/state.rs`) requires the node to be out of initial block download and not shutting down. The applied tip, target tip, and durable head must agree on height and hash. The stored script checks must meet the configured validation mode. Any enabled transaction lookup and script indexes must be ready at that same tip, and the head must still match after the index check.
+`Readiness::is_ready` (`crates/node/src/state.rs`) requires the node to be out of initial block download and not shutting down. Every configured RPC listener must have started, even when no indexes are enabled. The applied tip, target tip, and durable head must agree on height and hash. The stored script checks must meet the configured validation mode. Any enabled transaction lookup and script indexes must be ready at that same tip, and the head must still match after the index check.
 
 ## Envelope validation, batches, and the 16 MiB body
 

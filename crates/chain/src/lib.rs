@@ -1605,6 +1605,7 @@ impl Chainstate {
                 chain_events: Arc::clone(&self.chain_events),
                 durable_tip_height,
                 store: Arc::clone(self.commit_authority.store()),
+                retry_full_marker: std::sync::atomic::AtomicBool::new(false),
                 on_published: parking_lot::Mutex::new(None),
             },
         ));

@@ -1,6 +1,6 @@
 use bitcoin_rs_consensus::primitives::{Hash256, Txid};
 use smallvec::SmallVec;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::CoinKey;
 use crate::utxo::{UtxoError, UtxoKey};
@@ -137,6 +137,51 @@ pub(crate) struct DecompressedScripts {
     pub(crate) data: Box<[u8]>,
 }
 
+#[derive(Clone, Debug)]
+enum ScriptCache {
+    Plain,
+    Compressed {
+        decompressed_bytes: u32,
+        cache: OnceLock<Arc<DecompressedScripts>>,
+    },
+}
+
+impl ScriptCache {
+    fn from_decompressed_bytes(decompressed_bytes: u32) -> Self {
+        if decompressed_bytes == 0 {
+            Self::Plain
+        } else {
+            Self::Compressed {
+                decompressed_bytes,
+                cache: OnceLock::new(),
+            }
+        }
+    }
+
+    fn get_or_init(&self, bytes: &[u8]) -> Option<&DecompressedScripts> {
+        match self {
+            Self::Plain => None,
+            Self::Compressed {
+                decompressed_bytes,
+                cache,
+            } => Some(
+                cache
+                    .get_or_init(|| {
+                        match materialize_decompressed_scripts(bytes, *decompressed_bytes) {
+                            Ok(scripts) => Arc::new(scripts),
+                            Err(error) => {
+                                panic!(
+                                    "validated UTXO record scripts must remain decodable: {error:?}"
+                                )
+                            }
+                        }
+                    })
+                    .as_ref(),
+            ),
+        }
+    }
+}
+
 const AMOUNT_ESCAPE: u64 = u64::MAX;
 
 fn pack_height(height: u32, coinbase: bool) -> u64 {
@@ -156,7 +201,7 @@ pub struct OneUtxoOut<'a> {
 pub struct UtxoRecord {
     txid: Hash256,
     buf: Box<[u8]>,
-    decompressed: Option<Arc<DecompressedScripts>>,
+    scripts: ScriptCache,
 }
 
 impl PartialEq for UtxoRecord {
@@ -183,7 +228,7 @@ pub struct UtxoOutputIter<'a> {
     index: usize,
     payload: usize,
     framing: RecordFraming,
-    decompressed: Option<&'a DecompressedScripts>,
+    scripts: &'a ScriptCache,
 }
 
 impl<'a> Iterator for UtxoOutputIter<'a> {
@@ -199,7 +244,7 @@ impl<'a> Iterator for UtxoOutputIter<'a> {
             self.index,
             self.payload,
             self.framing,
-            self.decompressed,
+            self.scripts,
         ) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -243,11 +288,8 @@ impl UtxoRecord {
         outputs: &[OwnedUtxoOut],
         framing: RecordFraming,
     ) -> Result<Self, UtxoError> {
-        let (buf, _) = encode_record(
-            outputs.len().min(INLINE_CAPACITY),
-            &owned_parts(outputs),
-            framing,
-        )?;
+        let parts = owned_parts(outputs);
+        let (buf, _) = encode_record(outputs.len().min(INLINE_CAPACITY), &parts, framing)?;
         decode_record(txid, buf)
     }
 
@@ -262,16 +304,13 @@ impl UtxoRecord {
         if !outputs.windows(2).all(|pair| pair[0].vout < pair[1].vout) {
             return Err(UtxoError::CorruptRecord);
         }
-        let (buf, has_special) = encode_record(
-            outputs.len().min(INLINE_CAPACITY),
-            &owned_parts(outputs),
-            RecordFraming::B,
-        )?;
-        let decompressed = decompressed_from_outputs(outputs, has_special)?;
+        let parts = owned_parts(outputs);
+        let (buf, decompressed_bytes) =
+            encode_record(outputs.len().min(INLINE_CAPACITY), &parts, RecordFraming::B)?;
         Ok(Self {
             txid,
             buf,
-            decompressed,
+            scripts: ScriptCache::from_decompressed_bytes(decompressed_bytes),
         })
     }
 
@@ -304,7 +343,7 @@ impl UtxoRecord {
             index: 0,
             payload: layout.payloads,
             framing,
-            decompressed: self.decompressed.as_deref(),
+            scripts: &self.scripts,
         }
     }
 
@@ -313,17 +352,39 @@ impl UtxoRecord {
         let layout = self.layout().ok()?;
         let framing = self.header().framing;
         let (index, payload) = layout.locate(bytes, vout).ok()??;
-        match decode_output_at(
-            bytes,
-            &layout,
-            index,
-            payload,
-            framing,
-            self.decompressed.as_deref(),
-        ) {
-            Ok((output, _)) => Some(output),
+        let len = layout.payload_len_at(bytes, index).ok()?;
+        let next = payload.checked_add(len)?;
+        let body = bytes.get(payload..next)?;
+        let parsed = match parse_output_payload(body, framing) {
+            Ok(parsed) => parsed,
             Err(error) => panic!("validated UTXO record output must remain decodable: {error:?}"),
-        }
+        };
+        let script_pubkey = match parsed.script {
+            EncodedScript::Plain(script) => script,
+            EncodedScript::Core { .. } => {
+                let dec = self
+                    .scripts
+                    .get_or_init(bytes)
+                    .unwrap_or_else(|| panic!("compressed UTXO record must populate script cache"));
+                let &(offset, script_len) = dec
+                    .spans
+                    .get(index)
+                    .unwrap_or_else(|| panic!("compressed UTXO record span must exist"));
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                let len = usize::try_from(script_len).unwrap_or(usize::MAX);
+                let end = start.saturating_add(len);
+                dec.data
+                    .get(start..end)
+                    .unwrap_or_else(|| panic!("compressed UTXO record script slice must exist"))
+            }
+        };
+        Some(OneUtxoOut {
+            vout,
+            value: parsed.value,
+            script_pubkey,
+            coinbase: parsed.coinbase,
+            height: parsed.height,
+        })
     }
 
     pub fn max_vout(&self) -> Option<u32> {
@@ -737,35 +798,8 @@ pub(crate) enum RemovedRecord {
     Replaced(UtxoRecord),
 }
 
-fn owned_parts(outputs: &[OwnedUtxoOut]) -> Vec<OutputParts<'_>> {
+fn owned_parts(outputs: &[OwnedUtxoOut]) -> SmallVec<[OutputParts<'_>; INLINE_CAPACITY]> {
     outputs.iter().map(OutputParts::from_owned).collect()
-}
-
-fn decompressed_from_outputs(
-    outputs: &[OwnedUtxoOut],
-    has_special: bool,
-) -> Result<Option<Arc<DecompressedScripts>>, UtxoError> {
-    if !has_special {
-        return Ok(None);
-    }
-    let mut data = Vec::new();
-    let mut spans = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        let script = output.script_pubkey.as_slice();
-        if crate::utxo::compress::compress_script(script).is_none() {
-            spans.push((0, 0));
-            continue;
-        }
-        spans.push((
-            u32::try_from(data.len()).map_err(|_| UtxoError::CorruptRecord)?,
-            u32::try_from(script.len()).map_err(|_| UtxoError::CorruptRecord)?,
-        ));
-        data.extend_from_slice(script);
-    }
-    Ok(Some(Arc::new(DecompressedScripts {
-        spans: spans.into_boxed_slice(),
-        data: data.into_boxed_slice(),
-    })))
 }
 
 #[cfg(test)]
@@ -856,7 +890,7 @@ fn encode_record(
     inline_len: usize,
     outputs: &[OutputParts<'_>],
     framing: RecordFraming,
-) -> Result<(Box<[u8]>, bool), UtxoError> {
+) -> Result<(Box<[u8]>, u32), UtxoError> {
     let output_count = u32::try_from(outputs.len())
         .map_err(|_| UtxoError::RecordTooLarge { len: outputs.len() })?;
     if inline_len > INLINE_CAPACITY || inline_len > outputs.len() {
@@ -904,14 +938,20 @@ fn encode_record(
     for len in &payload_lens {
         push_dir_entry(&mut buf, u64::from(*len), len_width)?;
     }
-    let mut has_special = false;
+    let mut decompressed_bytes = 0_u32;
     for output in outputs {
-        has_special |= write_payload(&mut buf, output, framing)?;
+        if write_payload(&mut buf, output, framing)? {
+            let script_len =
+                u32::try_from(output.script.len()).map_err(|_| UtxoError::CorruptRecord)?;
+            decompressed_bytes = decompressed_bytes
+                .checked_add(script_len)
+                .ok_or_else(|| UtxoError::too_large(output.script.len()))?;
+        }
     }
     if buf.len() != payload_len {
         return Err(UtxoError::CorruptRecord);
     }
-    Ok((buf.into_boxed_slice(), has_special))
+    Ok((buf.into_boxed_slice(), decompressed_bytes))
 }
 
 fn amount_parts(value: u64) -> (u64, bool) {
@@ -1044,10 +1084,21 @@ impl<B: AsRef<[u8]>> CoinRow<B> {
     }
 }
 
-fn decode_record(txid: Hash256, buf: Box<[u8]>) -> Result<UtxoRecord, UtxoError> {
-    let mut spans = Vec::new();
-    let mut data = Vec::new();
-    visit_encoded(&buf, |index, _, parsed| {
+fn materialize_decompressed_scripts(
+    bytes: &[u8],
+    decompressed_bytes: u32,
+) -> Result<DecompressedScripts, UtxoError> {
+    let header = decode_header(bytes)?;
+    let layout = V5Layout::read(bytes, header.output_count)?;
+    let cap = usize::try_from(decompressed_bytes).map_err(|_| UtxoError::CorruptRecord)?;
+    let mut data = Vec::with_capacity(cap);
+    let mut spans = Vec::with_capacity(layout.count);
+    let mut cursor = layout.payloads;
+    for index in 0..layout.count {
+        let len = layout.payload_len_at(bytes, index)?;
+        let next = cursor.checked_add(len).ok_or_else(UtxoError::corrupt)?;
+        let body = bytes.get(cursor..next).ok_or_else(UtxoError::corrupt)?;
+        let parsed = parse_output_payload(body, header.framing)?;
         if let EncodedScript::Core { tag, data: script } = parsed.script {
             let offset = data.len();
             crate::utxo::compress::decompress_script_into(tag, script, &mut data)?;
@@ -1057,18 +1108,30 @@ fn decode_record(txid: Hash256, buf: Box<[u8]>) -> Result<UtxoRecord, UtxoError>
                 u32::try_from(data.len() - offset).map_err(|_| UtxoError::CorruptRecord)?,
             ));
         }
+        cursor = next;
+    }
+    Ok(DecompressedScripts {
+        spans: spans.into_boxed_slice(),
+        data: data.into_boxed_slice(),
+    })
+}
+
+fn decode_record(txid: Hash256, buf: Box<[u8]>) -> Result<UtxoRecord, UtxoError> {
+    let mut decompressed_bytes = 0_u32;
+    visit_encoded(&buf, |_, _, parsed| {
+        if let EncodedScript::Core { tag, data: script } = parsed.script {
+            let len = crate::utxo::compress::validate_script(tag, script)?;
+            let len = u32::try_from(len).map_err(|_| UtxoError::CorruptRecord)?;
+            decompressed_bytes = decompressed_bytes
+                .checked_add(len)
+                .ok_or_else(|| UtxoError::too_large(usize::try_from(len).unwrap_or(usize::MAX)))?;
+        }
         Ok(())
     })?;
-    let decompressed = (!spans.is_empty()).then(|| {
-        Arc::new(DecompressedScripts {
-            spans: spans.into_boxed_slice(),
-            data: data.into_boxed_slice(),
-        })
-    });
     Ok(UtxoRecord {
         txid,
         buf,
-        decompressed,
+        scripts: ScriptCache::from_decompressed_bytes(decompressed_bytes),
     })
 }
 
@@ -1147,7 +1210,7 @@ fn decode_output_at<'a>(
     index: usize,
     payload: usize,
     framing: RecordFraming,
-    decompressed: Option<&'a DecompressedScripts>,
+    scripts: &'a ScriptCache,
 ) -> Result<(OneUtxoOut<'a>, usize), UtxoError> {
     let vout = layout.vout_at(bytes, index)?;
     let len = layout.payload_len_at(bytes, index)?;
@@ -1159,7 +1222,7 @@ fn decode_output_at<'a>(
     let script_pubkey = match parsed.script {
         EncodedScript::Plain(script) => script,
         EncodedScript::Core { .. } => {
-            let dec = decompressed.ok_or_else(UtxoError::corrupt)?;
+            let dec = scripts.get_or_init(bytes).ok_or_else(UtxoError::corrupt)?;
             let &(offset, script_len) = dec.spans.get(index).ok_or_else(UtxoError::corrupt)?;
             let start = usize::try_from(offset).map_err(|_| UtxoError::CorruptRecord)?;
             let len = usize::try_from(script_len).map_err(|_| UtxoError::CorruptRecord)?;
@@ -2322,6 +2385,59 @@ mod tests {
         ));
         let decoded = UtxoRecord::from_encoded(&ZERO_KEY, bytes.into_boxed_slice());
         assert!(matches!(decoded, Err(UtxoError::CorruptRecord)));
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_script_cache_skips_decompression_until_a_compressed_output_is_borrowed()
+    -> Result<(), UtxoError> {
+        let mut p2pkh = vec![0x76, 0xa9, 0x14];
+        p2pkh.extend_from_slice(&[0x11; 20]);
+        p2pkh.extend_from_slice(&[0x88, 0xac]);
+        let mut p2tr = vec![0x51, 0x20];
+        p2tr.extend_from_slice(&[0x22; 32]);
+
+        let outputs = vec![
+            OwnedUtxoOut::new(0, 20_000, p2tr.clone(), false, 100),
+            OwnedUtxoOut::new(1, 10_000, p2pkh.clone(), false, 100),
+        ];
+        let built = UtxoRecord::from_validated_owned_outputs(Hash256::default(), &outputs)?;
+        let decoded = UtxoRecord::from_encoded(&ZERO_KEY, built.bytes().into())?;
+
+        for record in [&built, &decoded] {
+            match &record.scripts {
+                ScriptCache::Compressed {
+                    decompressed_bytes,
+                    cache,
+                } => {
+                    assert_eq!(*decompressed_bytes, 25);
+                    assert!(cache.get().is_none());
+                }
+                ScriptCache::Plain => panic!("expected compressed script cache"),
+            }
+            assert_eq!(record.output_count(), 2);
+            let taproot = record.find_output(0).ok_or(UtxoError::CorruptRecord)?;
+            assert_eq!(taproot.script_pubkey, p2tr.as_slice());
+            if let ScriptCache::Compressed { cache, .. } = &record.scripts {
+                assert!(cache.get().is_none());
+            }
+
+            let mut iter = record.outputs();
+            if let ScriptCache::Compressed { cache, .. } = &record.scripts {
+                assert!(cache.get().is_none());
+            }
+            let first = iter.next().ok_or(UtxoError::CorruptRecord)?;
+            assert_eq!(first.script_pubkey, p2tr.as_slice());
+            if let ScriptCache::Compressed { cache, .. } = &record.scripts {
+                assert!(cache.get().is_none());
+            }
+            let second = iter.next().ok_or(UtxoError::CorruptRecord)?;
+            assert_eq!(second.script_pubkey, p2pkh.as_slice());
+            if let ScriptCache::Compressed { cache, .. } = &record.scripts {
+                assert!(cache.get().is_some());
+            }
+            assert!(iter.next().is_none());
+        }
         Ok(())
     }
 }

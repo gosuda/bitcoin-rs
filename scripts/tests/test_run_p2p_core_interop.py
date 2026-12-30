@@ -1,5 +1,6 @@
-"""Offline checks for the Core differential driver's workdir lifetime."""
+"""Offline checks for the Core differential driver's workdir and verifier."""
 
+import json
 import os
 import signal
 import socket
@@ -61,6 +62,151 @@ signal.signal(signal.SIGTERM, flush)
 pipe.sendall(os.fsencode(datadir) + b"\n")
 signal.pause()
 """
+
+
+VERDICT = REPO / "scripts/core-interop-verdict.py"
+CASE = "core_interop_live::live_bitcoin_core_p2p_interop_matches_contract"
+PASS_REPORT = (
+    f"\nrunning 1 test\ntest {CASE} ... ok\n\n"
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+    "37 filtered out; finished in 0.00s\n\n"
+)
+FAKE_CARGO = """\
+import os
+import sys
+from pathlib import Path
+
+Path("invoked").touch()
+args = sys.argv[1:]
+split = args.index("--")
+if not (
+    args[0] == "test"
+    and args[args.index("-p") + 1] == "bitcoin-rs-p2p"
+    and args[args.index("--test") + 1] == "suite"
+    and os.environ["EXPECTED_CASE"] in args
+    and {"--ignored", "--exact"} <= set(args[split + 1:])
+    and os.environ["P2P_CORE_INTEROP_EVIDENCE"] == os.environ["EXPECTED_PATH"]
+    and "RUSTC_WRAPPER" not in os.environ
+    and "CARGO_BUILD_BUILD_DIR" not in os.environ
+):
+    sys.exit(91)
+print("private cargo diagnostic", file=sys.stderr)
+sys.stdout.write(os.environ["REPORT"])
+sys.exit(int(os.environ["CARGO_EXIT"]))
+"""
+
+
+class CoreInteropVerdictTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        cargo = self.root / "cargo"
+        cargo.write_text(f"#!{sys.executable}\n{FAKE_CARGO}", encoding="utf-8")
+        cargo.chmod(0o755)
+        self.capture = self.root / "capture with spaces.json"
+        self.capture.write_bytes(b'{"peer": "private capture data"}\n')
+        self.receipt = Path(f"{self.capture}.verdict.json")
+
+    def verdict(
+        self, report: str, *, cargo_exit: int = 0, option: str = ""
+    ) -> tuple[int, dict[str, object]]:
+        original = self.capture.read_bytes()
+        self.receipt.write_bytes(b'{"status":"pass","stale":true}')
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(VERDICT),
+                "--evidence",
+                self.capture.name,
+                *([option] if option else []),
+            ],
+            cwd=self.root,
+            check=False,
+            env={
+                "PATH": str(self.root),
+                "EXPECTED_CASE": CASE,
+                "EXPECTED_PATH": str(self.capture),
+                "REPORT": report,
+                "CARGO_EXIT": str(cargo_exit),
+                "RUSTC_WRAPPER": "unexpected",
+                "CARGO_BUILD_BUILD_DIR": "unexpected",
+            },
+            capture_output=True,
+            timeout=4,
+        )
+        self.assertEqual(self.capture.read_bytes(), original)
+        raw = self.receipt.read_text(encoding="utf-8")
+        for excluded in ("stale", "private", str(self.root), "test result:"):
+            self.assertNotIn(excluded, raw)
+        receipt = json.loads(raw)
+        self.assertEqual(receipt["verifier"], CASE)
+        return result.returncode, receipt
+
+    def test_only_the_exact_ignored_case_can_pass(self) -> None:
+        code, receipt = self.verdict(PASS_REPORT)
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(receipt["matched_passes"], 1)
+        self.assertEqual(receipt["cargo_exit_code"], 0)
+
+    def test_zero_selected_or_wrong_case_cannot_pass(self) -> None:
+        for report in (
+            (
+                "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; "
+                "0 measured; 38 filtered out; finished in 0.00s\n\n"
+            ),
+            PASS_REPORT.replace(CASE, CASE + "_other"),
+            PASS_REPORT.replace("1 passed", "0 passed"),
+        ):
+            with self.subTest(report=report):
+                code, receipt = self.verdict(report)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertEqual(receipt["matched_passes"], 0)
+                self.assertEqual(receipt["cargo_exit_code"], 0)
+
+    def test_missing_ignored_failed_or_malformed_report_cannot_pass(self) -> None:
+        for report in (
+            "",
+            PASS_REPORT.replace("... ok", "... ignored"),
+            PASS_REPORT.replace("... ok", "... FAILED"),
+            PASS_REPORT.replace("0 failed", "1 failed"),
+            PASS_REPORT.replace("running 1 test", "running 0 tests"),
+            PASS_REPORT.partition("test result:")[0],
+            PASS_REPORT + PASS_REPORT,
+        ):
+            with self.subTest(report=report):
+                code, receipt = self.verdict(report)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertEqual(receipt["cargo_exit_code"], 0)
+
+    def test_cargo_failure_preserves_capture_and_exit_even_after_pass_text(self) -> None:
+        for report in (PASS_REPORT.replace("... ok", "... FAILED"), PASS_REPORT):
+            with self.subTest(report=report):
+                code, receipt = self.verdict(report, cargo_exit=101)
+                self.assertEqual(code, 101)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertEqual(receipt["cargo_exit_code"], 101)
+
+    def test_skip_and_new_attempt_invalidate_previous_pass_without_cargo(self) -> None:
+        for option in ("--prepare", "--skip-verifier"):
+            with self.subTest(option=option):
+                code, receipt = self.verdict(PASS_REPORT, option=option)
+                self.assertEqual(code, 0)
+                self.assertEqual(receipt["status"], "unverified")
+                self.assertEqual(receipt["matched_passes"], 0)
+                self.assertIsNone(receipt["cargo_exit_code"])
+                self.assertFalse((self.root / "invoked").exists())
+
+    def test_malformed_capture_is_retained_but_cannot_pass(self) -> None:
+        self.capture.write_bytes(b'{"peer": "private partial capture')
+        code, receipt = self.verdict(PASS_REPORT)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIsNone(receipt["cargo_exit_code"])
+        self.assertFalse((self.root / "invoked").exists())
 
 
 class RunP2pCoreInteropTest(unittest.TestCase):

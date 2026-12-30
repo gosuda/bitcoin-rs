@@ -124,6 +124,7 @@ RS_V1_RPC_PORT=$(free_port)
 if [[ -z "${WORKDIR}" ]]; then
   WORKDIR=$(mktemp -d /tmp/p2p-core-interop.XXXXXX)
 fi
+VERDICT=(python3 "$(dirname -- "${BASH_SOURCE[0]}")/core-interop-verdict.py")
 if [[ -z "${EVIDENCE}" ]]; then
   EVIDENCE="${WORKDIR}/evidence.json"
 fi
@@ -352,10 +353,8 @@ import json, sys
 utxo = json.load(sys.stdin)[0]
 print(utxo["txid"], utxo["vout"], utxo["amount"])
 ')
-    set -- ${utxo}
-    txid=$1
-    vout=$2
-    amount=$3
+    read -r txid vout amount <<< "$utxo"
+    [[ -n $txid && -n $vout && -n $amount ]] || return 1
     raw=$(core_result createrawtransaction \
       "[{\"txid\":\"${txid}\",\"vout\":${vout}}]" \
       "{\"${seed_addr}\":0.0001,${MINING_ADDRESS}:$(python3 -c "print(round(${amount} - 0.0002, 8))")}")
@@ -424,7 +423,11 @@ cleanup() {
     printf 'workdir kept: %s\n' "${WORKDIR}"
   fi
   if ((status == 0)); then
-    echo "==> Core differential: PASS"
+    if ((SKIP_VERIFIER)); then
+      echo "==> Core differential: UNVERIFIED (verifier skipped)"
+    else
+      echo "==> Core differential: PASS"
+    fi
   fi
   exit "${status}"
 }
@@ -432,6 +435,9 @@ trap cleanup EXIT
 trap 'interrupt 129' HUP
 trap 'interrupt 130' INT
 trap 'interrupt 143' TERM
+
+mkdir -p -- "$(dirname -- "${EVIDENCE}")"
+"${VERDICT[@]}" --evidence="${EVIDENCE}" --prepare
 
 echo "==> workdir: ${WORKDIR}"
 echo "==> core p2p: ${CORE_P2P_PORT} rpc: ${CORE_RPC_PORT}; bitcoin-rs p2p: ${RS_P2P_PORT} rpc: ${RS_RPC_PORT}"
@@ -942,9 +948,9 @@ PY
 
 echo "evidence written to ${EVIDENCE}"
 
-if [[ "${SKIP_VERIFIER}" -ne 1 ]]; then
+if ((SKIP_VERIFIER)); then
+  "${VERDICT[@]}" --evidence="${EVIDENCE}" --skip-verifier
+else
   echo "==> running the ignored verifier test"
-  P2P_CORE_INTEROP_EVIDENCE="${EVIDENCE}" env -u RUSTC_WRAPPER -u CARGO_BUILD_BUILD_DIR \
-    cargo test --locked --profile quickstart -p bitcoin-rs-p2p \
-      --test suite core_interop_live:: -- --ignored --nocapture
+  "${VERDICT[@]}" --evidence="${EVIDENCE}"
 fi
