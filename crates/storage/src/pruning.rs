@@ -55,6 +55,10 @@ const PRUNE_EXECUTED_METADATA_KEY: &[u8] = b"node:prune_executed";
 /// when a retry repeats the same frontier and requested height.
 const PRUNE_BATCH_METADATA_KEY: &[u8] = b"node:prune_batch";
 
+pub(crate) fn is_block_body_locator_key(cf: crate::ColumnFamily, key: &[u8]) -> bool {
+    cf == BLOCK_DATA_CF && key.len() == block_pruner::KEY_LEN && key[0] == b'b'
+}
+
 fn load_u32_metadata<S: crate::KvStore + ?Sized>(
     store: &S,
     key: &[u8],
@@ -323,13 +327,97 @@ fn unlink_pruned_files_after_sync<S: crate::KvStore>(
     Ok(())
 }
 
+pub fn pruned_flat_block_file_candidates<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+) -> Result<(u32, Vec<u32>, Option<u64>), PruneError> {
+    let locator_generation = store.block_body_locator_generation();
+    let current_file_number = block_files.current_file_number();
+    let frontier = ExecutedFrontier::reconstruct(store)?;
+    let mut file_numbers = Vec::new();
+    if frontier.height() != 0 {
+        let prefix_len = block_pruner::BLOCK_FILE_PREFIX_BYTES.len();
+        for row in store.iter_prefix(
+            block_pruner::BLOCK_DATA_CF,
+            block_pruner::BLOCK_FILE_PREFIX_BYTES,
+        )? {
+            let (key, value) = row?;
+            if key.len() != prefix_len + 4 {
+                continue;
+            }
+            if !crate::decode_block_file_max_height(&value)
+                .is_some_and(|max_height| max_height < frontier.height())
+            {
+                continue;
+            }
+            let mut file_number_encoded = [0_u8; size_of::<u32>()];
+            file_number_encoded.copy_from_slice(&key[prefix_len..]);
+            let file_number = u32::from_be_bytes(file_number_encoded);
+            if file_number == current_file_number {
+                continue;
+            }
+            file_numbers.push(file_number);
+        }
+        file_numbers.sort_unstable();
+    }
+    Ok((frontier.height(), file_numbers, locator_generation))
+}
+
 pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
     store: &S,
     block_files: &crate::FlatFileBlockStore,
 ) -> Result<(), PruneError> {
-    let frontier = ExecutedFrontier::reconstruct(store)?;
-    let file_numbers = pruned_file_numbers(store, block_files, frontier)?;
+    let (frontier_height, file_numbers, _) = pruned_flat_block_file_candidates(store, block_files)?;
+    reclaim_scanned_pruned_flat_block_files(store, block_files, frontier_height, &file_numbers)
+}
+
+pub fn reclaim_scanned_pruned_flat_block_files<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+    frontier_height: u32,
+    file_numbers: &[u32],
+) -> Result<(), PruneError> {
+    if frontier_height == 0 {
+        return Ok(());
+    }
+    let file_numbers = retained_pruned_file_numbers(store, frontier_height, file_numbers)?;
     reclaim_staged_flat_block_files(store, block_files, &file_numbers)
+}
+
+fn retained_pruned_file_numbers<S: crate::KvStore>(
+    store: &S,
+    frontier_height: u32,
+    file_numbers: &[u32],
+) -> Result<Vec<u32>, PruneError> {
+    debug_assert!(file_numbers.is_sorted());
+    let mut retained_file_numbers = BTreeSet::new();
+    if !file_numbers.is_empty() {
+        for row in store.iter_prefix(
+            block_pruner::BLOCK_DATA_CF,
+            block_pruner::BLOCK_BODY_PREFIX_BYTES,
+        )? {
+            let (key, value) = row?;
+            let Some((height, _hash)) = decode_block_body_locator(&key) else {
+                continue;
+            };
+            if height < frontier_height {
+                continue;
+            }
+            let position = crate::BlockFilePosition::decode(&value).ok_or_else(|| {
+                StorageError::IncompatibleData(format!(
+                    "invalid persisted block body position at height {height}"
+                ))
+            })?;
+            if file_numbers.binary_search(&position.file_no).is_ok() {
+                retained_file_numbers.insert(position.file_no);
+            }
+        }
+    }
+    Ok(file_numbers
+        .iter()
+        .copied()
+        .filter(|file_number| !retained_file_numbers.contains(file_number))
+        .collect())
 }
 
 impl RetentionRegistry {
@@ -364,71 +452,12 @@ fn confirm_pruned_files<S: crate::KvStore>(
     pending: Option<lease::PendingPrune<'_>>,
 ) -> Result<Vec<u32>, PruneError> {
     let frontier = ExecutedFrontier::reconstruct(store)?;
-    let file_numbers = pruned_file_numbers(store, block_files, frontier)?;
+    let (_, candidates, _) = pruned_flat_block_file_candidates(store, block_files)?;
+    let file_numbers = retained_pruned_file_numbers(store, frontier.height(), &candidates)?;
     store.flush()?;
     if let Some(pending) = pending {
         pending.confirm(frontier);
     }
-    Ok(file_numbers)
-}
-
-fn pruned_file_numbers<S: crate::KvStore>(
-    store: &S,
-    block_files: &crate::FlatFileBlockStore,
-    frontier: ExecutedFrontier,
-) -> Result<Vec<u32>, PruneError> {
-    if frontier.height() == 0 {
-        return Ok(Vec::new());
-    }
-    let prefix_len = block_pruner::BLOCK_FILE_PREFIX_BYTES.len();
-    let current_file_number = block_files.current_file_number();
-    let mut file_numbers = Vec::new();
-    for row in store.iter_prefix(
-        block_pruner::BLOCK_DATA_CF,
-        block_pruner::BLOCK_FILE_PREFIX_BYTES,
-    )? {
-        let (key, value) = row?;
-        if key.len() != prefix_len + 4 {
-            continue;
-        }
-        if !crate::decode_block_file_max_height(&value)
-            .is_some_and(|max_height| max_height < frontier.height())
-        {
-            continue;
-        }
-        let mut file_number_encoded = [0_u8; size_of::<u32>()];
-        file_number_encoded.copy_from_slice(&key[prefix_len..]);
-        let file_number = u32::from_be_bytes(file_number_encoded);
-        if file_number == current_file_number {
-            continue;
-        }
-        file_numbers.push(file_number);
-    }
-    file_numbers.sort_unstable();
-    let mut retained_file_numbers = BTreeSet::new();
-    if !file_numbers.is_empty() {
-        for row in store.iter_prefix(
-            block_pruner::BLOCK_DATA_CF,
-            block_pruner::BLOCK_BODY_PREFIX_BYTES,
-        )? {
-            let (key, value) = row?;
-            let Some((height, _hash)) = decode_block_body_locator(&key) else {
-                continue;
-            };
-            if height < frontier.height() {
-                continue;
-            }
-            let position = crate::BlockFilePosition::decode(&value).ok_or_else(|| {
-                StorageError::IncompatibleData(format!(
-                    "invalid persisted block body position at height {height}"
-                ))
-            })?;
-            if file_numbers.binary_search(&position.file_no).is_ok() {
-                retained_file_numbers.insert(position.file_no);
-            }
-        }
-    }
-    file_numbers.retain(|file_number| !retained_file_numbers.contains(file_number));
     Ok(file_numbers)
 }
 

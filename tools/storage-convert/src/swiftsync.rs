@@ -19,9 +19,10 @@ use crate::snapshot::{
 };
 use aggregate::Salt;
 use artifact::{Artifacts, Manifest};
-use blocks::BlockFiles;
+use blocks::{BlockFiles, Body, InputBudget};
 use validate::{ChainView, Validated};
 
+const MAX_INPUT_BYTES: usize = 256 << 20;
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const COIN_INGEST_BATCH: usize = 65_536;
 
@@ -79,11 +80,16 @@ pub(crate) fn run_swiftsync_export(
     if std::fs::symlink_metadata(request.out).is_ok() {
         return Err(BootstrapError::OutputExists(request.out.to_path_buf()));
     }
-    let files = BlockFiles::read(request.blocks, request.network)?;
+    let budget = InputBudget::new(MAX_INPUT_BYTES);
+    let files = BlockFiles::read(request.blocks, request.network, &budget)?;
     let blocks = request.height.saturating_add(1);
-    let bodies = files.chain(request.tip, blocks)?;
-    chain_view(bodies.clone(), request.network)?;
-    let produced = produce::produce(&bodies, request.network, request.chunk_blocks, request.out)?;
+    let (chain, _) = chain_view(files.chain(request.tip, blocks)?, request.network)?;
+    let produced = produce::produce(
+        &chain.bodies,
+        request.network,
+        request.chunk_blocks,
+        request.out,
+    )?;
     Ok(ExportReport {
         manifest_sha256: crate::snapshot::hex(&produced.manifest),
         blocks,
@@ -97,20 +103,27 @@ pub(crate) fn run_swiftsync_export(
 pub(crate) fn run_swiftsync_import(
     request: &ImportRequest<'_>,
 ) -> Result<ImportReport, BootstrapError> {
+    import_with_budget(request, &InputBudget::new(MAX_INPUT_BYTES))
+}
+
+fn import_with_budget(
+    request: &ImportRequest<'_>,
+    budget: &InputBudget,
+) -> Result<ImportReport, BootstrapError> {
     supported(request.network)?;
     let mut phases = Phases::default();
     let clock = Instant::now();
-    let (manifest, digest, trust) = verify_manifest(request)?;
+    let (manifest, digest, trust) = verify_manifest(request, budget)?;
     let mut inputs = vec![request.chunks.to_path_buf()];
     inputs.extend(request.blocks.iter().cloned());
     check_destination(request.to, &inputs)?;
     let tip = manifest.tip;
     let blocks = manifest.blocks;
-    let artifacts = Artifacts::load(request.chunks, manifest)?;
+    let artifacts = Artifacts::load(request.chunks, manifest, budget)?;
     phases.record("verify_artifacts", clock);
 
     let clock = Instant::now();
-    let files = BlockFiles::read(request.blocks, request.network)?;
+    let files = BlockFiles::read(request.blocks, request.network, budget)?;
     let (chain, tip_work) =
         chain_view(files.chain(*tip.as_byte_array(), blocks)?, request.network)?;
     if trust == TrustSource::Operator && tip_work < request.network.minimum_chain_work() {
@@ -174,6 +187,7 @@ const fn supported(network: Network) -> Result<(), BootstrapError> {
 
 fn verify_manifest(
     request: &ImportRequest<'_>,
+    budget: &InputBudget,
 ) -> Result<(Manifest, [u8; 32], TrustSource), BootstrapError> {
     let metadata = std::fs::symlink_metadata(request.manifest)
         .map_err(BootstrapError::io(request.manifest))?;
@@ -182,7 +196,7 @@ fn verify_manifest(
             max: MAX_MANIFEST_BYTES,
         });
     }
-    let bytes = std::fs::read(request.manifest).map_err(BootstrapError::io(request.manifest))?;
+    let bytes = budget.read_file(request.manifest, metadata.len())?;
     let digest = artifact::digest(&bytes);
     let manifest = Manifest::decode(&bytes, request.manifest)?;
     if manifest.network_magic != request.network.magic() {
@@ -202,13 +216,14 @@ fn verify_manifest(
 }
 
 fn chain_view(
-    bodies: Vec<&[u8]>,
+    bodies: Vec<Body<'_>>,
     network: Network,
 ) -> Result<(ChainView<'_>, [u8; 32]), BootstrapError> {
     let headers = bodies
         .iter()
         .zip(0_u32..)
         .map(|(body, height)| {
+            let body = body.read()?;
             deserialize::<Header>(&body[..Header::LEN])
                 .map_err(|_| BootstrapError::HeaderDecode { height })
         })
@@ -322,7 +337,7 @@ fn materialize(
             .map(|(_, record)| record);
         let height = u32::try_from(height).unwrap_or(u32::MAX);
         let record = record.ok_or(BootstrapError::UndoCoverage { height })?;
-        assembly.append_block(height, *hash.as_byte_array(), body, Some(&record))?;
+        assembly.append_block(height, *hash.as_byte_array(), &body.read()?, Some(&record))?;
     }
     phases.record("blocks_and_undo", clock);
 
@@ -378,14 +393,17 @@ mod tests {
     use super::artifact::{BlockUndo, Chunk, ChunkWriter, HintCoin};
     use super::*;
 
-    fn refs(bodies: &[Vec<u8>]) -> Vec<&[u8]> {
-        bodies.iter().map(Vec::as_slice).collect()
+    fn refs(bodies: &[Vec<u8>]) -> Vec<Body<'_>> {
+        bodies.iter().map(|bytes| Body::Fixture(bytes)).collect()
     }
 
-    fn read_artifacts(out: &Path) -> Result<Artifacts, BootstrapError> {
+    fn read_artifacts<'a>(
+        out: &Path,
+        budget: &'a InputBudget,
+    ) -> Result<Artifacts<'a>, BootstrapError> {
         let path = out.join(artifact::MANIFEST_FILE);
         let manifest = Manifest::decode(&std::fs::read(&path).expect("manifest reads"), &path)?;
-        Artifacts::load(out, manifest)
+        Artifacts::load(out, manifest, budget)
     }
 
     fn validate_dir(
@@ -393,7 +411,8 @@ mod tests {
         out: &Path,
         network: Network,
     ) -> Result<Validated, BootstrapError> {
-        let artifacts = read_artifacts(out)?;
+        let budget = InputBudget::new(MAX_INPUT_BYTES);
+        let artifacts = read_artifacts(out, &budget)?;
         let (chain, _) = chain_view(refs(bodies), network)?;
         validate::validate(&chain, &artifacts, Salt::new([5; 32]), network)
     }
@@ -629,16 +648,17 @@ mod tests {
             to: directory.path(),
             trust,
         };
+        let budget = InputBudget::new(MAX_INPUT_BYTES);
         assert!(matches!(
-            verify_manifest(&request(None)),
+            verify_manifest(&request(None), &budget),
             Err(BootstrapError::UntrustedManifest { .. })
         ));
         assert!(matches!(
-            verify_manifest(&request(Some([0; 32]))),
+            verify_manifest(&request(Some([0; 32])), &budget),
             Err(BootstrapError::ManifestDigestMismatch { .. })
         ));
         assert!(matches!(
-            verify_manifest(&request(Some(produced.manifest))),
+            verify_manifest(&request(Some(produced.manifest)), &budget),
             Ok((_, _, TrustSource::Operator))
         ));
     }
@@ -1026,6 +1046,208 @@ mod tests {
         }
     }
 
+    fn ordinary_replay(bodies: &[Vec<u8>]) -> std::sync::Arc<dyn bitcoin_rs_storage::KvStore> {
+        use bitcoin_rs_storage::utxo::UtxoCoin;
+        use bitcoin_rs_storage::utxo::contract::{
+            BlockChangeInputs, SpentOutputLookup, block_input_outpoints, build_block_changes,
+            persist_block_undo, populate_block_changes, resolve_coin_entries,
+        };
+        use bitcoin_rs_storage::{CoinStore, KvStore, KvUndoStore, MemoryKvStore};
+        use std::sync::Arc;
+
+        struct PriorBlockSpends(Vec<UtxoCoin>);
+        impl SpentOutputLookup for PriorBlockSpends {
+            fn entry(&self, outpoint: &OutPoint) -> Option<&UtxoCoin> {
+                self.0.iter().find(|coin| coin.outpoint == *outpoint)
+            }
+        }
+
+        let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+        let coins = CoinStore::open(Arc::clone(&store), 1 << 20);
+        let undo = KvUndoStore::new(Arc::clone(&store));
+        for (height, body) in (0_u32..).zip(bodies) {
+            let block = deserialize::<consensus::Block>(body).expect("fixture block");
+            let inputs = block_input_outpoints(&block);
+            let txids = block.txids();
+            let hash = block.block_hash().0;
+            let spends = PriorBlockSpends(
+                resolve_coin_entries(&coins, &inputs)
+                    .expect("ordinary prevouts")
+                    .into_iter()
+                    .map(|coin| coin.expect("previous block output"))
+                    .collect(),
+            );
+            let (changes, batch, _) = build_block_changes(
+                &BlockChangeInputs {
+                    block: &consensus::BlockImage::from_local(block),
+                    height,
+                    txids: &txids,
+                    same_block_spent: None,
+                    add_capacity: txids.len(),
+                    remove_capacity: inputs.len(),
+                    max_script_size: bitcoin_rs_consensus::MAX_SCRIPT_SIZE,
+                },
+                &spends,
+            )
+            .expect("ordinary changes");
+            populate_block_changes(&coins, &changes).expect("ordinary coins");
+            persist_block_undo(&undo, height, hash, &batch, &inputs).expect("ordinary undo");
+        }
+        store
+    }
+
+    fn framed_files(dir: &Path, bodies: &[Vec<u8>], per_file: usize) -> Vec<PathBuf> {
+        bodies
+            .chunks(per_file)
+            .enumerate()
+            .map(|(index, group)| {
+                let path = dir.join(format!("blk-{per_file}-{index}.dat"));
+                let mut bytes = Vec::new();
+                for body in group {
+                    bytes.extend_from_slice(&Network::Regtest.magic());
+                    bytes.extend_from_slice(
+                        &u32::try_from(body.len()).expect("length").to_le_bytes(),
+                    );
+                    bytes.extend_from_slice(body);
+                }
+                std::fs::write(&path, bytes).expect("write frames");
+                path
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounded_import_matches_ordinary_coin_and_undo_rows_across_file_layouts() {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let dir = directory.path();
+        let bodies = regtest_bodies(&regtest_fixture().blocks[..125]);
+        let expected = ordinary_replay(&bodies);
+        let out = dir.join("artifacts");
+        let produced = produce::produce(&refs(&bodies), Network::Regtest, 16, &out)
+            .expect("artifacts produce");
+        let manifest = out.join(artifact::MANIFEST_FILE);
+        let rows = |store: &dyn KvStore, family| {
+            store
+                .iter_prefix(family, &[])
+                .expect("scan rows")
+                .map(|row| {
+                    let (key, value) = row.expect("read row");
+                    (key.to_vec(), value.to_vec())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let limit = 4096;
+        assert!(bodies.iter().map(Vec::len).sum::<usize>() > limit);
+        let overlap = bodies
+            .chunks(16)
+            .enumerate()
+            .map(|(index, group)| {
+                let size = out
+                    .join(artifact::chunk_file(index))
+                    .metadata()
+                    .expect("chunk")
+                    .len();
+                usize::try_from(size).expect("size")
+                    + group.iter().map(Vec::len).max().expect("body")
+            })
+            .max()
+            .expect("chunks");
+        for per_file in [bodies.len(), 7] {
+            let mut paths = framed_files(dir, &bodies, per_file);
+            paths.reverse();
+            let to = dir.join(format!("node-{per_file}"));
+            let request = ImportRequest {
+                network: Network::Regtest,
+                manifest: &manifest,
+                chunks: &out,
+                blocks: &paths,
+                to: &to,
+                trust: Some(produced.manifest),
+            };
+            let budget = InputBudget::new(limit);
+            import_with_budget(&request, &budget).expect("bounded import");
+            assert!((overlap..=limit).contains(&budget.peak()));
+            assert_eq!(budget.remaining(), limit);
+            let store = RocksDbStore::open(to.join("chainstate")).expect("published chainstate");
+            for family in [ColumnFamily::Coins, ColumnFamily::UndoData] {
+                let ordinary = rows(expected.as_ref(), family);
+                assert!(!ordinary.is_empty());
+                assert_eq!(
+                    rows(&store, family),
+                    ordinary,
+                    "{family:?}, {per_file} blocks/file"
+                );
+            }
+        }
+        let paths = framed_files(dir, &bodies, 8);
+        let to = dir.join("rejected");
+        let request = ImportRequest {
+            network: Network::Regtest,
+            manifest: &manifest,
+            chunks: &out,
+            blocks: &paths,
+            to: &to,
+            trust: Some(produced.manifest),
+        };
+        let budget = InputBudget::new(overlap - 1);
+        assert!(matches!(
+            import_with_budget(&request, &budget),
+            Err(BootstrapError::ArtifactFormat { .. })
+        ));
+        assert!(budget.peak() < overlap);
+        assert_eq!(budget.remaining(), overlap - 1);
+        assert!(!to.exists());
+    }
+
+    #[test]
+    fn changed_chunk_and_same_header_body_are_refused_on_reread() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let dir = directory.path();
+        let bodies = regtest_bodies(&regtest_fixture().blocks[..2]);
+        let paths = framed_files(dir, &bodies, 1);
+        let budget = InputBudget::new(4096);
+        let files = BlockFiles::read(&paths, Network::Regtest, &budget).expect("index");
+        let tip = crate::snapshot::header_hash(bodies[1][..80].try_into().expect("header"));
+        let chain = files.chain(tip, 2).expect("link");
+        let out = dir.join("artifacts");
+        produce::produce(&refs(&bodies), Network::Regtest, 1, &out).expect("artifacts produce");
+        let artifacts = read_artifacts(&out, &budget).expect("preflight");
+        let chunk = artifacts.chunk(1).expect("verified chunk");
+        let available = budget.remaining();
+        let file_len = out
+            .join(artifact::chunk_file(1))
+            .metadata()
+            .expect("chunk length")
+            .len();
+        assert!(available <= 4096 - usize::try_from(file_len).expect("size"));
+        let body = chain[1].read().expect("indexed body");
+        assert_eq!(&*body, bodies[1].as_slice());
+        assert_eq!(budget.remaining(), available - bodies[1].len());
+        drop(chunk);
+        assert_eq!(budget.remaining(), 4096 - bodies[1].len());
+        drop(body);
+        assert_eq!(budget.remaining(), 4096);
+        let mut changed = std::fs::read(&paths[1]).expect("frame");
+        *changed.last_mut().expect("body byte") ^= 1;
+        std::fs::write(&paths[1], changed).expect("replace body");
+        assert!(matches!(
+            chain[1].read(),
+            Err(BootstrapError::BlockFrame { .. })
+        ));
+
+        for index in 0..2 {
+            std::fs::write(out.join(artifact::chunk_file(index)), [0]).expect("damage chunk");
+        }
+        let (chain, _) = chain_view(refs(&bodies), Network::Regtest).expect("headers");
+        assert!(matches!(
+            validate::validate(&chain, &artifacts, Salt::new([5; 32]), Network::Regtest),
+            Err(BootstrapError::SwiftSyncChunks { chunks }) if chunks == [0, 1]
+        ));
+        assert_eq!(budget.remaining(), 4096);
+    }
+
     fn regtest_artifacts(chunk_blocks: u32) -> (tempfile::TempDir, Vec<Vec<u8>>, PathBuf) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let bodies = regtest_bodies(&regtest_fixture().blocks);
@@ -1062,6 +1284,21 @@ mod tests {
             .expect("block 300 outputs")
             .0;
         flip_hint(&chunk_one, block_300);
+        let to = directory.path().join("refused");
+        let manifest = out.join(artifact::MANIFEST_FILE);
+        let digest = artifact::digest(&std::fs::read(&manifest).expect("manifest"));
+        assert!(matches!(
+            run_swiftsync_import(&ImportRequest {
+                network: Network::Regtest,
+                manifest: &manifest,
+                chunks: &out,
+                blocks: &[],
+                to: &to,
+                trust: Some(digest),
+            }),
+            Err(BootstrapError::SwiftSyncChunks { chunks }) if chunks == [1, 6]
+        ));
+        assert!(!to.exists());
         assert!(matches!(
             validate_dir(&bodies, &out, Network::Regtest),
             Err(BootstrapError::SwiftSyncChunks { ref chunks }) if chunks == &[1, 6]
@@ -1332,7 +1569,12 @@ mod tests {
                 })
                 .collect(),
         };
-        validate::validate_pre_bip34_regtest(&chain, &read_artifacts(out)?, Salt::new([5; 32]))
+        let budget = InputBudget::new(MAX_INPUT_BYTES);
+        validate::validate_pre_bip34_regtest(
+            &chain,
+            &read_artifacts(out, &budget)?,
+            Salt::new([5; 32]),
+        )
     }
 
     fn certify_short(

@@ -166,6 +166,11 @@ impl RetentionRegistry {
     }
 
     #[must_use]
+    pub fn has_pending_prune(&self) -> bool {
+        self.inner.lock().uncertain_below != 0
+    }
+
+    #[must_use]
     pub fn active_leases(&self) -> usize {
         self.inner.lock().floors.len()
     }

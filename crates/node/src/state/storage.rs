@@ -346,6 +346,8 @@ struct PruneHeights {
     executed: u32,
 }
 
+type ReclaimScanKey = (u32, Vec<u32>, Option<u64>);
+
 pub(super) struct NodePruneService<S: KvStore> {
     store: Arc<S>,
     block_files: Arc<FlatFileBlockStore>,
@@ -354,6 +356,7 @@ pub(super) struct NodePruneService<S: KvStore> {
     durable_tip_height: Arc<AtomicU32>,
     retention: Arc<bitcoin_rs_storage::RetentionRegistry>,
     automatic_target_bytes: Option<u64>,
+    reclaim_scan_cache: Mutex<Option<ReclaimScanKey>>,
     #[cfg(test)]
     before_execute: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -399,6 +402,7 @@ impl<S: KvStore> NodePruneService<S> {
             durable_tip_height,
             retention,
             automatic_target_bytes,
+            reclaim_scan_cache: Mutex::new(None),
             #[cfg(test)]
             before_execute: Mutex::new(None),
         })
@@ -500,13 +504,52 @@ impl<S: KvStore> PruneService for NodePruneService<S> {
         if shutdown.is_triggered() {
             return Ok(None);
         }
-        if let Err(error) = self
-            .retention
-            .reclaim_pruned_flat_block_files(&*self.store, &self.block_files)
-        {
-            log::warn!(
-                "failed to reclaim orphaned pruned block files; continuing automatic prune pass: {error}"
-            );
+        if self.retention.has_pending_prune() {
+            if let Err(error) = self
+                .retention
+                .reclaim_pruned_flat_block_files(&*self.store, &self.block_files)
+            {
+                log::warn!(
+                    "failed to reclaim orphaned pruned block files; continuing automatic prune pass: {error}"
+                );
+            }
+        } else {
+            match bitcoin_rs_storage::pruning::pruned_flat_block_file_candidates(
+                &*self.store,
+                &self.block_files,
+            ) {
+                Ok((frontier_height, file_numbers, locator_generation)) => {
+                    let scan_key = (frontier_height, file_numbers, locator_generation);
+                    let unchanged = scan_key.2.is_some()
+                        && self
+                            .reclaim_scan_cache
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|cached| *cached == scan_key);
+                    if !unchanged {
+                        match bitcoin_rs_storage::pruning::reclaim_scanned_pruned_flat_block_files(
+                            &*self.store,
+                            &self.block_files,
+                            frontier_height,
+                            &scan_key.1,
+                        ) {
+                            Ok(()) => {
+                                *self.reclaim_scan_cache.lock() = Some(scan_key);
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "failed to reclaim orphaned pruned block files; continuing automatic prune pass: {error}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "failed to inspect orphaned pruned block files; continuing automatic prune pass: {error}"
+                    );
+                }
+            }
         }
         {
             let mut heights = self.heights.lock();
@@ -610,18 +653,18 @@ mod prune {
         Ok(state)
     }
 
-    fn body_rows(
+    fn body_rows_memory(
         data_dir: &std::path::Path,
         body_len: u32,
     ) -> Result<
         (
-            Arc<bitcoin_rs_storage::MemoryKvStore>,
+            bitcoin_rs_storage::MemoryKvStore,
             Arc<bitcoin_rs_storage::FlatFileBlockStore>,
         ),
         TestError,
     > {
         std::fs::create_dir_all(data_dir.join("chainstate"))?;
-        let store = Arc::new(bitcoin_rs_storage::MemoryKvStore::default());
+        let store = bitcoin_rs_storage::MemoryKvStore::default();
         let block_files = Arc::new(bitcoin_rs_storage::FlatFileBlockStore::open(data_dir)?);
         let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]);
         let mut seed = store.new_batch();
@@ -644,6 +687,244 @@ mod prune {
         );
         store.write(seed)?;
         Ok((store, block_files))
+    }
+
+    fn body_rows(
+        data_dir: &std::path::Path,
+        body_len: u32,
+    ) -> Result<
+        (
+            Arc<bitcoin_rs_storage::MemoryKvStore>,
+            Arc<bitcoin_rs_storage::FlatFileBlockStore>,
+        ),
+        TestError,
+    > {
+        let (store, block_files) = body_rows_memory(data_dir, body_len)?;
+        Ok((Arc::new(store), block_files))
+    }
+
+    struct BodyScanCountingStore {
+        inner: bitcoin_rs_storage::MemoryKvStore,
+        body_scans: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BodyScanCountingStore {
+        fn new(inner: bitcoin_rs_storage::MemoryKvStore) -> Self {
+            Self {
+                inner,
+                body_scans: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn body_scans(&self) -> usize {
+            self.body_scans.load(Ordering::Relaxed)
+        }
+
+        fn reset_body_scans(&self) {
+            self.body_scans.store(0, Ordering::Relaxed);
+        }
+    }
+
+    impl KvStore for BodyScanCountingStore {
+        fn get(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::StorageError> {
+            self.inner.get(cf, key)
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<bitcoin_rs_storage::KvIter<'a>, bitcoin_rs_storage::StorageError> {
+            if cf == bitcoin_rs_storage::pruning::BLOCK_DATA_CF && prefix == b"b" {
+                self.body_scans.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: bitcoin_rs_storage::PrefixScanLimit,
+        ) -> Result<bitcoin_rs_storage::PrefixScan, bitcoin_rs_storage::StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+
+        fn new_batch(&self) -> bitcoin_rs_storage::BufferedWriteBatch {
+            self.inner.new_batch()
+        }
+
+        fn block_body_locator_generation(&self) -> Option<u64> {
+            self.inner.block_body_locator_generation()
+        }
+
+        fn write(
+            &self,
+            batch: bitcoin_rs_storage::BufferedWriteBatch,
+        ) -> Result<(), bitcoin_rs_storage::StorageError> {
+            self.inner.write(batch)
+        }
+
+        fn write_durable_if(
+            &self,
+            conditions: &[bitcoin_rs_storage::WriteCondition<'_>],
+            batch: bitcoin_rs_storage::BufferedWriteBatch,
+        ) -> Result<bool, bitcoin_rs_storage::StorageError> {
+            self.inner.write_durable_if(conditions, batch)
+        }
+
+        fn flush(&self) -> Result<(), bitcoin_rs_storage::StorageError> {
+            self.inner.flush()
+        }
+
+        fn snapshot(
+            &self,
+        ) -> Result<Box<dyn bitcoin_rs_storage::KvSnapshot + '_>, bitcoin_rs_storage::StorageError>
+        {
+            self.inner.snapshot()
+        }
+
+        fn multi_get(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            keys: &[&[u8]],
+        ) -> Result<Vec<Option<bitcoin_rs_storage::Bytes>>, bitcoin_rs_storage::StorageError>
+        {
+            self.inner.multi_get(cf, keys)
+        }
+
+        fn ingest_sorted(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
+            scratch: &std::path::Path,
+        ) -> Result<u64, bitcoin_rs_storage::StorageError> {
+            self.inner.ingest_sorted(cf, rows, scratch)
+        }
+
+        fn delete_range(
+            &self,
+            cf: bitcoin_rs_storage::ColumnFamily,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), bitcoin_rs_storage::StorageError> {
+            self.inner.delete_range(cf, start, end)
+        }
+
+        fn checkpoint(
+            &self,
+            dir: &std::path::Path,
+        ) -> Result<(), bitcoin_rs_storage::StorageError> {
+            self.inner.checkpoint(dir)
+        }
+
+        fn engine_cache_bytes(&self) -> u64 {
+            self.inner.engine_cache_bytes()
+        }
+
+        fn arm_persist_fault(&self, fault: bitcoin_rs_storage::PersistFault) {
+            self.inner.arm_persist_fault(fault);
+        }
+    }
+
+    #[test]
+    fn automatic_reclaim_caches_only_until_a_body_locator_changes() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let authority_state = prune_authority(dir.path())?;
+        let data_dir = dir.path().join("node");
+        let (memory, block_files) = body_rows_memory(&data_dir, 10)?;
+        let store = Arc::new(BodyScanCountingStore::new(memory));
+        let hash = bitcoin_rs_consensus::primitives::Hash256::from_le_bytes(&[3_u8; 32]);
+        store.put(
+            bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+            &block_body_key(350, hash),
+            &bitcoin_rs_storage::BlockFilePosition {
+                file_no: 1,
+                offset: 0,
+                len: 10,
+            }
+            .encode(),
+        )?;
+        store.put(
+            bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+            &bitcoin_rs_storage::block_file_max_height_key(1),
+            &bitcoin_rs_storage::encode_block_file_max_height(5),
+        )?;
+        let service = Arc::new(NodePruneService::new_with_target(
+            Arc::clone(&store),
+            Arc::clone(&block_files),
+            authority_state.chainstate(),
+            Arc::new(AtomicU32::new(400)),
+            Arc::new(bitcoin_rs_storage::RetentionRegistry::new()),
+            Some(u64::MAX),
+        )?);
+        service
+            .prune_to_height(10)
+            .map_err(|error| TestError::message(format!("seed prune failed: {error}")))?;
+        store.reset_body_scans();
+
+        assert!(
+            service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!(
+                    "first automatic pass failed: {error}"
+                )))?
+                .is_none(),
+            "the oversized target must select no new prune"
+        );
+        assert_eq!(store.body_scans(), 2);
+        assert!(
+            service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!(
+                    "second automatic pass failed: {error}"
+                )))?
+                .is_none(),
+            "the oversized target must still select no new prune"
+        );
+        assert_eq!(store.body_scans(), 3);
+        assert!(
+            store
+                .get(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::block_file_max_height_key(1)
+                )?
+                .is_some(),
+            "the retained file must remain queued rather than being reclaimed"
+        );
+
+        let mut remove_retained = store.new_batch();
+        remove_retained.delete(
+            bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+            &block_body_key(350, hash),
+        );
+        store.write(remove_retained)?;
+        assert!(
+            service
+                .prune_to_target()
+                .map_err(|error| TestError::message(format!(
+                    "automatic pass after locator removal failed: {error}"
+                )))?
+                .is_none(),
+            "the oversized target must still select no new prune"
+        );
+        assert_eq!(store.body_scans(), 5);
+        assert!(
+            store
+                .get(
+                    bitcoin_rs_storage::pruning::BLOCK_DATA_CF,
+                    &bitcoin_rs_storage::block_file_max_height_key(1)
+                )?
+                .is_none(),
+            "the unreferenced file must be reclaimed after its locator changes"
+        );
+        Ok(())
     }
 
     #[test]
