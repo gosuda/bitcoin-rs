@@ -14,6 +14,7 @@ This file owns the formal toolchain pins, the run rules, and the per-module chec
 | Solver | `SMT_SOLVER=z3`, `JVM_ARGS` default `-Xmx4096m` |
 | SMT encoding | `funArrays` (`--smt-encoding=funArrays`) |
 | Lean | `leanprover/lean4:v4.35.0` (`docs/lean/lean-toolchain`) |
+| Verificable | 0.4.0 with cargo-hax 0.5.1 and `leanprover/lean4:v4.36.0` for the three Rust transaction models |
 | Kani | [0.68.0](https://github.com/model-checking/kani/releases/tag/kani-0.68.0), stable, released 2026-09-16. Checked 2026-12-14. No previous pin or floor. Use the latest stable release because no LTS track was identified. [Support end](https://endoflife.date/api/v1/products/kani/) unconfirmed (404). The [repository](https://github.com/model-checking/kani) is active and distributes Linux binaries. [Published advisories](https://github.com/model-checking/kani/security/advisories) listed none for 0.68.0. Follow the [release instructions](https://github.com/model-checking/kani/blob/kani-0.68.0/README.md) with `cargo install --locked kani-verifier --version '=0.68.0'`, then `cargo kani setup`. |
 | Aeneas | nightly `2026.10.30-de16f3c`, asset `aeneas-linux-x86_64.tar.gz`, SHA256 `0963dc77cab890de16b213b903091721961afca6303b9b0ea05ff8d76013f624` |
 | Charon | 0.1.301 at commit `373d84044d80f6eb44285c2c349bae1453f5b6ca` (the Aeneas revision's `charon-pin`) |
@@ -102,6 +103,19 @@ General rules:
 - The model-checker run belongs to the operator-invoked `model-check-manual` workflow and to the `proofs` stage.
 - Normal Cargo suites do not run the external checker.
 
+The transaction check uses two Lean toolchains.
+Install [Verificable 0.4.0 and its proof tools](https://github.com/gosuda/verificable/blob/v0.4.0/README.md#install-the-proof-tools), `jq` and the toolchain in `docs/lean/lean-toolchain`.
+Run `scripts/check_verificable.sh` from the repository root.
+To keep the extracted Lean files, give the script a new directory under a private parent.
+
+The Cargo tests compare the transaction checks with `crates/consensus/src/verify_tx_model.rs`.
+They check coinbase script lengths, spend heights and lock times with two input sequences.
+The script adds contracts to a temporary copy of these model functions.
+Verificable tests the contracts with generated inputs and replays three proofs with Lean 4.36.0.
+Lean 4.35.0 checks the separate arithmetic model in `Primitives/VerifyTx.lean`.
+These proofs cover the models. The comparisons with the implementation cover only the test inputs.
+The Verificable workflow caches the tools and repeats the checks when the transaction rules change.
+
 `env -C docs/lean lake build` checks the independent models, `Extracted/`, and `Bridges/`.
 Lake pins the Aeneas Lean library to the revision in the table above.
 The first build needs network access if the pinned dependencies are missing.
@@ -176,6 +190,7 @@ This table shows the status of each Kani harness and each property that moved to
 | Module | Property | Status | Lean theorem path |
 | --- | --- | --- | --- |
 | primitives | 4 harnesses | Verified (under 1 s each) | None |
+| consensus verify_tx | Script size, maturity, absolute finality and their joint bounds | Independent arithmetic and three Rust model contracts | `docs/lean/Primitives/VerifyTx.lean` and `scripts/check_verificable.sh` |
 | primitives sighash | `tapleaf_hash_input_stream_matches_concatenation_and_spec` (`SCR-03`) | Kani covers script lengths 0 through 253. It compares the length and an arbitrary byte of each input stream with the BIP341 format. It checks the tag and substitutes a fixed digest for SHA-256. The wallet vectors in `tapleaf_hash_matches_bip341_wallet_vectors` check actual digests. | None |
 | CompactSize | Canonical bytes, consumed length, preservation of the unwritten suffix, and rejection | Only the extracted decoder requires the split law | `docs/lean/Primitives/Varint.lean::decode_encode`, `docs/lean/Bridges/Encoding.lean::encode_into_spec`, `encoded_prefix`, `selected_bytes_decode`, `docs/lean/Bridges/Decoding.lean::decode_spec`, `roundtrip` |
 | mempool chunk_index | `chunk_key_cmp_is_antisymmetric` | Verified (489 s) | None |

@@ -4,7 +4,11 @@ mod falcon_signing;
 #[cfg(feature = "p2mr-pqsig")]
 mod pq_signing;
 
+#[path = "src/verify_tx_model.rs"]
+mod verify_tx_model;
+
 mod adversarial_consensus {
+    use super::verify_tx_model;
     use bitcoin::hashes::Hash as _;
     use bitcoin_rs_consensus::bip34::check_bip34;
     use bitcoin_rs_consensus::bip68::{check_sequence_lock, sequence_lock_satisfied};
@@ -18,7 +22,8 @@ mod adversarial_consensus {
     };
     use bitcoin_rs_consensus::verify_tx::{is_final_tx, verify_coinbase_script_sig_size};
     use bitcoin_rs_consensus::{
-        ConsensusError, MAX_BLOCK_SIGOPS_COST, block_subsidy, verify_coinbase_amount,
+        ConsensusError, MAX_BLOCK_SIGOPS_COST, block_subsidy, check_coinbase_maturity,
+        verify_coinbase_amount,
     };
 
     fn coinbase_tx(script_sig_len: usize) -> Tx {
@@ -97,6 +102,106 @@ mod adversarial_consensus {
             verify_coinbase_script_sig_size(&tx_size_101),
             Err(ConsensusError::CoinbaseScriptSigSize { len: 101 })
         );
+    }
+
+    #[test]
+    fn transaction_model_checks_script_size() {
+        let mut reward = coinbase_tx(0);
+        let mut spend = standard_spend_tx(1);
+        for n in 0..=u8::MAX {
+            let len = usize::from(n);
+            for (coinbase, tx) in [(true, &mut reward), (false, &mut spend)] {
+                tx.inputs[0].script_sig = Script::from_bytes(vec![0x51; len]);
+                let expected = if verify_tx_model::accepts_script_size(coinbase, u64::from(n)) {
+                    Ok(())
+                } else {
+                    Err(ConsensusError::CoinbaseScriptSigSize { len })
+                };
+                assert_eq!(
+                    verify_coinbase_script_sig_size(tx),
+                    expected,
+                    "coinbase={coinbase} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_model_checks_maturity() {
+        let heights = [
+            0,
+            1,
+            2,
+            99,
+            100,
+            101,
+            102,
+            200,
+            u32::MAX - 101,
+            u32::MAX - 100,
+            u32::MAX - 99,
+            u32::MAX,
+        ];
+        for coinbase in [false, true] {
+            for created in heights {
+                for spend in heights {
+                    let valid = verify_tx_model::mature(coinbase, created, spend);
+                    let result = check_coinbase_maturity(coinbase, created, spend);
+                    assert!(
+                        matches!(
+                            (&result, valid),
+                            (Ok(()), true)
+                                | (
+                                    Err(ConsensusError::Bip {
+                                        bip: "COINBASE_MATURITY",
+                                        ..
+                                    }),
+                                    false
+                                )
+                        ),
+                        "coinbase={coinbase} created={created} spend={spend} result={result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_model_checks_finality() {
+        let mut tx = standard_spend_tx(1);
+        tx.inputs.extend(standard_spend_tx(2).inputs);
+        let nonfinal = Sequence::from_consensus(0xffff_fffe);
+        let thresholds = [
+            0,
+            1,
+            2,
+            3,
+            499_999_998,
+            499_999_999,
+            500_000_000,
+            500_000_001,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for first in [Sequence::MAX, nonfinal] {
+            for second in [Sequence::MAX, nonfinal] {
+                tx.inputs[0].sequence = first;
+                tx.inputs[1].sequence = second;
+                let all_final = first == Sequence::MAX && second == Sequence::MAX;
+                for lock in thresholds {
+                    tx.lock_time = LockTime::from_consensus(lock);
+                    for height in thresholds {
+                        for cutoff in thresholds {
+                            assert_eq!(
+                                is_final_tx(&tx, height, cutoff),
+                                verify_tx_model::final_at(lock, height, cutoff, all_final),
+                                "lock={lock} height={height} cutoff={cutoff} sequences={first:?},{second:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

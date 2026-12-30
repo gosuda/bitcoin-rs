@@ -1,4 +1,5 @@
 import Primitives.Layout
+import Primitives.VerifyTx
 import Primitives.Varint
 import Utxo.Muhash
 import Utxo.Compress

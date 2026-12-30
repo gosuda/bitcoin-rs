@@ -1,0 +1,83 @@
+name: Verificable
+on:
+  pull_request:
+    paths: &transaction-rules
+      - '.github/workflows/verificable.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/consensus/**'
+      - 'docs/lean/Primitives/VerifyTx.lean'
+      - 'docs/lean/lean-toolchain'
+      - 'rust-toolchain.toml'
+      - 'scripts/check_verificable.sh'
+  push:
+    branches: [main]
+    paths: *transaction-rules
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verificable-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  transactions:
+    name: Transaction models and Lean proofs
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      ELAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up a separate tool directory
+        run: |
+          echo "CARGO_HOME=$RUNNER_TEMP/verificable" >> "$GITHUB_ENV"
+          echo "ELAN_HOME=$RUNNER_TEMP/elan" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/verificable/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/elan/bin" >> "$GITHUB_PATH"
+      - name: Restore the pinned tools
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/verificable/bin
+            ${{ runner.temp }}/elan
+          key: verificable-0.4.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'docs/lean/lean-toolchain', '.github/workflows/verificable.yml') }}
+      - name: Install the project compiler and the extraction toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup toolchain install nightly-2026-11-25 --profile minimal --no-self-update \
+            --component rustc-dev,rust-src,llvm-tools,miri
+      - name: Install Verificable, hax and Lean
+        if: steps.tools.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo +stable install --locked --version '=0.4.0' verificable
+          curl -fsSL --retry 3 -o hax.tar.zst \
+            https://github.com/pereq-dev/hax/releases/download/cargo-hax-v0.5.1/cargo-hax-x86_64-unknown-linux-gnu.tar.zst
+          echo '5ac30d212d682b9e4f83ae7de3611b03a9e1eb716a7c308909c166418e3941a9  hax.tar.zst' | sha256sum -c -
+          tar --zstd -xf hax.tar.zst -C "$CARGO_HOME/bin" cargo-hax
+          curl -fsSL --retry 3 -o elan.tar.gz \
+            https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum -c -
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --no-modify-path --default-toolchain none
+          elan toolchain install "$ELAN_TOOLCHAIN"
+      - name: Check the transaction models
+        run: |
+          cargo hax --version
+          cargo verificable doctor
+          elan toolchain install "$(cat docs/lean/lean-toolchain)"
+          scripts/check_verificable.sh
+      - name: Save tools from main after successful verification
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/verificable/bin
+            ${{ runner.temp }}/elan
+          key: ${{ steps.tools.outputs.cache-primary-key }}
