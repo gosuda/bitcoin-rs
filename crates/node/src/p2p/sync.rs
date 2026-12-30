@@ -8643,6 +8643,44 @@ mod tests {
 
         // P2P-10
         #[test]
+        fn discard_inadmissible_header_bodies_retains_protected_cached_invalid_sources()
+        -> TestResult {
+            for (port, inbound) in [(8337_u16, true), (8338_u16, false)] {
+                let mut tree = BlockTree::new();
+                tree.insert_node(None, genesis_header(), NodeStatus::HeaderValid)?;
+                let SyncHarness { sync, peers, .. } = SyncHarness::new(tree);
+                let peer = PeerRemote::Endpoint(bitcoin_rs_p2p::PeerEndpoint::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                ));
+                let (tx, _rx) = bitcoin_rs_p2p::test_support::message_channel();
+                let lease = if inbound {
+                    bitcoin_rs_p2p::PeerLease::new_inbound(tx)
+                } else {
+                    bitcoin_rs_p2p::PeerLease::new(tx)
+                };
+                peers.register(peer, lease.clone());
+                let mut info = synthetic_peer(peer, 9);
+                info.inbound = inbound;
+                peers.publish_info(peer, &lease, info);
+                let source = current_source(&peers, peer);
+                let hash = Hash256::from_le_bytes(&[if inbound { 7 } else { 8 }; 32]);
+                let error = bitcoin_rs_chain::chain::ChainError::KnownInvalidHeader { hash };
+                let protected = sync.protected_cached_invalid(&error, Some(source));
+
+                sync.discard_inadmissible_header_bodies(&[(hash, Some(source), protected)]);
+
+                assert_eq!(
+                    peers.is_connected(peer),
+                    inbound,
+                    "staged cached-invalid handling must retain inbound peers and rotate outbound peers"
+                );
+            }
+            Ok(())
+        }
+
+        // P2P-10
+        #[test]
         fn cached_invalid_headers_disconnect_only_unprotected_outbound_sources() -> TestResult {
             for (port, inbound) in [(8335_u16, true), (8336_u16, false)] {
                 let genesis = genesis_header();

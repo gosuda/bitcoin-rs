@@ -171,7 +171,11 @@ impl BlockSync {
         embedded
     }
 
-    fn protected_cached_invalid(&self, error: &ChainError, source: Option<PeerSource>) -> bool {
+    pub(super) fn protected_cached_invalid(
+        &self,
+        error: &ChainError,
+        source: Option<PeerSource>,
+    ) -> bool {
         matches!(error, ChainError::KnownInvalidHeader { .. })
             && source.is_some_and(|source| self.peer_table.source_inbound_or_manual(source))
     }
