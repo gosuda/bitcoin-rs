@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use bitcoin_rs_consensus::primitives::{Amount, Block, BlockImage, Hash256, OutPoint, TxOut};
 use thiserror::Error;
 
 use crate::utxo::compress::{
     SCRIPT_SPECIAL_SCRIPTS_COUNT, compress_amount, compress_script, decompress_amount,
-    decompress_script, read_varint, write_varint_into,
+    decompress_script, read_varint, write_varint_at, write_varint_into,
 };
 use crate::utxo::contract::{UndoBatch, UtxoAdd};
 
@@ -15,6 +15,7 @@ const HEADER_BYTES: usize = 1 + 32;
 const MAX_COIN_FRAMING_BYTES: usize = 10 + 3 + 6;
 const MAX_EXTRA_FRAMING_BYTES: usize = 36 + MAX_COIN_FRAMING_BYTES;
 const MIN_COIN_BYTES: usize = 3;
+const ESTIMATED_COIN_BYTES: usize = 28;
 const UNCOMPRESSED_KEY_CODES: core::ops::RangeInclusive<u64> = 4..=5;
 const UNCOMPRESSED_KEY_SCRIPT_LEN: usize = 67;
 
@@ -42,12 +43,20 @@ pub fn record_size_limit(block: &Block, max_spent_script: usize) -> usize {
 /// for each entry of this list, and the coins follow in the same order.
 #[must_use]
 pub fn block_input_outpoints(block: &Block) -> Vec<OutPoint> {
-    block
+    let total = block
         .txs
         .iter()
         .filter(|tx| !tx.is_coinbase())
-        .flat_map(|tx| tx.inputs.iter().map(|input| input.previous_output))
-        .collect()
+        .map(|tx| tx.inputs.len())
+        .sum();
+    let mut outpoints = Vec::with_capacity(total);
+    for tx in &block.txs {
+        if tx.is_coinbase() {
+            continue;
+        }
+        outpoints.extend(tx.inputs.iter().map(|input| input.previous_output));
+    }
+    outpoints
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -77,11 +86,28 @@ pub enum UndoCodecError {
 /// `block_input_outpoints` for a block image, without a materialized block.
 #[must_use]
 pub fn block_image_input_outpoints(image: &BlockImage) -> Vec<OutPoint> {
-    (0..image.tx_count())
-        .map(|index| image.tx(index))
-        .filter(|tx| !tx.is_coinbase())
-        .flat_map(|tx| (0..tx.input_count()).map(move |input| tx.input_outpoint(input)))
-        .collect()
+    let tx_count = image.tx_count();
+    let upper = (0..tx_count)
+        .map(|index| image.tx(index).input_count())
+        .sum::<usize>()
+        .saturating_sub(usize::from(tx_count > 0));
+    let mut outpoints = Vec::with_capacity(upper);
+    for index in 0..tx_count {
+        let tx = image.tx(index);
+        let count = tx.input_count();
+        if count == 0 {
+            continue;
+        }
+        let first = tx.input_outpoint(0);
+        if count == 1 && first.is_null() {
+            continue;
+        }
+        outpoints.push(first);
+        for input in 1..count {
+            outpoints.push(tx.input_outpoint(input));
+        }
+    }
+    outpoints
 }
 
 /// Encodes the spent coins of one block.
@@ -119,7 +145,12 @@ fn encode_with_outpoint_map(
         }
     }
 
-    let (mut out, bitmap_at) = start_record(block_hash, inputs.len());
+    let extra_hint = if inputs.is_empty() {
+        restores.len().saturating_mul(36 + ESTIMATED_COIN_BYTES)
+    } else {
+        restores.len().saturating_mul(ESTIMATED_COIN_BYTES)
+    };
+    let (mut out, bitmap_at) = start_record(block_hash, inputs.len(), extra_hint);
     for (index, outpoint) in inputs.iter().enumerate() {
         if let Some(add) = by_outpoint.remove(outpoint) {
             out[bitmap_at + index / 8] |= 1 << (index % 8);
@@ -128,11 +159,13 @@ fn encode_with_outpoint_map(
     }
 
     write_varint_into(&mut out, len_u64(by_outpoint.len()));
-    for add in restores {
-        if by_outpoint.contains_key(&add.outpoint) {
-            out.extend_from_slice(add.outpoint.txid.as_bytes());
-            out.extend_from_slice(&add.outpoint.vout.to_le_bytes());
-            put_coin(&mut out, add)?;
+    if !by_outpoint.is_empty() {
+        for add in restores {
+            if by_outpoint.contains_key(&add.outpoint) {
+                out.extend_from_slice(add.outpoint.txid.as_bytes());
+                out.extend_from_slice(&add.outpoint.vout.to_le_bytes());
+                put_coin(&mut out, add)?;
+            }
         }
     }
     Ok(out)
@@ -163,6 +196,7 @@ fn restores_follow_inputs(restores: &[UtxoAdd], inputs: &[OutPoint]) -> bool {
 const MAX_SEEN_PROBES: usize = 32;
 const FIBONACCI_64: u64 = 0x9E37_79B9_7F4A_7C15;
 
+#[inline]
 fn outpoint_slot<const SLOTS: usize>(outpoint: &OutPoint) -> usize {
     let bytes = outpoint.txid.as_bytes();
     let low = u64::from_le_bytes([
@@ -233,7 +267,11 @@ fn encode_in_block_order(
     block_hash: Hash256,
     inputs: &[OutPoint],
 ) -> Result<Vec<u8>, UndoCodecError> {
-    let (mut out, bitmap_at) = start_record(block_hash, inputs.len());
+    let (mut out, bitmap_at) = start_record(
+        block_hash,
+        inputs.len(),
+        restores.len().saturating_mul(ESTIMATED_COIN_BYTES),
+    );
     let mut next = 0;
     for (index, outpoint) in inputs.iter().enumerate() {
         let Some(add) = restores.get(next) else { break };
@@ -243,18 +281,112 @@ fn encode_in_block_order(
             next += 1;
         }
     }
-    write_varint_into(&mut out, 0);
+    out.push(0);
     Ok(out)
 }
 
-fn start_record(block_hash: Hash256, input_count: usize) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
+fn start_record(block_hash: Hash256, input_count: usize, payload_hint: usize) -> (Vec<u8>, usize) {
+    let bitmap_bytes = input_count.div_ceil(8);
+    let mut out = Vec::with_capacity(
+        HEADER_BYTES
+            .saturating_add(10)
+            .saturating_add(bitmap_bytes)
+            .saturating_add(payload_hint)
+            .saturating_add(10),
+    );
     out.push(UNDO_FORMAT_VERSION);
     out.extend_from_slice(&block_hash.to_le_bytes());
     write_varint_into(&mut out, len_u64(input_count));
     let bitmap_at = out.len();
-    out.resize(bitmap_at + input_count.div_ceil(8), 0);
+    out.resize(bitmap_at + bitmap_bytes, 0);
     (out, bitmap_at)
+}
+
+fn count_bitmap_ones(bitmap: &[u8]) -> usize {
+    let (words, tail) = bitmap.as_chunks::<8>();
+    let mut total = 0_usize;
+    for word in words {
+        total = total.saturating_add(
+            usize::try_from(u64::from_le_bytes(*word).count_ones()).unwrap_or(usize::MAX),
+        );
+    }
+    for &byte in tail {
+        total = total.saturating_add(usize::try_from(byte.count_ones()).unwrap_or(usize::MAX));
+    }
+    total
+}
+
+fn for_each_set_bit(
+    bitmap: &[u8],
+    mut visit: impl FnMut(usize) -> Result<(), UndoCodecError>,
+) -> Result<(), UndoCodecError> {
+    let (words, tail) = bitmap.as_chunks::<8>();
+    for (word_index, bytes) in words.iter().enumerate() {
+        let mut bits = u64::from_le_bytes(*bytes);
+        let base = word_index * 64;
+        while bits != 0 {
+            let bit = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+            visit(base + bit)?;
+            bits &= bits - 1;
+        }
+    }
+    let tail_base = words.len() * 64;
+    for (byte_offset, &byte) in tail.iter().enumerate() {
+        let mut bits = byte;
+        let base = tail_base + byte_offset * 8;
+        while bits != 0 {
+            let bit = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+            visit(base + bit)?;
+            bits &= bits - 1;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn decode_spent_with_stack_slots<const SLOTS: usize>(
+    cursor: &mut Cursor<'_>,
+    bitmap: &[u8],
+    inputs: &[OutPoint],
+    restores: &mut Vec<UtxoAdd>,
+) -> Result<(), UndoCodecError> {
+    const {
+        assert!(SLOTS.is_power_of_two());
+        assert!(SLOTS <= 16_384);
+    }
+    let mut slots = [0_u16; SLOTS];
+    let mask = SLOTS - 1;
+    let mut overflow: Option<HashSet<OutPoint>> = None;
+    for_each_set_bit(bitmap, |index| {
+        let outpoint = inputs[index];
+        if let Some(seen) = overflow.as_mut() {
+            reject_duplicate(seen, outpoint)?;
+        } else {
+            let entry = u16::try_from(index + 1).unwrap_or(u16::MAX);
+            let mut slot = outpoint_slot::<SLOTS>(&outpoint);
+            let mut inserted = false;
+            for _ in 0..MAX_SEEN_PROBES {
+                let held = slots[slot];
+                if held == 0 {
+                    slots[slot] = entry;
+                    inserted = true;
+                    break;
+                }
+                if inputs[usize::from(held) - 1] == outpoint {
+                    return Err(duplicate(outpoint));
+                }
+                slot = (slot + 1) & mask;
+            }
+            if !inserted {
+                let mut seen: HashSet<OutPoint> = HashSet::with_capacity(restores.len() + 16);
+                seen.extend(restores.iter().map(|add| add.outpoint));
+                reject_duplicate(&mut seen, outpoint)?;
+                overflow = Some(seen);
+            }
+        }
+        restores.push(cursor.take_coin(outpoint)?);
+        Ok(())
+    })
 }
 
 /// Decodes a record against `inputs`, the `block_input_outpoints` of its block.
@@ -303,22 +435,45 @@ pub fn decode_bounded(
             reason: "undo input bitmap has bits past the block input count",
         });
     }
-    let spent = bitmap
-        .iter()
-        .map(|byte| usize::try_from(byte.count_ones()).unwrap_or(usize::MAX))
-        .sum::<usize>();
+    let spent = count_bitmap_ones(bitmap);
     if spent > max_restores {
         return Err(count_limit(spent, max_restores));
     }
 
     let mut restores = Vec::with_capacity(spent.min(MAX_PREALLOC));
-    let mut seen = HashSet::with_capacity(spent.min(MAX_PREALLOC));
-    for (index, outpoint) in inputs.iter().enumerate() {
-        if bitmap[index / 8] & (1 << (index % 8)) == 0 {
-            continue;
+    let mut heap_seen: Option<HashSet<OutPoint>> = None;
+    if spent <= 1 {
+        for_each_set_bit(bitmap, |index| {
+            restores.push(cursor.take_coin(inputs[index])?);
+            Ok(())
+        })?;
+    } else if inputs.len() < usize::from(u16::MAX) && spent <= 8_192 {
+        match spent {
+            2..=32 => {
+                decode_spent_with_stack_slots::<64>(&mut cursor, bitmap, inputs, &mut restores)?
+            }
+            33..=128 => {
+                decode_spent_with_stack_slots::<256>(&mut cursor, bitmap, inputs, &mut restores)?;
+            }
+            129..=512 => {
+                decode_spent_with_stack_slots::<1024>(&mut cursor, bitmap, inputs, &mut restores)?;
+            }
+            513..=4_096 => {
+                decode_spent_with_stack_slots::<8192>(&mut cursor, bitmap, inputs, &mut restores)?;
+            }
+            _ => {
+                decode_spent_with_stack_slots::<16384>(&mut cursor, bitmap, inputs, &mut restores)?;
+            }
         }
-        reject_duplicate(&mut seen, *outpoint)?;
-        restores.push(cursor.take_coin(*outpoint)?);
+    } else {
+        let mut seen = HashSet::with_capacity(spent.min(MAX_PREALLOC));
+        for_each_set_bit(bitmap, |index| {
+            let outpoint = inputs[index];
+            reject_duplicate(&mut seen, outpoint)?;
+            restores.push(cursor.take_coin(outpoint)?);
+            Ok(())
+        })?;
+        heap_seen = Some(seen);
     }
 
     let extras = cursor.take_varint()?;
@@ -337,20 +492,31 @@ pub fn decode_bounded(
     if extra_count > max_restores - spent {
         return Err(count_limit(spent.saturating_add(extra_count), max_restores));
     }
-    let block_inputs: HashSet<OutPoint> = if extra_count == 0 {
-        HashSet::new()
-    } else {
-        inputs.iter().copied().collect()
-    };
-    for _ in 0..extra_count {
-        let outpoint = cursor.take_outpoint()?;
-        if block_inputs.contains(&outpoint) {
-            return Err(UndoCodecError::BlockMismatch {
-                reason: "an input coin is stored with its outpoint",
-            });
+    if extra_count > 0 {
+        let block_inputs: HashSet<OutPoint> = inputs.iter().copied().collect();
+        let mut seen = match heap_seen {
+            Some(mut seen) => {
+                seen.reserve(extra_count.min(MAX_PREALLOC));
+                seen
+            }
+            None => {
+                let mut seen = HashSet::with_capacity(
+                    restores.len().saturating_add(extra_count.min(MAX_PREALLOC)),
+                );
+                seen.extend(restores.iter().map(|add| add.outpoint));
+                seen
+            }
+        };
+        for _ in 0..extra_count {
+            let outpoint = cursor.take_outpoint()?;
+            if block_inputs.contains(&outpoint) {
+                return Err(UndoCodecError::BlockMismatch {
+                    reason: "an input coin is stored with its outpoint",
+                });
+            }
+            reject_duplicate(&mut seen, outpoint)?;
+            restores.push(cursor.take_coin(outpoint)?);
         }
-        reject_duplicate(&mut seen, outpoint)?;
-        restores.push(cursor.take_coin(outpoint)?);
     }
 
     let trailing = cursor.remaining();
@@ -404,19 +570,22 @@ fn compact_script(script: &[u8]) -> Option<(u64, &[u8])> {
 fn put_coin(out: &mut Vec<u8>, add: &UtxoAdd) -> Result<(), UndoCodecError> {
     let amount =
         compress_amount(add.txout.value.to_sat()).map_err(|_| UndoCodecError::MalformedTxOut)?;
-    write_varint_into(out, amount);
     let script = add.txout.script_pubkey.as_bytes();
-    match compact_script(script) {
-        Some((code, data)) => {
-            write_varint_into(out, code);
-            out.extend_from_slice(data);
-        }
-        None => {
-            write_varint_into(out, len_u64(script.len()) + SCRIPT_SPECIAL_SCRIPTS_COUNT);
-            out.extend_from_slice(script);
-        }
-    }
-    write_varint_into(out, (u64::from(add.height) << 1) | u64::from(add.coinbase));
+    let (code, payload) = match compact_script(script) {
+        Some(pair) => pair,
+        None => (len_u64(script.len()) + SCRIPT_SPECIAL_SCRIPTS_COUNT, script),
+    };
+    let packed = (u64::from(add.height) << 1) | u64::from(add.coinbase);
+    let mut head = [0_u8; 20];
+    let head_len = write_varint_at(amount, &mut head, 0)
+        .and_then(|next| write_varint_at(code, &mut head, next))
+        .ok_or(UndoCodecError::MalformedTxOut)?;
+    let mut tail = [0_u8; 10];
+    let tail_len = write_varint_at(packed, &mut tail, 0).ok_or(UndoCodecError::MalformedTxOut)?;
+    out.reserve(head_len + payload.len() + tail_len);
+    out.extend_from_slice(&head[..head_len]);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&tail[..tail_len]);
     Ok(())
 }
 
@@ -914,6 +1083,133 @@ mod tests {
             Err(UndoCodecError::DuplicateOutpoint {
                 txid: inputs[1].txid.into(),
                 vout: inputs[1].vout,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_handles_large_bitmaps_probe_collisions_and_extra_duplicates()
+    -> Result<(), UndoCodecError> {
+        let mut large_inputs: Vec<OutPoint> = (0..8200_u32)
+            .map(|index| {
+                let mut bytes = [0_u8; 32];
+                bytes[..4].copy_from_slice(&index.to_le_bytes());
+                OutPoint::new(Txid(Hash256::from_le_bytes(&bytes)), index % 5)
+            })
+            .collect();
+        let large_restores: Vec<UtxoAdd> = large_inputs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 2 == 0 || *index == 8199)
+            .map(|(index, outpoint)| {
+                let height = u32::try_from(index).unwrap_or(u32::MAX);
+                coin(
+                    *outpoint,
+                    500 + u64::from(height),
+                    p2pkh(0x55),
+                    false,
+                    height,
+                )
+            })
+            .collect();
+        let large_batch = UndoBatch::from_parts(large_restores, Vec::new());
+        let large_bytes = encode(&large_batch, hash(11), &large_inputs)?;
+        assert_eq!(decode(&large_bytes, hash(11), &large_inputs)?, large_batch);
+
+        large_inputs[8199] = large_inputs[0];
+        assert_eq!(
+            decode(&large_bytes, hash(11), &large_inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: large_inputs[0].txid.into(),
+                vout: large_inputs[0].vout,
+            })
+        );
+
+        let mut colliding_inputs: Vec<OutPoint> = (0..40_u32)
+            .map(|candidate| {
+                let mut bytes = [0_u8; 32];
+                bytes[..16].copy_from_slice(&[0x42; 16]);
+                bytes[16..20].copy_from_slice(&candidate.to_le_bytes());
+                OutPoint::new(Txid(Hash256::from_le_bytes(&bytes)), 7)
+            })
+            .collect();
+        let target_slot = super::outpoint_slot::<256>(&colliding_inputs[0]);
+        assert!(
+            colliding_inputs
+                .iter()
+                .all(|op| super::outpoint_slot::<256>(op) == target_slot)
+        );
+        let colliding_restores: Vec<UtxoAdd> = colliding_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                let h = u32::try_from(i + 1).unwrap_or(1);
+                coin(*op, 1000 + u64::from(h), p2pkh(0x66), false, h)
+            })
+            .collect();
+        let colliding_batch = UndoBatch::from_parts(colliding_restores, Vec::new());
+        let colliding_bytes = encode(&colliding_batch, hash(12), &colliding_inputs)?;
+        assert_eq!(
+            decode(&colliding_bytes, hash(12), &colliding_inputs)?,
+            colliding_batch
+        );
+
+        let saved_last = colliding_inputs[39];
+        colliding_inputs[39] = colliding_inputs[0];
+        assert_eq!(
+            decode(&colliding_bytes, hash(12), &colliding_inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: colliding_inputs[0].txid.into(),
+                vout: colliding_inputs[0].vout,
+            })
+        );
+        colliding_inputs[39] = colliding_inputs[35];
+        assert_eq!(
+            decode(&colliding_bytes, hash(12), &colliding_inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: colliding_inputs[35].txid.into(),
+                vout: colliding_inputs[35].vout,
+            })
+        );
+        colliding_inputs[39] = saved_last;
+
+        let small_inputs = &colliding_inputs[..4];
+        let extra_op = OutPoint::new(Txid(hash(99)), 3);
+        let mut mixed_restores: Vec<UtxoAdd> = small_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                let h = u32::try_from(i + 1).unwrap_or(1);
+                coin(*op, 2000 + u64::from(h), p2pkh(0x77), false, h)
+            })
+            .collect();
+        let extra_coin = coin(extra_op, 9000, p2pkh(0x88), false, 50);
+        mixed_restores.push(extra_coin.clone());
+        let mixed_batch = UndoBatch::from_parts(mixed_restores, Vec::new());
+        let mut mixed_bytes = encode(&mixed_batch, hash(13), small_inputs)?;
+        assert_eq!(decode(&mixed_bytes, hash(13), small_inputs)?, mixed_batch);
+
+        let single_extra_start = mixed_bytes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, &b)| {
+                if b == 1 && mixed_bytes.get(idx + 1..idx + 33) == Some(extra_op.txid.as_bytes()) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let extra_entry = mixed_bytes[single_extra_start + 1..].to_vec();
+        mixed_bytes[single_extra_start] = 2;
+        mixed_bytes.extend_from_slice(&extra_entry);
+        assert_eq!(
+            decode(&mixed_bytes, hash(13), small_inputs),
+            Err(UndoCodecError::DuplicateOutpoint {
+                txid: extra_op.txid.into(),
+                vout: extra_op.vout,
             })
         );
         Ok(())
