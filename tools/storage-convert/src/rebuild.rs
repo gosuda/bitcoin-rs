@@ -26,13 +26,13 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use crate::block_recode::block_file_number;
-use crate::error::ConvertError;
+use crate::error::{ConvertError, ScratchCleanupError};
 use crate::fs_util::check_symlink_final_component;
 use crate::report::{FamilyResetReport, RebuildIndexReport};
 use crate::target::open_destination_store;
 
-use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
-const CURRENT_SCHEMA_MAX_BYTES: u64 = 16;
+use bitcoin_rs_storage::checkpoint::{fs::require_current_schema, open_data_dir};
+
 const BLOCK_FILE_MAGIC: [u8; 4] = *b"BRSZ";
 const RECORD_HEADER_LEN: usize = 48;
 const RECORD_HEADER_LEN_U64: u64 = 48;
@@ -116,22 +116,98 @@ impl BudgetCharge for RebuildBudget {
     }
 }
 
-struct ScratchGuard {
+#[must_use]
+struct Scratch {
     path: PathBuf,
+    created_parent: bool,
 }
 
-impl ScratchGuard {
-    fn create(path: PathBuf) -> Result<Self, std::io::Error> {
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+impl Scratch {
+    fn create(parent: &Path) -> Result<Self, ConvertError> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(io::Error::other)
+            .map_err(ConvertError::ScratchCreation)?;
+        let path = parent.join(format!("run-{}", hex(&nonce)));
+        let created_parent = match std::fs::create_dir(parent) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && parent.is_dir() => false,
+            Err(error) => return Err(ConvertError::ScratchCreation(error)),
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        if let Err(error) = builder.create(&path) {
+            if created_parent && let Err(cleanup) = std::fs::remove_dir(parent) {
+                return Err(ConvertError::ScratchCreationRollback {
+                    source: error,
+                    cleanup: ScratchCleanupError {
+                        path: parent.to_owned(),
+                        source: cleanup,
+                    },
+                });
+            }
+            return Err(ConvertError::ScratchCreation(error));
+        }
+        Ok(Self {
+            path,
+            created_parent,
+        })
+    }
+
+    fn cleanup(self, parent: &Path) -> Result<(), ScratchCleanupError> {
+        std::fs::remove_dir_all(&self.path).map_err(|source| ScratchCleanupError {
+            path: self.path,
+            source,
+        })?;
+        if self.created_parent {
+            std::fs::remove_dir(parent).map_err(|source| ScratchCleanupError {
+                path: parent.to_owned(),
+                source,
+            })?;
+        }
+        Ok(())
     }
 }
 
-impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Staging,
+    Reset,
+    Ingestion,
+    Publication,
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let consequence = match self {
+            Self::Staging => "staging failed; the existing index was not reset",
+            Self::Reset => {
+                "reset failed; the old index may have been replaced; rerun rebuild-index offline"
+            }
+            Self::Ingestion => {
+                "ingestion failed after reset; the index is incomplete; rerun rebuild-index offline"
+            }
+            Self::Publication => {
+                "publication failed after reset; publication is unconfirmed; rerun rebuild-index offline"
+            }
+        };
+        f.write_str(consequence)
     }
+}
+
+#[cfg(test)]
+type Interrupt<'a> = dyn Fn(Phase, &dyn KvStore, &Path) -> io::Result<()> + 'a;
+
+struct RebuildRun<'a> {
+    store: &'a dyn KvStore,
+    scratch: &'a Path,
+    phase: Phase,
+    #[cfg(test)]
+    interrupt: Option<&'a Interrupt<'a>>,
 }
 
 pub(crate) struct RecordRef {
@@ -151,6 +227,21 @@ type PrevoutMap = HashMap<([u8; 32], u32), (u64, FactsScript, u32, bool)>;
 pub(crate) fn run_rebuild_index(
     datadir: &Path,
     budget_bytes: usize,
+) -> Result<RebuildIndexReport, ConvertError> {
+    rebuild_index(
+        datadir,
+        budget_bytes,
+        &mut io::stderr(),
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn rebuild_index(
+    datadir: &Path,
+    budget_bytes: usize,
+    warnings: &mut dyn io::Write,
+    #[cfg(test)] interrupt: Option<&Interrupt<'_>>,
 ) -> Result<RebuildIndexReport, ConvertError> {
     if !datadir.is_dir() {
         return Err(ConvertError::InvalidOperation(format!(
@@ -183,54 +274,49 @@ pub(crate) fn run_rebuild_index(
         } else {
             None
         };
-    let head = load_durable_head(chainstate_store.as_deref())?;
-    let floor = match chainstate_store.as_deref() {
-        Some(store) => ExecutedFrontier::reconstruct(store)?.height(),
-        None => 0,
-    };
-    let archive = scan_archive(&datadir.join("blocks"))?;
-    let canonical = canonical_chain(&archive, head, floor)?;
-    let gen_id = 1u64;
-
     let scratch_dir = datadir.join("txindex_rebuild_scratch");
     check_symlink_final_component(&scratch_dir)?;
-    let scratch_guard = ScratchGuard::create(scratch_dir)?;
+    let scratch = Scratch::create(&scratch_dir)?;
     let budget = std::sync::Arc::new(RebuildBudget::new(
         u64::try_from(budget_bytes).unwrap_or(u64::MAX),
     ));
-    let builder = BulkSegmentBuilder::new(budget.clone(), None, scratch_guard.path.clone());
-    let from_genesis = canonical
-        .first()
-        .is_some_and(|hash| archive.records[hash].height == 0);
-    let capabilities = IndexCapabilities::TX_AND_SCRIPTS.with_compact_filters(from_genesis);
-    let builder = if from_genesis {
-        builder
-    } else {
-        builder.without_filter()
+    let mut run = RebuildRun {
+        store: store.as_ref(),
+        scratch: &scratch.path,
+        phase: Phase::Staging,
+        #[cfg(test)]
+        interrupt,
     };
-    let mut stream = builder.stream(gen_id);
-    let mut blocks = 0u64;
-    let mut tx_total = 0usize;
-    let mut reader = BlockRecordReader::new(&archive.blocks_dir);
-    for hash in canonical {
-        let block = committed_block(chainstate_store.as_deref(), &archive, &hash, &mut reader)?;
-        tx_total = tx_total.saturating_add(block.txs.len());
-        stream.push_block(&block)?;
-        blocks = blocks.saturating_add(1);
+    let result = run
+        .build(datadir, chainstate_store.as_deref(), &budget)
+        .map_err(|source| ConvertError::RebuildPhase {
+            phase: run.phase,
+            source: Box::new(source),
+        });
+    if let Err(error) = scratch.cleanup(&scratch_dir) {
+        let outcome = if result.is_ok() {
+            "index published; do not repeat the reset for cleanup"
+        } else {
+            "rebuild failed"
+        };
+        if let Err(write_error) = writeln!(
+            warnings,
+            "rebuild-index: {outcome}; scratch cleanup failed at {error}"
+        ) {
+            return Err(match result {
+                Ok(_) => ConvertError::PublishedCleanupWarning {
+                    cleanup: error,
+                    warning: write_error,
+                },
+                Err(source) => ConvertError::RebuildCleanupWarning {
+                    source: Box::new(source),
+                    cleanup: error,
+                    warning: write_error,
+                },
+            });
+        }
     }
-    drop(reader);
-    drop(archive);
-    let (reset, coverage) = replace_index(store.as_ref(), (blocks != 0).then_some(&mut stream))?;
-    let next_ordinal = u32::try_from(tx_total).unwrap_or(u32::MAX);
-    bitcoin_rs_index::segment::publish_bulk_generation(
-        store.as_ref(),
-        gen_id,
-        coverage,
-        next_ordinal,
-        capabilities,
-    )
-    .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
-    drop(scratch_guard);
+    let (reset, blocks) = result?;
 
     Ok(RebuildIndexReport {
         datadir: datadir.display().to_string(),
@@ -249,20 +335,82 @@ pub(crate) fn run_rebuild_index(
     })
 }
 
-fn replace_index(
-    store: &dyn KvStore,
-    stream: Option<&mut StreamingSegmentBuilder>,
-) -> Result<(IndexResetReport, Coverage), ConvertError> {
-    let prepared = stream
-        .map(|builder| builder.prepare_ingest(store))
-        .transpose()?;
-    let reset = bitcoin_rs_index::reset_offline(store)
-        .map_err(|error| ConvertError::IncompatibleData(error.to_string()))?;
-    let coverage = match prepared {
-        Some(rows) => rows.ingest()?,
-        None => Coverage::new(0, 0, [0u8; 32]),
-    };
-    Ok((reset, coverage))
+impl RebuildRun<'_> {
+    fn enter(&mut self, phase: Phase) -> Result<(), ConvertError> {
+        self.phase = phase;
+        #[cfg(test)]
+        if let Some(interrupt) = self.interrupt {
+            interrupt(phase, self.store, self.scratch)?;
+        }
+        Ok(())
+    }
+
+    fn build(
+        &mut self,
+        datadir: &Path,
+        chainstate: Option<&dyn KvStore>,
+        budget: &std::sync::Arc<RebuildBudget>,
+    ) -> Result<(IndexResetReport, u64), ConvertError> {
+        let head = load_durable_head(chainstate)?;
+        let floor = match chainstate {
+            Some(store) => ExecutedFrontier::reconstruct(store)?.height(),
+            None => 0,
+        };
+        let archive = scan_archive(&datadir.join("blocks"))?;
+        let canonical = canonical_chain(&archive, head, floor)?;
+        let gen_id = 1u64;
+        let builder = BulkSegmentBuilder::new(budget.clone(), None, self.scratch.to_path_buf());
+        let from_genesis = canonical
+            .first()
+            .is_some_and(|hash| archive.records[hash].height == 0);
+        let capabilities = IndexCapabilities::TX_AND_SCRIPTS.with_compact_filters(from_genesis);
+        let builder = if from_genesis {
+            builder
+        } else {
+            builder.without_filter()
+        };
+        let mut stream = builder.stream(gen_id);
+        let mut blocks = 0u64;
+        let mut tx_total = 0usize;
+        let mut reader = BlockRecordReader::new(&archive.blocks_dir);
+        for hash in canonical {
+            let block = committed_block(chainstate, &archive, &hash, &mut reader)?;
+            tx_total = tx_total.saturating_add(block.txs.len());
+            stream.push_block(&block)?;
+            blocks = blocks.saturating_add(1);
+        }
+        drop(reader);
+        drop(archive);
+        let (reset, coverage) = self.replace_index((blocks != 0).then_some(&mut stream))?;
+        drop(stream);
+        self.enter(Phase::Publication)?;
+        bitcoin_rs_index::segment::publish_bulk_generation(
+            self.store,
+            gen_id,
+            coverage,
+            u32::try_from(tx_total).unwrap_or(u32::MAX),
+            capabilities,
+        )?;
+        Ok((reset, blocks))
+    }
+
+    fn replace_index(
+        &mut self,
+        stream: Option<&mut StreamingSegmentBuilder>,
+    ) -> Result<(IndexResetReport, Coverage), ConvertError> {
+        let store = self.store;
+        let prepared = stream
+            .map(|builder| builder.prepare_ingest(store))
+            .transpose()?;
+        self.enter(Phase::Reset)?;
+        let reset = bitcoin_rs_index::reset_offline(store)?;
+        self.enter(Phase::Ingestion)?;
+        let coverage = match prepared {
+            Some(rows) => rows.ingest()?,
+            None => Coverage::new(0, 0, [0u8; 32]),
+        };
+        Ok((reset, coverage))
+    }
 }
 
 pub(crate) fn detect_engine(
@@ -283,28 +431,11 @@ pub(crate) fn detect_engine(
 }
 
 pub(crate) fn read_datadir_epoch(datadir: &Path) -> Result<(), ConvertError> {
-    let path = datadir.join("CURRENT_SCHEMA");
-    let mut file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(ConvertError::UnknownEpoch(0));
-        }
-        Err(err) => return Err(ConvertError::Io(err)),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > CURRENT_SCHEMA_MAX_BYTES {
-        return Err(ConvertError::UnknownEpoch(0));
+    let data = open_data_dir(datadir)?;
+    match require_current_schema(&data) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ConvertError::UnknownEpoch(0)),
+        result => result.map_err(ConvertError::Io),
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let epoch: u32 = text
-        .trim()
-        .parse()
-        .map_err(|_| ConvertError::UnknownEpoch(0))?;
-    if epoch != CURRENT_SCHEMA_VERSION {
-        return Err(ConvertError::UnknownEpoch(epoch));
-    }
-    Ok(())
 }
 
 fn load_durable_head(store: Option<&dyn KvStore>) -> Result<Option<DurableHead>, ConvertError> {
@@ -765,6 +896,338 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::Arc;
+
+    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_index::{
+        IndexCapability, IndexReader as _, IndexWatermarks, IndexWriter, Indexer,
+    };
+    use bitcoin_rs_storage::checkpoint::CURRENT_SCHEMA_VERSION;
+    use bitcoin_rs_storage::{FlatFileBlockStore, KvPair, PersistFault, RocksDbStore};
+
+    #[derive(Debug, thiserror::Error)]
+    enum TestError {
+        #[error("convert error: {0}")]
+        Convert(#[from] ConvertError),
+        #[error("io error: {0}")]
+        Io(#[from] io::Error),
+        #[error("storage error: {0}")]
+        Storage(#[from] bitcoin_rs_storage::StorageError),
+        #[error("index error: {0}")]
+        Index(#[from] bitcoin_rs_index::IndexError),
+        #[error("regtest fixture error: {0}")]
+        RegtestFixture(#[from] bitcoin_rs_chain::chain::regtest_fixture::RegtestFixtureError),
+        #[error("utf-8 error: {0}")]
+        Utf8(#[from] std::string::FromUtf8Error),
+        #[error("assertion failed: {0}")]
+        Assertion(String),
+    }
+
+    impl From<&str> for TestError {
+        fn from(message: &str) -> Self {
+            Self::Assertion(message.to_owned())
+        }
+    }
+
+    type TestResult<T = ()> = Result<T, TestError>;
+    type Rows = Vec<(ColumnFamily, Vec<KvPair>)>;
+
+    fn all_rows(path: &Path) -> Result<Rows, ConvertError> {
+        let store = RocksDbStore::open(path)?;
+        let mut rows = Vec::new();
+        for &family in ColumnFamily::ALL {
+            rows.push((
+                family,
+                store.iter_prefix(family, &[])?.collect::<Result<_, _>>()?,
+            ));
+        }
+        Ok(rows)
+    }
+
+    fn generation(path: &Path) -> TestResult<(Rows, IndexWatermarks, [u32; 3])> {
+        let rows = all_rows(path)?;
+        let store = Arc::new(RocksDbStore::open(path)?);
+        let mut writer = IndexWriter::open(store, 1)?;
+        let (_, marks) = writer.fenced_watermarks()?;
+        let snapshot = writer.snapshot()?;
+        let caps = [
+            IndexCapability::TxLookup,
+            IndexCapability::ScriptHistory,
+            IndexCapability::CompactFilters,
+        ];
+        let mut floors = [0; 3];
+        for (floor, cap) in floors.iter_mut().zip(caps) {
+            assert!(snapshot.capability_published(cap)?);
+            *floor = snapshot.capability_floor(cap)?;
+        }
+        Ok((rows, marks, floors))
+    }
+
+    fn disposable_archive(datadir: &Path) -> TestResult {
+        use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
+
+        fs::write(datadir.join("CURRENT_SCHEMA"), b"9\n")?;
+        drop(RocksDbStore::open(datadir.join("txindex"))?);
+        let genesis = BlockImage::from_local(Network::Regtest.genesis_block());
+        let child = BlockImage::from_local(mined_regtest_child_at(genesis.block_hash(), 1)?);
+        let files = FlatFileBlockStore::open(datadir)?;
+        files.append(
+            0,
+            genesis.block_hash().0.to_le_bytes(),
+            genesis.bytes().as_ref(),
+        )?;
+        files.append(
+            1,
+            child.block_hash().0.to_le_bytes(),
+            child.bytes().as_ref(),
+        )?;
+        let head = DurableHead {
+            commit_id: 1,
+            height: 1,
+            tip: child.block_hash().0,
+            chain_tx_count: 2,
+            body_extent: None,
+            undo_extent: None,
+        };
+        let store = RocksDbStore::open(datadir.join("chainstate"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head.encode());
+        batch.put(ColumnFamily::Coins, b"retained", b"coin");
+        store.write_durable(batch)?;
+        Ok(())
+    }
+
+    fn remove_last_staged_table(scratch: &Path) -> io::Result<()> {
+        let mut tables = Vec::new();
+        for entry in fs::read_dir(scratch)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "sst") {
+                let serial = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("ingest-"))
+                    .and_then(|name| name.split_once('-'))
+                    .and_then(|(serial, _)| serial.parse::<u64>().ok())
+                    .ok_or_else(|| io::Error::other("invalid staged table serial"))?;
+                tables.push((serial, path));
+            }
+        }
+        assert!(tables.len() >= 2, "need at least two populated families");
+        let (_, last) = tables
+            .into_iter()
+            .max()
+            .ok_or_else(|| io::Error::other("no staged tables"))?;
+        fs::remove_file(last)
+    }
+
+    fn assert_unpublished(index: &Path, phase: Phase) -> TestResult {
+        let store = Arc::new(RocksDbStore::open(index)?);
+        assert_eq!(store.get(ColumnFamily::Funding, b"prior")?, None);
+        let has_tx = store
+            .iter_prefix(ColumnFamily::TxDir, &[])?
+            .next()
+            .transpose()?
+            .is_some();
+        assert_eq!(has_tx, phase != Phase::Reset);
+        let has_filters = store
+            .iter_prefix(ColumnFamily::Filters, &[])?
+            .next()
+            .transpose()?
+            .is_some();
+        assert_eq!(has_filters, phase == Phase::Publication);
+        assert_eq!(
+            Indexer::new(store).watermarks()?,
+            IndexWatermarks::default()
+        );
+        Ok(())
+    }
+
+    // IDX-10
+    #[test]
+    fn interrupted_rebuild_never_syncs_partial_rows_and_reruns_to_clean_generation() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let datadir = root.path();
+        disposable_archive(datadir)?;
+        let chain = datadir.join("chainstate");
+        let index = datadir.join("txindex");
+        let original = all_rows(&chain)?;
+        run_rebuild_index(datadir, 1 << 20)?;
+        let clean = generation(&index)?;
+        assert_eq!(clean.1.tx_lookup.map(|mark| mark.height), Some(1));
+        assert_eq!(clean.1.script_history, clean.1.tx_lookup);
+        assert_eq!(clean.1.compact_filters, clean.1.tx_lookup);
+        assert_eq!(clean.2, [0; 3]);
+        assert_eq!(all_rows(&chain)?, original);
+
+        for (phase, fault, label) in [
+            (Phase::Reset, Some(PersistFault::FailApply), "reset"),
+            (Phase::Reset, Some(PersistFault::FailSync), "reset"),
+            (Phase::Ingestion, None, "ingestion"),
+            (
+                Phase::Publication,
+                Some(PersistFault::FailApply),
+                "publication",
+            ),
+            (
+                Phase::Publication,
+                Some(PersistFault::FailSync),
+                "publication",
+            ),
+        ] {
+            let store = RocksDbStore::open(&index)?;
+            let mut batch = store.new_batch();
+            batch.put(ColumnFamily::Funding, b"prior", b"index");
+            store.write_durable(batch)?;
+            drop(store);
+            let prior = all_rows(&index)?;
+            let interrupt = |at: Phase, store: &dyn KvStore, scratch: &Path| {
+                if at != phase {
+                    return Ok(());
+                }
+                match fault {
+                    Some(fault) => store.arm_persist_fault(fault),
+                    None => remove_last_staged_table(scratch)?,
+                }
+                Ok(())
+            };
+            let mut warnings = Vec::new();
+            let error = rebuild_index(datadir, 1 << 20, &mut warnings, Some(&interrupt))
+                .err()
+                .ok_or("interruption did not reach the requested operation")?;
+            assert!(std::error::Error::source(&error).is_some());
+            let error = error.to_string();
+            assert!(
+                error.contains(label) && error.contains("rebuild-index"),
+                "{error}"
+            );
+            assert!(warnings.is_empty());
+            assert!(!datadir.join("txindex_rebuild_scratch").try_exists()?);
+            assert_eq!(all_rows(&chain)?, original);
+            if phase == Phase::Reset && fault == Some(PersistFault::FailApply) {
+                assert_eq!(all_rows(&index)?, prior);
+            } else if phase == Phase::Publication && fault == Some(PersistFault::FailSync) {
+                assert_eq!(generation(&index)?, clean);
+            } else {
+                assert_unpublished(&index, phase)?;
+            }
+            run_rebuild_index(datadir, 1 << 20)?;
+            assert_eq!(generation(&index)?, clean);
+            assert_eq!(all_rows(&chain)?, original);
+        }
+        Ok(())
+    }
+
+    // IDX-10
+    #[test]
+    fn failed_cleanup_warning_keeps_the_publication_outcome() -> TestResult {
+        for fail_publication in [true, false] {
+            let root = tempfile::tempdir()?;
+            disposable_archive(root.path())?;
+            let interrupt = |phase: Phase, store: &dyn KvStore, run: &Path| {
+                if phase == Phase::Publication {
+                    fs::remove_dir(run)?;
+                    fs::write(run, b"residue")?;
+                    if fail_publication {
+                        store.arm_persist_fault(PersistFault::FailApply);
+                    }
+                }
+                Ok(())
+            };
+            let mut sink = &mut [][..];
+            let error = rebuild_index(root.path(), 1 << 20, &mut sink, Some(&interrupt))
+                .err()
+                .ok_or("expected cleanup warning failure")?;
+            let source = std::error::Error::source(&error).ok_or("missing failure source")?;
+            assert!(source.source().is_some());
+            let (cleanup, warning) = match error {
+                ConvertError::RebuildCleanupWarning {
+                    source,
+                    cleanup,
+                    warning,
+                } if fail_publication => {
+                    assert!(matches!(
+                        *source,
+                        ConvertError::RebuildPhase {
+                            phase: Phase::Publication,
+                            ..
+                        }
+                    ));
+                    (cleanup, warning)
+                }
+                ConvertError::PublishedCleanupWarning { cleanup, warning } if !fail_publication => {
+                    let (_, marks, _) = generation(&root.path().join("txindex"))?;
+                    assert_eq!(marks.tx_lookup.map(|mark| mark.height), Some(1));
+                    (cleanup, warning)
+                }
+                other => return Err(other.into()),
+            };
+            assert_eq!(warning.kind(), io::ErrorKind::WriteZero);
+            assert_eq!(fs::read(cleanup.path)?, b"residue");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_residue_is_reported_separately_from_publication() -> TestResult {
+        let root = tempfile::tempdir()?;
+        disposable_archive(root.path())?;
+        let scratch = root.path().join("txindex_rebuild_scratch");
+        fs::create_dir(&scratch)?;
+        let sentinel = scratch.join("keep");
+        fs::write(&sentinel, b"existing")?;
+        let mut previous = None;
+        for fail_publication in [false, true] {
+            let interrupt = |phase: Phase, store: &dyn KvStore, run: &Path| {
+                if phase != Phase::Publication {
+                    return Ok(());
+                }
+                fs::remove_dir(run)?;
+                fs::write(run, b"residue")?;
+                if fail_publication {
+                    store.arm_persist_fault(PersistFault::FailApply);
+                }
+                Ok(())
+            };
+            let mut warnings = Vec::new();
+            let result = rebuild_index(root.path(), 1 << 20, &mut warnings, Some(&interrupt));
+            let warnings = String::from_utf8(warnings)?;
+            let residue = fs::read_dir(&scratch)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .find(|path| path != &sentinel && Some(path) != previous.as_ref())
+                .ok_or("missing reported residue")?;
+            assert_eq!(fs::read(&sentinel)?, b"existing");
+            assert_eq!(fs::read(&residue)?, b"residue");
+            assert!(
+                warnings.contains(&residue.display().to_string()),
+                "{warnings}"
+            );
+            assert!(warnings.contains("cleanup"), "{warnings}");
+            if fail_publication {
+                let error = result
+                    .err()
+                    .ok_or("expected publication failure")?
+                    .to_string();
+                assert!(
+                    error.contains("publication") && error.contains("rebuild-index"),
+                    "{error}"
+                );
+                assert_eq!(
+                    fs::read(previous.as_ref().ok_or("missing previous residue")?)?,
+                    b"residue"
+                );
+            } else {
+                assert_eq!(result?.blocks, 2);
+                assert!(warnings.contains("published"), "{warnings}");
+                let (_, marks, _) = generation(&root.path().join("txindex"))?;
+                assert_eq!(marks.tx_lookup.map(|mark| mark.height), Some(1));
+            }
+            previous = Some(residue);
+        }
+        Ok(())
+    }
 
     // IDX-05, PRJ-09
     #[test]
@@ -796,7 +1259,6 @@ mod tests {
         fail: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(), ConvertError> {
         use bitcoin_rs_index::segment::bulk_builder::BulkBuilderError;
-        use bitcoin_rs_storage::RocksDbStore;
 
         let root = tempfile::tempdir()?;
         let namespace = root.path().join("txindex");
@@ -832,7 +1294,7 @@ mod tests {
         })?;
         fail(&scratch)?;
         assert!(matches!(
-            replace_index(&store, Some(&mut stream)),
+            RebuildRun { store: &store, scratch: &scratch, phase: Phase::Staging, interrupt: None }.replace_index(Some(&mut stream)),
             Err(ConvertError::BulkBuild(BulkBuilderError::Io(cause)))
                 if cause.kind() == expected
         ));
@@ -845,12 +1307,10 @@ mod tests {
         Ok(())
     }
 
+    // IDX-05
     #[test]
     fn rebuild_index_preserves_existing_rows_when_scratch_creation_fails()
     -> Result<(), ConvertError> {
-        use bitcoin_rs_storage::RocksDbStore;
-        use std::fs;
-
         let root = tempfile::tempdir()?;
         let datadir = root.path();
         fs::write(
@@ -867,8 +1327,17 @@ mod tests {
         let scratch = datadir.join("txindex_rebuild_scratch");
         fs::write(&scratch, b"occupied")?;
         let result = run_rebuild_index(datadir, 1 << 20);
+        let cause = result
+            .as_ref()
+            .err()
+            .and_then(std::error::Error::source)
+            .and_then(|source| source.downcast_ref::<io::Error>());
+        assert_eq!(
+            cause.map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
         assert!(
-            matches!(&result, Err(ConvertError::Io(cause)) if cause.kind() == io::ErrorKind::AlreadyExists),
+            cause.and_then(io::Error::raw_os_error).is_some(),
             "{result:?}"
         );
         assert_eq!(fs::read(&scratch)?, b"occupied");
