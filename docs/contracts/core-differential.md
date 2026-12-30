@@ -182,7 +182,7 @@ libbitcoinkernel oracle tests prove consensus-script parity. This page owns live
 - The monitor reads the result from `quarantined` and `unsaved_record`, not from `changed`. After a failed request, also a request that has no answer, it reads `getconsensusquarantine` again and reports that state. When this read also fails, the state is unknown, and `quarantine.quarantined` is null in the status line.
 - Limit: the monitor keeps the fact that a request has no answer in memory only. A new monitor process does not know it, and it can send one more request.
 - Limit: a gateway between the monitor and the node can send its own reply, for example HTTP 504, while the node still waits. The monitor reads that reply as an answer, and it can send one more request.
-- Proof gap: only a fake RPC node holds the answer of a set. No process test holds a guard on a real node.
+- Proof: The default regtest process control (`cargo test --locked -p bitcoin-rs-divergence-monitor --test suite` with pinned Core) checks two confirmed polls in one monitor process, saved and unsaved quarantine outcomes, retry behavior, and durable-record preservation after the reference agrees again. The feature-gated guarded process control (build `bitcoin-rs` with `--features test-seam`, set `BITCOIN_RS_NODE` to that binary, and run `cargo test --locked -p bitcoin-rs-divergence-monitor --features test-seam --test suite` with pinned Core) pauses regtest `generateblock` while holding the clear guard, blocks staging so the record stays unsaved, checks unanswered-request retry suppression and `getrpcinfo` past the request deadline, and confirms maintenance persistence and preservation until operator clear; neither `test-seam` gate is enabled by default.
 
 ## Verification boundaries
 

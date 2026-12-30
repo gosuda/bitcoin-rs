@@ -453,7 +453,9 @@ impl ConsensusQuarantineReader {
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
-    use bitcoin_rs_storage::recovery_evidence::QUARANTINE_DETAIL_MAX_BYTES;
+    use bitcoin_rs_storage::recovery_evidence::{
+        QUARANTINE_DETAIL_MAX_BYTES, fail_next_consensus_quarantine_dir_syncs,
+    };
 
     use super::*;
 
@@ -875,5 +877,79 @@ mod tests {
             ConsensusQuarantineRead::Set(record),
             "the cleaned record is the durable record"
         );
+    }
+
+    // ARCH-09, RCV-16
+    #[test]
+    fn a_set_whose_directory_sync_fails_after_the_rename_is_unsaved_and_retry_keeps_the_first_record()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = ConsensusQuarantine::open(dir.path(), Network::Regtest);
+        let reader = owner.reader();
+        fail_next_consensus_quarantine_dir_syncs(1);
+
+        assert!(matches!(
+            owner.set(evidence("first"), 1),
+            Err(QuarantineError::Unsaved(_))
+        ));
+        let state = reader.state();
+        let QuarantineState::UnsavedRecord { record, .. } = &*state else {
+            panic!("a failed directory sync must leave the held record unsaved: {state:?}");
+        };
+        assert_eq!(record.reason, "first");
+        assert_eq!(record.set_at, 1);
+        let first = record.clone();
+
+        let retried = owner.set(evidence("second"), 2).expect("retry");
+        assert_eq!(
+            retried,
+            QuarantineTransition {
+                changed: false,
+                state: QuarantineState::Set(first.clone()),
+            }
+        );
+        drop(owner);
+
+        let reopened = ConsensusQuarantine::open(dir.path(), Network::Regtest);
+        assert_eq!(*reopened.reader().state(), QuarantineState::Set(first));
+    }
+
+    // ARCH-09, RCV-16
+    #[test]
+    fn a_clear_whose_directory_sync_fails_after_the_rename_stays_quarantined_until_a_retry_syncs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = ConsensusQuarantine::open(dir.path(), Network::Regtest);
+        let reader = owner.reader();
+        let set = owner.set(evidence("first"), 1).expect("set");
+        assert!(set.changed);
+        let QuarantineState::Set(record) = set.state else {
+            panic!("a set must report the record: {set:?}");
+        };
+        fail_next_consensus_quarantine_dir_syncs(1);
+
+        assert!(matches!(
+            owner.clear("operator inspected the record"),
+            Err(QuarantineError::Evidence(EvidenceError::Io(_)))
+        ));
+        assert!(
+            reader.is_quarantined(),
+            "a failed directory sync must not open the gates"
+        );
+        assert_eq!(
+            read_consensus_quarantine(dir.path(), &record.genesis_hash),
+            ConsensusQuarantineRead::Clear,
+            "the record is already removed on disk after the rename"
+        );
+
+        let retried = owner
+            .clear("operator inspected the record")
+            .expect("retry clear");
+        assert!(retried.changed);
+        assert_eq!(retried.state, QuarantineState::Clear);
+        assert!(!reader.is_quarantined());
+        drop(owner);
+
+        let reopened = ConsensusQuarantine::open(dir.path(), Network::Regtest);
+        assert_eq!(*reopened.reader().state(), QuarantineState::Clear);
     }
 }

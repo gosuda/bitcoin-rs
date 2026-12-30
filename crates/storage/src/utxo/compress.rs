@@ -261,13 +261,13 @@ fn uncompressed_script_key(code: u64, data: &[u8]) -> Result<secp256k1::PublicKe
     secp256k1::PublicKey::from_slice(&comp).map_err(|_| UtxoError::CorruptRecord)
 }
 
-pub(super) fn validate_script(code: u64, data: &[u8]) -> Result<(), UtxoError> {
+pub(super) fn validate_script(code: u64, data: &[u8]) -> Result<usize, UtxoError> {
     if matches!(code, 4 | 5) {
         uncompressed_script_key(code, data)?;
+        Ok(67)
     } else {
-        decompressed_script_len(code, data.len())?;
+        decompressed_script_len(code, data.len())
     }
-    Ok(())
 }
 
 pub(crate) fn decompress_script_into(
