@@ -1064,7 +1064,7 @@ mod stats_change_tests {
         }
 
         fn arm_persist_fault(&self, fault: PersistFault) {
-            self.inner.arm_persist_fault(fault)
+            self.inner.arm_persist_fault(fault);
         }
     }
 
