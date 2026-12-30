@@ -4,6 +4,7 @@ use crate::utxo::snapshot::{SnapshotCoin, SnapshotCoinObserver};
 use bitcoin_rs_consensus::primitives::{OutPoint, TxOut, varint};
 use parking_lot::Mutex;
 use rayon::prelude::*;
+use smallvec::SmallVec;
 use zerocopy::IntoBytes;
 
 use crate::durable_head::DurableHead;
@@ -256,8 +257,29 @@ impl StatsDelta {
     }
 }
 
-fn snapshot_coin_preimage(coin: &SnapshotCoin<'_>) -> Vec<u8> {
-    let mut preimage = Vec::with_capacity(coin_hash_encoded_len(coin.script_pubkey.len()));
+const INLINE_PREIMAGE_BYTES: usize = 128;
+type PreimageBuf = SmallVec<[u8; INLINE_PREIMAGE_BYTES]>;
+
+trait PreimageSink {
+    fn put_slice(&mut self, bytes: &[u8]);
+}
+
+impl PreimageSink for Vec<u8> {
+    #[inline]
+    fn put_slice(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+impl PreimageSink for PreimageBuf {
+    #[inline]
+    fn put_slice(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+fn snapshot_coin_preimage(coin: &SnapshotCoin<'_>) -> PreimageBuf {
+    let mut preimage = PreimageBuf::with_capacity(coin_hash_encoded_len(coin.script_pubkey.len()));
     coin_hash_bytes_raw_append(
         &mut preimage,
         &OutPoint::new(coin.txid.into(), coin.vout),
@@ -567,32 +589,11 @@ impl CoinStatsListener {
     }
 }
 
-fn coin_hash_bytes(op: &OutPoint, txout: &TxOut, height: u32, coinbase: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(coin_hash_capacity(txout));
-    coin_hash_bytes_into(&mut out, op, txout, height, coinbase);
+fn coin_hash_bytes(op: &OutPoint, txout: &TxOut, height: u32, coinbase: bool) -> PreimageBuf {
+    let script = txout.script_pubkey.as_slice();
+    let mut out = PreimageBuf::with_capacity(coin_hash_encoded_len(script.len()));
+    coin_hash_bytes_raw_append(&mut out, op, txout.value.to_sat(), script, height, coinbase);
     out
-}
-
-fn coin_hash_capacity(txout: &TxOut) -> usize {
-    OUTPOINT_BYTES + 4 + txout.script_pubkey.len() + 16
-}
-
-#[inline]
-fn coin_hash_bytes_into(
-    out: &mut Vec<u8>,
-    op: &OutPoint,
-    txout: &TxOut,
-    height: u32,
-    coinbase: bool,
-) {
-    coin_hash_bytes_raw_into(
-        out,
-        op,
-        txout.value.to_sat(),
-        txout.script_pubkey.as_slice(),
-        height,
-        coinbase,
-    );
 }
 
 fn coin_hash_bytes_raw_into(
@@ -607,17 +608,17 @@ fn coin_hash_bytes_raw_into(
     coin_hash_bytes_raw_append(out, op, value, script_pubkey, height, coinbase);
 }
 
-fn coin_hash_bytes_raw_append(
-    out: &mut Vec<u8>,
+fn coin_hash_bytes_raw_append<S: PreimageSink>(
+    out: &mut S,
     op: &OutPoint,
     value: u64,
     script_pubkey: &[u8],
     height: u32,
     coinbase: bool,
 ) {
-    out.extend_from_slice(op.as_bytes());
+    out.put_slice(op.as_bytes());
     let coinbase_bit = u32::from(coinbase);
-    out.extend_from_slice(&((height << 1) | coinbase_bit).to_le_bytes());
+    out.put_slice(&((height << 1) | coinbase_bit).to_le_bytes());
     encode_value_and_script_into(out, value, script_pubkey);
 }
 
@@ -628,11 +629,11 @@ fn encode_txout_into(out: &mut Vec<u8>, txout: &TxOut) {
 }
 
 #[inline]
-fn encode_value_and_script_into(out: &mut Vec<u8>, value: u64, script_pubkey: &[u8]) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn encode_value_and_script_into<S: PreimageSink>(out: &mut S, value: u64, script_pubkey: &[u8]) {
+    out.put_slice(&value.to_le_bytes());
     let script_len = u64::try_from(script_pubkey.len()).unwrap_or(u64::MAX);
-    out.extend_from_slice(varint::encode(script_len).as_slice());
-    out.extend_from_slice(script_pubkey);
+    out.put_slice(varint::encode(script_len).as_slice());
+    out.put_slice(script_pubkey);
 }
 
 #[inline]
