@@ -371,6 +371,26 @@ impl PoolCore {
         self.pending_count.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "test-seam")]
+    #[must_use]
+    pub fn seed_pending_share_for_test(
+        &self,
+        worker: WorkerIdentity,
+        share: AcceptedShare,
+    ) -> bool {
+        let Settlement::Pooled(ledger) = &self.settlement else {
+            return false;
+        };
+        let Some(mut reservation) = self.reserve_outbox_space(ledger.as_ref()) else {
+            return false;
+        };
+        reservation.commit_reserved(Pending::Share {
+            worker,
+            share,
+            completion: Arc::new(Completion::new(1)),
+        })
+    }
+
     #[must_use]
     pub fn layout(&self) -> ExtranonceLayout {
         self.layout
@@ -598,7 +618,6 @@ impl PoolCore {
                     self.pending_count.store(0, Ordering::Release);
                     break;
                 };
-                outbox.total_bytes = outbox.total_bytes.saturating_sub(item.bytes_cost());
                 outbox.in_flight = 1;
                 self.pending_count
                     .store(outbox.items.len() + 1, Ordering::Release);
@@ -635,10 +654,10 @@ impl PoolCore {
             let mut outbox = locked(&self.outbox);
             outbox.in_flight = 0;
             if succeeded {
+                outbox.total_bytes -= item.bytes_cost();
                 self.pending_count
                     .store(outbox.items.len(), Ordering::Release);
             } else {
-                outbox.total_bytes += item.bytes_cost();
                 outbox.items.push_front(item);
                 self.pending_count
                     .store(outbox.items.len(), Ordering::Release);
@@ -655,10 +674,10 @@ impl PoolCore {
         let reserve_items = 2_usize;
         let reserve_bytes = SHARE_RECORD_BYTES + BLOCK_RECORD_FRAMING_BYTES + MAX_BLOCK_BYTES;
         let mut outbox = locked(&self.outbox);
-        let committed_items = outbox.items.len() + outbox.reserved_items;
-        let committed_bytes = outbox.total_bytes.saturating_add(outbox.reserved_bytes);
-        if committed_items.saturating_add(reserve_items) > self.outbox_max_items
-            || committed_bytes.saturating_add(reserve_bytes) > self.outbox_max_bytes
+        let committed_items = outbox.items.len() + outbox.in_flight + outbox.reserved_items;
+        let committed_bytes = outbox.total_bytes + outbox.reserved_bytes;
+        if self.outbox_max_items.saturating_sub(committed_items) < reserve_items
+            || self.outbox_max_bytes.saturating_sub(committed_bytes) < reserve_bytes
         {
             None
         } else {
@@ -846,7 +865,17 @@ mod tests {
         Amount, CompactTarget, LockTime, OutPoint, Script, Sequence, Tx, TxIn, Witness,
     };
 
+    use std::sync::mpsc;
+
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    struct WritePause {
+        entered: mpsc::SyncSender<BlockHash>,
+        resume: mpsc::Receiver<()>,
+    }
+
     struct ScriptedLedger {
+        pause_next_share: Mutex<Option<WritePause>>,
         failures_left: AtomicUsize,
         interrupt_after_answer: AtomicBool,
         abandoned: Arc<AtomicBool>,
@@ -867,6 +896,17 @@ mod tests {
             _worker: &WorkerIdentity,
             share: &AcceptedShare,
         ) -> Result<RecordOutcome, LedgerUnavailable> {
+            let pause = locked(&self.pause_next_share).take();
+            if let Some(pause) = pause {
+                pause
+                    .entered
+                    .send(share.hash)
+                    .unwrap_or_else(|error| panic!("signal write: {error}"));
+                pause
+                    .resume
+                    .recv_timeout(WRITE_TIMEOUT)
+                    .unwrap_or_else(|error| panic!("resume write: {error}"));
+            }
             if self.failures_left.load(Ordering::Acquire) != 0 {
                 self.failures_left.fetch_sub(1, Ordering::AcqRel);
                 self.answer_may_interrupt();
@@ -889,6 +929,7 @@ mod tests {
 
     fn scripted_ledger(abandoned: &Arc<AtomicBool>) -> Arc<ScriptedLedger> {
         Arc::new(ScriptedLedger {
+            pause_next_share: Mutex::new(None),
             failures_left: AtomicUsize::new(usize::MAX),
             interrupt_after_answer: AtomicBool::new(false),
             abandoned: Arc::clone(abandoned),
@@ -1095,17 +1136,19 @@ mod tests {
         Ok(())
     }
 
-    fn pool_with_deferred_shares(
-        ledger: Arc<ScriptedLedger>,
-        attempts: u32,
-        shares: usize,
-    ) -> Arc<PoolCore> {
-        let control: Arc<dyn MiningControl> = Arc::new(FakeMiningControl::default());
-        let pool = Arc::new(
-            PoolCore::new(book_config(), control, ledger)
-                .unwrap_or_else(|error| panic!("test operation failed: {error}"))
-                .with_ledger_retry(attempts, Duration::ZERO),
-        );
+    fn scripted_pool(ledger: Arc<ScriptedLedger>, attempts: u32) -> PoolCore {
+        PoolCore::new(
+            book_config(),
+            Arc::new(FakeMiningControl::default()),
+            ledger,
+        )
+        .unwrap_or_else(|error| panic!("test operation failed: {error}"))
+        .with_ledger_retry(attempts, Duration::ZERO)
+    }
+
+    fn share_submitter(
+        pool: &Arc<PoolCore>,
+    ) -> impl Fn(u32) -> Result<Credited, SubmitFailure> + use<> {
         let installed = pool
             .install(Arc::new(candidate()), Vec::new())
             .unwrap_or_else(|error| panic!("test operation failed: {error}"));
@@ -1121,18 +1164,31 @@ mod tests {
         let job = installed.job.id();
         let ntime = installed.job.ntime();
         let version = installed.job.version();
-        for nonce in 1..=shares {
+        move |nonce| {
             let request = ShareRequest {
                 session: lease.session.id(),
                 job,
                 rolled: &[0, 0, 0, 1],
                 ntime,
-                nonce: u32::try_from(nonce)
-                    .unwrap_or_else(|error| panic!("test operation failed: {error}")),
+                nonce,
                 version,
             };
+            lease.pool.submit(&worker, &request, &target)
+        }
+    }
+
+    fn pool_with_deferred_shares(
+        ledger: Arc<ScriptedLedger>,
+        attempts: u32,
+        shares: usize,
+    ) -> Arc<PoolCore> {
+        let pool = Arc::new(scripted_pool(ledger, attempts));
+        let submit = share_submitter(&pool);
+        for nonce in 1..=shares {
+            let nonce = u32::try_from(nonce)
+                .unwrap_or_else(|error| panic!("test operation failed: {error}"));
             assert!(
-                pool.submit(&worker, &request, &target).is_ok(),
+                submit(nonce).is_ok(),
                 "a share must stay deferred while the ledger fails"
             );
         }
@@ -1193,5 +1249,60 @@ mod tests {
             1,
             "the interrupted item must stay queued"
         );
+    }
+
+    fn paused_share_blocks_new_reservation(max_items: usize, max_bytes: usize) {
+        let ledger = scripted_ledger(&Arc::new(AtomicBool::new(false)));
+        let pool =
+            Arc::new(scripted_pool(Arc::clone(&ledger), 1).with_outbox(max_items, max_bytes));
+        let submit = share_submitter(&pool);
+        let first = submit(1).unwrap_or_else(|_| panic!("the first share must queue"));
+        assert_eq!(first.class, ShareClass::Share);
+        assert_eq!(pool.pending_ledger_writes(), 1);
+
+        thread::scope(|scope| {
+            let (entered, writing) = mpsc::sync_channel(1);
+            let (release, resume) = mpsc::sync_channel(1);
+            *locked(&ledger.pause_next_share) = Some(WritePause { entered, resume });
+            scope.spawn(|| pool.drain_outbox());
+            let hash = writing
+                .recv_timeout(WRITE_TIMEOUT)
+                .unwrap_or_else(|error| panic!("wait for ledger write: {error}"));
+            assert_eq!(hash, first.hash);
+            assert_eq!(pool.pending_ledger_writes(), 1);
+            assert!(
+                matches!(submit(2), Err(SubmitFailure::OutboxFull)),
+                "the in-flight share must keep its charge"
+            );
+            release
+                .send(())
+                .unwrap_or_else(|error| panic!("release write: {error}"));
+        });
+
+        assert_eq!(pool.pending_ledger_writes(), 1);
+        assert!(!first.completion.is_complete());
+        assert!(
+            matches!(submit(2), Err(SubmitFailure::OutboxFull)),
+            "the requeued share must keep its charge"
+        );
+
+        ledger.failures_left.store(0, Ordering::Release);
+        pool.drain_outbox();
+        assert!(first.completion.is_complete());
+        assert_eq!(pool.pending_ledger_writes(), 0);
+        let second = submit(2).unwrap_or_else(|_| panic!("confirmation must restore admission"));
+        assert_eq!(*locked(&ledger.recorded), [first.hash, second.hash]);
+    }
+
+    // POOL-03
+    #[test]
+    fn in_flight_share_counts_against_the_item_limit_until_its_write_is_final() {
+        paused_share_blocks_new_reservation(2, usize::MAX);
+    }
+
+    // POOL-03
+    #[test]
+    fn in_flight_share_counts_against_the_byte_limit_until_its_write_is_final() {
+        paused_share_blocks_new_reservation(usize::MAX, 4_000_768);
     }
 }

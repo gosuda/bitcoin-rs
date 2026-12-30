@@ -282,19 +282,14 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn missing_mempool_fails_before_block_replay() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let blocks = dir.path().join("blocks.hex");
-        fs::write(&blocks, b"not-a-block\n")?;
-        let mempool = dir.path().join("missing-mempool.hex");
+    fn replay_error(blocks: &Path, mempool: &Path) -> Error {
         let args = Args {
             network: Network::Regtest,
             height: 0,
             block_hash: BlockHash::default(),
-            blocks: Some(blocks),
+            blocks: Some(blocks.to_owned()),
             dormant_blocks: Some(NonZeroU32::MIN),
-            mempool: Some(mempool.clone()),
+            mempool: Some(mempool.to_owned()),
             snapshot: None,
             snapshot_format: Format::NativeV4,
             utxo_hash: None,
@@ -304,7 +299,7 @@ mod tests {
         let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
         let coins = CoinStore::open(Arc::clone(&store), 1024);
         let mut writer = MatchWriter::new(&*store);
-        let error = match replay_archive(
+        match replay_archive(
             &args,
             Anchor {
                 network: Network::Regtest,
@@ -315,10 +310,39 @@ mod tests {
             &mut writer,
         ) {
             Err(error) => error,
-            Ok(_) => panic!("missing mempool must fail before replay"),
-        };
+            Ok(_) => panic!("malformed archive must fail"),
+        }
+    }
+
+    #[test]
+    fn missing_mempool_fails_before_block_replay() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocks = dir.path().join("blocks.hex");
+        fs::write(&blocks, b"not-a-block\n")?;
+        let mempool = dir.path().join("missing-mempool.hex");
+        let error = replay_error(&blocks, &mempool);
         assert!(
             matches!(error, Error::Open { ref path, .. } if *path == mempool),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_mempool_fails_before_malformed_block() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocks = dir.path().join("blocks.hex");
+        let mempool = dir.path().join("mempool.hex");
+        fs::write(&blocks, b"not-a-block\n")?;
+        fs::write(&mempool, b"not-an-id not-hex\n")?;
+
+        let error = replay_error(&blocks, &mempool);
+        assert!(matches!(error, Error::Hash(_)), "{error:?}");
+
+        fs::write(&mempool, b"")?;
+        let error = replay_error(&blocks, &mempool);
+        assert!(
+            matches!(&error, Error::Block { height: 0, source } if matches!(**source, Error::Hex(_))),
             "{error:?}"
         );
         Ok(())

@@ -47,6 +47,7 @@ New features and refactors MUST preserve the guarantees here even when component
 | Non-starvation | Optional index, historical, mining, or RPC activity cannot indefinitely deny foreground progress under the stated assumptions. A foreground commit lands while optional work runs, on paths that the fences bound. | `SYNC-03`: bounded holds, with open gaps recorded and not assumed away. Apply fences (`EVT-02`) and immutable artifact or replay seeding. | `EVT-02` fencing tests. Paused-seed concurrent-apply proof. | No live-UTXO seed lock. Scoped `ScriptLive` unavailability is isolated from other work. |
 | Index delay/failure | Queries refuse honestly during index worker failure. | `IDX-07` supervision and `SYNC-01` authorities. | `unusable_worker_makes_queries_unavailable` marks the worker failed and asserts `TxQueryError::Unavailable`. `crates/node/src/state/index.rs::foreground_submission_commits_while_the_real_index_open_is_paused` checks that the foreground block commits durably before the test releases the index open. | No test covers queries during index delay or rebuild. The paused-open test does not prove foreground isolation during index replay or against every index failure. General apply isolation rests on the `SYNC-03` fences and the `EVT-02` evidence. |
 | Durable convergence | A successful apply is durably committed, correctly published, and recoverable. It survives restart at the published tip. | `SYNC-05`: commit before publish, and coherent consumer views. Durable head and checkpoint (`RCV-01` to `RCV-04`). | `crates/node/crash_recovery_tests.rs` `RCV-04` matrix | Formal temporal runs are not completed proofs. |
+| Snapshot import provenance | A trusted snapshot import stays `Unattested` (0) at its anchor while an ordinary full replay at the same anchor is `Full` (2); full revalidation promotes chain attestation only and indexed export still refuses `index_from_snapshot`; only `rebuild-index` plus worker catch-up to the anchor with index answers equal to the ordinary node promotes index provenance and lets indexed export reproduce the ordinary manifest digest. | `RCV-19` in [recovery.md](recovery.md) | `e2e/tests/snapshot_bootstrap.rs::independent_exports_agree_and_full_mode_revalidates_an_import` and `e2e/tests/snapshot_bootstrap.rs::snapshot_round_trip_matches_an_ordinary_node_and_catches_up`, contrasted with `e2e/tests/swiftsync_import.rs::swiftsync_import_equals_an_ordinary_node_and_catches_up_from_core` (validated import attests `full` at the same anchor) | None recorded for this clause |
 
 ## Ownership map
 
@@ -65,7 +66,7 @@ New features and refactors MUST preserve the guarantees here even when component
 These contracts remain authoritative. This page adds no second source of truth for their content:
 - [architecture.md](architecture.md) (`ARCH-07`/`ARCH-07a` chainstate transitions; `ARCH-08` pruning/retention; `ARCH-09` read-only capability boundaries).
 - [p2p-wire.md](p2p-wire.md) (`P2P-03`/`P2P-05`/`P2P-06`/`P2P-10` capability, frontier recovery, admission, presync gating).
-- [recovery.md](recovery.md) (`RCV-01`–`RCV-16`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
+- [recovery.md](recovery.md) (`RCV-01`–`RCV-22`; `RCV-07` missing-body recovery, `RCV-05` deep rollback).
 - [indexing.md](indexing.md) (`IDX-01`–`IDX-12`).
 - [chain-events.md](chain-events.md) (`EVT-01`–`EVT-06`; `EVT-02` owns post-durable-commit applied-tip publication).
 - [mempool-mutations.md](mempool-mutations.md) (`MPL-01`–`MPL-04` chain-change generation fencing).
@@ -82,7 +83,7 @@ These contracts remain authoritative. This page adds no second source of truth f
 - `P2P-05` owns only selection of the next required body.
 - `IndexWriter` atomic commit paths own publication of capability watermarks.
 - Publication uses `commit_block` for selected capabilities, and `seed_script_live_stream` with bounded batch commits for `ScriptLive`.
-- Node readiness is false during initial block download or after shutdown begins. Node readiness requires the durable applied tip to match the selected header target. It requires the script attestation for the configured validation mode. Each configured `TxLookup`, `ScriptHistory`, and `ScriptLive` index must cover the same tip. If none are configured, only the chain conditions apply. `Node::is_ready` and `node.ready` report this result. Compact filter and RPC capability status remain separate.
+- Node readiness is false during initial block download or after shutdown begins. Node readiness requires the durable applied tip to match the selected header target. It requires the script attestation for the configured validation mode. Each configured `TxLookup`, `ScriptHistory`, and `ScriptLive` index must cover the same tip. Every configured RPC listener must have started, whether or not any of these indexes are configured. `Node::is_ready` and `node.ready` report this result. Compact filter and RPC capability status remain separate.
 - No consumer may derive "fully synchronized", "validated", or "ready" from a different frontier.
 - `sync_progress` reports blocks and headers separately for this reason (`crates/wire/src/context.rs`).
 
