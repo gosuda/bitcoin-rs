@@ -25,6 +25,10 @@ pub(crate) mod authority;
 pub mod ledger;
 #[cfg(feature = "pool-sv2")]
 mod sv2;
+
+#[cfg(test)]
+type WorkerRefresh = Box<dyn Fn(Instant, &bitcoin_rs_wire::mining::pool::Installed) + Send + Sync>;
+
 pub(crate) struct PoolService {
     config: crate::config::PoolConfig,
     accounting: Option<Arc<PoolAccounting>>,
@@ -34,6 +38,8 @@ pub(crate) struct PoolService {
     generation: Arc<crate::mining::MiningGenerationSignal>,
     cancel: bitcoin_rs_consensus::latch::LatchWriter,
     worker: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    worker_refresh: Option<WorkerRefresh>,
     abandoned: Arc<AtomicBool>,
     v1_listener: Option<std::net::TcpListener>,
     v1: Option<Server>,
@@ -44,6 +50,28 @@ pub(crate) struct PoolService {
 struct PoolAccounting {
     host: Arc<ledger::LedgerHost>,
     chain: ledger::NodeChainView,
+}
+
+#[derive(Debug)]
+struct PendingCounts {
+    block_records: usize,
+    ledger_writes: usize,
+}
+
+struct ShutdownFailure {
+    first: RunError,
+    secondary: Vec<RunError>,
+    pending: Option<PendingCounts>,
+}
+
+impl ShutdownFailure {
+    fn new(first: RunError) -> Self {
+        Self {
+            first,
+            secondary: Vec::new(),
+            pending: None,
+        }
+    }
 }
 
 struct SoloWorkers;
@@ -199,6 +227,8 @@ impl PoolService {
             generation: state.mining_generation_signal(),
             cancel: bitcoin_rs_consensus::latch::LatchWriter::new(),
             worker: None,
+            #[cfg(test)]
+            worker_refresh: None,
             abandoned: Arc::new(AtomicBool::new(false)),
             v1_listener: None,
             v1: None,
@@ -300,6 +330,8 @@ impl PoolService {
         let accounting = self.accounting.clone();
         let generation = Arc::clone(&self.generation);
         let cancel = self.cancel.reader();
+        #[cfg(test)]
+        let worker_refresh = self.worker_refresh.take();
         self.worker = Some(
             std::thread::Builder::new()
                 .name("pool-reconcile".into())
@@ -307,7 +339,11 @@ impl PoolService {
                     let _guard = attach_worker(&generation, &cancel);
                     while !cancel.is_triggered() && !abandoned.load(Ordering::Acquire) {
                         match core.refresh(None, Vec::new()) {
-                            Ok(_) => {
+                            Ok(_refreshed) => {
+                                #[cfg(test)]
+                                if let Some(observe) = &worker_refresh {
+                                    observe(Instant::now(), &_refreshed.installed);
+                                }
                                 if std::mem::take(&mut refused_by_quarantine) {
                                     log::info!("pool template refresh resumed after the consensus quarantine cleared");
                                 }
@@ -377,23 +413,40 @@ impl PoolService {
     }
 
     pub(crate) fn shutdown(&mut self, deadline: Instant) -> Result<(), RunError> {
+        let Some(failure) = self.stop_and_drain(deadline) else {
+            return Ok(());
+        };
+        log::error!(
+            "pool shutdown failed: first={:?}, secondary={:?}, pending={:?}",
+            failure.first,
+            failure.secondary,
+            failure.pending
+        );
+        Err(failure.first)
+    }
+
+    fn stop_and_drain(&mut self, deadline: Instant) -> Option<ShutdownFailure> {
         if self.abandoned.load(Ordering::Acquire) {
-            return Err(RunError::PoolShutdownDeadlineExceeded);
+            return Some(ShutdownFailure::new(RunError::PoolShutdownDeadlineExceeded));
         }
         self.request_shutdown();
-        let mut failure = None;
+        let mut failure: Option<ShutdownFailure> = None;
+        let mut note_failure = |error: RunError| match &mut failure {
+            Some(report) => report.secondary.push(error),
+            None => failure = Some(ShutdownFailure::new(error)),
+        };
         if let Some(server) = self.v1.as_mut() {
             match server.shutdown_until(deadline) {
                 Ok(report) => {
                     if report.sessions_panicked != 0 {
-                        failure = Some(RunError::PoolSv1SessionPanicked);
+                        note_failure(RunError::PoolSv1SessionPanicked);
                     }
                     self.v1.take();
                 }
                 Err(error) => {
                     server.abandon();
                     self.abandoned.store(true, Ordering::Release);
-                    failure = Some(error.into());
+                    note_failure(error.into());
                 }
             }
         }
@@ -406,9 +459,7 @@ impl PoolService {
                 Err(error) => {
                     server.abandon();
                     self.abandoned.store(true, Ordering::Release);
-                    if failure.is_none() {
-                        failure = Some(error);
-                    }
+                    note_failure(error);
                 }
             }
         }
@@ -419,10 +470,9 @@ impl PoolService {
             }
             if worker.is_finished() {
                 if worker.join().is_err() {
-                    failure = Some(RunError::PoolReconciliationPanicked);
+                    note_failure(RunError::PoolReconciliationPanicked);
                 }
             } else {
-                log::error!("pool reconciliation worker still blocked; abandoning join");
                 self.abandoned.store(true, Ordering::Release);
                 if let Some(server) = self.v1.as_mut() {
                     server.abandon();
@@ -432,7 +482,7 @@ impl PoolService {
                     server.abandon();
                 }
                 drop(worker);
-                failure = Some(RunError::PoolShutdownDeadlineExceeded);
+                note_failure(RunError::PoolShutdownDeadlineExceeded);
             }
         }
         if let Some(accounting) = &self.accounting
@@ -448,22 +498,26 @@ impl PoolService {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(error) => {
-                        failure = Some(error.into());
+                        note_failure(error.into());
                         break;
                     }
                 }
             }
-            if accounting.host.pending_block_records() != 0 {
-                failure = Some(RunError::PoolUnrecordedFoundBlocks);
+            let pending = PendingCounts {
+                block_records: accounting.host.pending_block_records(),
+                ledger_writes: self.core.pending_ledger_writes(),
+            };
+            if pending.block_records != 0 {
+                note_failure(RunError::PoolUnrecordedFoundBlocks);
             }
-            if self.core.pending_ledger_writes() != 0 {
-                failure = Some(RunError::PoolUnrecordedAccountingWork);
+            if pending.ledger_writes != 0 {
+                note_failure(RunError::PoolUnrecordedAccountingWork);
+            }
+            if let Some(report) = &mut failure {
+                report.pending = Some(pending);
             }
         }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok(())
+        failure
     }
 }
 
@@ -1212,6 +1266,7 @@ mod tests {
     struct ParkingStore {
         inner: bitcoin_rs_storage::RocksDbStore,
         read_park: parking_lot::Mutex<Option<Arc<crate::test_support::ParkPoint>>>,
+        read_park_skip: parking_lot::Mutex<usize>,
         commit_park: parking_lot::Mutex<Option<Arc<crate::test_support::ParkPoint>>>,
     }
 
@@ -1264,6 +1319,13 @@ mod tests {
         }
 
         fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
+            let mut skip = self.read_park_skip.lock();
+            if *skip > 0 {
+                *skip -= 1;
+                drop(skip);
+                return self.inner.snapshot();
+            }
+            drop(skip);
             let park = self.read_park.lock().take();
             if let Some(park) = park {
                 park.park();
@@ -1327,12 +1389,20 @@ mod tests {
         host: LedgerHost,
         view: super::ledger::NodeChainView,
         hash: [u8; 32],
+        block_hash: BlockHash,
+        coinbase_tx: bitcoin_rs_consensus::primitives::Tx,
         reward: u64,
         _directory: tempfile::TempDir,
     }
 
     impl PendingRound {
         fn open() -> Result<Self, TestError> {
+            Self::open_inner(false)
+        }
+        fn open_payout() -> Result<Self, TestError> {
+            Self::open_inner(true)
+        }
+        fn open_inner(txindex: bool) -> Result<Self, TestError> {
             use bitcoin_rs_chain::chain::regtest_fixture;
             use bitcoin_rs_consensus::primitives::{BlockImage, Network, Script};
 
@@ -1342,11 +1412,16 @@ mod tests {
             node_config.data_dir = directory.path().join("node");
             node_config.rpc.bind = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
             node_config.rpc.auth = crate::Auth::basic("user", "password");
-            node_config.indexes.txindex = false;
+            node_config.indexes.txindex = txindex;
             node_config.indexes.script_index = crate::config::ScriptIndexMode::Disabled;
             node_config.p2p.listen.clear();
             node_config.observability.metrics_bind = None;
-            let state = crate::state::NodeState::open(node_config, None)?;
+            let mut state = crate::state::NodeState::open(node_config, None)?;
+            if txindex {
+                state
+                    .start_index_workers()
+                    .map_err(|_| TestError::ExpectationFailed("index workers start"))?;
+            }
             let genesis = Network::Regtest.genesis_block();
             state.apply_block(&BlockImage::from_local(genesis.clone()))?;
             let mut coinbase = regtest_fixture::coinbase(1);
@@ -1361,12 +1436,14 @@ mod tests {
 
             let mut ledger_config = config();
             ledger_config.coinbase_maturity = 1;
+            ledger_config.payout_confirmations = 1;
             let store = Arc::new(ParkingStore {
                 inner: bitcoin_rs_storage::RocksDbStore::open_with_cache(
                     directory.path().join("ledger"),
                     0,
                 )?,
                 read_park: parking_lot::Mutex::new(None),
+                read_park_skip: parking_lot::Mutex::new(0),
                 commit_park: parking_lot::Mutex::new(None),
             });
             let ledger_store: Arc<dyn KvStore> = Arc::<ParkingStore>::clone(&store);
@@ -1396,6 +1473,8 @@ mod tests {
                 host,
                 view,
                 hash: Hash256::from(block.block_hash()).to_le_bytes(),
+                block_hash: block.block_hash(),
+                coinbase_tx: block.txs[0].clone(),
                 reward,
                 _directory: directory,
             })
@@ -1505,6 +1584,166 @@ mod tests {
         Ok(())
     }
 
+    // POOL-10
+    #[test]
+    fn a_set_before_the_payout_abort_check_leaves_the_batch_unchanged() -> TestResult {
+        use bitcoin_rs_chain::chain::regtest_fixture;
+        use bitcoin_rs_consensus::primitives::encode::ConsensusEncode as _;
+        use bitcoin_rs_consensus::primitives::{Amount, BlockImage, OutPoint, Script, TxOut};
+        use bitcoin_rs_index::runtime::FixtureIndexWork;
+
+        let round = PendingRound::open_payout()?;
+        round.host.reconcile(&round.view, &|| false)?;
+        assert_eq!(round.round_state()?, RoundState::Matured);
+        let batch = round
+            .ledger
+            .prepare_payout_batch([7_u8; 32], payout_policy())?
+            .ok_or(TestError::Missing("prepared payout batch"))?;
+        assert_eq!(batch.state, pool_ledger::BatchState::Prepared);
+        let reserved = round.ledger.balance(MinerId(42))?;
+        assert_eq!(
+            (
+                reserved.available_sat,
+                reserved.reserved_sat,
+                reserved.paid_sat
+            ),
+            (0, round.reward, 0)
+        );
+
+        let mut payout_tx = round.coinbase_tx.clone();
+        payout_tx.inputs[0].previous_output = OutPoint {
+            txid: round.coinbase_tx.txid(),
+            vout: 0,
+        };
+        payout_tx.inputs[0].script_sig = Script::from_bytes(Vec::new());
+        payout_tx.outputs = batch
+            .outputs
+            .iter()
+            .map(|output| TxOut {
+                value: Amount::from_sat(output.amount_sat),
+                script_pubkey: Script::from_bytes(output.script_pubkey.clone()),
+            })
+            .collect();
+        let mut raw_tx = Vec::new();
+        payout_tx.consensus_encode(&mut raw_tx);
+        let signed = round.ledger.record_signed(&pool_ledger::PayoutReceipt {
+            batch_id: batch.id,
+            txid: Hash256::from(payout_tx.txid()).to_le_bytes(),
+            raw_tx,
+        })?;
+        assert_eq!(signed.state, pool_ledger::BatchState::ExternallySigned);
+
+        let mut prev_hash = round.block_hash;
+        for height in 2..=100_u32 {
+            let mut coinbase = regtest_fixture::coinbase(height);
+            coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0x51]);
+            let block =
+                regtest_fixture::mined_block_with_prev_hash(prev_hash, height, vec![coinbase])?;
+            prev_hash = block.block_hash();
+            round.state.apply_block(&BlockImage::from_local(block))?;
+        }
+        let mut coinbase = regtest_fixture::coinbase(101);
+        coinbase.outputs[0].script_pubkey = Script::from_bytes(vec![0x51]);
+        let payout_block =
+            regtest_fixture::mined_block_with_prev_hash(prev_hash, 101, vec![coinbase, payout_tx])?;
+        let payout_hash = Hash256::from(payout_block.block_hash()).to_le_bytes();
+        let (indexed, ready) = crossbeam_channel::bounded(1);
+        let followers = round.state.chain_followers();
+        let index = followers
+            .derived_index()
+            .ok_or(TestError::Missing("payout transaction index"))?;
+        assert!(index.fixture_observe_index_work(move |work| {
+            if let FixtureIndexWork::CaughtUp(marks) = work
+                && marks
+                    .tx_lookup
+                    .is_some_and(|mark| mark.height == 101 && mark.hash == payout_hash)
+            {
+                let _ = indexed.try_send(());
+            }
+        }));
+        round
+            .state
+            .apply_block(&BlockImage::from_local(payout_block))?;
+        ready
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| TestError::Timeout("txindex never reached the payout block"))?;
+
+        let before = round
+            .ledger
+            .batch(&batch.id)?
+            .ok_or(TestError::Missing("payout batch"))?;
+        let before_balance = round.ledger.balance(MinerId(42))?;
+        let (point, handle) = crate::test_support::park_point();
+        *round.store.read_park_skip.lock() = 1;
+        *round.store.read_park.lock() = Some(point);
+        let chain = round.state.chainstate();
+        let quarantine = chain.consensus_quarantine_reader();
+        let batch_id = batch.id;
+        let staged = handle.set_while_parked(
+            || quarantine.is_quarantined(),
+            || round.host.reconcile(&round.view, &|| false),
+            || {
+                chain
+                    .set_consensus_quarantine(quarantine_evidence())
+                    .map_err(|_| TestError::ExpectationFailed("quarantine set"))?;
+                let current = round
+                    .ledger
+                    .batch(&batch_id)?
+                    .ok_or(TestError::Missing("payout batch"))?;
+                Ok::<_, TestError>((
+                    current.state,
+                    current.rev,
+                    round.ledger.balance(MinerId(42))?,
+                ))
+            },
+        )?;
+        staged.guarded?;
+        assert_eq!(
+            staged.set?,
+            (before.state, before.rev, before_balance),
+            "a quarantine set before the payout abort check must change nothing"
+        );
+        let parked = round
+            .ledger
+            .batch(&batch.id)?
+            .ok_or(TestError::Missing("payout batch"))?;
+        assert_eq!((parked.state, parked.rev), (before.state, before.rev));
+        assert_eq!(round.ledger.balance(MinerId(42))?, before_balance);
+
+        chain
+            .clear_consensus_quarantine("verified")
+            .map_err(|_| TestError::ExpectationFailed("quarantine clear"))?;
+        round.host.reconcile(&round.view, &|| false)?;
+        let confirmed = round
+            .ledger
+            .batch(&batch.id)?
+            .ok_or(TestError::Missing("payout batch"))?;
+        assert_eq!(confirmed.state, pool_ledger::BatchState::Confirmed);
+        assert_eq!(
+            confirmed.rev,
+            before.rev + 1,
+            "exactly one payout transition"
+        );
+        let paid = round.ledger.balance(MinerId(42))?;
+        assert_eq!(
+            (paid.available_sat, paid.reserved_sat, paid.paid_sat),
+            (0, 0, round.reward)
+        );
+
+        round.host.reconcile(&round.view, &|| false)?;
+        let again = round
+            .ledger
+            .batch(&batch.id)?
+            .ok_or(TestError::Missing("payout batch"))?;
+        assert_eq!(
+            (again.state, again.rev),
+            (confirmed.state, confirmed.rev),
+            "a second reconcile pass must be idempotent"
+        );
+        assert_eq!(round.ledger.balance(MinerId(42))?, paid);
+        Ok(())
+    }
+
     // POOL-09, POOL-10
     #[test]
     fn pool_start_under_consensus_quarantine_binds_listeners_without_a_job() -> TestResult {
@@ -1586,6 +1825,233 @@ mod tests {
         drop(service);
         let _released = crate::state::lock_pool_directory(&pool_datadir)?;
         Ok(())
+    }
+
+    mod refresh_observation {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use bitcoin_rs_chain::chain::{TipSnapshot, regtest_fixture};
+        use bitcoin_rs_consensus::primitives::{
+            BlockImage, Hash256, LockTime, Network, OutPoint, Sequence, Txid,
+        };
+        use bitcoin_rs_mempool::{AdmissionOrigin, MempoolEntry, MutationResult};
+        use bitcoin_rs_wire::mining::pool::{Extranonce, Installed, Job};
+        use bitcoin_rs_wire::mining::{MempoolSequenceWake, MiningControl};
+        use parking_lot::{Condvar, Mutex};
+
+        use super::{TestError, TestResult, enabled_pool_config};
+
+        const WAIT: Duration = Duration::from_secs(5);
+
+        #[derive(Default)]
+        struct Observations {
+            tip: Option<(Instant, Hash256)>,
+            membership_changes: usize,
+            pre_tip_refreshes: usize,
+            post_tip_refreshes: usize,
+            old_jobs: usize,
+            tip_jobs: usize,
+            first_tip_job: Option<(Instant, Arc<Job>)>,
+        }
+
+        struct Probe {
+            coordinator: Arc<crate::MiningCoordinator>,
+            genesis: Hash256,
+            expected: Hash256,
+            observations: Mutex<Observations>,
+            refreshed: Condvar,
+        }
+
+        impl Probe {
+            fn record_refresh(&self, at: Instant, installed: &Installed) {
+                let mut log = self.observations.lock();
+                if log.tip.is_some_and(|(published, _)| published <= at) {
+                    log.post_tip_refreshes += 1;
+                } else {
+                    log.pre_tip_refreshes += 1;
+                }
+                let parent = Hash256::from(installed.job.previous_block_hash());
+                if parent == self.expected {
+                    if installed.fresh {
+                        log.tip_jobs += 1;
+                        log.first_tip_job
+                            .get_or_insert_with(|| (at, Arc::clone(&installed.job)));
+                    }
+                } else {
+                    assert_eq!(parent, self.genesis);
+                    log.old_jobs += usize::from(installed.fresh);
+                }
+                self.refreshed.notify_one();
+            }
+
+            fn wait_until(
+                &self,
+                ready: impl Fn(&Observations) -> bool,
+                missing: &'static str,
+            ) -> TestResult {
+                let deadline = Instant::now() + WAIT;
+                let mut log = self.observations.lock();
+                while !ready(&log) {
+                    if Instant::now() >= deadline {
+                        return Err(TestError::Timeout(missing));
+                    }
+                    self.refreshed.wait_until(&mut log, deadline);
+                }
+                Ok(())
+            }
+        }
+
+        impl MempoolSequenceWake for Probe {
+            fn publish_generation_from(&self, sequence: u64) {
+                self.observations.lock().membership_changes += 1;
+                self.coordinator.publish_generation_from(sequence);
+            }
+
+            fn stage_tip(&self, tip: &TipSnapshot, block: &BlockImage) {
+                self.coordinator.stage_tip(tip, block);
+            }
+
+            fn publish_block_generation(&self, hash: Hash256, removals: &MutationResult) {
+                let published = Instant::now();
+                self.observations.lock().tip = Some((published, hash));
+                self.coordinator.publish_block_generation(hash, removals);
+            }
+        }
+
+        #[test]
+        fn pool_worker_builds_usable_tip_jobs_with_and_without_membership_churn() -> TestResult {
+            for (case, cycles) in [("quiet", 0), ("churn", 8)] {
+                let directory = tempfile::tempdir()?;
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let config = enabled_pool_config(
+                    directory.path().join("node"),
+                    &directory.path().join("pool"),
+                    listener.local_addr()?.port(),
+                )?;
+                let state = crate::state::NodeState::open(config, None)?;
+                let genesis =
+                    state.apply_block(&BlockImage::from_local(Network::Regtest.genesis_block()))?;
+                let block = BlockImage::from_local(regtest_fixture::mined_regtest_child_at(
+                    genesis.hash.into(),
+                    1,
+                )?);
+                let expected = Hash256::from(block.block_hash());
+                let coordinator = Arc::new(crate::MiningCoordinator::new(
+                    state.mempool_reader(),
+                    state.chainstate(),
+                    state.mining_block_memory(),
+                    state.stable_read(),
+                    state.chain_followers(),
+                    state.config().mining.payout_script.clone(),
+                    state.config().mining.coinbase_reserve,
+                ));
+                let probe = Arc::new(Probe {
+                    coordinator: Arc::clone(&coordinator),
+                    genesis: genesis.hash,
+                    expected,
+                    observations: Mutex::default(),
+                    refreshed: Condvar::new(),
+                });
+                let control: Arc<dyn MiningControl> = coordinator;
+                let wake: Arc<dyn MempoolSequenceWake> = probe.clone();
+                let signal = state.mining_generation_signal();
+                signal.attach(&control);
+                signal.attach_sequence_wake(&wake);
+                let mut service = super::super::PoolService::prepare(&state, &control)?
+                    .ok_or(TestError::Missing("enabled pool service"))?;
+                service.test_install_v1_listener(listener);
+                let observer = Arc::clone(&probe);
+                service.worker_refresh = Some(Box::new(move |at, installed| {
+                    observer.record_refresh(at, installed);
+                }));
+                service.start()?;
+                probe.wait_until(
+                    |log| log.pre_tip_refreshes > 0,
+                    "pool worker did not refresh genesis",
+                )?;
+                let initial = service
+                    .core
+                    .current_job()
+                    .ok_or(TestError::Missing("genesis job"))?;
+                assert_eq!(Hash256::from(initial.previous_block_hash()), genesis.hash);
+
+                let gateway = state.mempool_gateway();
+                let mut tx = regtest_fixture::coinbase(1);
+                tx.inputs[0].previous_output =
+                    OutPoint::new(Txid::from(Hash256::from_le_bytes(&[7; 32])), 0);
+                tx.inputs[0].sequence = Sequence::from_consensus(0);
+                tx.lock_time = LockTime::from_consensus(100);
+                let vsize = u32::try_from(tx.vsize())?;
+                let nonfinal_entry = MempoolEntry::new(Arc::new(tx), vsize, 1_000, 1, 0, 0);
+                let churn = || -> TestResult {
+                    for _ in 0..cycles {
+                        let added =
+                            gateway.insert_entry(AdmissionOrigin::Rpc, nonfinal_entry.clone())?;
+                        assert_eq!(added.changes.len(), 1);
+                        let removed = gateway.clear(AdmissionOrigin::Rpc)?;
+                        assert_eq!(removed.changes.len(), 1);
+                    }
+                    Ok(())
+                };
+
+                churn()?;
+                let tip = state.apply_block(&block)?;
+                churn()?;
+                probe.wait_until(
+                    |log| log.first_tip_job.is_some(),
+                    "no fresh pool job on the new tip",
+                )?;
+                service.shutdown(Instant::now() + WAIT)?;
+
+                let active = service
+                    .core
+                    .current_job()
+                    .ok_or(TestError::Missing("active job after tip publication"))?;
+                assert_eq!(Hash256::from(active.previous_block_hash()), expected);
+                let log = probe.observations.lock();
+                let (published, parent) = log.tip.ok_or(TestError::Missing("tip publication"))?;
+                let (usable, job) = log
+                    .first_tip_job
+                    .as_ref()
+                    .ok_or(TestError::Missing("first fresh job on the new tip"))?;
+                assert_eq!(parent, expected);
+                assert_eq!(tip.hash, parent);
+                assert_ne!(job.id(), initial.id());
+                assert_eq!(job.height(), tip.height + 1);
+                let header = job
+                    .header(
+                        Extranonce {
+                            session: &[0; 4],
+                            rolled: &[0; 4],
+                        },
+                        job.ntime(),
+                        job.version(),
+                        0,
+                    )
+                    .map_err(|_| {
+                        TestError::ExpectationFailed("advertised job cannot build a header")
+                    })?;
+                assert_eq!(Hash256::from(header.prev_blockhash), parent);
+                assert_eq!(log.membership_changes, 4 * cycles);
+                assert!(
+                    log.tip_jobs > 0,
+                    "no fresh job on the published tip in {case}"
+                );
+                let latency = usable.saturating_duration_since(published);
+                eprintln!(
+                    "A12 case={case} membership_changes={} pre_tip_worker_refreshes={} post_tip_worker_refreshes={} worker_old_parent_job_builds={} worker_new_parent_job_builds={} job_ready_before_publication={} tip_to_first_usable_job_us={}",
+                    log.membership_changes,
+                    log.pre_tip_refreshes,
+                    log.post_tip_refreshes,
+                    log.old_jobs,
+                    log.tip_jobs,
+                    *usable < published,
+                    latency.as_micros()
+                );
+            }
+            Ok(())
+        }
     }
 
     // POOL-09, API-11
@@ -1810,6 +2276,138 @@ mod tests {
             1,
             "a later shutdown after abandonment must not touch the queued block record"
         );
+        Ok(())
+    }
+
+    // POOL-09
+    #[test]
+    fn shutdown_preserves_the_first_ledger_failure_with_both_pending_counts() -> TestResult {
+        use super::ledger::BlockRecordOutcome;
+
+        let directory = tempfile::tempdir()?;
+        let (_state, mut service) = prepared_service(directory.path(), 1)?;
+        let host = Arc::clone(
+            &service
+                .accounting
+                .as_ref()
+                .ok_or(TestError::Missing("pooled accounting"))?
+                .host,
+        );
+        assert!(
+            service.core.seed_pending_share_for_test(
+                WorkerIdentity {
+                    account: "999999".to_owned(),
+                    worker: "rig".to_owned(),
+                },
+                share()?,
+            ),
+            "seeded outbox share must be queued"
+        );
+        assert_eq!(service.core.pending_ledger_writes(), 1);
+
+        let found = found_block()?;
+        let conflict = ShareCredit {
+            header_hash: Hash256::from(found.share.hash).to_le_bytes(),
+            job: 0,
+            account: MinerId(7),
+            extranonce: found.share.extranonce.clone(),
+            nonce: found.share.header.nonce,
+            version: found.share.header.version,
+            ntime: found.share.header.time,
+            work: 1,
+        };
+        host.ledger_store().record_share(&conflict)?;
+        let permit = host
+            .try_reserve_block_slot()
+            .ok_or(TestError::Missing("a free block record slot"))?;
+        let (outcome, charge) = permit.record_or_enqueue(
+            MinerId(42),
+            &found,
+            &Err(MiningControlError::Rejected("stale candidate".into())),
+        );
+        assert!(
+            matches!(outcome, BlockRecordOutcome::Queued),
+            "conflicting block record must wait in the queue"
+        );
+        assert!(charge.is_none());
+        assert_eq!(host.pending_block_records(), 1);
+
+        let failure = service
+            .stop_and_drain(std::time::Instant::now() + std::time::Duration::from_secs(2))
+            .ok_or(TestError::UnexpectedSuccess(
+                "a failed final write must produce a shutdown report",
+            ))?;
+        assert!(matches!(
+            &failure.first,
+            crate::run::RunError::PoolLedger(inner) if inner.is_permanent_share_conflict()
+        ));
+        assert!(matches!(
+            failure.secondary.as_slice(),
+            [
+                crate::run::RunError::PoolUnrecordedFoundBlocks,
+                crate::run::RunError::PoolUnrecordedAccountingWork
+            ]
+        ));
+        let pending = failure
+            .pending
+            .ok_or(TestError::Missing("pending counts"))?;
+        assert_eq!(pending.block_records, 1);
+        assert_eq!(pending.ledger_writes, 1);
+
+        let error = service
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(2))
+            .err()
+            .ok_or(TestError::UnexpectedSuccess(
+                "shutdown with a failing final block write must fail",
+            ))?;
+        assert!(
+            matches!(
+                &error,
+                crate::run::RunError::PoolLedger(inner)
+                    if inner.is_permanent_share_conflict()
+            ),
+            "the first concrete drain failure must be preserved, not {error:?}"
+        );
+        assert_eq!(
+            host.pending_block_records(),
+            1,
+            "the unrecorded block count must survive the failed drain"
+        );
+        assert_eq!(
+            service.core.pending_ledger_writes(),
+            1,
+            "the unrecorded ledger write count must survive the failed drain"
+        );
+        Ok(())
+    }
+
+    // POOL-09
+    #[test]
+    fn shutdown_returns_cleanly_when_both_queues_drain() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (_state, mut service) = prepared_service(directory.path(), 1)?;
+        let host = Arc::clone(
+            &service
+                .accounting
+                .as_ref()
+                .ok_or(TestError::Missing("pooled accounting"))?
+                .host,
+        );
+        host.ledger_store()
+            .set_payout_script(MinerId(999_999), &[0x51])?;
+        assert!(
+            service.core.seed_pending_share_for_test(
+                WorkerIdentity {
+                    account: "999999".to_owned(),
+                    worker: "rig".to_owned(),
+                },
+                share()?,
+            ),
+            "seeded deliverable share must be queued"
+        );
+        service.shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+        assert_eq!(service.core.pending_ledger_writes(), 0);
+        assert_eq!(host.pending_block_records(), 0);
         Ok(())
     }
 }

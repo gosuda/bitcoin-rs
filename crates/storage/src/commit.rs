@@ -331,7 +331,6 @@ impl CommitAuthority {
 
         #[cfg(debug_assertions)]
         self.coins.validate_dirty_absence()?;
-        let coin_delta = self.coins.dirty_delta();
         let mut batch = self.store.new_batch();
         self.stage_attestation_rows(
             &mut batch,
@@ -347,11 +346,11 @@ impl CommitAuthority {
                 record.clone(),
             );
         }
-        self.coins.append_window(&mut batch, &coin_delta)?;
         let new_head = prefix.expected_head != Some(prefix.next_head);
-        let stats = (new_head && self.coins.tracks_coin_stats())
-            .then(|| self.coins.dirty_stats_change())
-            .transpose()?;
+        let (coin_delta, stats) = self
+            .coins
+            .dirty_delta_and_stats(new_head && self.coins.tracks_coin_stats())?;
+        self.coins.append_window(&mut batch, &coin_delta)?;
         if let Some(stats) = &stats {
             self.coins
                 .append_stats(&mut batch, stats, &prefix.next_head);

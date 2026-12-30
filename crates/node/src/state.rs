@@ -21,8 +21,7 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use storage::NodeStorage;
 use storage::StoredBlockBodySource;
@@ -97,6 +96,7 @@ pub struct NodeState {
     pub(crate) snapshots: Arc<crate::snapshot::SnapshotControl>,
     block_announce_rx: Mutex<Option<crate::p2p::block_announce::BlockAnnounceReceiver>>,
     shutdown: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+    rpc_listeners_ready: Arc<AtomicBool>,
     _p2p_shutdown_guard: bitcoin_rs_consensus::latch::HookGuard,
     mining_block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
     block_memory: Arc<bitcoin_rs_p2p::inbound::block_memory::BlockMemory>,
@@ -477,6 +477,14 @@ impl NodeState {
         self.derived_index.status()
     }
 
+    pub(crate) fn rpc_listeners_starting(&self) {
+        self.rpc_listeners_ready.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn rpc_listeners_started(&self) {
+        self.rpc_listeners_ready.store(true, Ordering::Release);
+    }
+
     pub(crate) fn readiness(&self) -> Readiness {
         use bitcoin_rs_index::IndexCapability::{ScriptHistory, ScriptLive, TxLookup};
         let configured = derived_index_capabilities(&self.config);
@@ -486,6 +494,8 @@ impl NodeState {
             .collect();
         Readiness {
             chain: Arc::clone(&self.chainstate),
+            rpc_listeners_ready: Arc::clone(&self.rpc_listeners_ready),
+            shutdown: self.shutdown_reader(),
             index: (!required.is_empty())
                 .then(|| self.derived_index.readiness_projection(required)),
         }
@@ -519,16 +529,20 @@ fn derived_index_capabilities(config: &NodeConfig) -> bitcoin_rs_index::IndexCap
 
 pub(crate) struct Readiness {
     chain: Arc<bitcoin_rs_chain::Chainstate>,
+    rpc_listeners_ready: Arc<AtomicBool>,
+    shutdown: bitcoin_rs_consensus::latch::LatchReader,
     index: Option<bitcoin_rs_index::runtime::DerivedIndexCapability>,
 }
 
 impl Readiness {
     pub(crate) fn is_ready(&self) -> bool {
-        ready_at_target(&self.chain, |height, hash| {
-            self.index
-                .as_ref()
-                .is_none_or(|index| index.ready_at(height, hash))
-        })
+        self.rpc_listeners_ready.load(Ordering::Acquire)
+            && ready_at_target(&self.chain, |height, hash| {
+                self.index
+                    .as_ref()
+                    .is_none_or(|index| index.ready_at(height, hash))
+            })
+            && !self.shutdown.is_triggered()
     }
 }
 

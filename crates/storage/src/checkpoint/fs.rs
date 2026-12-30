@@ -16,9 +16,19 @@ pub fn open_data_dir(path: &Path) -> io::Result<Dir> {
     Dir::open_ambient_dir(path, ambient_authority())
 }
 
-pub fn ensure_current_schema(data: &Dir) -> io::Result<()> {
+/// Checks an existing marker without initializing the directory or removing pending files.
+pub fn require_current_schema(data: &Dir) -> io::Result<()> {
     match read_file(data, CURRENT_SCHEMA_FILE, 16) {
         Ok(bytes) => validate_current_schema(&bytes),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(incompatible_schema(
+            format!("invalid CURRENT_SCHEMA: {error}"),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn ensure_current_schema(data: &Dir) -> io::Result<()> {
+    match require_current_schema(data) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut stale_temp = false;
             let mut has_other_entry = false;
@@ -51,10 +61,7 @@ pub fn ensure_current_schema(data: &Dir) -> io::Result<()> {
             data.rename(CURRENT_SCHEMA_TEMP_FILE, data, CURRENT_SCHEMA_FILE)?;
             sync_dir(data)
         }
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(incompatible_schema(
-            format!("invalid CURRENT_SCHEMA: {error}"),
-        )),
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -443,6 +450,34 @@ mod tests {
         CURRENT_SCHEMA_FILE, CURRENT_SCHEMA_TEMP_FILE, ensure_current_schema, open_data_dir,
     };
     use crate::test_support::TestResult;
+
+    // RCV-09
+    #[test]
+    fn read_only_admission_never_initializes_or_recovers_a_schema_marker() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let data = open_data_dir(root.path())?;
+        let marker = root.path().join(CURRENT_SCHEMA_FILE);
+        let pending = root.path().join(CURRENT_SCHEMA_TEMP_FILE);
+        std::fs::write(&pending, b"pending")?;
+        assert!(matches!(
+            super::require_current_schema(&data),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!marker.try_exists()?);
+        for bytes in [b"09\n".as_slice(), b"9", b"9\r\n"] {
+            std::fs::write(&marker, bytes)?;
+            assert!(matches!(
+                super::require_current_schema(&data),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData
+            ));
+            assert_eq!(std::fs::read(&marker)?, bytes);
+        }
+        std::fs::write(&marker, b"9\n")?;
+        super::require_current_schema(&data)?;
+        assert_eq!(std::fs::read(marker)?, b"9\n");
+        assert_eq!(std::fs::read(pending)?, b"pending");
+        Ok(())
+    }
 
     // RCV-09
     #[test]

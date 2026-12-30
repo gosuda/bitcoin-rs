@@ -6,7 +6,8 @@ use bitcoin_rs_chain::chain::regtest_fixture;
 use bitcoin_rs_chain::mutation::ConnectFailure;
 use bitcoin_rs_node::{Network, NodeConfig, NodeOpenError, state::NodeState};
 use bitcoin_rs_storage::durable_head::DURABLE_HEAD_KEY;
-use bitcoin_rs_storage::{ColumnFamily, KvStore, PersistFault, StorageBackend};
+use bitcoin_rs_storage::utxo::stats::CoinStats;
+use bitcoin_rs_storage::{ColumnFamily, DurableHead, KvStore, PersistFault, StorageBackend};
 
 use bitcoin_rs_consensus::primitives::{
     Amount, Block, BlockHash, CompactTarget, Hash256, Header, LockTime, OutPoint, Script, Sequence,
@@ -119,6 +120,261 @@ fn torn_disconnect_checkpoint_above_head_rewinds_to_head() -> Result<()> {
         after.commit_id, recovered.commit_id,
         "recovery rewinds the applied state; it must not re-commit the durable head"
     );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriterStatsRow {
+    Missing,
+    Genesis,
+    Matching,
+}
+
+// RCV-22
+#[test]
+#[ignore = "requires the two epoch 6 crash workers and storage converter in RCV-22"]
+fn older_writer_missing_and_stale_coin_stats_recover_to_the_committed_scan() -> Result<()> {
+    let executable = recovery_tool("BITCOIN_RS_CRASH_RECOVERY_E5A4F8D70A")?;
+    for row in [WriterStatsRow::Missing, WriterStatsRow::Genesis] {
+        check_writer_coin_stats(&executable, row)?;
+    }
+    Ok(())
+}
+
+fn recovery_tool(name: &str) -> Result<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .ok_or_else(|| {
+            TestError::message(format!("set {name} to the absolute path of the executable"))
+        })
+}
+
+// RCV-22
+#[test]
+fn current_writer_matching_coin_stats_restore_without_scanning() -> Result<()> {
+    check_writer_coin_stats(&std::env::current_exe()?, WriterStatsRow::Matching)
+}
+
+fn stats_head(state: &NodeState) -> Result<DurableHead> {
+    state
+        .durable_head()
+        .load()?
+        .ok_or_else(|| TestError::message("missing durable head for coin statistics"))
+}
+
+fn assert_stats_scan(stats: &CoinStats, scan: &CoinStats, head: &DurableHead) {
+    assert_eq!(
+        (stats.height, stats.tx_count),
+        (head.height, head.chain_tx_count)
+    );
+    assert_eq!(
+        (stats.total_amount, stats.utxo_count, stats.bogo_size),
+        (scan.total_amount, scan.utxo_count, scan.bogo_size)
+    );
+    assert_eq!(stats.muhash.finalize_hash(), scan.muhash.finalize_hash());
+}
+
+fn convert_history(source: &Path, target: &Path) -> Result<()> {
+    use bitcoin_rs_chain::recovery::{RecoveryError, prepare_initial_chainstate};
+    use bitcoin_rs_storage::checkpoint::{CURRENT_SCHEMA_FILE, current_schema_bytes};
+
+    let marker = source.join(CURRENT_SCHEMA_FILE);
+    assert_eq!(std::fs::read(&marker)?, b"6\n");
+    assert!(matches!(
+        prepare_initial_chainstate(source, Network::Regtest),
+        Err(RecoveryError::ValidateSchema { source, .. })
+            if source.kind() == std::io::ErrorKind::InvalidData
+    ));
+    let result = Command::new(recovery_tool("BITCOIN_RS_STORAGE_CONVERT")?)
+        .arg("--from")
+        .arg(source)
+        .arg("--to")
+        .arg(target)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        result.status.success(),
+        "offline conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(std::fs::read(marker)?, b"6\n");
+    assert_eq!(
+        std::fs::read(target.join(CURRENT_SCHEMA_FILE))?,
+        current_schema_bytes()
+    );
+    Ok(())
+}
+
+fn prior_genesis_stats(source: &Path, target: PathBuf) -> Result<(DurableHead, CoinStats)> {
+    let writer = recovery_tool("BITCOIN_RS_CRASH_RECOVERY_BA1050563D")?;
+    spawn_and_kill_worker("genesis", source, Duration::from_secs(120), Some(&writer))?;
+    std::fs::remove_file(source.join("crash-test-ready"))?;
+    convert_history(source, &target)?;
+    let state = NodeState::open(test_config(target), None)?;
+    let head = stats_head(&state)?;
+    assert_eq!(
+        (head.height, head.tip),
+        (0, Network::Regtest.genesis_block_hash())
+    );
+    let stats = state
+        .coins()
+        .committed_stats(&head)?
+        .ok_or_else(|| TestError::message("missing genesis statistics from the epoch 6 writer"))?;
+    Ok((head, stats))
+}
+
+fn check_writer_coin_stats(executable: &Path, row: WriterStatsRow) -> Result<()> {
+    use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_chainstate};
+    use bitcoin_rs_storage::coins::CoinCommitment;
+
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("node");
+    let config = test_config(data_dir.clone());
+    let genesis = Network::Regtest.genesis_block();
+    let source = temp.path().join("epoch-six");
+    let (scenario, prior) = match row {
+        WriterStatsRow::Genesis => (
+            "apply",
+            Some(prior_genesis_stats(&source, temp.path().join("prior"))?),
+        ),
+        WriterStatsRow::Missing | WriterStatsRow::Matching => ("publication", None),
+    };
+    let input = if row == WriterStatsRow::Matching {
+        &data_dir
+    } else {
+        &source
+    };
+    spawn_and_kill_worker(scenario, input, Duration::from_secs(120), Some(executable))?;
+    if row != WriterStatsRow::Matching {
+        convert_history(&source, &data_dir)?;
+    }
+
+    let base = prepare_initial_chainstate(&data_dir, Network::Regtest)?;
+    assert_eq!(base.resume_source, ResumeSource::Checkpoint, "{row:?}");
+    let restored = base
+        .applied_tip
+        .ok_or_else(|| TestError::message("missing checkpoint tip"))?;
+    assert_eq!(
+        (restored.height, restored.hash),
+        (0, genesis.block_hash().0)
+    );
+    let (height, rows) = engine_state(&data_dir)?;
+    assert_eq!(height, 1, "{row:?}: writer must commit past the checkpoint");
+    let scan = CoinCommitment::from_rows(rows.into_iter().map(Ok), 1, None)?.stats;
+    assert_eq!((scan.utxo_count, scan.total_amount), (1, 1), "{row:?}");
+
+    let state = NodeState::open(config.clone(), None)?;
+    let first = state.chainstate().coin_stats_handle().snapshot();
+    let head = stats_head(&state)?;
+    assert_eq!((head.height, head.chain_tx_count), (1, 2), "{row:?}");
+    assert_eq!(
+        state
+            .chainstate()
+            .applied_tip_snapshot()
+            .map(|tip| tip.hash),
+        Some(head.tip)
+    );
+    assert_stats_scan(&first, &scan, &head);
+    let coins = state.coins();
+    let accepted = coins.committed_stats(&head)?;
+    match row {
+        WriterStatsRow::Missing => {
+            assert!(
+                coins
+                    .store()
+                    .get(ColumnFamily::UtxoMeta, b"node:coin-stats")?
+                    .is_none()
+            );
+            assert!(accepted.is_none());
+        }
+        WriterStatsRow::Genesis => {
+            let (genesis_head, genesis_stats) =
+                prior.ok_or_else(|| TestError::message("missing genesis control"))?;
+            assert!(head.commit_id > genesis_head.commit_id);
+            assert_eq!(coins.committed_stats(&genesis_head)?, Some(genesis_stats));
+            assert!(
+                accepted.is_none(),
+                "the preceding commit must not seed the new head"
+            );
+        }
+        WriterStatsRow::Matching => {
+            assert_eq!(accepted.as_ref(), Some(&first));
+            assert_matching_row_skips_scan(&state, &restored, base.coin_stats, &first)?;
+        }
+    }
+    drop(coins);
+    check_extended_stats(state, config, head)
+}
+
+fn check_extended_stats(state: NodeState, config: NodeConfig, head: DurableHead) -> Result<()> {
+    use bitcoin_rs_consensus::primitives::BlockImage;
+
+    let next = mined_regtest_child_at(BlockHash(head.tip), 2)?;
+    let next_hash = next.block_hash().0;
+    state.apply_block(&BlockImage::from_local(next))?;
+    let extended = stats_head(&state)?;
+    assert!(extended.commit_id > head.commit_id);
+    assert_eq!(
+        (extended.height, extended.tip, extended.chain_tx_count),
+        (2, next_hash, 3)
+    );
+    let committed = state
+        .coins()
+        .committed_stats(&extended)?
+        .ok_or_else(|| TestError::message("the extension did not commit its statistics"))?;
+    drop(state);
+
+    let reopened = NodeState::open(config, None)?;
+    assert_eq!(stats_head(&reopened)?, extended);
+    assert_eq!(
+        reopened
+            .chainstate()
+            .applied_tip_snapshot()
+            .map(|tip| tip.hash),
+        Some(next_hash)
+    );
+    let coins = reopened.coins();
+    assert_eq!(coins.committed_stats(&extended)?.as_ref(), Some(&committed));
+    assert!(coins.committed_stats(&head)?.is_none());
+    let scan = coins.commitment(extended.height, None)?.stats;
+    assert_eq!((scan.utxo_count, scan.total_amount), (2, 2));
+    assert_stats_scan(&committed, &scan, &extended);
+    assert_stats_scan(
+        &reopened.chainstate().coin_stats_handle().snapshot(),
+        &scan,
+        &extended,
+    );
+    Ok(())
+}
+
+fn assert_matching_row_skips_scan(
+    state: &NodeState,
+    restored: &bitcoin_rs_chain::chain::TipSnapshot,
+    checkpoint_stats: CoinStats,
+    expected: &CoinStats,
+) -> Result<()> {
+    use bitcoin_rs_chain::recovery::settle_restored_coin_stats;
+
+    let coins = state.coins();
+    let store = coins.store();
+    let invalid_key = [0_u8; 31];
+    store.put(ColumnFamily::Coins, &invalid_key, b"scan trap")?;
+    let scan = coins.commitment(expected.height, None);
+    let chain = state.chainstate();
+    chain.coin_stats_handle().reset(checkpoint_stats);
+    let settled = settle_restored_coin_stats(&chain, Some(restored));
+    let mut cleanup = store.new_batch();
+    cleanup.delete(ColumnFamily::Coins, &invalid_key);
+    store.write(cleanup)?;
+    assert!(matches!(
+        scan,
+        Err(bitcoin_rs_storage::utxo::UtxoError::Storage(
+            bitcoin_rs_storage::StorageError::InvalidOperation(_)
+        ))
+    ));
+    settled?;
+    assert_eq!(&chain.coin_stats_handle().snapshot(), expected);
     Ok(())
 }
 
@@ -402,9 +658,9 @@ fn spawn_and_kill_worker(
     scenario: &str,
     data_dir: &Path,
     ready_after: Duration,
-    pre_ready_delay: Option<Duration>,
+    executable: Option<&Path>,
 ) -> Result<()> {
-    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, pre_ready_delay)?;
+    let (mut child, stderr_path) = spawn_worker_from(executable, scenario, data_dir, None)?;
     await_worker_ready(&mut child, &stderr_path, data_dir, scenario, ready_after)?;
     kill_and_require_signal(&mut child, scenario)
 }
@@ -506,8 +762,20 @@ fn spawn_worker(
     data_dir: &Path,
     pre_ready_delay: Option<Duration>,
 ) -> Result<(std::process::Child, PathBuf)> {
+    spawn_worker_from(None, scenario, data_dir, pre_ready_delay)
+}
+
+fn spawn_worker_from(
+    executable: Option<&Path>,
+    scenario: &str,
+    data_dir: &Path,
+    pre_ready_delay: Option<Duration>,
+) -> Result<(std::process::Child, PathBuf)> {
     let stderr_path = data_dir.with_extension("stderr");
-    let mut child = Command::new(std::env::current_exe()?);
+    let mut child = match executable {
+        Some(path) => Command::new(path),
+        None => Command::new(std::env::current_exe()?),
+    };
     child
         .args([
             "--ignored",
@@ -531,9 +799,7 @@ fn worker_stderr(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 fn crash_child(scenario: &str, data_dir: &Path, budget: Duration) -> Result<()> {
-    let (mut child, stderr_path) = spawn_worker(scenario, data_dir, None)?;
-    await_worker_ready(&mut child, &stderr_path, data_dir, scenario, budget)?;
-    kill_and_require_signal(&mut child, scenario)
+    spawn_and_kill_worker(scenario, data_dir, budget, None)
 }
 #[test]
 fn readiness_timeout_reports_worker_stderr() -> Result<()> {
