@@ -38,11 +38,11 @@ awk '
 
 for name in accepts_script_size mature final_at; do
     code=0
-    cargo verificable test --edition 2024 --pbt --function "$name" --json "$work/transactions.rs" > "$work/pbt" || code=$?
+    cargo verificable test --edition 2024 --pbt --cases 1000 --function "$name" --json "$work/transactions.rs" > "$work/pbt" || code=$?
     jq -e --arg name "$name" '
         select(.status == "tested" and .exit_code == 6) | .targets[]
         | select(.name == $name and .property == "contracts")
-        | .methods[] | select(.name == "pbt" and .status == "passed" and .inputs > 0)
+        | .methods[] | select(.name == "pbt" and .status == "passed" and .inputs == 1000)
         | {function: $name, inputs}
     ' "$work/pbt" || { cat "$work/pbt" >&2; exit 1; }
     [[ $code == 6 ]]
