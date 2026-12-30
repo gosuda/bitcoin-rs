@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use crate::batch::BufferedWriteBatch;
 use crate::durable_head::DurableHead;
 use crate::utxo::UtxoError;
-use crate::utxo::record::{OneUtxoOut, UtxoRecord};
+use crate::utxo::record::{EncodedStatsScratch, UtxoRecord};
 use crate::utxo::snapshot::{SerializedUtxoHasher, SnapshotCoin, SnapshotCoinObserver};
 use crate::utxo::stats::coin_stats::COIN_STATS_KEY;
 use crate::utxo::stats::{CoinStats, CoinStatsAccumulator, CoinStatsListener, StatsDelta};
@@ -171,6 +171,22 @@ impl DirtyCoins {
         records.sort_unstable_by_key(|(key, _)| *key);
         WindowDelta { records }
     }
+
+    fn sorted_stats_rows(&self) -> Vec<(CoinKey, Option<Bytes>, bool)> {
+        let mut rows: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    *key,
+                    entry.record.clone(),
+                    entry.prior != PriorCoin::Present,
+                )
+            })
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    }
 }
 
 #[cfg(all(feature = "prevout-prefetch", feature = "test-seam"))]
@@ -188,55 +204,6 @@ fn measure_read_group(keys: usize, records: &[Option<Bytes>]) {
 
 fn entry_bytes(entry: &DirtyCoin) -> usize {
     DIRTY_ENTRY_BYTES + entry.record.as_ref().map_or(0, Bytes::len)
-}
-
-fn decode_row(key: &CoinKey, row: Option<&Bytes>) -> Result<Option<UtxoRecord>, StorageError> {
-    row.map(|bytes| UtxoRecord::from_encoded(key, bytes.as_ref().into()))
-        .transpose()
-        .map_err(|error| {
-            StorageError::IncompatibleData(format!(
-                "coin row is not a valid UTXO record: {error:?}"
-            ))
-        })
-}
-
-fn outputs_by_vout(record: Option<&UtxoRecord>) -> Vec<OneUtxoOut<'_>> {
-    let mut outputs: Vec<OneUtxoOut<'_>> =
-        record.into_iter().flat_map(UtxoRecord::outputs).collect();
-    outputs.sort_unstable_by_key(|out| out.vout);
-    outputs
-}
-
-fn record_stats_change<'a>(
-    stats: &mut StatsDelta,
-    txid: Hash256,
-    before: Option<&'a UtxoRecord>,
-    after: Option<&'a UtxoRecord>,
-) {
-    let (before, after) = (outputs_by_vout(before), outputs_by_vout(after));
-    let kept = |outputs: &[OneUtxoOut<'_>], out: &OneUtxoOut<'_>| {
-        outputs
-            .binary_search_by_key(&out.vout, |other| other.vout)
-            .is_ok_and(|index| outputs[index] == *out)
-    };
-    let coin = |out: &OneUtxoOut<'a>| SnapshotCoin {
-        txid,
-        vout: out.vout,
-        value: out.value,
-        script_pubkey: out.script_pubkey,
-        height: out.height,
-        coinbase: out.coinbase,
-    };
-    for out in &before {
-        if !kept(&after, out) {
-            stats.remove(coin(out));
-        }
-    }
-    for out in &after {
-        if !kept(&before, out) {
-            stats.insert(coin(out));
-        }
-    }
 }
 
 /// The coin view of the apply owner: the engine at the durable head, a
@@ -328,13 +295,14 @@ impl CoinStore {
     /// (BUD-04).
     pub fn stats_change(&self, delta: &WindowDelta) -> Result<StatsDelta, StorageError> {
         let mut seen = HashSet::with_capacity(delta.records.len());
-        let rows: Vec<(CoinKey, Option<Bytes>, bool)> = delta
+        let mut rows: Vec<(CoinKey, Option<Bytes>, bool)> = delta
             .records
             .iter()
             .rev()
             .filter(|(key, _)| seen.insert(*key))
             .map(|(key, record)| (*key, record.clone(), false))
             .collect();
+        rows.sort_unstable_by_key(|row| row.0);
         self.rows_stats_change(&rows)
     }
 
@@ -357,21 +325,26 @@ impl CoinStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn dirty_stats_change(&self) -> Result<StatsDelta, StorageError> {
-        let rows: Vec<(CoinKey, Option<Bytes>, bool)> = self
-            .dirty
-            .lock()
-            .entries
-            .iter()
-            .map(|(key, entry)| {
-                (
-                    *key,
-                    entry.record.clone(),
-                    entry.prior != PriorCoin::Present,
-                )
-            })
-            .collect();
+        let rows = self.dirty.lock().sorted_stats_rows();
         self.rows_stats_change(&rows)
+    }
+
+    pub(crate) fn dirty_delta_and_stats(
+        &self,
+        compute_stats: bool,
+    ) -> Result<(WindowDelta, Option<StatsDelta>), StorageError> {
+        if !compute_stats {
+            return Ok((self.dirty_delta(), None));
+        }
+        let rows = self.dirty.lock().sorted_stats_rows();
+        let stats = self.rows_stats_change(&rows)?;
+        let records = rows
+            .into_iter()
+            .map(|(key, record, _)| (key, record))
+            .collect();
+        Ok((WindowDelta { records }, Some(stats)))
     }
 
     fn rows_stats_change(
@@ -407,16 +380,21 @@ impl CoinStore {
             let part = images
                 .par_iter()
                 .with_min_len(min_len)
-                .try_fold(StatsDelta::default, |mut stats, (key, before, record)| {
-                    let txid = Hash256::from_le_bytes(key.as_bytes());
-                    record_stats_change(
-                        &mut stats,
-                        txid,
-                        decode_row(key, before.as_ref())?.as_ref(),
-                        decode_row(key, record.as_ref())?.as_ref(),
-                    );
-                    Ok::<_, StorageError>(stats)
-                })
+                .try_fold(
+                    || (StatsDelta::default(), EncodedStatsScratch::default()),
+                    |(mut stats, mut scratch), (key, before, record)| {
+                        let txid = Hash256::from_le_bytes(key.as_bytes());
+                        scratch
+                            .diff_records(txid, before.as_deref(), record.as_deref(), &mut stats)
+                            .map_err(|error| {
+                                StorageError::IncompatibleData(format!(
+                                    "coin row is not a valid UTXO record: {error:?}"
+                                ))
+                            })?;
+                        Ok::<_, StorageError>((stats, scratch))
+                    },
+                )
+                .map(|result| result.map(|(stats, _)| stats))
                 .try_reduce(StatsDelta::default, |mut stats, part| {
                     stats.combine(&part);
                     Ok(stats)
@@ -975,6 +953,9 @@ mod stats_change_tests {
         thread: ThreadId,
         pool_worker: bool,
         keys: usize,
+        sorted: bool,
+        first_key: Option<CoinKey>,
+        last_key: Option<CoinKey>,
     }
 
     struct ReadThreads {
@@ -983,12 +964,16 @@ mod stats_change_tests {
     }
 
     impl ReadThreads {
-        fn note(&self, cf: ColumnFamily, keys: usize) {
+        fn note(&self, cf: ColumnFamily, keys: &[&[u8]]) {
             if cf == ColumnFamily::Coins {
+                let to_coin_key = |raw: &&[u8]| <[u8; 32]>::try_from(*raw).ok().map(CoinKey);
                 self.coin_reads.lock().push(CoinRead {
                     thread: std::thread::current().id(),
                     pool_worker: rayon::current_thread_index().is_some(),
-                    keys,
+                    keys: keys.len(),
+                    sorted: keys.windows(2).all(|pair| pair[0] < pair[1]),
+                    first_key: keys.first().and_then(to_coin_key),
+                    last_key: keys.last().and_then(to_coin_key),
                 });
             }
         }
@@ -996,7 +981,7 @@ mod stats_change_tests {
 
     impl KvStore for ReadThreads {
         fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-            self.note(cf, 1);
+            self.note(cf, &[key]);
             self.inner.get(cf, key)
         }
 
@@ -1048,7 +1033,7 @@ mod stats_change_tests {
             cf: ColumnFamily,
             keys: &[&[u8]],
         ) -> Result<Vec<Option<Bytes>>, StorageError> {
-            self.note(cf, keys.len());
+            self.note(cf, keys);
             self.inner.multi_get(cf, keys)
         }
 
@@ -1079,7 +1064,7 @@ mod stats_change_tests {
         }
 
         fn arm_persist_fault(&self, fault: PersistFault) {
-            self.inner.arm_persist_fault(fault);
+            self.inner.arm_persist_fault(fault)
         }
     }
 
@@ -1205,6 +1190,53 @@ mod stats_change_tests {
             all_on_caller(),
             "every committed read of an epoch change runs on the calling thread"
         );
+    }
+
+    #[test]
+    fn stats_change_and_dirty_stats_change_read_sorted_non_overlapping_key_chunks() {
+        let total_keys = 5_000_u16;
+        let store = store_with(1..=total_keys);
+        let engine: Arc<dyn KvStore> = Arc::<ReadThreads>::clone(&store);
+        let coins = CoinStore::open(engine, 1 << 20);
+
+        let delta = WindowDelta {
+            records: (1..=total_keys)
+                .map(|seed| {
+                    let (key, bytes) = row(seed, 2_000);
+                    (key, Some(bytes))
+                })
+                .collect(),
+        };
+        let from_delta = coins.stats_change(&delta).expect("sorted batch stats");
+        {
+            let reads = store.coin_reads.lock();
+            assert_eq!(reads.len(), 2);
+            assert!(reads.iter().all(|read| read.sorted));
+            assert!(reads[0].last_key < reads[1].first_key);
+        }
+
+        store.coin_reads.lock().clear();
+        for seed in (1..=total_keys).rev() {
+            let (key, bytes) = row(seed, 2_000);
+            coins.stage(key, Some(bytes), PriorCoin::Present);
+        }
+        let (dirty_delta, from_dirty) = coins
+            .dirty_delta_and_stats(true)
+            .expect("sorted epoch stats");
+        assert_eq!(dirty_delta.records.len(), usize::from(total_keys));
+        assert!(
+            dirty_delta
+                .records
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0)
+        );
+        assert_eq!(from_dirty.expect("stats present"), from_delta);
+        {
+            let reads = store.coin_reads.lock();
+            assert_eq!(reads.len(), 2);
+            assert!(reads.iter().all(|read| read.sorted));
+            assert!(reads[0].last_key < reads[1].first_key);
+        }
     }
 }
 
