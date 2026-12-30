@@ -2329,7 +2329,7 @@ mod tests {
         0x17, 0x98,
     ];
     const GY_EVEN: [u8; 32] = [
-        0x48, 0x3a, 0xda, 0x77, 0x26, 0xa3, 0xc4, 0x65, 0x5d, 0xa4, 0xfb, 0xfc, 0x0e, 0x11, 0x08,
+        0x48, 0x3a, 0xda, 0x77, 0x26, 0xa3, 0xc4, 0x65, 05d, 0xa4, 0xfb, 0xfc, 0x0e, 0x11, 0x08,
         0xa8, 0xfd, 0x17, 0xb4, 0x48, 0xa6, 0x85, 0x54, 0x19, 0x9c, 0x47, 0xd0, 0x8f, 0xfb, 0x10,
         0xd4, 0xb8,
     ];
@@ -2866,24 +2866,46 @@ mod tests {
 
         let txid = Hash256::from_le_bytes(&[0x4b; 32]);
         let key = CoinKey(txid.to_le_bytes());
-        let sorted_outs: Vec<OwnedUtxoOut> = (0..20_u32)
+        let equal_outs: Vec<OwnedUtxoOut> = (0..20_u32)
+            .map(|vout| OwnedUtxoOut::new(vout, 1_000, vec![0x51], false, 50))
+            .collect();
+        let equal_canonical = UtxoRecord::from_validated_owned_outputs(txid, &equal_outs)?;
+        let equal_layout = V5Layout::read(equal_canonical.bytes(), 20)?;
+        assert_eq!(equal_layout.vout_width, 1);
+
+        let mut equal_swapped = equal_canonical.bytes().to_vec();
+        equal_swapped.swap(equal_layout.vout_dir + 2, equal_layout.vout_dir + 18);
+        let decoded_equal_swapped =
+            UtxoRecord::from_encoded(&key, equal_swapped.clone().into_boxed_slice())?;
+        let mut scratch = EncodedStatsScratch::default();
+        let mut zero_delta = StatsDelta::default();
+        scratch.diff_records(
+            txid,
+            Some(&equal_swapped),
+            Some(equal_canonical.bytes()),
+            &mut zero_delta,
+        )?;
+        assert_eq!(
+            zero_delta,
+            oracle_record_delta(txid, Some(&decoded_equal_swapped), Some(&equal_canonical))
+        );
+        assert_eq!(zero_delta, StatsDelta::default());
+
+        let varied_outs: Vec<OwnedUtxoOut> = (0..20_u32)
             .map(|vout| OwnedUtxoOut::new(vout, 1_000 + u64::from(vout), vec![0x51], false, 50))
             .collect();
-        let canonical = UtxoRecord::from_validated_owned_outputs(txid, &sorted_outs)?;
+        let canonical = UtxoRecord::from_validated_owned_outputs(txid, &varied_outs)?;
         let layout = V5Layout::read(canonical.bytes(), 20)?;
-        assert_eq!(layout.vout_width, 1);
-
         let mut swapped = canonical.bytes().to_vec();
         swapped.swap(layout.vout_dir + 2, layout.vout_dir + 18);
         let decoded_swapped = UtxoRecord::from_encoded(&key, swapped.clone().into_boxed_slice())?;
-        let mut scratch = EncodedStatsScratch::default();
         let mut delta = StatsDelta::default();
         scratch.diff_records(txid, Some(&swapped), Some(canonical.bytes()), &mut delta)?;
+        assert_ne!(delta, StatsDelta::default());
         assert_eq!(
             delta,
             oracle_record_delta(txid, Some(&decoded_swapped), Some(&canonical))
         );
-        assert_eq!(delta, StatsDelta::default());
 
         let mut dup_large = swapped;
         dup_large[layout.vout_dir + 19] = dup_large[layout.vout_dir + 2];
