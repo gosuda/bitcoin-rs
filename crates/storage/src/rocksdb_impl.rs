@@ -22,9 +22,16 @@ const FILTER_BITS_PER_KEY: f64 = 10.0;
 const BLOOM_BEFORE_LEVEL: i32 = 0;
 const WRITE_BUFFER_SIZE: usize = 128 << 20;
 
+const fn level_compression(cf: ColumnFamily) -> DBCompressionType {
+    match cf {
+        ColumnFamily::Coins => DBCompressionType::None,
+        _ => DBCompressionType::Lz4,
+    }
+}
+
 const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
     match cf {
-        ColumnFamily::Coins => DBCompressionType::Lz4,
+        ColumnFamily::Coins => DBCompressionType::None,
         _ => DBCompressionType::Zstd,
     }
 }
@@ -109,10 +116,8 @@ impl IndexDeletes {
 /// positive rate of a Bloom filter at `FILTER_BITS_PER_KEY`.
 fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
     let mut table_options = BlockBasedOptions::default();
-    let partitioned = matches!(
-        cf,
-        ColumnFamily::Coins | ColumnFamily::ScriptLive | ColumnFamily::IdxMeta
-    ) || GENERATION_FAMILIES.contains(&cf);
+    let partitioned = matches!(cf, ColumnFamily::ScriptLive | ColumnFamily::IdxMeta)
+        || GENERATION_FAMILIES.contains(&cf);
     table_options.set_block_size(match cf {
         ColumnFamily::Coins => COIN_BLOCK_SIZE,
         ColumnFamily::BlockBodies => POINT_READ_BLOCK_SIZE,
@@ -124,7 +129,6 @@ fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
         table_options.set_partition_filters(true);
     }
     if cf == ColumnFamily::Coins {
-        table_options.set_partition_pinning_tier(BlockBasedPinningTier::FlushAndSimilar);
         table_options.set_unpartitioned_pinning_tier(BlockBasedPinningTier::FlushAndSimilar);
     }
     table_options.set_hybrid_ribbon_filter(FILTER_BITS_PER_KEY, BLOOM_BEFORE_LEVEL);
@@ -175,6 +179,7 @@ pub struct RocksDbStore {
     db: rust_rocksdb::DB,
     write_lock: parking_lot::Mutex<()>,
     tail_cuts: AtomicU64,
+    body_locator_generation: AtomicU64,
     cache: Cache,
     resources: Option<Arc<RocksDbResources>>,
     #[cfg(any(test, feature = "test-seam"))]
@@ -262,7 +267,7 @@ impl RocksDbStore {
         });
         let sst_options_for = |cf: ColumnFamily| {
             let mut options = Options::default();
-            options.set_compression_type(DBCompressionType::Lz4);
+            options.set_compression_type(level_compression(cf));
             options.set_write_buffer_size(write_buffer_size);
             options.set_level_compaction_dynamic_level_bytes(true);
             if cf == ColumnFamily::IdxMeta || GENERATION_FAMILIES.contains(&cf) {
@@ -295,6 +300,7 @@ impl RocksDbStore {
             db,
             write_lock: parking_lot::Mutex::new(()),
             tail_cuts: AtomicU64::new(0),
+            body_locator_generation: AtomicU64::new(0),
             cache,
             resources,
             #[cfg(any(test, feature = "test-seam"))]
@@ -343,6 +349,7 @@ impl RocksDbStore {
         durability: WriteDurability,
         guard: parking_lot::MutexGuard<'_, ()>,
     ) -> Result<(), StorageError> {
+        let touches_body_locator = batch.touches_block_body_locator();
         count_write(durability.label(), batch.encoded_bytes);
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = self.faults.take_at(crate::trait_::PersistBoundary::Apply) {
@@ -369,6 +376,9 @@ impl RocksDbStore {
             self.db.write(&rocks_batch).map_err(StorageError::backend)
         };
         outcome?;
+        if touches_body_locator {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
             return Err(fault.strike());
@@ -455,11 +465,19 @@ impl KvStore for RocksDbStore {
         BufferedWriteBatch::default()
     }
 
+    fn block_body_locator_generation(&self) -> Option<u64> {
+        Some(self.body_locator_generation.load(Ordering::Acquire))
+    }
+
     fn put(&self, cf: ColumnFamily, key: &[u8], value: &[u8]) -> Result<(), StorageError> {
         let _guard = self.write_lock.lock();
         self.db
             .put_cf(self.cf_handle(cf)?, key, value)
-            .map_err(StorageError::backend)
+            .map_err(StorageError::backend)?;
+        if crate::pruning::is_block_body_locator_key(cf, key) {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
     }
 
     fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
@@ -681,6 +699,9 @@ impl KvStore for RocksDbStore {
         self.db
             .delete_range_cf_opt(cf_handle, start, end, &write_opts)
             .map_err(StorageError::backend)?;
+        if cf == crate::pruning::BLOCK_DATA_CF {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
+        }
 
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(fault) = sync_fault {
@@ -802,7 +823,7 @@ impl RocksDbStore {
         std::fs::create_dir_all(scratch).map_err(StorageError::Io)?;
 
         let mut writer_opts = Options::default();
-        writer_opts.set_compression_type(DBCompressionType::Lz4);
+        writer_opts.set_compression_type(level_compression(cf));
         writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
         writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
 
@@ -890,6 +911,9 @@ impl RocksDbStore {
                 .ingest_external_file_cf_opts(self.cf_handle(cf)?, &opts, files.paths.clone())
                 .map_err(StorageError::backend)?;
             files.paths.clear();
+        }
+        if cf == crate::pruning::BLOCK_DATA_CF && files.count != 0 {
+            self.body_locator_generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(files.count)
     }
@@ -1705,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn coin_sst_partitions_metadata_and_bounds_point_read_blocks() -> Result<(), StorageError> {
+    fn coin_sst_uses_flat_uncompressed_eight_kib_point_read_blocks() -> Result<(), StorageError> {
         let dir = tempfile::tempdir()?;
         let scratch = tempfile::tempdir()?;
         let store = RocksDbStore::open(dir.path())?;
@@ -1717,8 +1741,16 @@ mod tests {
             blocks.is_some_and(|count| (60..=80).contains(&count)),
             "{blocks:?}"
         );
-        assert!(table_property(&store, cf, "# index partitions")?.is_some_and(|n| n > 0));
+        assert_eq!(
+            table_property(&store, cf, "# index partitions")?.unwrap_or(0),
+            0
+        );
         assert!(table_property(&store, cf, "filter block size")?.is_some_and(|n| n > 0));
+        let data_bytes = table_property(&store, cf, "data block size")?;
+        assert!(
+            data_bytes.is_some_and(|bytes| bytes >= 4096 * 128),
+            "expected uncompressed Coins blocks, got {data_bytes:?}"
+        );
         assert_eq!(store.get(cf, &4095_u32.to_be_bytes())?, Some(vec![1; 128]));
         Ok(())
     }

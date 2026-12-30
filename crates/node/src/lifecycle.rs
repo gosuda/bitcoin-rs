@@ -371,9 +371,13 @@ type BeforeBootstrapGenesis = Box<dyn FnOnce(&bitcoin_rs_consensus::latch::Latch
 #[cfg(test)]
 type BeforeAdmissionCheck =
     Box<dyn FnOnce(&bitcoin_rs_consensus::latch::LatchReader, &std::sync::Mutex<()>)>;
+#[cfg(test)]
+type BeforeRpcStart = Box<dyn FnOnce(&[(RpcServer, RpcSurface)]) -> std::io::Result<()>>;
 
 #[cfg(test)]
 std::thread_local! {
+    static DAEMON_RPC_STARTED: std::cell::Cell<Option<crossbeam_channel::Sender<std::net::SocketAddr>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_RPC_START: std::cell::Cell<Option<BeforeRpcStart>> = const { std::cell::Cell::new(None) };
     static BOOTSTRAP_DRAIN_REACHED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     static BEFORE_BOOTSTRAP_GENESIS: std::cell::Cell<Option<BeforeBootstrapGenesis>> =
@@ -831,9 +835,14 @@ impl NodeServices {
         first_error: &mut Option<RunError>,
         deadline: std::time::Instant,
     ) {
-        for handle in self.rpc_threads.drain(..) {
+        for (index, handle) in self.rpc_threads.drain(..).enumerate() {
             match join_with_deadline(handle, deadline, "rpc listener") {
                 JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("rpc listener exited cleanly"),
+                JoinOutcome::Joined(Ok(Err(error)))
+                    if matches!(self.rpc_addresses.get(index), Some((RpcSurface::Public, _))) =>
+                {
+                    log::debug!("joined degraded public rpc listener: {error}")
+                }
                 JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "rpc listener exited with i/o error");
                     set_first_error(first_error, error.into());
@@ -1272,6 +1281,7 @@ pub(crate) fn start_node_with_logging(
         panic!("state recorded above");
     };
     tracing::info!(config = ?state.config(), "bitcoin-rs node booting");
+    state.rpc_listeners_starting();
     init_metrics_services(state, &mut guard.services)?;
 
     let external_shutdown = external_shutdown.map(|writer| writer.reader());
@@ -1479,6 +1489,14 @@ pub(crate) fn start_node_with_logging(
                 });
             })?,
     );
+    #[cfg(test)]
+    if let Some(started) = DAEMON_RPC_STARTED.with(std::cell::Cell::take) {
+        let address = guard
+            .services
+            .rpc_address(RpcSurface::Shared)
+            .ok_or_else(|| std::io::Error::other("expected a shared rpc listener"))?;
+        started.try_send(address).map_err(std::io::Error::other)?;
+    }
     Ok(guard.finish(context))
 }
 fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Result<(), RunError> {
@@ -1506,29 +1524,141 @@ fn init_metrics_services(state: &NodeState, services: &mut NodeServices) -> Resu
     Ok(())
 }
 
+struct RequiredRpcListener {
+    shutdown: Arc<bitcoin_rs_consensus::latch::LatchWriter>,
+    chainstate: Arc<bitcoin_rs_chain::Chainstate>,
+}
+
+impl Drop for RequiredRpcListener {
+    fn drop(&mut self) {
+        if !self.shutdown.reader().is_triggered() {
+            self.shutdown.trigger();
+            self.chainstate.request_shutdown();
+        }
+    }
+}
+
+fn finished_required_listener_failure(
+    rpc_threads: &mut Vec<std::thread::JoinHandle<std::io::Result<()>>>,
+    rpc_addresses: &mut Vec<(RpcSurface, std::net::SocketAddr)>,
+) -> Option<RunError> {
+    let mut index = 0;
+    while index < rpc_threads.len() {
+        if !rpc_threads[index].is_finished() {
+            index += 1;
+            continue;
+        }
+        let surface = rpc_addresses.get(index).map(|(surface, _)| *surface);
+        let handle = rpc_threads.remove(index);
+        if index < rpc_addresses.len() {
+            rpc_addresses.remove(index);
+        }
+        match handle.join() {
+            Ok(Err(error)) if surface != Some(RpcSurface::Public) => {
+                return Some(error.into());
+            }
+            Ok(Err(_)) | Ok(Ok(())) => {}
+            Err(_) => return Some(RunError::RpcListenerPanicked),
+        }
+    }
+    None
+}
+
+fn rpc_startup_failure(services: &mut NodeServices, address: std::net::SocketAddr) -> RunError {
+    let disconnected = || {
+        RunError::Io(std::io::Error::other(format!(
+            "rpc listener at {address} exited before acknowledging startup"
+        )))
+    };
+    let Some(handle) = services.rpc_threads.pop() else {
+        return disconnected();
+    };
+    let deadline = std::time::Instant::now() + DRAIN_DEADLINE;
+    match join_with_deadline(handle, deadline, "rpc listener") {
+        JoinOutcome::Joined(Ok(Err(error))) => RunError::Io(error),
+        JoinOutcome::Joined(Err(_)) => RunError::RpcListenerPanicked,
+        JoinOutcome::Joined(Ok(Ok(()))) => disconnected(),
+        JoinOutcome::TimedOut => RunError::ShutdownJoinTimeout {
+            worker: "rpc listener",
+        },
+    }
+}
+
 fn start_rpc_listeners(
     state: &NodeState,
     listeners: Vec<(RpcServer, RpcSurface)>,
     services: &mut NodeServices,
 ) -> Result<(), RunError> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RPC_START.with(std::cell::Cell::take) {
+        hook(&listeners)?;
+    }
     services.rpc_threads.reserve_exact(listeners.len());
     services.rpc_addresses.reserve_exact(listeners.len());
+    let shutdown = state.shutdown_reader();
     for (rpc_server, surface) in listeners {
-        let rpc_local_addr = rpc_server.local_addr()?;
-        services.rpc_addresses.push((surface, rpc_local_addr));
-        tracing::info!(addr = %rpc_local_addr, ?surface, "rpc listener bound");
-        let rpc_shutdown = state.shutdown_reader();
+        let address = rpc_server.local_addr()?;
+        let rpc_shutdown = shutdown.clone();
+        let required = (surface != RpcSurface::Public).then(|| RequiredRpcListener {
+            shutdown: state.shutdown_writer(),
+            chainstate: state.chainstate(),
+        });
+        let (started_tx, started_rx) = bounded(1);
         let worker = std::thread::Builder::new()
             .name("bitcoin-rs-wire".into())
             .spawn(move || {
-                let result = rpc_server.serve_surface_with_shutdown(rpc_shutdown.clone(), surface);
-                if !rpc_shutdown.is_triggered() {
-                    tracing::error!(?surface, error = ?result.as_ref().err(), "rpc listener exited before shutdown");
+                let result = rpc_server.serve_surface_with_startup_acknowledgement(
+                    rpc_shutdown.clone(),
+                    surface,
+                    started_tx,
+                );
+                if rpc_shutdown.is_triggered() {
+                    return result;
                 }
-                result
+                let error = result.err().unwrap_or_else(|| {
+                    std::io::Error::other(format!("rpc listener at {address} exited unexpectedly"))
+                });
+                if surface == RpcSurface::Public {
+                    log::warn!("public rpc listener at {address} failed; management remains available: {error}");
+                } else {
+                    drop(required);
+                    log::error!("required rpc listener at {address} failed: {error}");
+                }
+                Err(error)
             })?;
+        services.rpc_addresses.push((surface, address));
         services.rpc_threads.push(worker);
+        let disconnected = crossbeam_channel::select_biased! {
+            recv(started_rx) -> result => result.is_err(),
+            recv(shutdown.closed()) -> _ => matches!(
+                started_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)
+            ),
+            default(DRAIN_DEADLINE) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("rpc listener startup timed out at {address}"),
+                ).into());
+            }
+        };
+        if disconnected {
+            return Err(rpc_startup_failure(services, address));
+        }
+        if shutdown.is_triggered() {
+            if let Some(error) = finished_required_listener_failure(
+                &mut services.rpc_threads,
+                &mut services.rpc_addresses,
+            ) {
+                return Err(error);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                format!("rpc listener startup cancelled at {address}"),
+            )
+            .into());
+        }
+        log::info!(addr:% = address, surface:? = surface; "rpc listener bound");
     }
+    state.rpc_listeners_started();
     Ok(())
 }
 
@@ -1603,6 +1733,42 @@ mod tests {
         }
     }
 
+    // EMB-01, EMB-07
+    #[test]
+    fn finished_required_listener_failure_preserves_the_first_required_error() {
+        fn errored(message: &'static str) -> JoinHandle<io::Result<()>> {
+            thread::spawn(move || Err(io::Error::other(message)))
+        }
+
+        let address = SocketAddr::from(([127, 0, 0, 1], 8333));
+        let mut threads = vec![
+            errored("public ignored"),
+            errored("first required"),
+            errored("second required"),
+        ];
+        let mut addresses = vec![
+            (RpcSurface::Public, address),
+            (RpcSurface::Management, address),
+            (RpcSurface::Management, address),
+        ];
+        let deadline = std::time::Instant::now() + WITNESS_BOUND;
+        while threads.iter().any(|thread| !thread.is_finished()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener error fixtures did not finish"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let Some(RunError::Io(error)) =
+            finished_required_listener_failure(&mut threads, &mut addresses)
+        else {
+            panic!("the first required listener error must survive");
+        };
+        assert_eq!(error.to_string(), "first required");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(addresses.len(), 1);
+    }
+
     // WF-02
     #[test]
     fn split_rpc_listeners_start_and_join_through_node_services() -> Result<(), TestError> {
@@ -1666,6 +1832,249 @@ mod tests {
             }
             node.shutdown_blocking()?;
         }
+        Ok(())
+    }
+
+    fn verify_rpc_request(address: SocketAddr) -> Result<(), TestError> {
+        use sonic_rs::JsonValueTrait;
+
+        let stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
+        stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        let response = send_verifychain(stream)?;
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or(TestError::Missing("verifychain response body"))?;
+        let reply: sonic_rs::Value = sonic_rs::from_str(body)?;
+        assert_eq!(reply.get("id").and_then(JsonValueTrait::as_i64), Some(1));
+        assert_eq!(
+            reply.get("result").and_then(JsonValueTrait::as_bool),
+            Some(true),
+            "{body}"
+        );
+        Ok(())
+    }
+
+    fn ready_rpc_config(dir: &Path) -> NodeConfig {
+        let mut config = isolated_config(dir);
+        config.indexes.txindex = false;
+        config
+    }
+
+    fn bring_rpc_node_current(node: &Node) -> Result<(), TestError> {
+        use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at_time;
+        use bitcoin_rs_consensus::primitives::{Network, unix_time_secs};
+
+        let genesis = Network::Regtest.genesis_block();
+        let child =
+            mined_regtest_child_at_time(genesis.block_hash(), u32::try_from(unix_time_secs())?, 1)?;
+        node.state.apply_block(&BlockImage::from_local(child))?;
+        assert!(node.is_ready());
+        Ok(())
+    }
+
+    // EMB-01, EMB-07
+    #[test]
+    fn rpc_startup_requires_poll_registration_of_every_listener() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path());
+        config.rpc.additional_binds.push(config.rpc.bind);
+        let state = NodeState::open(config.clone(), None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        drop(state);
+        let (bound, addresses) = bounded(1);
+        BEFORE_RPC_START.with(|slot| {
+            slot.set(Some(Box::new(move |listeners| {
+                let [(first, _), (second, _)] = listeners else {
+                    return Err(io::Error::other("expected two bound listeners"));
+                };
+                let addresses = [first.local_addr()?, second.local_addr()?];
+                bound.try_send(addresses).map_err(io::Error::other)?;
+                RpcServer::inject_poll_registration_failure_at(addresses[1]);
+                Ok(())
+            })));
+        });
+        let checkpoint_reached = Arc::new(AtomicBool::new(false));
+        inject_before_clean_checkpoint({
+            let reached = Arc::clone(&checkpoint_reached);
+            move || reached.store(true, Ordering::Release)
+        });
+        let failed = start_node(config.clone(), RuntimeInputs::default(), false);
+        BEFORE_CLEAN_CHECKPOINT.with(|slot| drop(slot.borrow_mut().take()));
+        assert!(matches!(
+            &failed,
+            Err(RunError::Io(error)) if error.to_string().contains("injected poll registration failure")
+        ));
+        assert!(!checkpoint_reached.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(&current)?, previous);
+        let [first, second] = addresses.recv_timeout(WITNESS_BOUND)?;
+        assert_ne!(first, second);
+        let first_rebound = std::net::TcpListener::bind(first)?;
+        let second_rebound = std::net::TcpListener::bind(second)?;
+        config.rpc.bind = first;
+        config.rpc.additional_binds[0] = second;
+        let reopened = NodeState::open(config.clone(), None)?;
+        assert_eq!(
+            reopened.resume_source(),
+            crate::state::ResumeSource::Checkpoint
+        );
+        drop(reopened);
+        drop((first_rebound, second_rebound));
+        let node = start_node(config, RuntimeInputs::default(), false)?;
+        for address in [first, second] {
+            verify_rpc_request(address)?;
+        }
+        node.shutdown_blocking()?;
+        Ok(())
+    }
+
+    // EMB-01, EMB-07, SYNC-01
+    #[test]
+    fn terminal_required_listener_error_wakes_node_and_preserves_cause() -> Result<(), TestError> {
+        for split in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut config = ready_rpc_config(dir.path());
+            config.rpc.additional_binds.push(config.rpc.bind);
+            config.rpc.public_bind = split.then_some(config.rpc.bind);
+            let node = start_node(config, RuntimeInputs::default(), false)?;
+            bring_rpc_node_current(&node)?;
+            let services = node
+                .services
+                .as_ref()
+                .ok_or(TestError::Missing("node services"))?;
+            let &(surface, address) = services
+                .rpc_addresses
+                .get(1)
+                .ok_or(TestError::Missing("second required listener"))?;
+            assert_eq!(
+                surface,
+                if split {
+                    RpcSurface::Management
+                } else {
+                    RpcSurface::Shared
+                }
+            );
+            verify_rpc_request(address)?;
+            let checkpoint_reached = Arc::new(AtomicBool::new(false));
+            inject_before_clean_checkpoint({
+                let reached = Arc::clone(&checkpoint_reached);
+                move || reached.store(true, Ordering::Release)
+            });
+            let shutdown = node.state.shutdown_reader();
+            let injected =
+                RpcServer::inject_accept_failure_at(address, io::ErrorKind::InvalidInput);
+            let _probe = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT);
+            injected.recv_timeout(WITNESS_BOUND)?;
+            assert_eq!(
+                shutdown.closed().recv_timeout(WITNESS_BOUND),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+                "a terminal listener error must wake the node without an external stop"
+            );
+            assert!(!node.is_ready());
+            let outcome = node.shutdown_blocking();
+            BEFORE_CLEAN_CHECKPOINT.with(|slot| drop(slot.borrow_mut().take()));
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(crate::embed::NodeError::Shutdown(cause)) if cause.contains("injected accept failure")
+                ),
+                "{outcome:?}"
+            );
+            assert!(!checkpoint_reached.load(Ordering::Acquire));
+        }
+        Ok(())
+    }
+
+    // EMB-01, EMB-07
+    #[test]
+    fn daemon_returns_required_rpc_failure_without_an_external_stop() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let config = isolated_config(dir.path());
+        let state = NodeState::open(config.clone(), None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        drop(state);
+        let (bound, address) = bounded(1);
+        let (external_stop, stop) = bounded(1);
+        let daemon = thread::Builder::new().spawn(move || {
+            DAEMON_RPC_STARTED.with(|slot| slot.set(Some(bound)));
+            run(config, RuntimeInputs::default().with_shutdown(stop))
+        })?;
+        let address = address.recv_timeout(WITNESS_BOUND)?;
+        verify_rpc_request(address)?;
+        let injected = RpcServer::inject_accept_failure_at(address, io::ErrorKind::InvalidInput);
+        let _probe = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT);
+        injected.recv_timeout(WITNESS_BOUND)?;
+        let outcome =
+            join_with_deadline(daemon, std::time::Instant::now() + WITNESS_BOUND, "daemon");
+        drop(external_stop);
+        assert!(matches!(
+            outcome,
+            JoinOutcome::Joined(Ok(Err(RunError::Node(crate::embed::NodeError::Shutdown(cause)))))
+                if cause.contains("injected accept failure")
+        ));
+        assert_eq!(std::fs::read(current)?, previous);
+        Ok(())
+    }
+
+    // EMB-01, WF-02
+    #[test]
+    fn public_listener_failure_leaves_management_ready_and_serving() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let mut config = ready_rpc_config(dir.path());
+        config.rpc.public_bind = Some(config.rpc.bind);
+        let node = start_node(config, RuntimeInputs::default(), false)?;
+        bring_rpc_node_current(&node)?;
+        let services = node
+            .services
+            .as_ref()
+            .ok_or(TestError::Missing("node services"))?;
+        let management = services
+            .rpc_address(RpcSurface::Management)
+            .ok_or(TestError::Missing("management listener"))?;
+        let public = services
+            .rpc_address(RpcSurface::Public)
+            .ok_or(TestError::Missing("public listener"))?;
+        verify_rpc_request(management)?;
+        let injected = RpcServer::inject_accept_failure_at(public, io::ErrorKind::InvalidInput);
+        let _probe = TcpStream::connect_timeout(&public, SOCKET_TIMEOUT);
+        injected.recv_timeout(WITNESS_BOUND)?;
+        let worker = services
+            .rpc_threads
+            .last()
+            .ok_or(TestError::Missing("public worker"))?;
+        let deadline = std::time::Instant::now() + WITNESS_BOUND;
+        while !worker.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                return Err(TestError::Timeout("failed public listener did not exit"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(node.is_ready());
+        assert!(!node.state.shutdown_reader().is_triggered());
+        verify_rpc_request(management)?;
+        node.shutdown_blocking()?;
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn interrupted_accept_recovers_and_serves_the_next_request() -> Result<(), TestError> {
+        let dir = tempfile::tempdir()?;
+        let node = start_node(isolated_config(dir.path()), RuntimeInputs::default(), false)?;
+        let address = node
+            .services
+            .as_ref()
+            .ok_or(TestError::Missing("node services"))?
+            .rpc_address(RpcSurface::Shared)
+            .ok_or(TestError::Missing("shared rpc listener"))?;
+        verify_rpc_request(address)?;
+        let injected = RpcServer::inject_accept_failure_at(address, io::ErrorKind::Interrupted);
+        verify_rpc_request(address)?;
+        injected.recv_timeout(WITNESS_BOUND)?;
+        verify_rpc_request(address)?;
+        assert!(!node.state.shutdown_reader().is_triggered());
+        node.shutdown_blocking()?;
         Ok(())
     }
 
