@@ -1211,10 +1211,16 @@ mod stats_change_tests {
         {
             let reads = store.coin_reads.lock();
             assert_eq!(reads.len(), 2);
+            assert_eq!(reads[0].keys, STATS_CHANGE_KEYS_PER_READ);
+            assert_eq!(
+                reads[1].keys,
+                usize::from(total_keys) - STATS_CHANGE_KEYS_PER_READ
+            );
             assert!(reads.iter().all(|read| read.sorted));
             assert!(reads[0].last_key < reads[1].first_key);
         }
 
+        coins.cache().clear();
         store.coin_reads.lock().clear();
         for seed in (1..=total_keys).rev() {
             let (key, bytes) = row(seed, 2_000);
@@ -1234,6 +1240,11 @@ mod stats_change_tests {
         {
             let reads = store.coin_reads.lock();
             assert_eq!(reads.len(), 2);
+            assert_eq!(reads[0].keys, STATS_CHANGE_KEYS_PER_READ);
+            assert_eq!(
+                reads[1].keys,
+                usize::from(total_keys) - STATS_CHANGE_KEYS_PER_READ
+            );
             assert!(reads.iter().all(|read| read.sorted));
             assert!(reads[0].last_key < reads[1].first_key);
         }
