@@ -261,7 +261,7 @@ mod tests {
 
     fn vectors() -> Vectors {
         sonic_rs::from_str(include_str!(
-            "../../../testdata/exposure-census/bip362-v0.8.1.json"
+            "../../../testdata/exposure-census/bip362-v0.8.0.json"
         ))
         .expect("pinned reference vectors")
     }

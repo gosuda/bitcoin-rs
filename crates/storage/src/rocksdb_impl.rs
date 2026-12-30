@@ -22,16 +22,9 @@ const FILTER_BITS_PER_KEY: f64 = 10.0;
 const BLOOM_BEFORE_LEVEL: i32 = 0;
 const WRITE_BUFFER_SIZE: usize = 128 << 20;
 
-const fn level_compression(cf: ColumnFamily) -> DBCompressionType {
-    match cf {
-        ColumnFamily::Coins => DBCompressionType::None,
-        _ => DBCompressionType::Lz4,
-    }
-}
-
 const fn bottommost_compression(cf: ColumnFamily) -> DBCompressionType {
     match cf {
-        ColumnFamily::Coins => DBCompressionType::None,
+        ColumnFamily::Coins => DBCompressionType::Lz4,
         _ => DBCompressionType::Zstd,
     }
 }
@@ -116,8 +109,10 @@ impl IndexDeletes {
 /// positive rate of a Bloom filter at `FILTER_BITS_PER_KEY`.
 fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
     let mut table_options = BlockBasedOptions::default();
-    let partitioned = matches!(cf, ColumnFamily::ScriptLive | ColumnFamily::IdxMeta)
-        || GENERATION_FAMILIES.contains(&cf);
+    let partitioned = matches!(
+        cf,
+        ColumnFamily::Coins | ColumnFamily::ScriptLive | ColumnFamily::IdxMeta
+    ) || GENERATION_FAMILIES.contains(&cf);
     table_options.set_block_size(match cf {
         ColumnFamily::Coins => COIN_BLOCK_SIZE,
         ColumnFamily::BlockBodies => POINT_READ_BLOCK_SIZE,
@@ -129,6 +124,7 @@ fn table_options(cf: ColumnFamily, cache: &Cache) -> BlockBasedOptions {
         table_options.set_partition_filters(true);
     }
     if cf == ColumnFamily::Coins {
+        table_options.set_partition_pinning_tier(BlockBasedPinningTier::FlushAndSimilar);
         table_options.set_unpartitioned_pinning_tier(BlockBasedPinningTier::FlushAndSimilar);
     }
     table_options.set_hybrid_ribbon_filter(FILTER_BITS_PER_KEY, BLOOM_BEFORE_LEVEL);
@@ -267,7 +263,7 @@ impl RocksDbStore {
         });
         let sst_options_for = |cf: ColumnFamily| {
             let mut options = Options::default();
-            options.set_compression_type(level_compression(cf));
+            options.set_compression_type(DBCompressionType::Lz4);
             options.set_write_buffer_size(write_buffer_size);
             options.set_level_compaction_dynamic_level_bytes(true);
             if cf == ColumnFamily::IdxMeta || GENERATION_FAMILIES.contains(&cf) {
@@ -823,7 +819,7 @@ impl RocksDbStore {
         std::fs::create_dir_all(scratch).map_err(StorageError::Io)?;
 
         let mut writer_opts = Options::default();
-        writer_opts.set_compression_type(level_compression(cf));
+        writer_opts.set_compression_type(DBCompressionType::Lz4);
         writer_opts.set_bottommost_compression_type(bottommost_compression(cf));
         writer_opts.set_block_based_table_factory(&table_options(cf, &self.cache));
 
@@ -1729,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn coin_sst_uses_flat_uncompressed_eight_kib_point_read_blocks() -> Result<(), StorageError> {
+    fn coin_sst_partitions_metadata_and_bounds_point_read_blocks() -> Result<(), StorageError> {
         let dir = tempfile::tempdir()?;
         let scratch = tempfile::tempdir()?;
         let store = RocksDbStore::open(dir.path())?;
@@ -1741,16 +1737,8 @@ mod tests {
             blocks.is_some_and(|count| (60..=80).contains(&count)),
             "{blocks:?}"
         );
-        assert_eq!(
-            table_property(&store, cf, "# index partitions")?.unwrap_or(0),
-            0
-        );
+        assert!(table_property(&store, cf, "# index partitions")?.is_some_and(|n| n > 0));
         assert!(table_property(&store, cf, "filter block size")?.is_some_and(|n| n > 0));
-        let data_bytes = table_property(&store, cf, "data block size")?;
-        assert!(
-            data_bytes.is_some_and(|bytes| bytes >= 4096 * 128),
-            "expected uncompressed Coins blocks, got {data_bytes:?}"
-        );
         assert_eq!(store.get(cf, &4095_u32.to_be_bytes())?, Some(vec![1; 128]));
         Ok(())
     }

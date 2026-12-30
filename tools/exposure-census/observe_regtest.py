@@ -123,16 +123,7 @@ class Node:
         info = fields(self.rpc("getblockchaininfo"))
         if info["chain"] != "regtest":
             raise ValueError("requires regtest")
-        height = number(info["blocks"], 100_000)
-        best = hex_text(info["bestblockhash"], 64)
-        deployments = fields(self.rpc("getdeploymentinfo", best))
-        flags = deployments.get("script_flags")
-        if not isinstance(flags, list) or any(
-            not isinstance(flag, str) or flag in ("P2MR", "P2MR_PQSIG")
-            for flag in flags
-        ):
-            raise ValueError("unsupported rule profile")
-        return height, best
+        return number(info["blocks"], 100_000), hex_text(info["bestblockhash"], 64)
 
     def mempool(self) -> tuple[int, set[str]]:
         view = fields(self.rpc("getrawmempool", False, True))
@@ -179,7 +170,6 @@ def observe(node: Node, binary: Path, age: int, burst: int) -> str:
             [
                 binary.resolve(),
                 "--network=regtest",
-                "--rule-profile=bitcoin",
                 f"--height={height}",
                 f"--block-hash={anchor}",
                 f"--blocks={blocks}",

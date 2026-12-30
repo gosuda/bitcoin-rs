@@ -2648,6 +2648,105 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn index_writer_open_refuses_invalid_seal_markers_across_reopen_without_mutating_tail()
+    -> Result<(), crate::portable::TestError> {
+        use bitcoin_rs_storage::{ColumnFamily, KvStore, RocksDbStore};
+        use std::sync::Arc;
+
+        type CfRows = Vec<(Vec<u8>, Vec<u8>)>;
+        type StoreDump = Vec<(ColumnFamily, CfRows)>;
+
+        fn dump_store(store: &RocksDbStore) -> Result<StoreDump, crate::portable::TestError> {
+            let cfs = [
+                ColumnFamily::UtxoMeta,
+                ColumnFamily::IdxMeta,
+                ColumnFamily::TxDir,
+                ColumnFamily::ScriptDict,
+                ColumnFamily::ScriptPost,
+                ColumnFamily::SpendDir,
+                ColumnFamily::ScriptStats,
+                ColumnFamily::Filters,
+                ColumnFamily::ScriptLive,
+            ];
+            let snapshot = store.snapshot()?;
+            let mut out = Vec::with_capacity(cfs.len());
+            for cf in cfs {
+                let rows = snapshot
+                    .iter_prefix(cf, &[])?
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push((cf, rows));
+            }
+            Ok(out)
+        }
+
+        let cov = super::Coverage::new(0, 0, [7; 32]);
+        let gen0_marker =
+            super::seal_marker_value(0, &cov, crate::IndexCapabilities::ALL, 1).to_vec();
+        let gen1_marker =
+            super::seal_marker_value(1, &cov, crate::IndexCapabilities::ALL, 1).to_vec();
+        type SealCase = (&'static str, Option<Vec<u8>>, Option<Vec<u8>>);
+        let cases: [SealCase; 4] = [
+            ("gen0_staging_only", Some(gen0_marker.clone()), None),
+            (
+                "gen0_matching_pair",
+                Some(gen0_marker.clone()),
+                Some(gen0_marker),
+            ),
+            ("truncated_staging", Some(b"short".to_vec()), None),
+            ("orphan_committed", None, Some(gen1_marker)),
+        ];
+
+        let block = dense_block(0, [0; 32], 2);
+        for (label, staging, committed) in cases {
+            let dir = tempfile::tempdir()?;
+            {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                let mut writer = crate::IndexWriter::open(Arc::clone(&store), 1)?;
+                commit_from_facts(&mut writer, crate::IndexCapabilities::ALL, &block)?;
+                let mut batch = store.new_batch();
+                if let Some(bytes) = &staging {
+                    batch.put(ColumnFamily::IdxMeta, super::SEAL_STAGING_KEY, bytes);
+                }
+                if let Some(bytes) = &committed {
+                    batch.put(ColumnFamily::IdxMeta, super::SEAL_COMMITTED_KEY, bytes);
+                }
+                store.write_durable(batch)?;
+            }
+
+            let before = {
+                let store = RocksDbStore::open(dir.path())?;
+                let dump = dump_store(&store)?;
+                let tx_rows = store
+                    .snapshot()?
+                    .iter_prefix(ColumnFamily::TxDir, &0u64.to_be_bytes())?
+                    .count();
+                assert!(
+                    tx_rows > 0,
+                    "{label}: live generation-0 tail rows must exist"
+                );
+                dump
+            };
+
+            for attempt in [1_u8, 2_u8] {
+                let store = Arc::new(RocksDbStore::open(dir.path())?);
+                assert!(
+                    matches!(
+                        crate::IndexWriter::open(Arc::clone(&store), 1),
+                        Err(crate::IndexError::InvalidSealMarker)
+                    ),
+                    "{label}: reopen attempt {attempt} must fail with InvalidSealMarker"
+                );
+                assert_eq!(
+                    dump_store(store.as_ref())?,
+                    before,
+                    "{label}: reopen attempt {attempt} must leave store rows unchanged"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 use crate::{IndexCapabilities, IndexCapability};
@@ -2936,11 +3035,14 @@ fn seal_marker_value(
 }
 
 fn decode_seal_marker(bytes: &[u8]) -> Option<(u64, Coverage, IndexCapabilities, u32)> {
-    if bytes.len() < SEAL_MARKER_LEN {
+    if bytes.len() != SEAL_MARKER_LEN {
         return None;
     }
     let gen_id = u64::from_le_bytes(bytes[..8].try_into().ok()?);
     let coverage = Coverage::from_bytes(&bytes[8..48])?;
+    if gen_id == 0 || coverage.first_height > coverage.last_height {
+        return None;
+    }
     let capabilities = IndexCapabilities::from_mask(bytes[48]).ok()?;
     let next_ordinal = u32::from_le_bytes(bytes[49..53].try_into().ok()?);
     Some((gen_id, coverage, capabilities, next_ordinal))
@@ -3581,49 +3683,58 @@ fn remove_seal_markers<S: bitcoin_rs_storage::KvStore>(store: &S) -> Result<(), 
 /// tombstoned retirement. A seal staged without its committed marker rolls
 /// back to the intact tail; once the committed marker exists the sealed
 /// rows win and the tail clears, descriptors publish, and markers remove.
+/// The staging/committed marker pair is validated before any mutation:
+/// only no markers, a staging marker alone, or a matching committed pair
+/// are accepted. Any other state (short, overlong or undecodable marker,
+/// orphan committed marker, mismatched pair) returns
+/// `InvalidSealMarker` with the store untouched.
 // PRJ-05, REO-04
 pub fn recover_segments<S: bitcoin_rs_storage::KvStore>(
     store: &S,
 ) -> Result<(), crate::IndexError> {
     let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-    let staging = snapshot
-        .get(bitcoin_rs_storage::ColumnFamily::IdxMeta, SEAL_STAGING_KEY)?
-        .filter(|bytes| bytes.len() >= SEAL_MARKER_LEN);
-    let committed = snapshot
-        .get(
-            bitcoin_rs_storage::ColumnFamily::IdxMeta,
-            SEAL_COMMITTED_KEY,
-        )?
-        .filter(|bytes| bytes.len() >= SEAL_MARKER_LEN);
+    let staging = snapshot.get(bitcoin_rs_storage::ColumnFamily::IdxMeta, SEAL_STAGING_KEY)?;
+    let committed = snapshot.get(
+        bitcoin_rs_storage::ColumnFamily::IdxMeta,
+        SEAL_COMMITTED_KEY,
+    )?;
     drop(snapshot);
 
-    let staged = staging.as_deref().map_or_else(
-        || Err(crate::IndexError::InvalidSealMarker),
-        |bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker),
-    );
-    if let Some(bytes) = committed.as_deref() {
-        let (gen_id, coverage, capabilities, _next_ordinal) =
-            decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker)?;
-        let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-        let landed = snapshot
-            .get(
-                bitcoin_rs_storage::ColumnFamily::IdxMeta,
-                &tail::log_key(coverage.first_height),
-            )?
-            .is_none();
-        drop(snapshot);
-        if !landed {
+    let staged = staging
+        .as_deref()
+        .map(|bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker))
+        .transpose()?;
+    let committed = committed
+        .as_deref()
+        .map(|bytes| decode_seal_marker(bytes).ok_or(crate::IndexError::InvalidSealMarker))
+        .transpose()?;
+
+    match (staged, committed) {
+        (None, None) => {}
+        (Some(staged), None) => {
+            rollback_seal(store, staged.0)?;
+        }
+        (Some(staged), Some(committed)) if staged == committed => {
+            let gen_id = committed.0;
+            let coverage = committed.1;
+            let capabilities = committed.2;
             let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
-            let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
+            let landed = snapshot
+                .get(
+                    bitcoin_rs_storage::ColumnFamily::IdxMeta,
+                    &tail::log_key(coverage.first_height),
+                )?
+                .is_none();
             drop(snapshot);
-            commit_cut(store, &plan, gen_id, coverage, capabilities)?;
+            if !landed {
+                let snapshot = store.snapshot().map_err(crate::IndexError::Storage)?;
+                let plan = tail::plan_prefix_cut(snapshot.as_ref(), coverage.last_height, None)?;
+                drop(snapshot);
+                commit_cut(store, &plan, gen_id, coverage, capabilities)?;
+            }
+            remove_seal_markers(store)?;
         }
-        remove_seal_markers(store)?;
-        if staged.is_err() {
-            return Err(crate::IndexError::InvalidSealMarker);
-        }
-    } else if let Ok((gen_id, _coverage, _capabilities, _next)) = staged {
-        rollback_seal(store, gen_id)?;
+        _ => return Err(crate::IndexError::InvalidSealMarker),
     }
     recover_retirements(store)
 }

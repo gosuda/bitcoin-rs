@@ -4,7 +4,6 @@ use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use bitcoin_rs_consensus::primitives::{Block, BlockHash, BlockImage, Network, OutPoint, hex};
-use bitcoin_rs_consensus::verify_block::{BIP360_P2MR_PROFILE_NAME, RuleProfile};
 use bitcoin_rs_consensus::{
     BlockRuleContext, ConsensusError, MAX_BLOCK_SERIALIZED_SIZE, UtxoCoin, check_image_body_binding,
 };
@@ -25,8 +24,8 @@ use crate::dormant::Dormant;
 use crate::evidence::Disclosures;
 
 pub(crate) const SCHEMA_VERSION: &str = "bip362-census.v1";
-pub(crate) const DRAFT_REV: &str = "368072350c18c441693c096ec2b9e94089262413";
-pub(crate) const VECTOR_REV: &str = "735bb6fc7022ef3f644e7b27fe92083ddb5e60b7";
+pub(crate) const DRAFT_REV: &str = "e6550b9fc0383959ad75ec54017d8ceda4a41b08";
+pub(crate) const VECTOR_REV: &str = "9e27fc7fecc0cd3fa0240a256e83901297d18f7a";
 pub(crate) const PUBLISHED_HEIGHT: u32 = 975_019;
 pub(crate) const PUBLISHED_HASH: &str =
     "0000000000000000000158c9898f947463d71d98c97f1dad1639e25114a1dae6";
@@ -69,26 +68,10 @@ pub(crate) enum Error {
         #[source]
         source: Box<Error>,
     },
-    #[error(
-        "rule profile {0} is not supported: exposure-census implements BIP 362 v0.8.1 pre-BIP-360, pre-PQ disclosure rules"
-    )]
-    UnsupportedRuleProfile(String),
-    #[error("unknown rule profile {0} (expected bitcoin)")]
-    UnknownRuleProfile(String),
     #[error("{0}")]
     Input(String),
     #[error("UTXO count or satoshi amount overflow")]
     Overflow,
-}
-
-pub(crate) fn validate_rule_profile(name: &str) -> Result<RuleProfile, Error> {
-    match name {
-        _ if name == RuleProfile::BITCOIN.name() => Ok(RuleProfile::BITCOIN),
-        BIP360_P2MR_PROFILE_NAME | "bip360-p2mr" | "bip360-p2mr-pqsig" => {
-            Err(Error::UnsupportedRuleProfile(name.to_owned()))
-        }
-        _ => Err(Error::UnknownRuleProfile(name.to_owned())),
-    }
 }
 
 pub(crate) fn open_input(path: &Path) -> Result<File, Error> {
@@ -148,18 +131,12 @@ pub(crate) struct Breakdown {
     rows: Vec<Row>,
 }
 
+#[derive(Default)]
 pub(crate) struct Census {
-    rule_profile: RuleProfile,
     rows: BTreeMap<Classification, Totals>,
 }
 
 impl Census {
-    pub(crate) fn new(rule_profile: RuleProfile) -> Self {
-        Self {
-            rule_profile,
-            rows: BTreeMap::new(),
-        }
-    }
     pub(crate) fn observe(
         &mut self,
         script: &[u8],
@@ -167,12 +144,9 @@ impl Census {
         complete: bool,
         db: &dyn KvStore,
     ) -> Result<(), Error> {
-        let class = classify_output(
-            script,
-            complete,
-            self.rule_profile.enforces_bip360_p2mr(),
-            |s| db.get(ColumnFamily::IdxMeta, s).map(|v| v.is_some()),
-        )?;
+        let class = classify_output(script, complete, false, |s| {
+            db.get(ColumnFamily::IdxMeta, s).map(|v| v.is_some())
+        })?;
         self.rows.entry(class).or_default().add(sats)
     }
     pub(crate) fn finish(self) -> Result<Breakdown, Error> {
@@ -445,26 +419,5 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn validate_rule_profile_accepts_only_default_bitcoin_profile() {
-        assert_eq!(
-            validate_rule_profile("bitcoin").ok(),
-            Some(RuleProfile::BITCOIN)
-        );
-        for unsupported in [BIP360_P2MR_PROFILE_NAME, "bip360-p2mr", "bip360-p2mr-pqsig"] {
-            assert!(
-                matches!(
-                    validate_rule_profile(unsupported),
-                    Err(Error::UnsupportedRuleProfile(ref profile)) if profile == unsupported
-                ),
-                "expected unsupported profile refusal for {unsupported}"
-            );
-        }
-        assert!(matches!(
-            validate_rule_profile("unknown"),
-            Err(Error::UnknownRuleProfile(ref profile)) if profile == "unknown"
-        ));
     }
 }
