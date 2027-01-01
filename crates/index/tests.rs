@@ -12150,6 +12150,21 @@ mod segment_recovery {
         Ok(snapshot.iter_prefix(cf, prefix)?.count())
     }
 
+    type GenerationRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+    fn generation_rows(
+        store: &RocksDbStore,
+        cf: ColumnFamily,
+        gen_id: u64,
+    ) -> Result<GenerationRows, TestError> {
+        let snapshot = store.snapshot()?;
+        let prefix = gen_id.to_be_bytes();
+        let rows = snapshot
+            .iter_prefix(cf, &prefix)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     fn bulk_digests(blocks: &[CommittedBlock]) -> Result<Vec<(ColumnFamily, [u8; 32])>, TestError> {
         let dir = tempdir()?;
         let scratch = tempdir()?;
@@ -12226,6 +12241,234 @@ mod segment_recovery {
         let expected = bulk_digests(&blocks)?;
         for (cf, digest) in expected {
             assert_eq!(hash_family(&store, cf, 1)?, digest, "{cf:?} after re-seal");
+        }
+        Ok(())
+    }
+
+    // PRJ-05
+    #[test]
+    fn seal_fault_after_ingest_rolls_back_durable_candidate_rows() -> Result<(), TestError> {
+        let earlier = one_spend_generation();
+        let mut candidate = earlier[0].clone();
+        candidate.height = 2;
+        candidate.hash = [0x82; 32];
+        candidate.parent_hash = [0x81; 32];
+        candidate.header[4..36].copy_from_slice(&candidate.parent_hash);
+        candidate.txs[0].txid = [0xE3; 32];
+        candidate.txs[1].txid = [0xE4; 32];
+        candidate.txs[1].inputs[0].txid = [0xE3; 32];
+        candidate.txs[1].inputs[0].height = 2;
+
+        type SealFixture = (
+            TempDir,
+            TempDir,
+            RocksDbStore,
+            Vec<(ColumnFamily, [u8; 32])>,
+        );
+
+        let setup = |earlier: &[CommittedBlock],
+                     candidate: &CommittedBlock|
+         -> Result<SealFixture, TestError> {
+            let dir = tempdir()?;
+            let scratch = tempdir()?;
+            let store = RocksDbStore::open(dir.path())?;
+            let mut state = TailWriterState::new();
+            for block in earlier {
+                let mut batch = store.new_batch();
+                append_tail_block(&mut batch, block, &mut state)?;
+                store.write_durable(batch)?;
+            }
+            let earlier_header = state.prev_filter_header;
+            seal_tail_generation(&store, 1, 1, IndexCapabilities::ALL, scratch.path())?;
+            let mut state = bitcoin_rs_index::segment::tail::load(store.snapshot()?.as_ref())?;
+            assert_eq!(state.prev_filter_header, earlier_header);
+            let mut batch = store.new_batch();
+            append_tail_block(&mut batch, candidate, &mut state)?;
+            store.write_durable(batch)?;
+            let earlier_digests = SEGMENT_CFS
+                .iter()
+                .map(|&cf| hash_family(&store, cf, 1).map(|digest| (cf, digest)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((dir, scratch, store, earlier_digests))
+        };
+
+        let (_control_dir, control_scratch, control_store, _control_earlier) =
+            setup(&earlier, &candidate)?;
+        seal_tail_generation(
+            &control_store,
+            2,
+            2,
+            IndexCapabilities::ALL,
+            control_scratch.path(),
+        )?;
+        let control_digests = SEGMENT_CFS
+            .iter()
+            .map(|&cf| hash_family(&control_store, cf, 2).map(|digest| (cf, digest)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let control_rows = SEGMENT_CFS
+            .iter()
+            .map(|&cf| generation_rows(&control_store, cf, 2))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for fault in [SealFault::AfterIngest, SealFault::AfterCommitted] {
+            let (dir, scratch, store, earlier_digests) = setup(&earlier, &candidate)?;
+            arm_seal_fault(Some(fault));
+            let sealed = seal_tail_generation(&store, 2, 2, IndexCapabilities::ALL, scratch.path());
+            arm_seal_fault(None);
+            assert!(sealed.is_err(), "injected fault must abort the seal");
+
+            let snapshot = store.snapshot()?;
+            assert!(
+                snapshot
+                    .get(ColumnFamily::IdxMeta, b"seal/staging")?
+                    .is_some(),
+                "only the staging marker may be required for rollback"
+            );
+            assert_eq!(
+                snapshot
+                    .get(ColumnFamily::IdxMeta, b"seal/committed")?
+                    .is_some(),
+                fault == SealFault::AfterCommitted,
+                "committed marker must match the exercised fault point"
+            );
+            assert_eq!(
+                snapshot
+                    .get(
+                        ColumnFamily::IdxMeta,
+                        &meta_gen_key(IndexCapability::TxLookup)
+                    )?
+                    .and_then(|bytes| IndexGeneration::decode_meta_value(&bytes))
+                    .map(|descriptor| descriptor.gen_id),
+                Some(1),
+                "candidate seal must not publish its descriptor before recovery"
+            );
+            drop(snapshot);
+            for (cf, digest) in &earlier_digests {
+                assert_eq!(
+                    hash_family(&store, *cf, 1)?,
+                    *digest,
+                    "{cf:?} earlier generation"
+                );
+                assert!(
+                    family_rows(&store, *cf, &tail_prefix())? > 0,
+                    "{cf:?} original tail must stay readable before reopening"
+                );
+            }
+            let candidate_rows = SEGMENT_CFS
+                .iter()
+                .map(|&cf| generation_rows(&store, cf, 2))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (index, rows) in candidate_rows.iter().enumerate() {
+                assert!(
+                    !rows.is_empty(),
+                    "{:?} durable candidate rows must exist before reopening",
+                    SEGMENT_CFS[index]
+                );
+            }
+            drop(store);
+
+            let check_recovered = |store: &RocksDbStore| -> Result<(), TestError> {
+                for (cf, digest) in &earlier_digests {
+                    assert_eq!(
+                        hash_family(store, *cf, 1)?,
+                        *digest,
+                        "{cf:?} earlier generation after recovery"
+                    );
+                }
+                let snapshot = store.snapshot()?;
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, b"seal/staging")?
+                        .is_none(),
+                    "staging marker must clear after recovery"
+                );
+                assert!(
+                    snapshot
+                        .get(ColumnFamily::IdxMeta, b"seal/committed")?
+                        .is_none(),
+                    "committed marker must clear after recovery"
+                );
+                let descriptor = snapshot
+                    .get(
+                        ColumnFamily::IdxMeta,
+                        &meta_gen_key(IndexCapability::TxLookup),
+                    )?
+                    .and_then(|bytes| IndexGeneration::decode_meta_value(&bytes))
+                    .map(|descriptor| descriptor.gen_id);
+                drop(snapshot);
+                if fault == SealFault::AfterIngest {
+                    assert_eq!(descriptor, Some(1), "rollback keeps the earlier descriptor");
+                    for cf in SEGMENT_CFS {
+                        assert_eq!(
+                            family_rows(store, cf, &2u64.to_be_bytes())?,
+                            0,
+                            "{cf:?} candidate rows must roll back"
+                        );
+                        assert!(
+                            family_rows(store, cf, &tail_prefix())? > 0,
+                            "{cf:?} original tail must survive rollback"
+                        );
+                    }
+                } else {
+                    assert_eq!(descriptor, Some(2), "committed control keeps gen 2");
+                    assert_eq!(
+                        SEGMENT_CFS
+                            .iter()
+                            .map(|&cf| generation_rows(store, cf, 2))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        control_rows,
+                        "committed control must retain the candidate rows"
+                    );
+                    assert_eq!(
+                        SEGMENT_CFS
+                            .iter()
+                            .map(|&cf| hash_family(store, cf, 2).map(|digest| (cf, digest)))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        control_digests,
+                        "committed control must retain the candidate digests"
+                    );
+                    for cf in SEGMENT_CFS {
+                        assert_eq!(
+                            family_rows(store, cf, &tail_prefix())?,
+                            0,
+                            "{cf:?} committed control must clear the tail"
+                        );
+                    }
+                }
+                Ok(())
+            };
+
+            for reopen_index in 0..2 {
+                let reopened = RocksDbStore::open(dir.path())?;
+                recover_segments(&reopened)?;
+                check_recovered(&reopened)?;
+                if reopen_index == 1 && fault == SealFault::AfterIngest {
+                    seal_tail_generation(&reopened, 2, 2, IndexCapabilities::ALL, scratch.path())?;
+                    assert_eq!(
+                        SEGMENT_CFS
+                            .iter()
+                            .map(|&cf| generation_rows(&reopened, cf, 2))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        candidate_rows,
+                        "reseal must reproduce the durable candidate rows"
+                    );
+                    assert_eq!(
+                        SEGMENT_CFS
+                            .iter()
+                            .map(|&cf| { hash_family(&reopened, cf, 2).map(|digest| (cf, digest)) })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        control_digests,
+                        "reseal must reproduce the clean-control digests"
+                    );
+                    for (cf, digest) in &earlier_digests {
+                        assert_eq!(
+                            hash_family(&reopened, *cf, 1)?,
+                            *digest,
+                            "{cf:?} earlier generation after reseal"
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
