@@ -31,7 +31,7 @@ if [ "$1" = changed ]; then
     git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null || exit 2
     git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$changed_file" || exit 2
   fi
-  LC_ALL=C grep -zE -e '^(\.github/workflows/ci\.yml|scripts/ci-(setup|pr)\.sh)$' -e "$2" "$changed_file" >/dev/null
+  LC_ALL=C grep -zE -e '^(\.github/workflows/ci\.yml|scripts/ci-(setup|pr|clean-path-packages)\.sh)$' -e "$2" "$changed_file" >/dev/null
   exit
 fi
 
