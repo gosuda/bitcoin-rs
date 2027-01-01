@@ -11,7 +11,8 @@ use crate::p2p::download_window::SyncPeer;
 use crate::p2p::download_window::SyncPeerSelection;
 use crate::p2p::download_window::configure_request_mode;
 use crate::p2p::download_window::{
-    BlockDownloadPolicy, peer_can_serve_height, serves_requested_height, statically_fanout_eligible,
+    BlockDownloadPolicy, BodySourceVerdict, classify_body_source, peer_can_serve_height,
+    statically_fanout_eligible,
 };
 use bitcoin_rs_chain::chain::BlockTree;
 use bitcoin_rs_chain::chain::ChainError;
@@ -21,7 +22,6 @@ use bitcoin_rs_p2p::PeerInfo;
 use bitcoin_rs_p2p::PeerRemote;
 use bitcoin_rs_p2p::connection::PeerSource;
 use bitcoin_rs_p2p::peer_info::PeerRole;
-use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use std::vec::Vec;
@@ -441,11 +441,7 @@ impl BlockSync {
             },
             |body| body.height,
         );
-        let policy = BlockDownloadPolicy {
-            ibd: Arc::clone(&self.ibd),
-            network: self.chain.network(),
-            requested_height: required_height,
-        };
+        let in_ibd = frontier.in_ibd;
         let mut candidates: Vec<FanoutCandidate> = Vec::new();
         for peer in &frontier.usable_peers {
             let Some(active_height) = peer.capability() else {
@@ -454,12 +450,20 @@ impl BlockSync {
             if !peer_can_serve_height(&peer.info, active_height, required_height) {
                 continue;
             }
+            let policy = BlockDownloadPolicy {
+                in_ibd,
+                requested_height: required_height,
+                active_height: peer.active_height,
+            };
             candidates.push(FanoutCandidate {
                 peer: SyncPeer {
                     source: peer.source,
                     best_known_height: i32::try_from(active_height).unwrap_or(i32::MAX),
                 },
-                serves_bodies: serves_requested_height(&peer.info, &policy),
+                serves_bodies: matches!(
+                    classify_body_source(&peer.info, Some(active_height), required_height, in_ibd),
+                    BodySourceVerdict::ServesBodies
+                ),
                 fanout_eligible: statically_fanout_eligible(&peer.info, &policy),
                 soft_blocked: false,
             });
@@ -473,10 +477,6 @@ impl BlockSync {
         candidates: &mut [FanoutCandidate],
         now: Instant,
     ) -> (usize, bool, Option<SyncPeer>) {
-        let tree = (!frontier.chain.closed_for_recovery
-            && frontier.chain.chain_tip.is_some()
-            && frontier.chain.next_required.is_some())
-        .then(|| self.chain.block_tree());
         let mut scheduler = self.scheduler.lock();
         let SchedulerState {
             window,
@@ -484,15 +484,6 @@ impl BlockSync {
             body_unavailable,
             ..
         } = &mut *scheduler;
-        if !frontier.chain.closed_for_recovery
-            && let (Some(tree), Some(chain_tip), Some(required)) = (
-                tree.as_deref(),
-                frontier.chain.chain_tip.as_ref(),
-                frontier.chain.next_required.as_ref(),
-            )
-        {
-            window.retarget_request_branch(stager, chain_tip, required.height, tree, now);
-        }
         let required_hash = frontier.chain.next_required.map(|body| body.hash);
         for candidate in &mut *candidates {
             candidate.soft_blocked = window.peer_has_expired_pending(candidate.peer.source, now)

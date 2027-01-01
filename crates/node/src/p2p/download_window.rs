@@ -7165,9 +7165,9 @@ mod tests {
 
         fn policy(requested_height: u32) -> super::BlockDownloadPolicy {
             super::BlockDownloadPolicy {
-                ibd: crate::p2p::sync::test_support::synced_ibd_latch(),
+                in_ibd: false,
                 requested_height,
-                network: Network::Regtest,
+                active_height: None,
             }
         }
 

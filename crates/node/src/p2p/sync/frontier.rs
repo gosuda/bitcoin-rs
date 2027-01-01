@@ -8,6 +8,8 @@ use bitcoin_rs_consensus::primitives::Hash256;
 use bitcoin_rs_p2p::PeerInfo;
 use bitcoin_rs_p2p::connection::PeerSource;
 
+use crate::p2p::download_window::{BodySourceBlocker, BodySourceVerdict, classify_body_source};
+
 use super::HeaderRequest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +42,7 @@ pub(crate) struct UsablePeer {
     pub headers_horizon: Option<u32>,
     pub role: bitcoin_rs_p2p::peer_info::PeerRole,
     pub manual: bool,
+    pub refuses_required_body: bool,
     pub connected_at: Instant,
 }
 
@@ -72,6 +75,8 @@ pub(crate) struct SyncFrontier {
     pub header_request: Option<HeaderRequest>,
     pub header_request_live: bool,
     pub usable_peers: Vec<UsablePeer>,
+    pub in_ibd: bool,
+    pub has_request_capacity: bool,
 }
 
 impl SyncFrontier {
@@ -103,6 +108,7 @@ pub(crate) enum NoProgressReason {
     FrontierUnresolvable,
     NoUsablePeers,
     NoCapablePeer,
+    LocalCapacityExhausted,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,6 +116,7 @@ pub(super) struct FrontierPlan {
     pub schedule_bodies: bool,
     pub header_action: HeaderAction,
     pub no_progress: Option<NoProgressReason>,
+    pub body_source_blocker: Option<BodySourceBlocker>,
 }
 
 impl SyncFrontier {
@@ -173,18 +180,46 @@ impl SyncFrontier {
         plan.schedule_bodies = true;
         match body_state {
             Some(BodyState::Unowned) => {
-                if !self
-                    .usable_peers
-                    .iter()
-                    .any(|peer| peer.capability().is_some_and(|h| h >= required.height))
-                {
-                    plan.no_progress = Some(NoProgressReason::NoCapablePeer);
-                }
+                plan.body_source_blocker = self.body_source_blocker(required.height);
+                plan.no_progress = plan.body_source_blocker.map(|blocker| match blocker {
+                    BodySourceBlocker::LocalCapacityExhausted => {
+                        NoProgressReason::LocalCapacityExhausted
+                    }
+                    _ => NoProgressReason::NoCapablePeer,
+                });
             }
             Some(BodyState::Staged | BodyState::InFlight(_)) => {}
             None => unreachable!("next_required implies a body state"),
         }
         plan
+    }
+
+    fn body_source_blocker(&self, height: u32) -> Option<BodySourceBlocker> {
+        let mut highest_capability = None;
+        let mut strongest_blocker = None;
+        let mut refused = false;
+        for peer in &self.usable_peers {
+            let capability = peer.capability();
+            let BodySourceVerdict::Blocked(blocker) =
+                classify_body_source(&peer.info, capability, height, self.in_ibd)
+            else {
+                if peer.refuses_required_body {
+                    refused = true;
+                    continue;
+                }
+                return (!self.has_request_capacity)
+                    .then_some(BodySourceBlocker::LocalCapacityExhausted);
+            };
+            if strongest_blocker.is_none() || capability > highest_capability {
+                highest_capability = capability;
+                strongest_blocker = Some(blocker);
+            }
+        }
+        if refused {
+            Some(BodySourceBlocker::BodyUnavailable)
+        } else {
+            strongest_blocker
+        }
     }
 
     fn at_tip(&self) -> bool {
@@ -253,6 +288,7 @@ mod tests {
             headers_horizon: None,
             role: bitcoin_rs_p2p::peer_info::PeerRole::FullRelay,
             manual: false,
+            refuses_required_body: false,
             connected_at: Instant::now(),
         }
     }
@@ -292,6 +328,8 @@ mod tests {
             }),
             header_request_live: false,
             usable_peers,
+            in_ibd: false,
+            has_request_capacity: true,
         };
         let live = header_request_live(
             frontier.header_request,
