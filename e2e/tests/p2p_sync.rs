@@ -185,3 +185,49 @@ fn connectivity_control_drops_and_restores_the_peer() -> Result<()> {
     node.stop()?;
     core.stop()
 }
+
+#[test]
+fn node_catches_up_after_network_reactivation_without_further_mining() -> Result<()> {
+    let (mut core, mut node) = spawn_synced_pair(2)?;
+    let core_addr = format!("127.0.0.1:{}", core.p2p_addr.port());
+    let old_tip = node.rpc("getbestblockhash", &json!([]))?;
+    assert_eq!(old_tip, core.rpc("getbestblockhash", &json!([]))?);
+
+    assert_eq!(node.rpc("setnetworkactive", &json!([false]))?, json!(false));
+    wait_for_peers(&mut node, "network off before catch-up", 0)?;
+
+    core.rpc(
+        "generatetoaddress",
+        &json!([2, bitcoin_rs_e2e::helpers::funding_address()?.to_string()]),
+    )?;
+    let core_tip = core.rpc("getbestblockhash", &json!([]))?;
+    assert_eq!(node.rpc("getbestblockhash", &json!([]))?, old_tip);
+
+    assert_eq!(node.rpc("setnetworkactive", &json!([true]))?, json!(true));
+    assert_eq!(
+        node.rpc("addnode", &json!([core_addr, "onetry"]))?,
+        Value::new()
+    );
+    wait_for_peers(&mut node, "catch-up reconnect", 1)?;
+    node.wait_block_count(4, Duration::from_secs(90))?;
+    assert_eq!(node.rpc("getbestblockhash", &json!([]))?, core_tip);
+
+    core.rpc(
+        "generatetoaddress",
+        &json!([1, bitcoin_rs_e2e::helpers::funding_address()?.to_string()]),
+    )?;
+    node.wait_block_count(5, Duration::from_secs(90))?;
+    let tip_at_5 = core.rpc("getbestblockhash", &json!([]))?;
+    assert_eq!(node.rpc("getbestblockhash", &json!([]))?, tip_at_5);
+
+    assert_eq!(node.rpc("setnetworkactive", &json!([false]))?, json!(false));
+    wait_for_peers(&mut node, "network off again", 0)?;
+    core.rpc(
+        "generatetoaddress",
+        &json!([1, bitcoin_rs_e2e::helpers::funding_address()?.to_string()]),
+    )?;
+    assert_eq!(node.rpc("getbestblockhash", &json!([]))?, tip_at_5);
+    assert_eq!(node.rpc("getblockcount", &json!([]))?, json!(5));
+    node.stop()?;
+    core.stop()
+}

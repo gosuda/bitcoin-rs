@@ -1731,6 +1731,182 @@ mod tests {
         Ok(())
     }
 
+    // SYNC-04
+    #[test]
+    fn timeout_or_disconnect_preserves_healthy_ownership_and_staged_successor() -> TestResult {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum OtherOwner {
+            Retained,
+            TimedOut,
+            Disconnected,
+        }
+
+        let run = |event: OtherOwner| -> Result<Hash256, TestError> {
+            let (sync, peers, applied_tip, blocks, blocks_tx) = sync_with_mined_chain(3)?;
+            let timeout = Duration::from_secs(30);
+            sync.install_budget(
+                super::SyncBudget {
+                    max_pending_blocks: 8,
+                    max_peer_inflight: 2,
+                    getdata_batch_limit: 2,
+                    ..super::default_sync_budget(Network::Regtest)
+                }
+                .with_pending_timeout_override(timeout),
+            );
+            let healthy_addr = test_addr(9_830, 0)?;
+            let other_addr = test_addr(9_830, 1)?;
+            let spare_addr = test_addr(9_830, 2)?;
+            let healthy_rx = connect_peer(&peers, synthetic_peer(healthy_addr, 100));
+            let other_rx = connect_peer(&peers, synthetic_peer(other_addr, 100));
+            let spare_rx = connect_peer(&peers, synthetic_peer(spare_addr, 100));
+            let healthy = current_source(&peers, healthy_addr);
+            let other = current_source(&peers, other_addr);
+            let spare = current_source(&peers, spare_addr);
+            sync.chain.bootstrap_genesis();
+            let hash = |index: usize| Hash256::from(blocks[index].block_hash());
+            assert_eq!(
+                sync.fetch_block_from_peer(hash(2), other.connection_id().get()),
+                Ok(())
+            );
+            if event == OtherOwner::TimedOut {
+                sync.scheduler
+                    .lock()
+                    .window
+                    .backdate_stall_for_test(timeout);
+            }
+            assert_eq!(
+                sync.fetch_block_from_peer(hash(0), healthy.connection_id().get()),
+                Ok(())
+            );
+            assert_eq!(
+                witness_block_inventory(next_getdata(&healthy_rx)?)?,
+                [blocks[0].block_hash()]
+            );
+            assert_eq!(
+                witness_block_inventory(next_getdata(&other_rx)?)?,
+                [blocks[2].block_hash()]
+            );
+            assert!(drain_getdata_items(&spare_rx).is_empty());
+            blocks_tx.send(bitcoin_rs_p2p::InboundBlock::from_local(blocks[1].clone()))?;
+            sync.drain_inbound_blocks();
+            assert!(sync.scheduler.lock().stager.contains(&hash(1)));
+            if event == OtherOwner::Disconnected {
+                assert!(peers.disconnect_source(other));
+                sync.reconcile_peer_sessions();
+            }
+            let assert_healthy = || {
+                assert!(peers.is_current(healthy), "{event:?}");
+                let scheduler = sync.scheduler.lock();
+                let now = Instant::now();
+                assert!(
+                    !scheduler.window.peer_in_staller_cooldown(healthy, now),
+                    "{event:?}"
+                );
+                assert_eq!(
+                    scheduler.window.peer_priority_key(healthy, now).0,
+                    0,
+                    "{event:?}"
+                );
+            };
+            let assert_paused = || {
+                assert_healthy();
+                assert!(sync.owns_body_fetch(healthy, hash(0)), "{event:?}");
+                let scheduler = sync.scheduler.lock();
+                assert_eq!(
+                    scheduler.window.pending_owner(&hash(0)),
+                    Some(healthy),
+                    "{event:?}"
+                );
+                assert!(scheduler.stager.contains(&hash(1)), "{event:?}");
+                assert_eq!(scheduler.stager.received_len(), 1, "{event:?}");
+                assert_eq!(scheduler.window.pending_owner(&hash(1)), None, "{event:?}");
+            };
+
+            sync.tick();
+            assert_paused();
+            let owner = sync
+                .scheduler
+                .lock()
+                .window
+                .pending_owner(&hash(2))
+                .ok_or("the tail must have a live owner before the front is delivered")?;
+            assert!(peers.is_current(owner), "{event:?}");
+            assert_eq!(
+                sync.owns_body_fetch(other, hash(2)),
+                event == OtherOwner::Retained
+            );
+            if event == OtherOwner::Retained {
+                assert_eq!(owner, other);
+            } else {
+                assert!(owner == healthy || owner == spare, "{event:?}");
+            }
+            let tail_hash = blocks[2].block_hash();
+            for (source, rx) in [
+                (healthy, &healthy_rx),
+                (other, &other_rx),
+                (spare, &spare_rx),
+            ] {
+                let requested = witness_block_inventory(drain_getdata_items(rx))?;
+                let expected =
+                    (event != OtherOwner::Retained && source == owner).then_some(tail_hash);
+                assert_eq!(
+                    requested.as_slice(),
+                    expected.as_slice(),
+                    "{event:?}: {source:?}"
+                );
+            }
+
+            sync.tick();
+            assert_paused();
+            assert_eq!(peers.is_current(other), event == OtherOwner::Retained);
+            {
+                let scheduler = sync.scheduler.lock();
+                let now = Instant::now();
+                assert_eq!(
+                    scheduler.window.pending_owner(&hash(2)),
+                    Some(owner),
+                    "{event:?}"
+                );
+                assert_eq!(
+                    scheduler.window.peer_in_staller_cooldown(other, now),
+                    event == OtherOwner::TimedOut,
+                    "{event:?}"
+                );
+                assert_eq!(
+                    scheduler.window.peer_priority_key(other, now).0,
+                    u32::from(event == OtherOwner::TimedOut),
+                    "{event:?}"
+                );
+            }
+            let mut front = bitcoin_rs_p2p::InboundBlock::from_local(blocks[0].clone());
+            front.source = Some(healthy);
+            blocks_tx.send(front)?;
+            sync.drain_inbound_blocks();
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(2));
+            sync.tick();
+            for rx in [&healthy_rx, &other_rx, &spare_rx] {
+                assert!(
+                    drain_getdata_items(rx).is_empty(),
+                    "{event:?}: duplicate request"
+                );
+            }
+            assert!(sync.owns_body_fetch(owner, hash(2)), "{event:?}");
+            let mut tail = bitcoin_rs_p2p::InboundBlock::from_local(blocks[2].clone());
+            tail.source = Some(owner);
+            blocks_tx.send(tail)?;
+            sync.drain_inbound_blocks();
+            let tip = applied_tip.load_full().ok_or("missing applied tip")?;
+            assert_eq!(tip.height, 3);
+            assert_eq!(tip.hash, hash(2));
+            assert_healthy();
+            Ok(tip.hash)
+        };
+        let control = run(OtherOwner::Retained)?;
+        assert_eq!(run(OtherOwner::TimedOut)?, control);
+        assert_eq!(run(OtherOwner::Disconnected)?, control);
+        Ok(())
+    }
+
     #[test]
     fn stalled_frontier_peer_disconnected_after_adaptive_timeout_and_stripe_requeued() -> TestResult
     {
@@ -8169,6 +8345,9 @@ mod tests {
             losing_bodies: Vec<Block>,
             winning_tip: TipSnapshot,
             winning_hashes: Vec<BlockHash>,
+            blocks_tx: InboundBlockSender,
+            applied_tip: Arc<ArcSwapOption<TipSnapshot>>,
+            winning_bodies: Vec<Block>,
         }
 
         fn two_branches() -> Result<TwoBranches, TestError> {
@@ -8213,24 +8392,37 @@ mod tests {
             let losing_hashes = vec![losing_body1.block_hash(), losing_body2.block_hash()];
             let losing_bodies = vec![losing_body1, losing_body2];
 
-            let winning1 = regtest_fixture::mined_regtest_header(genesis.compute_hash(), 101)
-                .or_fail("regtest fixture header");
+            let winning1 = regtest_fixture::mined_block_with_prev_hash(
+                genesis.compute_hash(),
+                101,
+                vec![regtest_fixture::coinbase(1)],
+            )
+            .or_fail("regtest fixture block");
             let winning1_id =
-                tree.insert_node(Some(genesis_id), winning1, NodeStatus::HeaderValid)?;
-            let winning2 = regtest_fixture::mined_regtest_header(winning1.compute_hash(), 102)
-                .or_fail("regtest fixture header");
+                tree.insert_node(Some(genesis_id), winning1.header, NodeStatus::HeaderValid)?;
+            let winning2 = regtest_fixture::mined_block_with_prev_hash(
+                winning1.block_hash(),
+                102,
+                vec![regtest_fixture::coinbase(2)],
+            )
+            .or_fail("regtest fixture block");
             let winning2_id =
-                tree.insert_node(Some(winning1_id), winning2, NodeStatus::HeaderValid)?;
-            let winning3 = regtest_fixture::mined_regtest_header(winning2.compute_hash(), 103)
-                .or_fail("regtest fixture header");
+                tree.insert_node(Some(winning1_id), winning2.header, NodeStatus::HeaderValid)?;
+            let winning3 = regtest_fixture::mined_block_with_prev_hash(
+                winning2.block_hash(),
+                103,
+                vec![regtest_fixture::coinbase(3)],
+            )
+            .or_fail("regtest fixture block");
             let winning3_id =
-                tree.insert_node(Some(winning2_id), winning3, NodeStatus::HeaderValid)?;
+                tree.insert_node(Some(winning2_id), winning3.header, NodeStatus::HeaderValid)?;
             let winning_tip = snapshot(&tree, winning3_id)?;
             let winning_hashes = vec![
-                winning1.compute_hash(),
-                winning2.compute_hash(),
-                winning3.compute_hash(),
+                winning1.block_hash(),
+                winning2.block_hash(),
+                winning3.block_hash(),
             ];
+            let winning_bodies = vec![winning1, winning2, winning3];
 
             let chain_tip = Arc::new(ArcSwapOption::empty());
             chain_tip.store(Some(Arc::new(losing_tip)));
@@ -8239,7 +8431,7 @@ mod tests {
             let block_tree = Arc::new(RwLock::new(tree));
             let peers = Arc::new(PeerTable::new());
             let (_inbound_headers_tx, inbound_headers_rx) = unbounded::<InboundHeaders>();
-            let (_inbound_blocks_tx, inbound_blocks_rx) =
+            let (inbound_blocks_tx, inbound_blocks_rx) =
                 unbounded::<bitcoin_rs_p2p::InboundBlock>();
             let sync = BlockSync::new(
                 std::sync::Arc::new(fixture_endpoint(
@@ -8270,6 +8462,9 @@ mod tests {
                 losing_bodies,
                 winning_tip,
                 winning_hashes,
+                blocks_tx: inbound_blocks_tx,
+                applied_tip,
+                winning_bodies,
             })
         }
 
@@ -8330,6 +8525,7 @@ mod tests {
                 losing_bodies,
                 winning_tip,
                 winning_hashes,
+                ..
             } = two_branches()?;
             let [losing1, losing2]: [Block; 2] = losing_bodies
                 .try_into()
@@ -8368,6 +8564,144 @@ mod tests {
                     .all(|hash| !scheduler.window.contains_pending(&Hash256::from(*hash))),
                 "no losing-branch hash may be pending after the retarget"
             );
+            Ok(())
+        }
+
+        #[test]
+        fn manual_request_without_branch_change_applies_the_same_body() -> TestResult {
+            let TwoBranches {
+                sync,
+                blocks_tx,
+                applied_tip,
+                losing_hashes,
+                losing_bodies,
+                ..
+            } = two_branches()?;
+            let manual_peer = PeerRemote::from(([127, 0, 0, 1], 18_464));
+            let manual_rx = connect_peer(&sync.peer_table, synthetic_peer(manual_peer, 100));
+            let manual_source = current_source(&sync.peer_table, manual_peer);
+            let losing0 = Hash256::from(losing_hashes[0]);
+            assert_eq!(
+                sync.fetch_block_from_peer(losing0, manual_source.connection_id().get()),
+                Ok(())
+            );
+            assert_eq!(
+                witness_block_inventory(next_getdata(&manual_rx)?)?,
+                [losing_hashes[0]]
+            );
+            assert!(sync.owns_body_fetch(manual_source, losing0));
+            let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(losing_bodies[0].clone());
+            inbound.source = Some(manual_source);
+            blocks_tx.send(inbound)?;
+            sync.drain_inbound_blocks();
+            assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(1));
+            assert_eq!(applied_tip.load_full().map(|tip| tip.hash), Some(losing0));
+            assert!(!sync.owns_body_fetch(manual_source, losing0));
+            Ok(())
+        }
+
+        // SYNC-04
+        #[test]
+        fn manual_request_on_losing_branch_survives_retarget_in_either_reply_order() -> TestResult {
+            for body_first in [true, false] {
+                let TwoBranches {
+                    sync,
+                    rx,
+                    source,
+                    chain_tip,
+                    losing_hashes,
+                    losing_bodies,
+                    winning_tip,
+                    winning_hashes,
+                    blocks_tx,
+                    applied_tip,
+                    winning_bodies,
+                } = two_branches()?;
+                let manual_peer = PeerRemote::from(([127, 0, 0, 1], 18_463));
+                let manual_rx = connect_peer(&sync.peer_table, synthetic_peer(manual_peer, 100));
+                let manual_source = current_source(&sync.peer_table, manual_peer);
+                let manual_id = manual_source.connection_id().get();
+                let losing0 = Hash256::from(losing_hashes[0]);
+                assert_eq!(sync.fetch_block_from_peer(losing0, manual_id), Ok(()));
+                assert_eq!(
+                    witness_block_inventory(next_getdata(&manual_rx)?)?,
+                    [losing_hashes[0]]
+                );
+                assert!(sync.owns_body_fetch(manual_source, losing0));
+                chain_tip.store(Some(Arc::new(winning_tip)));
+                assert!(
+                    sync.send_getdata_for_pending_blocks(
+                        source,
+                        100,
+                        &sync.observe_chain_frontier()
+                    )
+                    .sent
+                );
+                assert_eq!(witness_block_inventory(next_getdata(&rx)?)?, winning_hashes);
+                let deliver = |delivery_source: PeerSource, block: &Block| -> TestResult {
+                    let mut inbound = bitcoin_rs_p2p::InboundBlock::from_local(block.clone());
+                    inbound.source = Some(delivery_source);
+                    blocks_tx.send(inbound)?;
+                    sync.drain_inbound_blocks();
+                    Ok(())
+                };
+                let winning_state = |sync: &BlockSync| {
+                    let scheduler = sync.scheduler.lock();
+                    (
+                        scheduler.window.pending_len(),
+                        scheduler
+                            .window
+                            .pending_owner(&Hash256::from(winning_hashes[0])),
+                        scheduler.stager.received_len(),
+                    )
+                };
+                assert_eq!(
+                    winning_state(&sync),
+                    (winning_hashes.len(), Some(source), 0)
+                );
+                let answer_notfound = || {
+                    assert!(!sync.block_not_found(
+                        manual_source,
+                        &[Inventory::WitnessBlock(
+                            bitcoin::BlockHash::from_byte_array(*losing_hashes[0].as_bytes())
+                        )]
+                    ));
+                };
+                if body_first {
+                    deliver(manual_source, &losing_bodies[0])?;
+                    assert_eq!(
+                        winning_state(&sync),
+                        (winning_hashes.len(), Some(source), 0)
+                    );
+                    answer_notfound();
+                } else {
+                    answer_notfound();
+                    assert_eq!(
+                        winning_state(&sync),
+                        (winning_hashes.len(), Some(source), 0)
+                    );
+                    deliver(manual_source, &losing_bodies[0])?;
+                }
+                assert_eq!(
+                    winning_state(&sync),
+                    (winning_hashes.len(), Some(source), 0)
+                );
+                assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(0));
+                for body in &winning_bodies {
+                    deliver(source, body)?;
+                }
+                assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(3));
+                assert_eq!(
+                    applied_tip.load_full().map(|tip| tip.hash),
+                    Some(Hash256::from(winning_hashes[2]))
+                );
+                deliver(source, &winning_bodies[0])?;
+                assert_eq!(applied_tip.load_full().map(|tip| tip.height), Some(3));
+                assert_eq!(
+                    applied_tip.load_full().map(|tip| tip.hash),
+                    Some(Hash256::from(winning_hashes[2]))
+                );
+            }
             Ok(())
         }
 
