@@ -2677,6 +2677,182 @@ mod tests {
         (SegmentSnapshot { kv, published }, script, reads)
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ReverseSeek {
+        Supported,
+        Unsupported,
+        BackendError,
+    }
+
+    struct ReverseSeekSnapshot {
+        inner: CountingSnapshot,
+        reverse_seek: ReverseSeek,
+    }
+
+    impl KvSnapshot for ReverseSeekSnapshot {
+        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+            self.inner.get(cf, key)
+        }
+
+        fn get_bounded(
+            &self,
+            cf: ColumnFamily,
+            key: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, bitcoin_rs_storage::BoundedReadError> {
+            self.inner.get_bounded(cf, key, max_bytes)
+        }
+
+        fn first_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            self.inner
+                .first_prefix_from_bounded(cf, prefix, start, max_bytes)
+        }
+
+        fn last_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            max_bytes: usize,
+        ) -> Result<Option<bitcoin_rs_storage::KvPair>, bitcoin_rs_storage::BoundedReadError>
+        {
+            match self.reverse_seek {
+                ReverseSeek::Supported => self
+                    .inner
+                    .last_prefix_from_bounded(cf, prefix, start, max_bytes),
+                ReverseSeek::Unsupported => Err(bitcoin_rs_storage::BoundedReadError::Unsupported),
+                ReverseSeek::BackendError => Err(bitcoin_rs_storage::BoundedReadError::Storage(
+                    "injected reverse-seek failure".to_string(),
+                )),
+            }
+        }
+
+        fn iter_prefix<'a>(
+            &'a self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+        ) -> Result<KvIter<'a>, StorageError> {
+            self.inner.iter_prefix(cf, prefix)
+        }
+
+        fn scan_prefix_from_bounded(
+            &self,
+            cf: ColumnFamily,
+            prefix: &[u8],
+            start: &[u8],
+            limit: PrefixScanLimit,
+        ) -> Result<PrefixScan, StorageError> {
+            self.inner
+                .scan_prefix_from_bounded(cf, prefix, start, limit)
+        }
+    }
+
+    fn partial_history_snapshot(
+        reverse_seek: ReverseSeek,
+    ) -> (
+        SegmentSnapshot<'static>,
+        ScriptHash,
+        CapturedReads,
+        Vec<Row>,
+        usize,
+    ) {
+        const BASE_ORDINAL: u32 = 1000;
+        const COUNT: u32 = 4500;
+        const FIRST_HEIGHT: u32 = 5000;
+        let script = ScriptHash::from_byte_array([0x24; 32]);
+        let mut dict = BTreeMap::new();
+        dict.insert(
+            format::encode_script_dict_key(1, &script.to_byte_array()).to_vec(),
+            format::encode_script_dict_value(5).to_vec(),
+        );
+        let mut directory = BTreeMap::new();
+        let mut items = Vec::new();
+        let mut by_height: BTreeMap<u32, Vec<ScriptHistoryOccurrence>> = BTreeMap::new();
+        for index in 0..COUNT {
+            let ordinal = BASE_ORDINAL + index;
+            let height = FIRST_HEIGHT + index / 3;
+            let transaction = txid(ordinal);
+            let offset = ordinal * 10;
+            directory.insert(
+                format::encode_tx_ordinal_key(1, ordinal).to_vec(),
+                ordinal_value(&transaction, height, offset, 90),
+            );
+            let flags = if index % 2 == 0 {
+                ScriptHistoryOccurrence::FUNDING
+            } else {
+                ScriptHistoryOccurrence::SPENDING
+            };
+            items.push(format::PostingItem {
+                delta_ordinal: if index == 0 { ordinal } else { 1 },
+                flags,
+            });
+            by_height
+                .entry(height)
+                .or_default()
+                .push(ScriptHistoryOccurrence {
+                    scripthash: script,
+                    txid: transaction,
+                    position: TxPosition::new(offset, 90),
+                    flags,
+                });
+        }
+        let chunks = format::chunk_postings(1, 5, items);
+        let chunk_count = chunks.len();
+        let mut postings = BTreeMap::new();
+        for (key, value) in chunks {
+            postings.insert(key, value);
+        }
+        let mut expected = Vec::new();
+        for (height, mut occurrences) in by_height.into_iter().rev() {
+            occurrences.sort_by(|left, right| {
+                left.position
+                    .cmp(&right.position)
+                    .then_with(|| left.txid.cmp(&right.txid))
+            });
+            let mut key = script.prefix().to_vec();
+            key.extend_from_slice(&crate::types::encode_history_height(height));
+            let value = ScriptHistoryOccurrence::encode_all(&occurrences);
+            expected.push((key, value));
+        }
+        let reads = CapturedReads::default();
+        let rows = BTreeMap::from([
+            (ColumnFamily::ScriptDict.index(), dict),
+            (ColumnFamily::TxDir.index(), directory),
+            (ColumnFamily::ScriptPost.index(), postings),
+        ]);
+        let kv = Box::new(ReverseSeekSnapshot {
+            inner: CountingSnapshot {
+                rows,
+                scans: Arc::default(),
+                reads: Arc::clone(&reads),
+            },
+            reverse_seek,
+        });
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(vec![Scope::Sealed {
+            segment_id: 1,
+            coverage: Coverage {
+                first_height: FIRST_HEIGHT,
+                last_height: FIRST_HEIGHT + (COUNT - 1) / 3,
+                last_hash: [0; 32],
+            },
+        }]);
+        (
+            SegmentSnapshot { kv, published },
+            script,
+            reads,
+            expected,
+            chunk_count,
+        )
+    }
+
     // PRJ-07
     #[test]
     fn full_script_history_reads_only_referenced_ordinals() {
@@ -3070,5 +3246,281 @@ mod tests {
                 "funding identity over an unaddressable ordinal is malformed (offset={offset}, len={len}), got {err:?}"
             );
         }
+    }
+
+    // PRJ-07
+    #[test]
+    fn partial_history_backend_error_propagates_instead_of_the_unsupported_fallback() {
+        let (snapshot, script, _reads, expected, _chunk_count) =
+            partial_history_snapshot(ReverseSeek::BackendError);
+        let cursor = expected
+            .iter()
+            .find(|row| {
+                crate::types::decode_history_height(row.0[8..].try_into().expect("height")) == 5800
+            })
+            .expect("expected row at height 5800")
+            .0
+            .clone();
+        assert!(matches!(
+            snapshot.funding_record_page(Some(&cursor), unlimited_scan()),
+            Err(IndexError::Storage(StorageError::Backend(message)))
+                if message.contains("injected reverse-seek failure")
+        ));
+        assert!(matches!(
+            snapshot.funding_rows_from(script, 5500, unlimited_scan()),
+            Err(IndexError::Storage(StorageError::Backend(message)))
+                if message.contains("injected reverse-seek failure")
+        ));
+    }
+
+    // PRJ-07
+    #[test]
+    fn partial_history_matches_filtered_full_history_with_and_without_reverse_seek() {
+        for mode in [ReverseSeek::Supported, ReverseSeek::Unsupported] {
+            let (snapshot, script, _reads, expected, chunk_count) = partial_history_snapshot(mode);
+            assert!(chunk_count >= 3, "chunk_count={chunk_count}");
+            assert!(
+                expected.iter().any(|row| {
+                    ScriptHistoryOccurrence::decode_all(&row.1)
+                        .is_some_and(|occurrences| occurrences.len() > 1)
+                }),
+                "expected at least one multi-occurrence height"
+            );
+            let page = snapshot
+                .funding_record_page(None, unlimited_scan())
+                .expect("full funding record page");
+            assert!(page.complete);
+            assert_eq!(page.rows, expected);
+
+            let full = snapshot
+                .funding_rows(script, unlimited_scan())
+                .expect("full history");
+            assert!(full.complete);
+            for start in [4999, 5000, 5500, 5800, 6498, 6499] {
+                let partial = snapshot
+                    .funding_rows_from(script, start, unlimited_scan())
+                    .expect("partial history");
+                assert!(partial.complete);
+                let listed = full.rows.iter().map(|row| {
+                    (
+                        crate::types::decode_height(row.row.height),
+                        row.value.as_slice(),
+                    )
+                });
+                let actual = partial.rows.iter().map(|row| {
+                    (
+                        crate::types::decode_height(row.row.height),
+                        row.value.as_slice(),
+                    )
+                });
+                assert!(
+                    actual.eq(listed.filter(|(h, _)| *h <= start)),
+                    "mode={mode:?}, start={start}"
+                );
+            }
+        }
+    }
+
+    // PRJ-07
+    #[test]
+    fn partial_history_cursor_walk_bounds_bisection_probes() {
+        for mode in [ReverseSeek::Supported, ReverseSeek::Unsupported] {
+            let (snapshot, _script, reads, expected, _chunks) = partial_history_snapshot(mode);
+            let height_of = |row: &Row| {
+                crate::types::decode_history_height(row.0[8..].try_into().expect("height"))
+            };
+            let mut cursor = Some(
+                expected
+                    .iter()
+                    .find(|row| height_of(row) == 5800)
+                    .expect("row at 5800")
+                    .0
+                    .clone(),
+            );
+            let suffix = &expected[expected.partition_point(|row| height_of(row) >= 5800)..];
+            assert!(!suffix.is_empty() && suffix.len() < expected.len());
+            let mut consumed = 0;
+            loop {
+                reads.lock().expect("read log").clear();
+                let page = snapshot
+                    .funding_record_page(
+                        cursor.as_deref(),
+                        PrefixScanLimit {
+                            max_rows: 64,
+                            max_bytes: usize::MAX,
+                        },
+                    )
+                    .expect("resumed page");
+                let probes = {
+                    let log = reads.lock().expect("read log");
+                    let end = log
+                        .iter()
+                        .position(|(cf, _)| *cf == ColumnFamily::ScriptPost.index())
+                        .unwrap_or(log.len());
+                    log[..end]
+                        .iter()
+                        .filter(|(cf, key)| {
+                            *cf == ColumnFamily::TxDir.index()
+                                && format::decode_tx_ordinal_key(key).is_some()
+                        })
+                        .count()
+                };
+                assert!((2..=33).contains(&probes), "{probes} probes mode={mode:?}");
+                let complete = page.complete;
+                assert!(!page.rows.is_empty() || complete);
+                cursor = page.rows.last().map(|row| row.0.clone());
+                assert!(page.rows.len() <= 64);
+                let end = consumed + page.rows.len();
+                assert_eq!(page.rows, suffix[consumed..end]);
+                consumed = end;
+                if complete {
+                    break;
+                }
+            }
+            assert_eq!(consumed, suffix.len());
+        }
+    }
+
+    // PRJ-07, PRJ-08
+    #[test]
+    fn two_consecutive_oversized_posting_runs_survive_sealed_history_reads() {
+        let runs: [(u32, u32, &[u8]); 4] = [
+            (100, 2, &[ScriptHistoryOccurrence::FUNDING]),
+            (
+                101,
+                2049,
+                &[
+                    ScriptHistoryOccurrence::FUNDING,
+                    ScriptHistoryOccurrence::SPENDING,
+                    ScriptHistoryOccurrence::FUNDING | ScriptHistoryOccurrence::SPENDING,
+                ],
+            ),
+            (102, 2050, &[ScriptHistoryOccurrence::SPENDING]),
+            (103, 2, &[ScriptHistoryOccurrence::SPENDING]),
+        ];
+        let mut events: Vec<(u32, u8)> = Vec::new();
+        for &(ordinal, count, pattern) in &runs {
+            for index in 0..count {
+                let pattern_index =
+                    usize::try_from(index).expect("event index fits usize") % pattern.len();
+                events.push((ordinal, pattern[pattern_index]));
+            }
+        }
+        let mut folded_flags: BTreeMap<u32, u8> = BTreeMap::new();
+        for &(ordinal, flags) in &events {
+            *folded_flags.entry(ordinal).or_default() |= flags;
+        }
+        let mut previous = 0_u32;
+        let mut items = Vec::with_capacity(events.len());
+        for &(ordinal, flags) in &events {
+            items.push(format::PostingItem {
+                delta_ordinal: ordinal - previous,
+                flags,
+            });
+            previous = ordinal;
+        }
+        let chunks = format::chunk_postings(1, 5, items);
+        let bases: Vec<u32> = chunks
+            .iter()
+            .map(|(key, _)| {
+                format::decode_script_post_chunk_key(key)
+                    .expect("chunk key")
+                    .2
+            })
+            .collect();
+        assert_eq!(bases, [100, 101, 102, 103]);
+        let lengths: Vec<usize> = chunks.iter().map(|(_, value)| value.len()).collect();
+        assert_eq!(
+            lengths,
+            [
+                4,
+                format::SCRIPT_POST_CHUNK_MAX_BYTES + 2,
+                format::SCRIPT_POST_CHUNK_MAX_BYTES + 4,
+                4,
+            ]
+        );
+
+        let script = ScriptHash::from_byte_array([0x51; 32]);
+        let script_dict = BTreeMap::from([(
+            format::encode_script_dict_key(1, &script.to_byte_array()).to_vec(),
+            format::encode_script_dict_value(5).to_vec(),
+        )]);
+        let directory: BTreeMap<Vec<u8>, Vec<u8>> = (100..=103)
+            .map(|ordinal| {
+                (
+                    format::encode_tx_ordinal_key(1, ordinal).to_vec(),
+                    ordinal_value(&txid(ordinal), 10 + ordinal - 100, ordinal * 10, 90),
+                )
+            })
+            .collect();
+        let script_post: BTreeMap<Vec<u8>, Vec<u8>> = chunks.into_iter().collect();
+        let rows = BTreeMap::from([
+            (ColumnFamily::ScriptDict.index(), script_dict),
+            (ColumnFamily::TxDir.index(), directory),
+            (ColumnFamily::ScriptPost.index(), script_post),
+        ]);
+        let mut published = std::array::from_fn(|_| None);
+        published[IndexCapability::ScriptHistory.index()] = Some(vec![Scope::Sealed {
+            segment_id: 1,
+            coverage: Coverage {
+                first_height: 10,
+                last_height: 13,
+                last_hash: [0; 32],
+            },
+        }]);
+        let snapshot = SegmentSnapshot {
+            kv: Box::new(CountingSnapshot {
+                rows,
+                scans: Arc::default(),
+                reads: Arc::default(),
+            }),
+            published,
+        };
+
+        let mut expected: Vec<Row> = Vec::new();
+        for ordinal in (100..=103).rev() {
+            let height = 10 + ordinal - 100;
+            let mut key = script.prefix().to_vec();
+            key.extend_from_slice(&crate::types::encode_history_height(height));
+            let value = ScriptHistoryOccurrence::encode_all(&[ScriptHistoryOccurrence {
+                scripthash: script,
+                txid: txid(ordinal),
+                position: TxPosition::new(ordinal * 10, 90),
+                flags: folded_flags[&ordinal],
+            }]);
+            expected.push((key, value));
+        }
+
+        let page = snapshot
+            .funding_record_page(None, unlimited_scan())
+            .expect("oversized posting runs record page");
+        assert!(page.complete);
+        assert_eq!(page.rows, expected);
+
+        let history = snapshot
+            .funding_rows(script, unlimited_scan())
+            .expect("oversized posting runs history");
+        let history_pairs: Vec<(u32, Vec<u8>)> = history
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    crate::types::decode_height(row.row.height),
+                    row.value.clone(),
+                )
+            })
+            .collect();
+        let expected_pairs: Vec<(u32, Vec<u8>)> = expected
+            .iter()
+            .map(|(key, value)| {
+                (
+                    crate::types::decode_history_height(
+                        key[8..].try_into().expect("history height"),
+                    ),
+                    value.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(history_pairs, expected_pairs);
     }
 }

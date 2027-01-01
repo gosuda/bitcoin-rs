@@ -745,4 +745,71 @@ mod tests {
         assert_eq!(rows[2].1, [0, item.flags]);
         assert_eq!(decode_script_post_chunk_key(&rows[2].0), Some((7, 9, 2)));
     }
+
+    // PRJ-08
+    #[test]
+    fn two_consecutive_oversized_runs_keep_exact_order_flags_and_keys() {
+        let flag_cycle = [
+            POSTING_FLAG_FUNDING,
+            POSTING_FLAG_SPENDING,
+            POSTING_FLAG_FUNDING | POSTING_FLAG_SPENDING,
+        ];
+        let mut events: Vec<(u32, u8)> = Vec::new();
+        for (ordinal, count) in [(100, 2), (101, 2048), (102, 2049), (103, 2049), (104, 2)] {
+            for _ in 0..count {
+                let index = events.len();
+                events.push((ordinal, flag_cycle[index % flag_cycle.len()]));
+            }
+        }
+
+        let mut items = Vec::with_capacity(events.len());
+        let mut previous_ordinal = 0;
+        for &(ordinal, flags) in &events {
+            items.push(PostingItem {
+                delta_ordinal: ordinal - previous_ordinal,
+                flags,
+            });
+            previous_ordinal = ordinal;
+        }
+
+        let rows = chunk_postings(7, 9, items);
+
+        let mut bases = Vec::with_capacity(rows.len());
+        let mut decoded_events = Vec::with_capacity(events.len());
+        let mut decoded_rows = Vec::with_capacity(rows.len());
+        for (key, value) in &rows {
+            let Some((gen_id, script_id, base)) = decode_script_post_chunk_key(key) else {
+                panic!("chunk key must decode: {key:?}");
+            };
+            assert_eq!((gen_id, script_id), (7, 9));
+            let Some(postings) = decode_chunk_postings(base, value) else {
+                panic!("chunk at base {base} must decode");
+            };
+            bases.push(base);
+            decoded_events.extend_from_slice(&postings);
+            decoded_rows.push((base, postings));
+        }
+
+        assert_eq!(bases, [100, 101, 102, 103, 104]);
+        assert!(bases.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            rows.iter()
+                .map(|(_, value)| value.len())
+                .collect::<Vec<_>>(),
+            [
+                4,
+                SCRIPT_POST_CHUNK_MAX_BYTES,
+                SCRIPT_POST_CHUNK_MAX_BYTES + 2,
+                SCRIPT_POST_CHUNK_MAX_BYTES + 2,
+                4,
+            ]
+        );
+        assert_eq!(decoded_events, events);
+        for ((_, value), (base, postings)) in rows.iter().zip(&decoded_rows) {
+            if value.len() > SCRIPT_POST_CHUNK_MAX_BYTES {
+                assert!(!postings.is_empty());
+                assert!(postings.iter().all(|&(ordinal, _)| ordinal == *base));
+            }
+        }
+    }
 }
