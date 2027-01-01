@@ -8744,6 +8744,436 @@ mod tests {
             );
         }
 
+        impl DownloadScript {
+            fn assert_window_bounds(&self) {
+                let budget = self.window.budget;
+                let (peak_pending, peak_bytes) = self.window.pending_high_water();
+                assert!(peak_pending <= budget.max_pending_blocks);
+                assert!(peak_bytes <= budget.max_pending_bytes);
+                assert!(self.stager.received_high_water() <= budget.max_received_blocks);
+                assert!(self.stager.received_bytes_high_water() <= budget.max_received_bytes);
+                assert!(
+                    self.stager.retained_attributed_bytes_high_water() <= budget.max_retained_bytes
+                );
+                let pending = self.window.pending_bytes();
+                assert!(
+                    self.window.pending_len() + self.stager.received_len()
+                        <= budget.max_received_blocks
+                );
+                assert!(pending + self.stager.received_bytes() <= budget.max_received_bytes);
+                assert!(
+                    pending + self.stager.retained_attributed_bytes() <= budget.max_retained_bytes
+                );
+            }
+
+            fn report_window(&self, case: &str) {
+                self.assert_window_bounds();
+                let budget = self.window.budget;
+                let (peak_pending, peak_bytes) = self.window.pending_high_water();
+                eprintln!(
+                    "{case}: staged={} pending={} combined_limit={} peak_pending={peak_pending}/{} \
+                     peak_pending_bytes={peak_bytes}/{} peak_wire={}/{} peak_retained={}/{}",
+                    self.stager.received_len(),
+                    self.window.pending_len(),
+                    budget.max_received_blocks,
+                    budget.max_pending_blocks,
+                    budget.max_pending_bytes,
+                    self.stager.received_bytes_high_water(),
+                    budget.max_received_bytes,
+                    self.stager.retained_attributed_bytes_high_water(),
+                    budget.max_retained_bytes,
+                );
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Delay {
+            None,
+            LocalReadPause,
+            PeerDelivery,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Accounting {
+            Current,
+            ExcludeConfirmedPause,
+        }
+
+        #[derive(Debug, Eq, PartialEq)]
+        struct DeliveryTrace {
+            rates: [usize; 2],
+            queue: [usize; 2],
+            depth: [usize; 2],
+            repeated_bytes: usize,
+            final_tip: Hash256,
+        }
+
+        fn sample_delivery_rates(
+            script: &mut DownloadScript,
+            blocks: &[Block],
+            delay: Delay,
+            accounting: Accounting,
+        ) -> [usize; 2] {
+            let start = script.clock.now();
+            let front = Hash256::from(blocks[0].block_hash());
+            let delay_ms = if delay == Delay::None { 0 } else { 4750 };
+            let mut sample_start = start;
+            if delay == Delay::LocalReadPause {
+                let mut read_holds = 0;
+                for (ms, change) in [(0, 1), (2000, 1), (3000, -1), (delay_ms, -1)] {
+                    read_holds += change;
+                    script.clock.0 = start + Duration::from_millis(ms);
+                    let ctx = BlockedContext {
+                        next_apply_height: Some(1),
+                        frontier_hash: Some(front),
+                        apply_side_busy: read_holds > 0,
+                    };
+                    assert_eq!(
+                        script.window.observe_blocked(
+                            ctx,
+                            &script.stager,
+                            &script.tree,
+                            script.clock
+                        ),
+                        BlockedDecision::None
+                    );
+                    if read_holds == 0 {
+                        sample_start = script.clock.now();
+                    }
+                }
+            }
+
+            let mut experiment = DownloadWindow::new(script.window.budget);
+            for (peer, index, ms) in [(ALTERNATE, 1, 50), (ALTERNATE, 2, 150), (OWNER, 0, 250)] {
+                script.clock.0 = start + Duration::from_millis(delay_ms + ms);
+                let staged = script.try_deliver(peer, blocks[index].clone(), front);
+                let StagedBlock::Memory { bytes, dropped } = staged else {
+                    panic!("fixture delivery not staged: {staged:?}");
+                };
+                assert!(dropped.is_empty());
+                experiment.record_peer_rate(
+                    script.peers[peer].source,
+                    bytes,
+                    sample_start,
+                    script.clock.now(),
+                );
+                script.assert_window_bounds();
+            }
+            assert_eq!(script.window.pending_len(), 0);
+            let peers = [OWNER, ALTERNATE];
+            let current = peers.map(|p| script.window.peer_rate(script.peers[p].source));
+            let adjusted = peers.map(|p| experiment.peer_rate(script.peers[p].source));
+            eprintln!(
+                "D10 {delay:?} delay_ms={delay_ms} {accounting:?} \
+                 current_Bps={current:?} experimental_Bps={adjusted:?}"
+            );
+            if let Accounting::ExcludeConfirmedPause = accounting {
+                script.window.peer_rates = experiment.peer_rates;
+            }
+            peers.map(|p| script.window.peer_rate(script.peers[p].source))
+        }
+
+        fn serve_requested_bodies(
+            script: &mut DownloadScript,
+            blocks: &[Block],
+            queue: [usize; 2],
+            served: &mut [usize; 2],
+        ) -> usize {
+            let front = Hash256::from(blocks[0].block_hash());
+            let mut repeated_bytes = 0;
+            for peer in queue {
+                while served[peer] < script.peers[peer].requests.len() {
+                    let hash = script.peers[peer].requests[served[peer]];
+                    served[peer] += 1;
+                    let height = script
+                        .tree
+                        .lookup(hash)
+                        .and_then(|id| script.tree.node(id).ok())
+                        .unwrap_or_else(|| panic!("unknown request {hash}"))
+                        .height;
+                    let index = usize::try_from(height - 1)
+                        .unwrap_or_else(|_| panic!("fixture height exceeds usize"));
+                    let block = &blocks[index];
+                    script.clock.0 += Duration::from_millis(25);
+                    match script.try_deliver(peer, block.clone(), front) {
+                        StagedBlock::Memory { dropped, .. } => assert!(dropped.is_empty()),
+                        StagedBlock::AlreadyStaged => repeated_bytes += block.total_size(),
+                        other => panic!("fixture delivery not staged: {other:?}"),
+                    }
+                    script.assert_window_bounds();
+                }
+            }
+            repeated_bytes
+        }
+
+        fn replay_deliveries(
+            blocks: &[Block],
+            delay: Delay,
+            accounting: Accounting,
+        ) -> DeliveryTrace {
+            let budget = super::super::default_sync_budget(Network::Regtest);
+            let mut script = DownloadScript::new(budget);
+            script
+                .window
+                .set_fanout_eligible_peers(2, script.clock.now());
+            assert!(script.window.fanout_active());
+            let mut tip = script.record_header(None, Network::Regtest.genesis_block().header);
+            let mut hashes = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                tip = script.record_header(Some(tip.tip_id), block.header);
+                hashes.push(tip.hash);
+            }
+            script.request(OWNER, &tip, 1, 1);
+            script.request(ALTERNATE, &tip, 1, 3);
+            assert_eq!(script.peers[OWNER].requests, hashes[..1]);
+            assert_eq!(script.peers[ALTERNATE].requests, hashes[1..3]);
+            script.assert_window_bounds();
+            let rates = sample_delivery_rates(&mut script, blocks, delay, accounting);
+
+            script.request(OWNER, &tip, 4, 4);
+            script.request(ALTERNATE, &tip, 4, 5);
+            assert_eq!(script.window.pending_len(), 2);
+            let peers = [OWNER, ALTERNATE];
+            let mut queue = peers;
+            queue.sort_by_key(|&p| {
+                script
+                    .window
+                    .peer_priority_key(script.peers[p].source, script.clock.now())
+            });
+            let mut served = [1, 2];
+            let mut repeated_bytes = 0;
+            for peer in queue {
+                script.request(peer, &tip, 4, tip.height);
+                script.assert_window_bounds();
+            }
+            let depth = peers.map(|p| script.peers[p].requests.len() - served[p]);
+            assert!(depth.iter().all(|&n| n > 0));
+            for _ in blocks {
+                let outstanding = peers.map(|p| script.peers[p].requests.len() - served[p]);
+                assert_eq!(
+                    outstanding.iter().sum::<usize>(),
+                    script.window.pending_len()
+                );
+                assert!(outstanding.iter().all(|&n| n <= budget.max_peer_inflight));
+                assert!(
+                    script.window.pending_len() > 0,
+                    "scheduler stopped before the tip"
+                );
+                repeated_bytes += serve_requested_bodies(&mut script, blocks, queue, &mut served);
+                if script.stager.received_len() == blocks.len() {
+                    break;
+                }
+                for peer in queue {
+                    script.request(peer, &tip, 4, tip.height);
+                    script.assert_window_bounds();
+                }
+            }
+            assert_eq!(script.window.pending_len(), 0);
+            let drained = script.stager.drain_expected_prefix(&hashes);
+            assert_eq!(drained.len(), blocks.len());
+            let final_tip = drained.last().unwrap_or_else(|| panic!("empty drain")).hash;
+            assert_eq!(final_tip, tip.hash);
+            assert_eq!(script.stager.received_len(), 0);
+            assert_eq!(script.stager.retained_attributed_bytes(), 0);
+            let trace = DeliveryTrace {
+                rates,
+                queue,
+                depth,
+                repeated_bytes,
+                final_tip,
+            };
+            eprintln!(
+                "D10 {delay:?} {accounting:?} height={} {trace:?}",
+                drained.len()
+            );
+            script.report_window("D10");
+            assert_eq!(repeated_bytes, 0);
+            trace
+        }
+
+        #[test]
+        fn current_accounting_charges_a_local_read_pause_as_peer_delay() {
+            use Accounting::{Current, ExcludeConfirmedPause};
+            use Delay::{LocalReadPause, PeerDelivery};
+
+            let mut fixture =
+                DownloadScript::new(super::super::default_sync_budget(Network::Regtest));
+            let genesis = fixture.record_header(None, Network::Regtest.genesis_block().header);
+            let (mut tip, front) = fixture.append_padded(&genesis, 128 * 1024);
+            let mut blocks = vec![front];
+            for _ in 2..=23 {
+                let (next, body) = fixture.append(&tip, 0);
+                blocks.push(body);
+                tip = next;
+            }
+
+            let baseline = replay_deliveries(&blocks, Delay::None, Current);
+            let paused = replay_deliveries(&blocks, LocalReadPause, Current);
+            let control = replay_deliveries(&blocks, Delay::None, ExcludeConfirmedPause);
+            let adjusted = replay_deliveries(&blocks, LocalReadPause, ExcludeConfirmedPause);
+            let late = replay_deliveries(&blocks, PeerDelivery, Current);
+            let adjusted_late = replay_deliveries(&blocks, PeerDelivery, ExcludeConfirmedPause);
+            assert_eq!(baseline, control);
+            assert_eq!(baseline, adjusted);
+            assert_eq!(paused, late);
+            assert_eq!(late, adjusted_late);
+            for peer in [OWNER, ALTERNATE] {
+                assert!(late.rates[peer] > 0 && late.rates[peer] < baseline.rates[peer]);
+                assert!(late.depth[peer] < baseline.depth[peer]);
+            }
+            assert_eq!(baseline.queue, [ALTERNATE, OWNER]);
+            assert_eq!(late.queue, [OWNER, ALTERNATE]);
+            assert_eq!(late.final_tip, baseline.final_tip);
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn production_window_samples_model_horizon_and_combined_count_limit() {
+            let budget = super::super::default_sync_budget(Network::Regtest);
+            let limit = budget.max_received_blocks;
+            assert_eq!(limit, 4096);
+            assert_eq!(budget.max_pending_blocks, 256);
+            let mut script = DownloadScript::new(budget);
+            let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+            let (mut tip, front_body) = script.append(&genesis, 0);
+            let front_hash = tip.hash;
+            let mut hashes = vec![front_hash];
+            let mut tail = Vec::with_capacity(limit - 1);
+            for _ in 1..limit {
+                let (next, body) = script.append(&tip, 0);
+                hashes.push(next.hash);
+                tail.push(body);
+                tip = next;
+            }
+            let (tip, overflow) = script.append(&tip, 0);
+            script.request(OWNER, &tip, 1, 1);
+            let owner = script.peers[OWNER].source;
+            assert_eq!(script.window.pending_owner(&front_hash), Some(owner));
+            let mut samples = Vec::new();
+            let mut bodies = tail.into_iter();
+            for batch in hashes[1..].chunks(budget.max_pending_blocks - 1) {
+                let before = script.stager.received_len();
+                script.request(ALTERNATE, &tip, 1, tip.height);
+                assert_eq!(script.window.pending_len(), batch.len() + 1);
+                script.assert_window_bounds();
+                let pending = batch.len() + 1;
+                for (index, body) in bodies.by_ref().take(batch.len()).enumerate() {
+                    script.deliver(ALTERNATE, body, front_hash);
+                    let staged = script.stager.received_len();
+                    assert_eq!(staged, before + index + 1);
+                    assert_eq!(script.window.pending_len(), pending - index - 1);
+                    script.assert_window_bounds();
+                    if matches!(staged, 1023..=1025) || staged == limit - 1 {
+                        assert_eq!(script.window.pending_owner(&front_hash), Some(owner));
+                        assert_eq!(
+                            script.window.has_request_capacity(&script.stager),
+                            staged < limit - 1
+                        );
+                        samples.push(staged);
+                        script.report_window("D11 delayed front");
+                    }
+                }
+            }
+            assert_eq!(samples, [1023, 1024, 1025, limit - 1]);
+            assert_eq!(script.window.pending_len(), 1);
+            assert_eq!(
+                script.stager.received_len() + script.window.pending_len(),
+                limit
+            );
+            assert!(matches!(
+                script.try_deliver_deferred(ALTERNATE, overflow.clone(), front_hash),
+                StagedBlock::DroppedForRetry { hash } if hash == tip.hash
+            ));
+            script.deliver(OWNER, front_body, front_hash);
+            assert_eq!(script.window.pending_len(), 0);
+            assert_eq!(script.stager.received_len(), limit);
+            assert!(!script.window.has_request_capacity(&script.stager));
+            script.report_window("D11 front delivered");
+            assert!(script.stager.retire_applied(&front_hash));
+            script.request(ALTERNATE, &tip, 2, tip.height);
+            assert_eq!(
+                script.window.pending_owner(&tip.hash),
+                Some(script.peers[ALTERNATE].source)
+            );
+            script.assert_window_bounds();
+            script.deliver(ALTERNATE, overflow, hashes[1]);
+            assert_eq!(script.stager.received_len(), limit);
+            script.assert_window_bounds();
+            for hash in &hashes[1..] {
+                assert!(script.stager.retire_applied(hash));
+            }
+            assert!(script.stager.retire_applied(&tip.hash));
+            assert_eq!(script.window.pending_len(), 0);
+            assert_eq!(script.window.pending_bytes(), 0);
+            assert_eq!(script.stager.received_len(), 0);
+            assert_eq!(script.stager.retained_attributed_bytes(), 0);
+            script.report_window("D11 drained");
+        }
+
+        // SYNC-03, SYNC-04
+        #[test]
+        fn production_count_window_hits_byte_ceiling_with_large_blocks() {
+            let production = super::super::default_sync_budget(Network::Regtest);
+            let estimate = super::super::PENDING_BLOCK_BYTE_ESTIMATE;
+            assert_eq!(estimate, 2 * 1024 * 1024);
+            for (budget, pinned, reservation) in [
+                (production, production.max_pending_blocks - 1, estimate),
+                (production.with_byte_ceiling(estimate), 1, 256 * 1024),
+            ] {
+                let mut script = DownloadScript::new(budget);
+                script.window.ewma_block_bytes = reservation;
+                let genesis = script.record_header(None, Network::Regtest.genesis_block().header);
+                let (mut tip, front_body) = script.append(&genesis, 0);
+                let front_hash = tip.hash;
+                for _ in 1..pinned {
+                    (tip, _) = script.append(&tip, 0);
+                }
+                script.request(OWNER, &tip, 1, tip.height);
+                assert_eq!(script.window.pending_len(), pinned);
+                assert_eq!(script.window.pending_bytes(), pinned * reservation);
+                assert!(script.window.has_request_capacity(&script.stager));
+                script.assert_window_bounds();
+
+                let mut rejected = false;
+                for _ in 0..8 {
+                    let (next, body) = script.append_padded(&tip, 384 * 1024);
+                    tip = next;
+                    let image = BlockImage::from_local(body.clone());
+                    let wire = image.bytes().len();
+                    let retained = wire + image.retained_heap_bytes();
+                    let reserved = script.window.pending_bytes();
+                    let exceeds_bytes = reserved + script.stager.received_bytes() + wire
+                        > budget.max_received_bytes
+                        || reserved + script.stager.retained_attributed_bytes() + retained
+                            > budget.max_retained_bytes;
+                    let staged = script.try_deliver_deferred(ALTERNATE, body, front_hash);
+                    script.assert_window_bounds();
+                    assert_eq!(script.window.pending_len(), pinned);
+                    if exceeds_bytes {
+                        assert!(
+                            matches!(staged, StagedBlock::DroppedForRetry { hash } if hash == tip.hash)
+                        );
+                        rejected = true;
+                        break;
+                    }
+                    assert!(
+                        matches!(staged, StagedBlock::Memory { dropped, .. } if dropped.is_empty())
+                    );
+                }
+                assert!(rejected, "large bodies did not reach the byte ceiling");
+                assert!(script.stager.received_len() > 0);
+                assert!(script.stager.received_len() + pinned < 1023);
+                assert_eq!(
+                    script.window.pending_owner(&front_hash),
+                    Some(script.peers[OWNER].source)
+                );
+                script.report_window("D11 large body rejected");
+                script.deliver(OWNER, front_body, front_hash);
+                assert!(script.stager.contains(&front_hash));
+                script.assert_window_bounds();
+            }
+        }
+
         // SYNC-03
         #[test]
         fn staged_bodies_and_pinned_requests_fit_count_and_byte_budgets() {
