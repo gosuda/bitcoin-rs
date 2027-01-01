@@ -60,11 +60,19 @@ impl ShutdownHandler {
         Ok(handler)
     }
 
-    pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
+    pub(crate) fn request_shutdown(&mut self) {
         for id in self.registrations.drain(..) {
             signal_hook::low_level::unregister(id);
         }
         let _receiver_gone = self.stop.try_send(());
+    }
+
+    pub(crate) fn close_and_join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
+        self.request_shutdown();
+        self.join(deadline)
+    }
+
+    pub(crate) fn join(&mut self, deadline: std::time::Instant) -> Result<(), RunError> {
         if let Some(thread) = self.thread.take() {
             #[cfg(test)]
             testing::note_closed();
@@ -86,7 +94,9 @@ impl ShutdownHandler {
 
 impl Drop for ShutdownHandler {
     fn drop(&mut self) {
-        let _ = self.close_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET);
+        if self.thread.is_some() {
+            let _ = self.close_and_join(std::time::Instant::now() + DROP_JOIN_BUDGET);
+        }
     }
 }
 
@@ -177,8 +187,9 @@ mod tests {
     fn close_joins_once_and_allows_reinstallation() -> TestResult<()> {
         for _ in 0..2 {
             let mut handler = super::ShutdownHandler::install(|| {})?;
-            handler
-                .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+            handler.request_shutdown();
+            assert!(handler.registrations.is_empty());
+            handler.join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
             handler
                 .close_and_join(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
             assert!(handler.thread.is_none());

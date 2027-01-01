@@ -111,7 +111,7 @@ When the pool service is compiled and configured, `PoolService::prepare` opens t
 
 `NodeServices::teardown` (`lifecycle.rs`) calls `state.request_shutdown()` and `p2p().shutdown()` and requests pool cancellation. It stops the embedding worker, joins the event loop and chain writer, and drains snapshot requests. It then stops the pool and prune worker. Once chain writes have stopped, it shuts down the derived index.
 
-The next deadline covers the RPC listeners, metrics, readiness sampler, P2P workers, transaction ingress, package claims, relay and block announcements, then bootstrap, maintenance, the shutdown forwarder, and signal handling. Teardown keeps the first error while it continues cleanup.
+The same five-second deadline also covers the RPC listeners, metrics, readiness sampler, P2P workers, transaction ingress, package claims, relay and block announcements, then bootstrap, maintenance, the shutdown forwarder, and signal handling. Teardown keeps the first error while it continues cleanup.
 
 A clean checkpoint requires `CleanShutdown`, a settled chain, no earlier error, and no recovery closure. Once commit producers have stopped, a clean shutdown saves the current fee-estimator history regardless of `persist_mempool`; a startup abort leaves any existing fee-estimator history file unchanged and creates none when none exists. With persistence enabled, an error-free clean shutdown outside recovery also gives the mempool snapshot worker a ten-second staging budget.
 

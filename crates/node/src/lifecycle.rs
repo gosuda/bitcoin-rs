@@ -390,6 +390,8 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static TEARDOWN_DEADLINES: std::cell::RefCell<Vec<std::time::Instant>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -403,6 +405,19 @@ const fn mark_bootstrap_drain_reached() {}
 #[cfg(test)]
 fn bootstrap_drain_was_reached() -> bool {
     BOOTSTRAP_DRAIN_REACHED.with(std::cell::Cell::take)
+}
+
+#[cfg(test)]
+fn record_teardown_deadline(deadline: std::time::Instant) {
+    TEARDOWN_DEADLINES.with(|slot| slot.borrow_mut().push(deadline));
+}
+
+#[cfg(not(test))]
+const fn record_teardown_deadline(_deadline: std::time::Instant) {}
+
+#[cfg(test)]
+fn take_teardown_deadlines() -> Vec<std::time::Instant> {
+    TEARDOWN_DEADLINES.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -661,7 +676,13 @@ impl NodeServices {
         }
         self.teardown_started = true;
         let teardown_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
-        let mut first_error = None;
+        let mut first_error = TeardownErrors::default();
+        if let Some(handler) = &mut self.signal_handler {
+            handler.request_shutdown();
+        }
+        if let Some((_, stop)) = &self.shutdown_forwarder {
+            stop.trigger();
+        }
         if let Some(state) = state.as_ref() {
             state.request_shutdown();
             state.p2p().shutdown();
@@ -675,7 +696,7 @@ impl NodeServices {
         if let Some(mut pool) = self.pool.take() {
             if producers_quiescent {
                 if let Err(error) = pool.shutdown(teardown_deadline) {
-                    set_first_error(&mut first_error, error);
+                    first_error.record("pool", error);
                 }
             } else {
                 pool.terminate_on_producer_timeout();
@@ -685,11 +706,11 @@ impl NodeServices {
             match state.shutdown_prune_worker(teardown_deadline) {
                 Ok(()) => true,
                 Err(crate::state::PruneWorkerError::Panicked) => {
-                    set_first_error(&mut first_error, RunError::PruneWorkerPanicked);
+                    record_teardown_error(&mut first_error, RunError::PruneWorkerPanicked);
                     true
                 }
                 Err(crate::state::PruneWorkerError::JoinTimeout) => {
-                    set_first_error(
+                    record_teardown_error(
                         &mut first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "automatic prune worker",
@@ -711,15 +732,14 @@ impl NodeServices {
                 if let Err(error) = state.bounded_index_shutdown(
                     teardown_deadline.saturating_duration_since(std::time::Instant::now()),
                 ) {
-                    set_first_error(&mut first_error, error.into());
+                    record_teardown_error(&mut first_error, error.into());
                 }
             }
             &*state
         });
         shutdown::mark_shutdown_stage();
-        let join_deadline = std::time::Instant::now() + DRAIN_DEADLINE;
-        self.join_core_services(state, &mut first_error, join_deadline);
-        self.join_bootstrap_and_signal_workers(state, &mut first_error, join_deadline);
+        self.join_core_services(state, &mut first_error, teardown_deadline);
+        self.join_bootstrap_and_signal_workers(state, &mut first_error, teardown_deadline);
         if chain_quiescent && let Some(state) = state {
             state.chainstate().settle_consensus_quarantine_at_shutdown();
         }
@@ -740,11 +760,24 @@ impl NodeServices {
         {
             let history = state.mempool_reader().read().estimator_history();
             bitcoin_rs_mempool::fee_history::save(state.data_dir(), &history);
-            if state.config().persist_mempool && first_error.is_none() && !closed_for_recovery {
+            if state.config().persist_mempool && first_error.first.is_none() && !closed_for_recovery
+            {
                 save_mempool_snapshot(state);
             }
         }
-        if let Some(error) = first_error {
+        let recovery_behind_first = closed_for_recovery && first_error.first.is_some();
+        if !first_error.secondary.is_empty()
+            || first_error.dropped_secondary != 0
+            || recovery_behind_first
+        {
+            log::error!(
+                "teardown completed with additional failure context; the first error is returned; secondary_errors={:?}, dropped_secondary_errors={}, closed_for_recovery={}",
+                first_error.secondary,
+                first_error.dropped_secondary,
+                closed_for_recovery
+            );
+        }
+        if let Some(error) = first_error.first {
             return Err(error);
         }
         if closed_for_recovery {
@@ -756,14 +789,15 @@ impl NodeServices {
 
     fn join_commit_producers(
         &mut self,
-        first_error: &mut Option<RunError>,
+        first_error: &mut TeardownErrors,
         deadline: std::time::Instant,
     ) -> bool {
+        record_teardown_deadline(deadline);
         let mut quiescent = true;
         if let Some(worker) = self.embedding.take() {
             match worker.stop(deadline) {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => set_first_error(
+                Ok(Err(_)) => record_teardown_error(
                     first_error,
                     RunError::Node(crate::embed::NodeError::Shutdown(
                         "embedded request worker panicked".into(),
@@ -771,7 +805,7 @@ impl NodeServices {
                 ),
                 Err(_) => {
                     quiescent = false;
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "embedded requests",
@@ -784,11 +818,11 @@ impl NodeServices {
             match join_with_deadline(handle, deadline, "event loop") {
                 JoinOutcome::Joined(Ok(())) => {}
                 JoinOutcome::Joined(Err(_)) => {
-                    set_first_error(first_error, RunError::EventLoopPanicked);
+                    record_teardown_error(first_error, RunError::EventLoopPanicked);
                 }
                 JoinOutcome::TimedOut => {
                     quiescent = false;
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "event loop",
@@ -802,11 +836,11 @@ impl NodeServices {
                 JoinOutcome::Joined(Ok(())) => {}
                 JoinOutcome::Joined(Err(_)) => {
                     log::error!("chain writer panicked");
-                    set_first_error(first_error, RunError::ClosedForRecovery);
+                    record_teardown_error(first_error, RunError::ClosedForRecovery);
                 }
                 JoinOutcome::TimedOut => {
                     quiescent = false;
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "chain writer",
@@ -819,7 +853,7 @@ impl NodeServices {
             && !control.drain(deadline)
         {
             quiescent = false;
-            set_first_error(
+            record_teardown_error(
                 first_error,
                 RunError::ShutdownJoinTimeout {
                     worker: "mempool snapshot RPC",
@@ -832,9 +866,10 @@ impl NodeServices {
     fn join_core_services(
         &mut self,
         state: Option<&NodeState>,
-        first_error: &mut Option<RunError>,
+        first_error: &mut TeardownErrors,
         deadline: std::time::Instant,
     ) {
+        record_teardown_deadline(deadline);
         for (index, handle) in self.rpc_threads.drain(..).enumerate() {
             match join_with_deadline(handle, deadline, "rpc listener") {
                 JoinOutcome::Joined(Ok(Ok(()))) => tracing::info!("rpc listener exited cleanly"),
@@ -845,14 +880,14 @@ impl NodeServices {
                 }
                 JoinOutcome::Joined(Ok(Err(error))) => {
                     tracing::warn!(%error, "rpc listener exited with i/o error");
-                    set_first_error(first_error, error.into());
+                    first_error.record("rpc listener", error.into());
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("rpc listener panicked");
-                    set_first_error(first_error, RunError::RpcListenerPanicked);
+                    record_teardown_error(first_error, RunError::RpcListenerPanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "rpc listener",
@@ -864,17 +899,17 @@ impl NodeServices {
         if let Some(mut metrics) = self.metrics.take()
             && let Err(error) = metrics.stop_and_join(deadline)
         {
-            set_first_error(first_error, error);
+            record_teardown_error(first_error, error);
         }
         if let Some(handle) = self.readiness_sampler.take() {
             match join_with_deadline(handle, deadline, "readiness sampler") {
                 JoinOutcome::Joined(Ok(())) => {}
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("readiness sampler panicked");
-                    set_first_error(first_error, RunError::ReadinessSamplerPanicked);
+                    record_teardown_error(first_error, RunError::ReadinessSamplerPanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "readiness sampler",
@@ -885,7 +920,7 @@ impl NodeServices {
         }
         if let Some(state) = state {
             if let Err(error) = state.p2p().join_core_workers(deadline) {
-                set_first_error(first_error, error.into());
+                record_teardown_error(first_error, error.into());
             }
         }
         if let Some(handle) = self.tx_ingress.take() {
@@ -895,10 +930,10 @@ impl NodeServices {
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("tx ingress consumer panicked");
-                    set_first_error(first_error, RunError::TxIngressPanicked);
+                    record_teardown_error(first_error, RunError::TxIngressPanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "tx ingress consumer",
@@ -924,10 +959,10 @@ impl NodeServices {
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("tx relay worker panicked");
-                    set_first_error(first_error, RunError::TxRelayPanicked);
+                    record_teardown_error(first_error, RunError::TxRelayPanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "tx relay worker",
@@ -943,10 +978,10 @@ impl NodeServices {
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("block announce worker panicked");
-                    set_first_error(first_error, RunError::BlockAnnouncePanicked);
+                    record_teardown_error(first_error, RunError::BlockAnnouncePanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "block announce worker",
@@ -960,12 +995,13 @@ impl NodeServices {
     fn join_bootstrap_and_signal_workers(
         &mut self,
         state: Option<&NodeState>,
-        first_error: &mut Option<RunError>,
+        first_error: &mut TeardownErrors,
         deadline: std::time::Instant,
     ) {
+        record_teardown_deadline(deadline);
         if let Some(state) = state {
             if let Err(error) = state.p2p().join_bootstrap_worker(deadline) {
-                set_first_error(first_error, error.into());
+                record_teardown_error(first_error, error.into());
             }
             mark_bootstrap_drain_reached();
         }
@@ -976,10 +1012,10 @@ impl NodeServices {
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("chainstate maintenance worker panicked");
-                    set_first_error(first_error, RunError::MaintenanceWorkerPanicked);
+                    record_teardown_error(first_error, RunError::MaintenanceWorkerPanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "chainstate maintenance worker",
@@ -988,18 +1024,17 @@ impl NodeServices {
                 }
             }
         }
-        if let Some((handle, stop)) = self.shutdown_forwarder.take() {
-            stop.trigger();
+        if let Some((handle, _)) = self.shutdown_forwarder.take() {
             match join_with_deadline(handle, deadline, "shutdown forwarder") {
                 JoinOutcome::Joined(Ok(())) => {
                     tracing::info!("shutdown forwarder exited cleanly");
                 }
                 JoinOutcome::Joined(Err(_)) => {
                     tracing::error!("shutdown forwarder panicked");
-                    set_first_error(first_error, RunError::ShutdownForwarderPanicked);
+                    record_teardown_error(first_error, RunError::ShutdownForwarderPanicked);
                 }
                 JoinOutcome::TimedOut => {
-                    set_first_error(
+                    record_teardown_error(
                         first_error,
                         RunError::ShutdownJoinTimeout {
                             worker: "shutdown forwarder",
@@ -1009,9 +1044,9 @@ impl NodeServices {
             }
         }
         if let Some(mut handler) = self.signal_handler.take() {
-            if let Err(error) = handler.close_and_join(deadline) {
+            if let Err(error) = handler.join(deadline) {
                 tracing::error!(%error, "signal forwarding thread did not shut down cleanly");
-                set_first_error(first_error, error);
+                record_teardown_error(first_error, error);
             }
         }
         drop(self.external_shutdown_hook.take());
@@ -1064,9 +1099,10 @@ fn publish_clean_checkpoint_if_eligible(
     state: Option<&NodeState>,
     mode: TeardownMode,
     closed_for_recovery: bool,
-    first_error: &mut Option<RunError>,
+    first_error: &mut TeardownErrors,
 ) {
-    if let (Some(state), TeardownMode::CleanShutdown, None) = (state, mode, first_error.as_ref())
+    if let (Some(state), TeardownMode::CleanShutdown) = (state, mode)
+        && first_error.first.is_none()
         && !closed_for_recovery
     {
         #[cfg(test)]
@@ -1081,12 +1117,12 @@ fn publish_clean_checkpoint_if_eligible(
             }
             Err(error) => {
                 tracing::error!(%error, "clean checkpoint publication failed");
-                set_first_error(first_error, error.into());
+                record_teardown_error(first_error, error.into());
             }
         }
         return;
     }
-    let reason = if first_error.is_some() {
+    let reason = if first_error.first.is_some() {
         "an earlier shutdown error"
     } else if closed_for_recovery {
         "a chainstate closed for recovery"
@@ -1096,9 +1132,54 @@ fn publish_clean_checkpoint_if_eligible(
     tracing::info!("clean checkpoint publication skipped: {reason}");
 }
 
-fn set_first_error(slot: &mut Option<RunError>, error: RunError) {
-    if slot.is_none() {
-        *slot = Some(error);
+const MAX_SECONDARY_TEARDOWN_ERRORS: usize = 8;
+
+#[derive(Default)]
+struct TeardownErrors {
+    first: Option<RunError>,
+    secondary: Vec<&'static str>,
+    dropped_secondary: usize,
+}
+
+fn teardown_stage(error: &RunError) -> &'static str {
+    match error {
+        RunError::ShutdownJoinTimeout { worker } => worker,
+        RunError::EventLoopPanicked => "event loop",
+        RunError::ClosedForRecovery => "closed for recovery",
+        RunError::MetricsScrapeThreadPanicked => "metrics",
+        RunError::RpcListenerPanicked => "rpc listener",
+        RunError::ReadinessSamplerPanicked => "readiness sampler",
+        RunError::TxIngressPanicked => "tx ingress consumer",
+        RunError::TxRelayPanicked => "tx relay worker",
+        RunError::BlockAnnouncePanicked => "block announce worker",
+        RunError::MaintenanceWorkerPanicked => "chainstate maintenance worker",
+        RunError::PruneWorkerPanicked => "automatic prune worker",
+        RunError::ShutdownForwarderPanicked => "shutdown forwarder",
+        RunError::SignalForwardingPanicked => "signal handler",
+        RunError::Node(_) => "embedded requests",
+        RunError::Checkpoint(_) => "checkpoint",
+        RunError::IndexWorker(_) => "index worker",
+        RunError::P2pJoin(bitcoin_rs_p2p::P2pJoinError::JoinTimeout { worker }) => worker,
+        RunError::P2pJoin(bitcoin_rs_p2p::P2pJoinError::BootstrapPanic) => "p2p bootstrap worker",
+        RunError::P2pJoin(bitcoin_rs_p2p::P2pJoinError::OutboundPanic) => "p2p outbound drain",
+        RunError::P2pJoin(_) => "p2p listener",
+        _ => "teardown",
+    }
+}
+
+fn record_teardown_error(slot: &mut TeardownErrors, error: RunError) {
+    slot.record(teardown_stage(&error), error);
+}
+
+impl TeardownErrors {
+    fn record(&mut self, stage: &'static str, error: RunError) {
+        if self.first.is_none() {
+            self.first = Some(error);
+        } else if self.secondary.len() < MAX_SECONDARY_TEARDOWN_ERRORS {
+            self.secondary.push(stage);
+        } else {
+            self.dropped_secondary += 1;
+        }
     }
 }
 
@@ -1719,6 +1800,79 @@ mod tests {
         config.p2p.listen.clear();
         config.observability.metrics_bind = None;
         config
+    }
+
+    const TEARDOWN_LOG_CHILD_ENV: &str = "BITCOIN_RS_TEARDOWN_LOG_CHILD";
+    const TEARDOWN_LOG_CHILD_MARKER: &str = "teardown-log-child-ran";
+
+    std::thread_local! {
+        static CAPTURED_ERROR_LOGS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct TeardownErrorCapture;
+
+    impl log::Log for TeardownErrorCapture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() == log::Level::Error
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Error {
+                let message = format!("{}", record.args());
+                if message.starts_with("teardown completed with additional failure context") {
+                    CAPTURED_ERROR_LOGS.with(|slot| {
+                        slot.borrow_mut().push(message);
+                    });
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_teardown_error_capture() -> Result<(), TestError> {
+        log::set_logger(&TeardownErrorCapture).map_err(|error| {
+            TestError::Message(format!(
+                "teardown log child must own logger installation: {error}"
+            ))
+        })?;
+        log::set_max_level(log::LevelFilter::Error);
+        Ok(())
+    }
+
+    fn take_teardown_summary_records() -> Vec<String> {
+        CAPTURED_ERROR_LOGS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+    }
+
+    fn enter_teardown_log_child(test_name: &str) -> Result<bool, TestError> {
+        if std::env::var_os(TEARDOWN_LOG_CHILD_ENV).is_some() {
+            println!("{TEARDOWN_LOG_CHILD_MARKER}");
+            install_teardown_error_capture()?;
+            let _ = take_teardown_summary_records();
+            return Ok(true);
+        }
+        let full = format!("{}::{test_name}", module_path!());
+        let (_, exact) = full.split_once("::").ok_or_else(|| {
+            TestError::Message(format!("test module path must contain ::: {full}"))
+        })?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", exact])
+            .arg("--nocapture")
+            .env(TEARDOWN_LOG_CHILD_ENV, "1")
+            .output()?;
+        let status = output.status;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            status.success(),
+            "teardown log child {test_name} failed with {status}: {stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains(TEARDOWN_LOG_CHILD_MARKER),
+            "teardown log child {test_name} did not run: {stdout}{stderr}"
+        );
+        Ok(false)
     }
 
     // BUD-04
@@ -3562,6 +3716,247 @@ mod tests {
         Ok(())
     }
 
+    // EMB-09
+    #[test]
+    fn overdue_rpc_connection_allows_clean_shutdown_with_live_forwarder() -> Result<(), TestError> {
+        struct HeldLogging {
+            entered: crossbeam_channel::Sender<()>,
+            release: crossbeam_channel::Receiver<()>,
+        }
+
+        impl LoggingControl for HeldLogging {
+            fn logging(
+                &self,
+                _include: &[&str],
+                _exclude: &[&str],
+            ) -> Result<
+                std::collections::BTreeMap<&'static str, bool>,
+                bitcoin_rs_wire::context::LoggingError,
+            > {
+                use bitcoin_rs_wire::context::LoggingError;
+
+                self.entered
+                    .try_send(())
+                    .map_err(|_| LoggingError::Unavailable)?;
+                self.release
+                    .recv_timeout(WITNESS_BOUND)
+                    .map_err(|_| LoggingError::Unavailable)?;
+                Ok(std::collections::BTreeMap::new())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path());
+        config.persist_mempool = true;
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        let (entered_tx, entered_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(0);
+        let node = start_node_with_logging(
+            config,
+            RuntimeInputs::default().with_shutdown(shutdown_rx),
+            false,
+            Some(Arc::new(HeldLogging {
+                entered: entered_tx,
+                release: release_rx,
+            })),
+        )?;
+        let services = node
+            .services
+            .as_ref()
+            .ok_or(TestError::Missing("node services"))?;
+        let stop = services
+            .shutdown_forwarder
+            .as_ref()
+            .ok_or(TestError::Missing("shutdown forwarder"))?
+            .1
+            .reader();
+        let address = services
+            .rpc_address(RpcSurface::Shared)
+            .ok_or(TestError::Missing("RPC listener"))?;
+        let mut socket = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT)?;
+        socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"logging","params":[]}"#;
+        write_authenticated_head(&mut socket, body.len())?;
+        socket.write_all(body.as_bytes())?;
+        entered_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("RPC did not enter the logging control"))?;
+
+        inject_before_index_shutdown(move || {
+            assert!(
+                stop.is_triggered(),
+                "forwarder still active after producer joins"
+            );
+        });
+        let result = node.shutdown_blocking();
+        release_tx
+            .send_timeout((), SOCKET_TIMEOUT)
+            .map_err(|_| TestError::ExpectationFailed("RPC connection did not outlive shutdown"))?;
+        result?;
+        assert!(matches!(
+            shutdown_tx.try_send(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(()))
+        ));
+        assert!(
+            dir.path()
+                .join("chainstate-checkpoints")
+                .join("CURRENT")
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join(bitcoin_rs_mempool::snapshot::FILE_NAME)
+                .is_file()
+        );
+        let _ = read_response(&mut socket)?;
+        Ok(())
+    }
+
+    // EMB-09
+    #[test]
+    fn producer_and_core_joins_share_one_absolute_teardown_deadline() -> Result<(), TestError> {
+        if !enter_teardown_log_child(
+            "producer_and_core_joins_share_one_absolute_teardown_deadline",
+        )? {
+            return Ok(());
+        }
+        let _ = take_teardown_deadlines();
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-shared-deadline"));
+        let mut state = NodeState::open(config, None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let (event_release_tx, event_release_rx) = mpsc::channel::<()>();
+        let (event_exited_tx, event_exited_rx) = mpsc::channel::<()>();
+        let event_loop = std::thread::Builder::new()
+            .name("bitcoin-rs-event-loop".to_owned())
+            .spawn(move || {
+                let _ = event_release_rx.recv();
+                let _ = event_exited_tx.send(());
+            })?;
+        let (core_release_tx, core_release_rx) = mpsc::channel::<()>();
+        let (core_exited_tx, core_exited_rx) = mpsc::channel::<()>();
+        let core_worker = std::thread::Builder::new()
+            .name("bitcoin-rs-tx-ingress".to_owned())
+            .spawn(move || {
+                let _ = core_release_rx.recv();
+                let _ = core_exited_tx.send(());
+            })?;
+        let mut services = NodeServices::default();
+        services.event_loop = Some(event_loop);
+        services.tx_ingress = Some(core_worker);
+        let started = std::time::Instant::now();
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        let elapsed = started.elapsed();
+        let deadlines = take_teardown_deadlines();
+        let _ = event_release_tx.send(());
+        let _ = core_release_tx.send(());
+        assert!(
+            matches!(
+                result,
+                Err(RunError::ShutdownJoinTimeout {
+                    worker: "event loop"
+                })
+            ),
+            "the first (producer) timeout must survive: {result:?}"
+        );
+        assert_eq!(
+            deadlines.len(),
+            3,
+            "producer, core and bootstrap joins: {deadlines:?}"
+        );
+        assert!(
+            deadlines.windows(2).all(|pair| pair[0] == pair[1]),
+            "producer, core and bootstrap joins must share one absolute deadline: {deadlines:?}"
+        );
+        assert!(
+            elapsed < DRAIN_DEADLINE + Duration::from_secs(2),
+            "two stalled groups took {elapsed:?}; a fresh deadline was taken inside a join group"
+        );
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert!(
+            records[0].contains("\"tx ingress consumer\""),
+            "core join timeout missing from record: {records:?}"
+        );
+        assert!(
+            records[0].contains("dropped_secondary_errors=0, closed_for_recovery=false"),
+            "record: {records:?}"
+        );
+        assert_eq!(std::fs::read(&current)?, previous);
+        event_exited_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("producer worker never exited"))?;
+        core_exited_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("core worker never exited"))?;
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn quiescent_producer_and_core_joins_publish_checkpoint() -> Result<(), TestError> {
+        if !enter_teardown_log_child("quiescent_producer_and_core_joins_publish_checkpoint")? {
+            return Ok(());
+        }
+        let _ = take_teardown_deadlines();
+        let temp = tempfile::tempdir()?;
+        let config = isolated_config(&temp.path().join("node-quiescent-deadline"));
+        let mut state = NodeState::open(config, None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let genesis = bitcoin_rs_consensus::primitives::Network::Regtest.genesis_block();
+        let child = BlockImage::from_local(
+            bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at(
+                genesis.block_hash(),
+                1,
+            )?,
+        );
+        state.apply_block(&child)?;
+        let (event_release_tx, event_release_rx) = mpsc::channel::<()>();
+        let (event_exited_tx, event_exited_rx) = mpsc::channel::<()>();
+        let event_loop = std::thread::Builder::new()
+            .name("bitcoin-rs-event-loop".to_owned())
+            .spawn(move || {
+                let _ = event_release_rx.recv();
+                let _ = event_exited_tx.send(());
+            })?;
+        let (core_release_tx, core_release_rx) = mpsc::channel::<()>();
+        let (core_exited_tx, core_exited_rx) = mpsc::channel::<()>();
+        let core_worker = std::thread::Builder::new()
+            .name("bitcoin-rs-tx-ingress".to_owned())
+            .spawn(move || {
+                let _ = core_release_rx.recv();
+                let _ = core_exited_tx.send(());
+            })?;
+        let mut services = NodeServices::default();
+        services.event_loop = Some(event_loop);
+        services.tx_ingress = Some(core_worker);
+        let _ = event_release_tx.send(());
+        let _ = core_release_tx.send(());
+        services.teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
+        let records = take_teardown_summary_records();
+        assert!(records.is_empty(), "records: {records:?}");
+        let deadlines = take_teardown_deadlines();
+        assert_eq!(
+            deadlines.len(),
+            3,
+            "producer, core and bootstrap joins: {deadlines:?}"
+        );
+        assert!(
+            deadlines.windows(2).all(|pair| pair[0] == pair[1]),
+            "producer, core and bootstrap joins must share one absolute deadline: {deadlines:?}"
+        );
+        assert_ne!(std::fs::read(&current)?, previous);
+        event_exited_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("producer worker never exited"))?;
+        core_exited_rx
+            .recv_timeout(WITNESS_BOUND)
+            .map_err(|_| TestError::Timeout("core worker never exited"))?;
+        Ok(())
+    }
+
+    // EMB-01
     #[test]
     fn teardown_chain_writer_panic_requires_recovery_and_preserves_checkpoint()
     -> Result<(), TestError> {
@@ -3774,6 +4169,7 @@ mod tests {
         Ok(())
     }
 
+    // EMB-01
     #[test]
     fn teardown_metrics_panic_reports_failure_and_preserves_checkpoint() -> Result<(), TestError> {
         let temp = tempfile::tempdir()?;
@@ -3801,6 +4197,164 @@ mod tests {
         services.teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
         assert_eq!(shutdown::take_shutdown_stages_reached(), 0);
         assert_eq!(std::fs::read(current)?, previous);
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn teardown_summary_retains_metrics_and_recovery_behind_event_loop_error()
+    -> Result<(), TestError> {
+        if !enter_teardown_log_child(
+            "teardown_summary_retains_metrics_and_recovery_behind_event_loop_error",
+        )? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(isolated_config(temp.path()), None)?;
+        let (current, previous) = seed_checkpoint(&state)?;
+        let chain = state.chainstate();
+        let (wake, worker) =
+            chain.spawn_network_writer(|| panic!("injected chain writer panic"))?;
+        let mut services = NodeServices::default();
+        services.chain_writer = Some(worker);
+        wake.send(())
+            .map_err(|_| TestError::Missing("chain writer wake receiver"))?;
+        drop(wake);
+        assert_eq!(
+            chain.shutdown_reader().closed().recv_timeout(WITNESS_BOUND),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        assert!(chain.is_closed_for_recovery());
+        services.event_loop = Some(
+            std::thread::Builder::new()
+                .name("bitcoin-rs-event-loop".to_owned())
+                .spawn(|| panic!("injected event loop panic"))?,
+        );
+        let metrics_worker = std::thread::Builder::new()
+            .name("bitcoin-rs-metrics".to_owned())
+            .spawn(|| panic!("injected metrics panic"))?;
+        services.metrics = Some(crate::metrics::MetricsServer::with_worker_for_test(
+            metrics_worker,
+        ));
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        assert!(
+            matches!(result, Err(RunError::EventLoopPanicked)),
+            "{result:?}"
+        );
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert!(
+            records[0].contains("secondary_errors=[\"closed for recovery\", \"metrics\"]"),
+            "record: {records:?}"
+        );
+        assert!(
+            records[0].contains("dropped_secondary_errors=0, closed_for_recovery=true"),
+            "record: {records:?}"
+        );
+        assert_eq!(std::fs::read(&current)?, previous);
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn teardown_summary_bounds_secondary_failures() -> Result<(), TestError> {
+        if !enter_teardown_log_child("teardown_summary_bounds_secondary_failures")? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(isolated_config(temp.path()), None)?;
+        let mut services = NodeServices::default();
+        services.event_loop = Some(
+            std::thread::Builder::new()
+                .name("bitcoin-rs-event-loop".to_owned())
+                .spawn(|| panic!("injected event loop panic"))?,
+        );
+        services.rpc_threads = (0..12)
+            .map(|_| {
+                std::thread::spawn(|| -> std::io::Result<()> {
+                    panic!("injected rpc listener panic")
+                })
+            })
+            .collect();
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        assert!(
+            matches!(result, Err(RunError::EventLoopPanicked)),
+            "{result:?}"
+        );
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        assert_eq!(
+            records[0].matches("\"rpc listener\"").count(),
+            MAX_SECONDARY_TEARDOWN_ERRORS,
+            "record: {}",
+            records[0]
+        );
+        assert!(
+            records[0].contains("dropped_secondary_errors=4"),
+            "record: {}",
+            records[0]
+        );
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn teardown_summary_names_rpc_io_and_pool_failures() -> Result<(), TestError> {
+        if !enter_teardown_log_child("teardown_summary_names_rpc_io_and_pool_failures")? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("node");
+        #[cfg(feature = "pool")]
+        let config = pool_startup_shutdown::pooled_config(
+            &data_dir,
+            &std::net::TcpListener::bind("127.0.0.1:0")?,
+        )?;
+        #[cfg(not(feature = "pool"))]
+        let config = isolated_config(&data_dir);
+        let mut state = NodeState::open(config, None)?;
+        let mut services = NodeServices::default();
+        services.event_loop = Some(thread::spawn(|| panic!("injected event loop panic")));
+        #[cfg(feature = "pool")]
+        {
+            let control: Arc<dyn MiningControl> =
+                Arc::new(bitcoin_rs_wire::mining::FakeMiningControl::default());
+            let mut pool = crate::pool::PoolService::prepare(&state, &control)?
+                .ok_or(TestError::Missing("pool service"))?;
+            pool.test_install_worker(thread::spawn(|| panic!("injected reconciliation panic")));
+            services.pool = Some(pool);
+        }
+        services.rpc_threads.push(thread::spawn(|| {
+            Err(io::Error::other("injected listener I/O failure"))
+        }));
+
+        let result = services.teardown(Some(&mut state), TeardownMode::CleanShutdown);
+        assert!(
+            matches!(result, Err(RunError::EventLoopPanicked)),
+            "{result:?}"
+        );
+        let records = take_teardown_summary_records();
+        assert_eq!(records.len(), 1, "records: {records:?}");
+        #[cfg(feature = "pool")]
+        let expected = r#"secondary_errors=["pool", "rpc listener"]"#;
+        #[cfg(not(feature = "pool"))]
+        let expected = r#"secondary_errors=["rpc listener"]"#;
+        assert!(records[0].contains(expected), "record: {}", records[0]);
+        Ok(())
+    }
+
+    // EMB-01
+    #[test]
+    fn successful_teardown_emits_no_failure_summary() -> Result<(), TestError> {
+        if !enter_teardown_log_child("successful_teardown_emits_no_failure_summary")? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let mut state = NodeState::open(isolated_config(temp.path()), None)?;
+        let mut services = NodeServices::default();
+        services.teardown(Some(&mut state), TeardownMode::CleanShutdown)?;
+        let records = take_teardown_summary_records();
+        assert!(records.is_empty(), "records: {records:?}");
         Ok(())
     }
 
@@ -4094,7 +4648,7 @@ mod tests {
             }
         }
 
-        fn pooled_config(
+        pub(super) fn pooled_config(
             data_dir: &Path,
             pool_listener: &std::net::TcpListener,
         ) -> Result<NodeConfig, TestError> {

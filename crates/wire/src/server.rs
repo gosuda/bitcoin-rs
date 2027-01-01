@@ -69,7 +69,7 @@ const MAX_DRAIN_BYTES: usize = 64 * 1_024;
 const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
-const CONNECTION_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+const CONNECTION_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const LISTENER_TOKEN: mio::Token = mio::Token(0);
 const WAKER_TOKEN: mio::Token = mio::Token(1);
 
@@ -355,7 +355,7 @@ impl RpcServer {
         });
         let connection_waker = Arc::clone(&connections);
         let _connection_guard = listener_shutdown_reader.on_cancel(move || {
-            connection_waker.wake_readers();
+            connection_waker.begin_drain();
         });
         let mut events = mio::Events::with_capacity(2);
         let context = AcceptContext {
@@ -420,8 +420,8 @@ impl RpcServer {
             }
         }
         listener_shutdown.trigger();
-        connections.wake_readers();
-        drain_connections(&connections);
+        let deadline = connections.begin_drain();
+        drain_connections(&connections, deadline);
         outcome
     }
 
@@ -618,6 +618,7 @@ struct AcceptContext {
 #[derive(Default)]
 struct LiveConnections {
     ids: HashSet<u64>,
+    drain_deadline: Option<Instant>,
 }
 
 struct AcceptedConnection {
@@ -678,10 +679,16 @@ impl ConnectionTracker {
         }
     }
 
-    fn wake_readers(&self) {
+    fn begin_drain(&self) -> Instant {
+        let deadline = *self
+            .live
+            .lock()
+            .drain_deadline
+            .get_or_insert_with(|| Instant::now() + CONNECTION_DRAIN_BUDGET);
         for stream in self.streams.lock().values() {
             let _ = stream.shutdown(std::net::Shutdown::Read);
         }
+        deadline
     }
 
     fn wait_for_drain(&self, deadline: Instant) -> bool {
@@ -729,8 +736,7 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn drain_connections(connections: &ConnectionTracker) {
-    let deadline = Instant::now() + CONNECTION_DRAIN_DEADLINE;
+fn drain_connections(connections: &ConnectionTracker, deadline: Instant) {
     let all_drained = connections.wait_for_drain(deadline);
     if !all_drained {
         log::warn!(
