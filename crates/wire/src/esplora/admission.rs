@@ -32,6 +32,11 @@ impl Admission {
             started: Instant::now(),
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn active_for_tests(&self) -> usize {
+        *self.active.lock()
+    }
 }
 
 pub(crate) struct Permit<'a> {

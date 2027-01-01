@@ -2648,6 +2648,17 @@ mod tests {
             Ok(response)
         }
 
+        fn wait_for_esplora_admission(context: &Arc<Context>) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while context.esplora_admission.active_for_tests() != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "Esplora query permit was not released"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn management_request() -> Vec<u8> {
             let body = br#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
             let mut request = json_rpc_head(Some(GOOD_TOKEN), body.len());
@@ -2731,6 +2742,7 @@ mod tests {
                     b"GET /esplora/block-template HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                 )?;
                 assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                wait_for_esplora_admission(&context);
             }
             assert_eq!(control.template_calls.load(Ordering::Relaxed), 2);
             Ok(())
