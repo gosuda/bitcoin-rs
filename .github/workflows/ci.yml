@@ -20,6 +20,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
   RUST_BACKTRACE: "1"
   CARGO_NET_RETRY: "5"
 
@@ -64,7 +65,7 @@ jobs:
       - run: ./scripts/ci-pr.sh contracts
       - name: Script tools
         run: |
-          for f in deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
+          for f in ci-clean-path-packages deploy-check fetch-golden import-qa-assets fuzz-policy run-fuzz-campaign validate-corpus-seeds; do bash -n "scripts/${f}.sh"; done
           python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-registry-cache.outputs.cache-hit != 'true'
@@ -88,7 +89,46 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Detect fuzz inputs
+        id: fuzz-inputs
+        run: |
+          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|crates/|testdata/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
+          if [ "$changed_rc" -eq 1 ]; then echo changed=false >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          echo changed=true >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        if: steps.fuzz-inputs.outputs.changed == 'true'
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Identify the fuzz compiler
+        if: steps.fuzz-inputs.outputs.changed == 'true'
+        id: fuzz-compiler
+        env:
+          BUILD_INPUTS: ${{ hashFiles('fuzz/Cargo.lock', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-setup.sh', 'scripts/ci-clean-path-packages.sh', '.github/workflows/ci.yml') }}
+        run: |
+          test -n "$BUILD_INPUTS"
+          pin="$(bash scripts/ci-setup.sh nightly-pin)"
+          digest="$(sha256sum <<< "$pin")"
+          printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        if: steps.fuzz-inputs.outputs.changed == 'true'
+        with:
+          path: |
+            fuzz/target/release/.fingerprint
+            fuzz/target/release/build
+            fuzz/target/release/deps
+            fuzz/target/x86_64-unknown-linux-gnu/release/.fingerprint
+            fuzz/target/x86_64-unknown-linux-gnu/release/build
+            fuzz/target/x86_64-unknown-linux-gnu/release/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-fuzz-${{ steps.fuzz-compiler.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-build-fuzz-
       - name: Lockfile drift
+        if: steps.fuzz-inputs.outputs.changed == 'true'
         run: |
           changed_rc=0; bash scripts/ci-setup.sh changed '^(.*Cargo\.toml$|fuzz/|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
           if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
@@ -96,13 +136,26 @@ jobs:
           NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
           cargo +"${NIGHTLY_TOOLCHAIN}" metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
       - name: Fuzz targets build
-        if: github.event_name != 'merge_group'
+        if: github.event_name != 'merge_group' && steps.fuzz-inputs.outputs.changed == 'true'
         run: |
-          changed_rc=0; bash scripts/ci-setup.sh changed '^(fuzz/|crates/|testdata/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
-          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
           bash scripts/ci-setup.sh apt nightly fuzz
           NIGHTLY_TOOLCHAIN="${BITCOIN_RS_NIGHTLY:-$(bash scripts/ci-setup.sh nightly-pin)}"
-          cargo +"${NIGHTLY_TOOLCHAIN}" fuzz build --target x86_64-unknown-linux-gnu
+          cargo +"${NIGHTLY_TOOLCHAIN}" fuzz build --target x86_64-unknown-linux-gnu --codegen-units 16
+      - name: Remove workspace artifacts before caching
+        if: steps.fuzz-inputs.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: |
+          scripts/ci-clean-path-packages.sh fuzz/Cargo.toml --release --target x86_64-unknown-linux-gnu
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.fuzz-inputs.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            fuzz/target/release/.fingerprint
+            fuzz/target/release/build
+            fuzz/target/release/deps
+            fuzz/target/x86_64-unknown-linux-gnu/release/.fingerprint
+            fuzz/target/x86_64-unknown-linux-gnu/release/build
+            fuzz/target/x86_64-unknown-linux-gnu/release/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-fuzz-${{ steps.fuzz-compiler.outputs.key }}
 
   template-provider:
     name: template-provider${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
@@ -113,15 +166,61 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 45 }}
     steps:
       - *checkout-changes
-      - name: Lockfile, tests and clippy
+      - name: Detect template-provider inputs
+        id: template-inputs
         run: |
           changed_rc=0; bash scripts/ci-setup.sh changed '^(tools/stratum-sv2/template-provider/|crates/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
-          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          if [ "$changed_rc" -eq 1 ]; then echo changed=false >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
+          echo changed=true >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-registry-cache
+        if: steps.template-inputs.outputs.changed == 'true'
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock', 'tools/stratum-sv2/template-provider/Cargo.lock', 'tools/compact-filter-interop/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+      - name: Identify the template-provider compiler
+        if: steps.template-inputs.outputs.changed == 'true'
+        id: template-compiler
+        env:
+          BUILD_INPUTS: ${{ hashFiles('tools/stratum-sv2/template-provider/Cargo.lock', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'scripts/ci-setup.sh', 'scripts/ci-clean-path-packages.sh', '.github/workflows/ci.yml') }}
+        run: |
+          test -n "$BUILD_INPUTS"
+          version="$(rustc -vV)"
+          digest="$(sha256sum <<< "$version")"
+          printf 'key=%s-%s\n' "${digest%% *}" "$BUILD_INPUTS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: build-cache
+        if: steps.template-inputs.outputs.changed == 'true'
+        with:
+          path: |
+            tools/stratum-sv2/template-provider/target/debug/.fingerprint
+            tools/stratum-sv2/template-provider/target/debug/build
+            tools/stratum-sv2/template-provider/target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-template-provider-${{ steps.template-compiler.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-build-template-provider-
+      - name: Lockfile, tests and clippy
+        if: steps.template-inputs.outputs.changed == 'true'
+        run: |
           bash scripts/ci-setup.sh apt
           m=tools/stratum-sv2/template-provider/Cargo.toml
           cargo metadata --locked --format-version 1 --manifest-path "$m" >/dev/null
           cargo test --locked --manifest-path "$m"
           cargo clippy --locked --manifest-path "$m" --all-targets -- -D warnings
+      - name: Remove workspace artifacts before caching
+        if: steps.template-inputs.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        run: |
+          scripts/ci-clean-path-packages.sh tools/stratum-sv2/template-provider/Cargo.toml
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.template-inputs.outputs.changed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.build-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            tools/stratum-sv2/template-provider/target/debug/.fingerprint
+            tools/stratum-sv2/template-provider/target/debug/build
+            tools/stratum-sv2/template-provider/target/debug/deps
+          key: ${{ runner.os }}-${{ runner.arch }}-build-template-provider-${{ steps.template-compiler.outputs.key }}
 
   template-provider-image:
     name: template-provider-image${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
@@ -195,6 +294,7 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 90 }}
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.lane == 'test-consensus-chain' && '3' || '1' }}
     strategy:
       fail-fast: false
       matrix:

@@ -26,11 +26,17 @@ use evidence::Disclosures;
 use snapshot::{Format, SnapshotInfo};
 
 #[derive(Parser)]
-#[command(about = "Count UTXOs by BIP 362 v0.8.0 exposure at a fixed block",
+#[command(about = "Count UTXOs by BIP 362 v0.8.1 exposure at a fixed block",
     group(ArgGroup::new("data").required(true).multiple(true).args(["blocks", "snapshot"])))]
 struct Args {
     #[arg(long, value_parser = parse_network, help = "Validated chain network (mainnet, testnet3, testnet4, signet, regtest)")]
     network: Network,
+    #[arg(
+        long,
+        default_value = "bitcoin",
+        help = "Consensus rule profile of the source chain or snapshot (only bitcoin is supported)"
+    )]
+    rule_profile: String,
     #[arg(long, help = "Inclusive height of the evaluated block")]
     height: u32,
     #[arg(long, help = "Expected active-chain block hash at that height")]
@@ -152,6 +158,7 @@ fn replay_archive(
 }
 
 fn run(args: &Args) -> Result<Report, Error> {
+    let rule_profile = census::validate_rule_profile(&args.rule_profile)?;
     let anchor = Anchor {
         network: args.network,
         height: args.height,
@@ -194,7 +201,7 @@ fn run(args: &Args) -> Result<Report, Error> {
         )?);
         writer.flush()?;
     }
-    let mut census = Census::default();
+    let mut census = Census::new(rule_profile);
     let mut count = |record: &UtxoRecord| -> Result<(), Error> {
         for output in record.outputs() {
             census.observe(output.script_pubkey, output.value, complete, &*db)?;
@@ -278,23 +285,20 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
+    use bitcoin_rs_consensus::verify_block::BIP360_P2MR_PROFILE_NAME;
     use bitcoin_rs_storage::{KvStore, MemoryKvStore};
 
     use super::*;
 
-    #[test]
-    fn missing_mempool_fails_before_block_replay() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let blocks = dir.path().join("blocks.hex");
-        fs::write(&blocks, b"not-a-block\n")?;
-        let mempool = dir.path().join("missing-mempool.hex");
+    fn replay_error(blocks: &Path, mempool: &Path) -> Error {
         let args = Args {
             network: Network::Regtest,
+            rule_profile: "bitcoin".to_owned(),
             height: 0,
             block_hash: BlockHash::default(),
-            blocks: Some(blocks),
+            blocks: Some(blocks.to_owned()),
             dormant_blocks: Some(NonZeroU32::MIN),
-            mempool: Some(mempool.clone()),
+            mempool: Some(mempool.to_owned()),
             snapshot: None,
             snapshot_format: Format::NativeV4,
             utxo_hash: None,
@@ -304,7 +308,7 @@ mod tests {
         let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
         let coins = CoinStore::open(Arc::clone(&store), 1024);
         let mut writer = MatchWriter::new(&*store);
-        let error = match replay_archive(
+        match replay_archive(
             &args,
             Anchor {
                 network: Network::Regtest,
@@ -315,10 +319,65 @@ mod tests {
             &mut writer,
         ) {
             Err(error) => error,
-            Ok(_) => panic!("missing mempool must fail before replay"),
+            Ok(_) => panic!("malformed archive must fail"),
+        }
+    }
+
+    #[test]
+    fn unsupported_rule_profile_fails_before_touching_scratch_dir() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing_scratch = dir.path().join("never-created");
+        let args = Args {
+            network: Network::Regtest,
+            rule_profile: BIP360_P2MR_PROFILE_NAME.to_owned(),
+            height: 0,
+            block_hash: BlockHash::default(),
+            blocks: Some(dir.path().join("missing-blocks.hex")),
+            dormant_blocks: None,
+            mempool: None,
+            snapshot: Some(dir.path().join("missing-snapshot.dat")),
+            snapshot_format: Format::NativeV4,
+            utxo_hash: None,
+            scratch_dir: Some(missing_scratch.clone()),
+            legacy_tables: None,
         };
+        assert!(matches!(
+            run(&args),
+            Err(Error::UnsupportedRuleProfile(ref profile)) if profile == BIP360_P2MR_PROFILE_NAME
+        ));
+        assert!(!missing_scratch.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_mempool_fails_before_block_replay() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocks = dir.path().join("blocks.hex");
+        fs::write(&blocks, b"not-a-block\n")?;
+        let mempool = dir.path().join("missing-mempool.hex");
+        let error = replay_error(&blocks, &mempool);
         assert!(
             matches!(error, Error::Open { ref path, .. } if *path == mempool),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_mempool_fails_before_malformed_block() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocks = dir.path().join("blocks.hex");
+        let mempool = dir.path().join("mempool.hex");
+        fs::write(&blocks, b"not-a-block\n")?;
+        fs::write(&mempool, b"not-an-id not-hex\n")?;
+
+        let error = replay_error(&blocks, &mempool);
+        assert!(matches!(error, Error::Hash(_)), "{error:?}");
+
+        fs::write(&mempool, b"")?;
+        let error = replay_error(&blocks, &mempool);
+        assert!(
+            matches!(&error, Error::Block { height: 0, source } if matches!(**source, Error::Hex(_))),
             "{error:?}"
         );
         Ok(())
