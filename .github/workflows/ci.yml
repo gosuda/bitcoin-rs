@@ -263,15 +263,41 @@ jobs:
     timeout-minutes: 120
     steps:
       - *checkout-changes
-      - name: Compose and Helm deployment checks
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Detect deployment input changes
+        id: deploy-inputs
         run: |
           changed_rc=0; bash scripts/ci-setup.sh changed '^(Dockerfile$|\.dockerignore$|deploy/|scripts/deploy-check\.sh$|bin/|crates/|.*Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/)' || changed_rc=$?
-          if [ "$changed_rc" -eq 1 ]; then exit 0; elif [ "$changed_rc" -ne 0 ]; then exit "$changed_rc"; fi
-          bash scripts/ci-setup.sh helm kind kubeconform
-          ./scripts/deploy-check.sh lint
-          docker build -t bitcoin-rs:ci .
-          ./scripts/deploy-check.sh compose bitcoin-rs:ci
-          ./scripts/deploy-check.sh kind bitcoin-rs:ci
+          if [ "$changed_rc" -eq 1 ]; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          elif [ "$changed_rc" -ne 0 ]; then
+            exit "$changed_rc"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install deployment check tools
+        if: steps.deploy-inputs.outputs.changed == 'true'
+        run: bash scripts/ci-setup.sh helm kind kubeconform
+      - name: Lint deployment inputs
+        if: steps.deploy-inputs.outputs.changed == 'true'
+        run: ./scripts/deploy-check.sh lint
+      - name: Build image
+        if: steps.deploy-inputs.outputs.changed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          provenance: false
+          sbom: false
+          tags: bitcoin-rs:ci
+          cache-from: type=gha,scope=bitcoin-rs-root-image
+          cache-to: type=gha,scope=bitcoin-rs-root-image,mode=max,ignore-error=true
+      - name: Compose deployment check
+        if: steps.deploy-inputs.outputs.changed == 'true'
+        run: ./scripts/deploy-check.sh compose bitcoin-rs:ci
+      - name: Kind deployment check
+        if: steps.deploy-inputs.outputs.changed == 'true'
+        run: ./scripts/deploy-check.sh kind bitcoin-rs:ci
 
   exposure-explorer:
     name: exposure-explorer${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && '-metadata' || '' }}
