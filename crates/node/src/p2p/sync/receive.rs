@@ -153,13 +153,18 @@ impl BlockSync {
         .then_some(active_tip.tip_id)
     }
 
-    fn discard_inadmissible_header_bodies(
+    pub(super) fn discard_inadmissible_header_bodies(
         &self,
-        invalid: &[(Hash256, Option<bitcoin_rs_p2p::connection::PeerSource>)],
+        invalid: &[(
+            Hash256,
+            Option<bitcoin_rs_p2p::connection::PeerSource>,
+            bool,
+        )],
     ) {
         let blamed: Vec<bitcoin_rs_p2p::connection::PeerSource> = invalid
             .iter()
-            .filter_map(|(_, source)| *source)
+            .filter(|(_, _, protected)| !protected)
+            .filter_map(|(_, source, _)| *source)
             .filter(|source| {
                 if self.peer_table.disconnect_source(*source) {
                     self.clear_header_request_for(*source);
@@ -170,7 +175,7 @@ impl BlockSync {
             })
             .collect();
         let mut scheduler = self.scheduler.lock();
-        for (hash, _) in invalid {
+        for (hash, _, _) in invalid {
             scheduler.stager.discard(hash);
         }
         for source in &blamed {
@@ -200,8 +205,11 @@ impl BlockSync {
         };
         let mut missing_parent = false;
         let mut credit_refresh_needed = false;
-        let mut invalid: Vec<(Hash256, Option<bitcoin_rs_p2p::connection::PeerSource>)> =
-            Vec::new();
+        let mut invalid: Vec<(
+            Hash256,
+            Option<bitcoin_rs_p2p::connection::PeerSource>,
+            bool,
+        )> = Vec::new();
         for (hash, header, source) in unadmitted {
             let Some(admission) = self.route_headers_batch(&[header], source, false, 1) else {
                 continue;
@@ -228,7 +236,7 @@ impl BlockSync {
                     missing_parent = true;
                 }
                 HeaderAdmission::Rejected(error) if is_peer_fault(&error) => {
-                    invalid.push((hash, source));
+                    invalid.push((hash, source, self.protected_cached_invalid(&error, source)));
                 }
                 _ => {}
             }

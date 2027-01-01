@@ -20,6 +20,14 @@ pub(crate) enum EngineOpenError {
 }
 
 #[derive(Debug, Error)]
+#[error("'{path}': {source}")]
+pub(crate) struct ScratchCleanupError {
+    pub(crate) path: PathBuf,
+    #[source]
+    pub(crate) source: std::io::Error,
+}
+
+#[derive(Debug, Error)]
 pub(crate) enum ConvertError {
     #[error("unknown or unsupported schema epoch: {0}")]
     UnknownEpoch(u32),
@@ -53,11 +61,52 @@ pub(crate) enum ConvertError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error(
+        "I/O error: scratch creation failed before staging; the existing index was not reset: {0}"
+    )]
+    ScratchCreation(#[source] std::io::Error),
+
+    #[error(
+        "I/O error: scratch creation failed before staging; the existing index was not reset: {source}; scratch cleanup failed at {cleanup}"
+    )]
+    ScratchCreationRollback {
+        #[source]
+        source: std::io::Error,
+        cleanup: ScratchCleanupError,
+    },
+
+    #[error("index error: {0}")]
+    Index(#[from] bitcoin_rs_index::IndexError),
+
     #[error("incompatible or corrupt storage data: {0}")]
     IncompatibleData(String),
 
     #[error("invalid operation: {0}")]
     InvalidOperation(String),
+
+    #[error("invalid operation: {phase}: {source}")]
+    RebuildPhase {
+        phase: crate::rebuild::Phase,
+        #[source]
+        source: Box<ConvertError>,
+    },
+
+    #[error("{source}; scratch cleanup failed at {cleanup}; warning output failed: {warning}")]
+    RebuildCleanupWarning {
+        #[source]
+        source: Box<ConvertError>,
+        cleanup: ScratchCleanupError,
+        warning: std::io::Error,
+    },
+
+    #[error(
+        "index published; do not repeat the reset for cleanup; scratch cleanup failed at {cleanup}; warning output failed: {warning}"
+    )]
+    PublishedCleanupWarning {
+        #[source]
+        cleanup: ScratchCleanupError,
+        warning: std::io::Error,
+    },
 
     #[error("snapshot archive for base {base} failed verification: {reason}")]
     SnapshotArchiveInvalid { base: String, reason: String },

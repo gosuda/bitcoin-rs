@@ -147,6 +147,7 @@ class ChangedPathTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             "scripts/ci-pr.sh",
             "scripts/ci-setup.sh",
+            "scripts/ci-clean-path-packages.sh",
         ):
             with self.subTest(path=path):
                 self.commit(path)

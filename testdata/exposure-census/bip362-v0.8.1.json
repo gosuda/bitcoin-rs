@@ -2883,7 +2883,7 @@
   ],
   "extraction_notes": [
     "Extraction vectors are transaction-shaped parser fixtures, not valid confirmed transactions: signatures are not valid and Taproot output keys do not commit to their control blocks.",
-    "Malformed-serialization and invalid-control-block vectors test defensive parsing beyond the specification."
+    "The truncated-push vector tests defensive parsing beyond the specification."
   ],
   "appendix_a_actions": {
     "EXPOSED_AT_REST": "MIGRATE",
