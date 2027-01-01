@@ -171,6 +171,15 @@ impl BlockSync {
         embedded
     }
 
+    pub(super) fn protected_cached_invalid(
+        &self,
+        error: &ChainError,
+        source: Option<PeerSource>,
+    ) -> bool {
+        matches!(error, ChainError::KnownInvalidHeader { .. })
+            && source.is_some_and(|source| self.peer_table.source_inbound_or_manual(source))
+    }
+
     fn handle_header_admission(
         &self,
         admission: HeaderAdmission,
@@ -202,7 +211,9 @@ impl BlockSync {
                     "block sync: accepted inbound headers batch",
                 );
             }
-            HeaderAdmission::Rejected(error) if is_peer_fault(&error) => {
+            HeaderAdmission::Rejected(error)
+                if is_peer_fault(&error) && !self.protected_cached_invalid(&error, source) =>
+            {
                 let mut blamed_peer = None;
                 if let Some(source) = source {
                     let disconnected = self.peer_table.disconnect_source(source);
