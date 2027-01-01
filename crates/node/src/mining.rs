@@ -760,6 +760,12 @@ impl MiningControl for MiningCoordinator {
                 }
                 let verdict = if request.submit {
                     let _clear = self.hold_clear()?;
+                    #[cfg(feature = "test-seam")]
+                    if self.chainstate.network() == Network::Regtest {
+                        wait_at_generated_submit(&self.shutdown).map_err(|error| {
+                            MiningControlError::Failed(CompactString::from(error.to_string()))
+                        })?;
+                    }
                     self.submit(&payload, Some(generation))
                 } else {
                     let validation = self.propose(&payload.image);
@@ -796,6 +802,40 @@ impl MiningControl for MiningCoordinator {
         }
         Ok(generated)
     }
+}
+
+#[cfg(feature = "test-seam")]
+fn wait_at_generated_submit(
+    shutdown: &bitcoin_rs_consensus::latch::LatchReader,
+) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let args = std::env::args_os();
+    let Some(data_dir) = args.skip_while(|arg| arg != "--data-dir").nth(1) else {
+        return Ok(());
+    };
+    let gate = std::path::PathBuf::from(data_dir).join("test-hold-generated-submit");
+    if !gate.try_exists()? {
+        return Ok(());
+    }
+    std::fs::File::create_new(gate.join("held"))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while gate.try_exists()? {
+        if shutdown.is_triggered() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "node stopped while waiting to submit the generated block",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "test did not release the generated block submission",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 fn map_apply_error(error: ApplyError) -> Result<BlockValidationResult, MiningControlError> {

@@ -123,7 +123,16 @@ class Node:
         info = fields(self.rpc("getblockchaininfo"))
         if info["chain"] != "regtest":
             raise ValueError("requires regtest")
-        return number(info["blocks"], 100_000), hex_text(info["bestblockhash"], 64)
+        height = number(info["blocks"], 100_000)
+        best = hex_text(info["bestblockhash"], 64)
+        deployments = fields(self.rpc("getdeploymentinfo", best))
+        flags = deployments.get("script_flags")
+        if not isinstance(flags, list) or any(
+            not isinstance(flag, str) or flag in ("P2MR", "P2MR_PQSIG")
+            for flag in flags
+        ):
+            raise ValueError("unsupported rule profile")
+        return height, best
 
     def mempool(self) -> tuple[int, set[str]]:
         view = fields(self.rpc("getrawmempool", False, True))
@@ -154,36 +163,38 @@ def write_lines(path: Path, lines: Iterable[str], limit: int) -> None:
 
 
 def observe(node: Node, binary: Path, age: int, burst: int) -> str:
-    with node._watch_deadline(), tempfile.TemporaryDirectory() as directory:
+    with node._watch_deadline():
         tip = node.tip()
         height, anchor = tip
         pool = node.mempool()
-        blocks = Path(directory) / "blocks.hex"
-        mempool = Path(directory) / "mempool.hex"
-        write_lines(blocks, (node.block(h) for h in range(height + 1)), MAX_HISTORY)
-        transactions = (
-            f"{txid} {hex_text(node.rpc('getrawtransaction', txid, False))}"
-            for txid in pool[1]
-        )
-        write_lines(mempool, transactions, MAX_MEMPOOL)
-        result = subprocess.run(
-            [
-                binary.resolve(),
-                "--network=regtest",
-                f"--height={height}",
-                f"--block-hash={anchor}",
-                f"--blocks={blocks}",
-                f"--mempool={mempool}",
-                f"--dormant-blocks={age}",
-                f"--scratch-dir={directory}",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            timeout=node.remaining(),
-        )
-        node.verify(tip, pool)
+        with tempfile.TemporaryDirectory() as directory:
+            blocks = Path(directory) / "blocks.hex"
+            mempool = Path(directory) / "mempool.hex"
+            write_lines(blocks, (node.block(h) for h in range(height + 1)), MAX_HISTORY)
+            transactions = (
+                f"{txid} {hex_text(node.rpc('getrawtransaction', txid, False))}"
+                for txid in pool[1]
+            )
+            write_lines(mempool, transactions, MAX_MEMPOOL)
+            result = subprocess.run(
+                [
+                    binary.resolve(),
+                    "--network=regtest",
+                    "--rule-profile=bitcoin",
+                    f"--height={height}",
+                    f"--block-hash={anchor}",
+                    f"--blocks={blocks}",
+                    f"--mempool={mempool}",
+                    f"--dormant-blocks={age}",
+                    f"--scratch-dir={directory}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=node.remaining(),
+            )
+            node.verify(tip, pool)
     return metrics(fields(json.loads(result.stdout)), tip, age, burst)
 
 

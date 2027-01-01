@@ -189,6 +189,127 @@ fn rebuild_index_is_idempotent_on_a_reset_datadir() -> TestResult {
     Ok(())
 }
 
+fn snapshot_source(root: &Path) -> TestResult {
+    use bitcoin_rs_chain::chain::{BlockTree, TransitionDomain, regtest_fixture};
+    use bitcoin_rs_chain::events::ChainEventPublisher;
+    use bitcoin_rs_chain::quarantine::ConsensusQuarantine;
+    use bitcoin_rs_chain::{Chainstate, ChainstateParts, ValidationMode};
+    use bitcoin_rs_consensus::ValidationEngine;
+    use bitcoin_rs_consensus::primitives::Network;
+    use bitcoin_rs_consensus::verify_block::RuleProfile;
+    use bitcoin_rs_storage::block_body::IndexedBlockBodyStore;
+    use bitcoin_rs_storage::pruning::{HistoryAccess, RetentionBudget};
+    use bitcoin_rs_storage::utxo::UtxoSet;
+    use bitcoin_rs_storage::utxo::stats::{CoinStats, CoinStatsListener};
+    use bitcoin_rs_storage::{
+        CoinStore, CommitAuthority, FlatFileBlockStore, KvDurableHeadStore, KvUndoStore,
+        MandatoryRetention,
+    };
+
+    let network = Network::Regtest;
+    let store = Arc::new(RocksDbStore::open(root.join("chainstate"))?);
+    let coins = Arc::new(CoinStore::open(store.clone(), 1024 * 1024));
+    let coin_stats = Arc::new(CoinStatsListener::new(CoinStats::default()));
+    coins.track_coin_stats((*coin_stats).clone());
+    let retention = Arc::new(RetentionRegistry::new());
+    let files = Arc::new(FlatFileBlockStore::open(root)?);
+    let bodies = IndexedBlockBodyStore::new(store.clone(), files);
+    let mut chain = Chainstate::from_parts(ChainstateParts {
+        network,
+        block_tree: BlockTree::new(),
+        restored_applied_tip: None,
+        utxo: Arc::new(UtxoSet::new()),
+        coin_stats,
+        chain_events: Arc::new(ChainEventPublisher::detached(1)),
+        block_body_store: Some(Arc::new(bodies)),
+        undo_store: Arc::new(KvUndoStore::new(store.clone())),
+        durable_head: Arc::new(KvDurableHeadStore::new(store.clone())),
+        commit_authority: Arc::new(CommitAuthority::new(store, coins.clone())),
+        coins,
+        chain_transition: TransitionDomain::new().authority(),
+        assume_valid_height: 0,
+        validation_mode: ValidationMode::Full,
+        validation_engine: ValidationEngine::Native,
+        rule_profile: RuleProfile::BITCOIN,
+        script_cache: None,
+        capture_rawtx: false,
+        capture_block_bytes: false,
+        retention: MandatoryRetention::new(retention.clone()),
+        history: HistoryAccess::new(
+            retention,
+            RetentionBudget::from_blocks(CORE_REORG_SAFETY_MARGIN),
+        ),
+        consensus_quarantine: ConsensusQuarantine::detached(network),
+    });
+    let genesis = BlockImage::from_local(network.genesis_block());
+    let child = BlockImage::from_local(
+        regtest_fixture::mined_regtest_child_at(genesis.block_hash(), 1).expect("regtest child"),
+    );
+    chain
+        .apply_window(&[&genesis, &child])
+        .expect("apply regtest blocks");
+    chain
+        .configure_checkpointing(root, Arc::default())
+        .expect("checkpoint setup");
+    chain
+        .publish_checkpoint()
+        .expect("publish checkpoint")
+        .expect("generation");
+    Ok(())
+}
+
+// RCV-09
+#[test]
+fn current_commands_require_exact_schema_before_backend_open_or_publication() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let datadir = seeded_datadir(root.path())?;
+    snapshot_source(&datadir)?;
+    let marker = datadir.join("CURRENT_SCHEMA");
+    let out = root.path().join("export");
+    let export = || {
+        run_converter(&[
+            "snapshot-export",
+            "--datadir",
+            datadir.to_string_lossy().as_ref(),
+            "--network",
+            "regtest",
+            "--out",
+            out.to_string_lossy().as_ref(),
+            "--utxo-only",
+        ])
+    };
+    let index = RocksDbStore::open(datadir.join("txindex"))?;
+    let chain = RocksDbStore::open(datadir.join("chainstate"))?;
+    let head = chain.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?;
+    assert!(head.is_some());
+    for bytes in [b"09\n".as_slice(), b"9", b"9\r\n"] {
+        fs::write(&marker, bytes)?;
+        for output in [rebuild(&datadir)?, export()?] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "accepted marker {bytes:?}");
+            assert!(stderr.contains("schema epoch"), "{stderr}");
+            assert_eq!(fs::read(&marker)?, bytes);
+            assert!(!out.try_exists()?);
+            assert!(!datadir.join("txindex_rebuild_scratch").try_exists()?);
+            assert_eq!(chain.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?, head);
+            assert_eq!(count_rows(&index, ColumnFamily::ScriptLive)?, 3);
+        }
+    }
+    drop(index);
+    drop(chain);
+    fs::write(&marker, b"9\n")?;
+    let output = export()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out.join("manifest.json").is_file());
+    parse_rebuild_report(&rebuild(&datadir)?)?;
+    assert_eq!(fs::read(marker)?, b"9\n");
+    Ok(())
+}
+
 #[test]
 fn rebuild_index_refuses_an_unknown_epoch() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -895,6 +1016,11 @@ fn rebuild_index_refuses_a_block_without_its_undo_row() -> TestResult {
         .collect::<Vec<_>>();
     write_chainstate(&datadir, &undo_blocks, refs.last().copied(), &refs)?;
     write_block_records(&datadir, &refs)?;
+    let scratch = datadir.join("txindex_rebuild_scratch");
+    let stale_run = scratch.join("run-previous");
+    fs::create_dir_all(&stale_run)?;
+    let sentinel = stale_run.join("keep");
+    fs::write(&sentinel, b"prior run")?;
 
     let output = rebuild(&datadir)?;
     assert!(
@@ -906,6 +1032,16 @@ fn rebuild_index_refuses_a_block_without_its_undo_row() -> TestResult {
         stderr.contains("no undo row"),
         "refusal must name the missing undo row: {stderr}"
     );
+    assert!(
+        stderr.contains("staging") && stderr.contains("not reset"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&sentinel)?, b"prior run");
+    assert_eq!(fs::read_dir(&scratch)?.count(), 1);
+    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
+    parse_rebuild_report(&rebuild(&datadir)?)?;
+    assert_eq!(fs::read(sentinel)?, b"prior run");
+    assert_eq!(fs::read_dir(scratch)?.count(), 1);
     Ok(())
 }
 
