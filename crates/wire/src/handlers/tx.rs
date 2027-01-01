@@ -253,6 +253,26 @@ fn raw_transaction_with_spends(
     )
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_POOL_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn arm_pool_capture_hook(hook: impl FnOnce() + 'static) {
+    AFTER_POOL_CAPTURE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+#[cfg(test)]
+fn release_pool_capture() {
+    AFTER_POOL_CAPTURE.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+fn chain_generation_retry() -> RpcError {
+    RpcError::Misc("chain generation is odd; retry".to_owned())
+}
 pub(crate) fn gettxout(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcError> {
     super::ensure_at_most_params(params, 3)?;
     let txid = parse_txid(required_str(params, 0, "txid is required")?, "txid")?;
@@ -262,40 +282,72 @@ pub(crate) fn gettxout(ctx: &Arc<Context>, params: &Value) -> Result<Value, RpcE
 
     let outpoint = OutPoint::new(txid, vout_u32);
 
-    if include_mempool {
-        let pooled_tx = {
-            let pool = ctx.mempool.gateway.read();
-            if pool.is_outpoint_spent(&outpoint) {
-                return Ok(Value::new_null());
-            }
-            pool.entry_by_txid(&txid)
-                .map(|entry| (Arc::clone(&entry.tx), ctx.chain.applied_hash()))
-        };
-        if let Some((tx, best_block)) = pooled_tx
-            && let Ok(vout) = usize::try_from(vout_u32)
-            && let Some(output) = tx.outputs.get(vout)
-        {
-            return txout_typed(ctx, output, 0, false, best_block);
-        }
+    enum Snapshot {
+        Missing,
+        Pooled(Arc<Tx>, usize, Hash256),
+        Committed(bitcoin_rs_storage::utxo::UtxoCoin, AppliedView),
     }
 
-    let Some((live, view)) = ctx.chain.with_stable_chainstate(|| {
-        ctx.chain
-            .utxo
-            .get_entry(&outpoint)
-            .map(|live| live.map(|live| (live, ctx.chain.applied_view())))
-    })?
-    else {
-        return Ok(Value::new_null());
-    };
-    let confirmations = view.height().saturating_sub(live.height).saturating_add(1);
-    txout_typed(
-        ctx,
-        &live.txout,
-        confirmations,
-        live.coinbase,
-        view.hash(ctx.chain.chain_network),
-    )
+    let snapshot = ctx.chain.with_stable_chainstate(|| {
+        let committed = || -> Result<Snapshot, RpcError> {
+            Ok(match ctx.chain.utxo.get_entry(&outpoint)? {
+                Some(coin) => Snapshot::Committed(coin, ctx.chain.applied_view()),
+                None => Snapshot::Missing,
+            })
+        };
+        if !include_mempool {
+            return committed();
+        }
+
+        let gateway = &ctx.mempool.gateway;
+        let generation = gateway
+            .stable_generation()
+            .ok_or_else(chain_generation_retry)?;
+        let pool_answer = {
+            let pool = gateway.read();
+            if pool.is_outpoint_spent(&outpoint) {
+                Some(Snapshot::Missing)
+            } else if let Some(entry) = pool.entry_by_txid(&txid)
+                && let Ok(index) = usize::try_from(vout_u32)
+                && index < entry.tx.outputs.len()
+            {
+                Some(Snapshot::Pooled(
+                    Arc::clone(&entry.tx),
+                    index,
+                    ctx.chain.applied_hash(),
+                ))
+            } else {
+                None
+            }
+        };
+        #[cfg(test)]
+        release_pool_capture();
+        let answer = match pool_answer {
+            Some(answer) => answer,
+            None => committed()?,
+        };
+        if gateway.stable_generation() != Some(generation) {
+            return Err(chain_generation_retry());
+        }
+        Ok(answer)
+    })?;
+
+    match snapshot {
+        Snapshot::Missing => Ok(Value::new_null()),
+        Snapshot::Pooled(tx, index, best_block) => {
+            txout_typed(ctx, &tx.outputs[index], 0, false, best_block)
+        }
+        Snapshot::Committed(coin, view) => {
+            let confirmations = view.height().saturating_sub(coin.height).saturating_add(1);
+            txout_typed(
+                ctx,
+                &coin.txout,
+                confirmations,
+                coin.coinbase,
+                view.hash(ctx.chain.chain_network),
+            )
+        }
+    }
 }
 
 fn txout_typed(
@@ -3810,6 +3862,517 @@ mod gettxout_via_utxo_tests {
             "expected an internal error for an unreadable coin, got {result:?}"
         );
         Ok(())
+    }
+
+    fn gettxout_tip_snapshot(
+        height: u32,
+        byte: u8,
+        count: u64,
+    ) -> Arc<bitcoin_rs_chain::chain::TipSnapshot> {
+        Arc::new(bitcoin_rs_chain::chain::TipSnapshot {
+            tip_id: bitcoin_rs_chain::chain::NodeId::new(height),
+            height,
+            chainwork: bitcoin_rs_consensus::header_rules::ChainWork::from(u128::from(count)),
+            hash: Hash256::from_le_bytes(&[byte; 32]),
+            chain_tx_count: bitcoin_rs_chain::chain::ChainTxCount::established(count),
+        })
+    }
+    fn fund_gettxout_coin(ctx: &Context, outpoint: OutPoint, height: u32) {
+        use bitcoin_rs_storage::utxo::contract::{BlockChanges, UtxoAdd};
+        let mut changes = BlockChanges::default();
+        changes.add(UtxoAdd::new(
+            outpoint,
+            TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            },
+            false,
+            height,
+        ));
+        ctx.populate_fixture_coins(&changes)
+            .unwrap_or_else(|err| panic!("fund fixture coin: {err:?}"));
+    }
+    fn spend_fixture_coin(ctx: &Context, outpoint: OutPoint) {
+        use bitcoin_rs_storage::utxo::contract::BlockChanges;
+        let mut changes: BlockChanges<TxOut> = BlockChanges::default();
+        changes.remove(outpoint);
+        ctx.populate_fixture_coins(&changes)
+            .unwrap_or_else(|err| panic!("spend fixture coin: {err:?}"));
+    }
+    fn assert_published_tip(ctx: &Context, height: u32, byte: u8) {
+        let tip = ctx.chain.applied_tip.load_full();
+        assert_eq!(
+            tip.as_ref().map(|tip| tip.height),
+            Some(height),
+            "published tip height"
+        );
+        assert_eq!(
+            tip.map(|tip| tip.hash),
+            Some(Hash256::from_le_bytes(&[byte; 32])),
+            "published tip hash"
+        );
+    }
+    fn expected_bestblock(byte: u8) -> Value {
+        json!(Hash256::from_le_bytes(&[byte; 32]).to_string())
+    }
+    fn assert_generation_retry(result: &Result<Value, RpcError>) {
+        assert!(
+            matches!(result, Err(RpcError::Misc(reason)) if reason == "chain generation is odd; retry"),
+            "a moved generation must answer a retryable error, got {result:?}"
+        );
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_mempool_aware_rejects_a_generation_move_after_the_pool_check_on_the_chain_path() {
+        let ctx = Arc::new(Context::new());
+        let txid = Txid(Hash256::from_le_bytes(&[0x42; 32]));
+        let outpoint = OutPoint::new(txid, 0);
+        fund_gettxout_coin(&ctx, outpoint, 0);
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let before = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("gettxout before hook: {err:?}"));
+        assert_eq!(before.get("confirmations"), Some(&json!(11)));
+        assert_eq!(before.get("bestblock"), Some(&expected_bestblock(0xaa)));
+        let mover = Arc::clone(&ctx);
+        super::arm_pool_capture_hook(move || {
+            spend_fixture_coin(&mover, outpoint);
+            mover
+                .chain
+                .applied_tip
+                .store(Some(gettxout_tip_snapshot(20, 0xbb, 200)));
+            mover.mempool.gateway.force_chain_generation(2);
+        });
+        let result = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]));
+        assert_generation_retry(&result);
+        assert_published_tip(&ctx, 20, 0xbb);
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 0_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert!(
+            plain.is_null(),
+            "plain gettxout must answer null for the spent coin, got {plain:?}"
+        );
+        let settled = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert!(
+            settled.is_null(),
+            "settled aware gettxout must answer null for the spent coin, got {settled:?}"
+        );
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_mempool_aware_rejects_a_generation_move_after_the_pool_check_on_the_pooled_path() {
+        use bitcoin_rs_mempool::MempoolEntry;
+        let ctx = Arc::new(Context::new());
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let pooled = Tx {
+            version: 1,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: Script::from_bytes(vec![0x51; 4]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+        };
+        let txid = pooled.txid();
+        let vsize =
+            u32::try_from(pooled.vsize()).unwrap_or_else(|err| panic!("pool fixture vsize: {err}"));
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(pooled),
+                vsize,
+                u64::from(vsize),
+                0,
+                0,
+                0,
+            ))
+            .unwrap_or_else(|err| panic!("insert pooled fixture: {err:?}"));
+        }
+        let before = gettxout(&ctx, &json!([txid.to_string(), 0_u64]))
+            .unwrap_or_else(|err| panic!("gettxout before hook: {err:?}"));
+        assert_eq!(before.get("confirmations"), Some(&json!(0)));
+        assert_eq!(before.get("bestblock"), Some(&expected_bestblock(0xaa)));
+        let mover = Arc::clone(&ctx);
+        super::arm_pool_capture_hook(move || {
+            mover
+                .chain
+                .applied_tip
+                .store(Some(gettxout_tip_snapshot(20, 0xbb, 200)));
+            mover.mempool.gateway.force_chain_generation(2);
+        });
+        let result = gettxout(&ctx, &json!([txid.to_string(), 0_u64]));
+        assert_generation_retry(&result);
+        assert_published_tip(&ctx, 20, 0xbb);
+        let settled = gettxout(&ctx, &json!([txid.to_string(), 0_u64]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert_eq!(settled.get("confirmations"), Some(&json!(0)));
+        assert_eq!(settled.get("bestblock"), Some(&expected_bestblock(0xbb)));
+        assert_eq!(settled.get("value"), before.get("value"));
+        assert_eq!(settled.get("script_pubkey"), before.get("script_pubkey"));
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_mempool_aware_rejects_a_generation_move_after_the_pool_check_on_the_spent_path() {
+        use bitcoin_rs_mempool::MempoolEntry;
+        let ctx = Arc::new(Context::new());
+        let txid = Txid(Hash256::from_le_bytes(&[0x33; 32]));
+        let outpoint = OutPoint::new(txid, 0);
+        fund_gettxout_coin(&ctx, outpoint, 0);
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let spend = Tx {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: outpoint,
+                script_sig: Script::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(40),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+        };
+        let spender_txid = spend.txid();
+        let vsize = u32::try_from(spend.vsize())
+            .unwrap_or_else(|err| panic!("spender fixture vsize: {err}"));
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            pool.insert_entry(MempoolEntry::new(Arc::new(spend), vsize, 10_000, 0, 0, 0))
+                .unwrap_or_else(|err| panic!("insert spender fixture: {err:?}"));
+        }
+        let aware_stable = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("stable aware gettxout: {err:?}"));
+        assert!(
+            aware_stable.is_null(),
+            "aware gettxout must answer null while spender {spender_txid} is pooled, got {aware_stable:?}"
+        );
+        let mover = Arc::clone(&ctx);
+        super::arm_pool_capture_hook(move || {
+            let _removed = mover
+                .mempool
+                .gateway
+                .pool()
+                .write()
+                .remove_for_reorg(&[spender_txid]);
+            mover
+                .chain
+                .applied_tip
+                .store(Some(gettxout_tip_snapshot(20, 0xbb, 200)));
+            mover.mempool.gateway.force_chain_generation(2);
+        });
+        let result = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]));
+        assert_generation_retry(&result);
+        assert_published_tip(&ctx, 20, 0xbb);
+        let settled = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert_eq!(settled.get("confirmations"), Some(&json!(21)));
+        assert_eq!(settled.get("bestblock"), Some(&expected_bestblock(0xbb)));
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 0_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert_eq!(plain, settled);
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_plain_read_still_works_while_the_pool_generation_is_odd() {
+        let ctx = Arc::new(Context::new());
+        let txid = Txid(Hash256::from_le_bytes(&[0x42; 32]));
+        fund_gettxout_coin(&ctx, OutPoint::new(txid, 0), 0);
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        ctx.mempool.gateway.force_chain_generation(3);
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 0_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert!(
+            !plain.is_null(),
+            "plain read must answer while generation is odd, got {plain:?}"
+        );
+        assert_eq!(plain.get("confirmations"), Some(&json!(11)));
+        assert_eq!(plain.get("bestblock"), Some(&expected_bestblock(0xaa)));
+        let aware = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]));
+        assert_generation_retry(&aware);
+        ctx.mempool.gateway.force_chain_generation(4);
+        let aware_stable = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("stable gettxout: {err:?}"));
+        assert_eq!(aware_stable, plain);
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_pooled_invalid_index_falls_through_to_chain_then_rejects_move_after_spend() {
+        use bitcoin_rs_mempool::MempoolEntry;
+        let ctx = Arc::new(Context::new());
+        let pooled = Tx {
+            version: 1,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: Script::from_bytes(vec![0x51; 4]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+        };
+        let txid = pooled.txid();
+        let vsize =
+            u32::try_from(pooled.vsize()).unwrap_or_else(|err| panic!("pool fixture vsize: {err}"));
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(pooled),
+                vsize,
+                u64::from(vsize),
+                0,
+                0,
+                0,
+            ))
+            .unwrap_or_else(|err| panic!("insert pooled fixture: {err:?}"));
+        }
+        let outpoint = OutPoint::new(txid, 1);
+        fund_gettxout_coin(&ctx, outpoint, 0);
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let stable = gettxout(&ctx, &json!([txid.to_string(), 1_u64, true]))
+            .unwrap_or_else(|err| panic!("stable aware gettxout: {err:?}"));
+        assert_eq!(stable.get("confirmations"), Some(&json!(11)));
+        assert_eq!(stable.get("bestblock"), Some(&expected_bestblock(0xaa)));
+        let mover = Arc::clone(&ctx);
+        super::arm_pool_capture_hook(move || {
+            spend_fixture_coin(&mover, outpoint);
+            mover
+                .chain
+                .applied_tip
+                .store(Some(gettxout_tip_snapshot(20, 0xbb, 200)));
+            mover.mempool.gateway.force_chain_generation(3);
+        });
+        let result = gettxout(&ctx, &json!([txid.to_string(), 1_u64, true]));
+        assert_generation_retry(&result);
+        assert_published_tip(&ctx, 20, 0xbb);
+        ctx.mempool.gateway.force_chain_generation(4);
+        let settled = gettxout(&ctx, &json!([txid.to_string(), 1_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert!(
+            settled.is_null(),
+            "settled aware gettxout must answer null for the spent coin, got {settled:?}"
+        );
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 1_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert!(
+            plain.is_null(),
+            "plain gettxout must answer null for the spent coin, got {plain:?}"
+        );
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_pooled_invalid_index_true_absence_rejects_a_generation_move() {
+        use bitcoin_rs_mempool::MempoolEntry;
+        let ctx = Arc::new(Context::new());
+        let pooled = Tx {
+            version: 1,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: Script::from_bytes(vec![0x51; 4]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+        };
+        let txid = pooled.txid();
+        let vsize =
+            u32::try_from(pooled.vsize()).unwrap_or_else(|err| panic!("pool fixture vsize: {err}"));
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(pooled),
+                vsize,
+                u64::from(vsize),
+                0,
+                0,
+                0,
+            ))
+            .unwrap_or_else(|err| panic!("insert pooled fixture: {err:?}"));
+        }
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let stable = gettxout(&ctx, &json!([txid.to_string(), 1_u64, true]))
+            .unwrap_or_else(|err| panic!("stable aware gettxout: {err:?}"));
+        assert!(
+            stable.is_null(),
+            "stable aware gettxout must answer null for the absent coin, got {stable:?}"
+        );
+        let mover = Arc::clone(&ctx);
+        super::arm_pool_capture_hook(move || {
+            mover
+                .chain
+                .applied_tip
+                .store(Some(gettxout_tip_snapshot(20, 0xbb, 200)));
+            mover.mempool.gateway.force_chain_generation(2);
+        });
+        let result = gettxout(&ctx, &json!([txid.to_string(), 1_u64, true]));
+        assert_generation_retry(&result);
+        assert_published_tip(&ctx, 20, 0xbb);
+        let settled = gettxout(&ctx, &json!([txid.to_string(), 1_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert!(
+            settled.is_null(),
+            "settled aware gettxout must answer null for the absent coin, got {settled:?}"
+        );
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 1_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert!(
+            plain.is_null(),
+            "plain gettxout must answer null for the absent coin, got {plain:?}"
+        );
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_true_absence_rejects_a_generation_move() {
+        let ctx = Arc::new(Context::new());
+        let txid = Txid(Hash256::from_le_bytes(&[0x77; 32]));
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let stable = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("stable aware gettxout: {err:?}"));
+        assert!(
+            stable.is_null(),
+            "stable aware gettxout must answer null for the absent coin, got {stable:?}"
+        );
+        let mover = Arc::clone(&ctx);
+        super::arm_pool_capture_hook(move || {
+            mover
+                .chain
+                .applied_tip
+                .store(Some(gettxout_tip_snapshot(20, 0xbb, 200)));
+            mover.mempool.gateway.force_chain_generation(2);
+        });
+        let result = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]));
+        assert_generation_retry(&result);
+        assert_published_tip(&ctx, 20, 0xbb);
+        let settled = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert!(
+            settled.is_null(),
+            "settled aware gettxout must answer null for the absent coin, got {settled:?}"
+        );
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 0_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert!(
+            plain.is_null(),
+            "plain gettxout must answer null for the absent coin, got {plain:?}"
+        );
+    }
+    // API-02, SYNC-05
+    #[test]
+    fn gettxout_mempool_aware_rejects_an_odd_generation_at_entry_on_early_paths() {
+        use bitcoin_rs_mempool::MempoolEntry;
+        let ctx = Arc::new(Context::new());
+        let txid = Txid(Hash256::from_le_bytes(&[0x42; 32]));
+        let outpoint = OutPoint::new(txid, 0);
+        fund_gettxout_coin(&ctx, outpoint, 0);
+        ctx.chain
+            .applied_tip
+            .store(Some(gettxout_tip_snapshot(10, 0xaa, 100)));
+        let spend = Tx {
+            version: 2,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: outpoint,
+                script_sig: Script::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(40),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+        };
+        let spend_vsize = u32::try_from(spend.vsize())
+            .unwrap_or_else(|err| panic!("spender fixture vsize: {err}"));
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(spend),
+                spend_vsize,
+                10_000,
+                0,
+                0,
+                0,
+            ))
+            .unwrap_or_else(|err| panic!("insert spender fixture: {err:?}"));
+        }
+        let pooled = Tx {
+            version: 1,
+            lock_time: LockTime::ZERO,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: Script::from_bytes(vec![0x51; 4]),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: Script::from_bytes(vec![0x51]),
+            }],
+        };
+        let pooled_txid = pooled.txid();
+        let pooled_vsize =
+            u32::try_from(pooled.vsize()).unwrap_or_else(|err| panic!("pool fixture vsize: {err}"));
+        {
+            let mut pool = ctx.mempool.gateway.pool().write();
+            pool.insert_entry(MempoolEntry::new(
+                Arc::new(pooled),
+                pooled_vsize,
+                u64::from(pooled_vsize),
+                0,
+                0,
+                0,
+            ))
+            .unwrap_or_else(|err| panic!("insert pooled fixture: {err:?}"));
+        }
+        ctx.mempool.gateway.force_chain_generation(3);
+        let spent = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]));
+        assert_generation_retry(&spent);
+        let pooled_result = gettxout(&ctx, &json!([pooled_txid.to_string(), 0_u64, true]));
+        assert_generation_retry(&pooled_result);
+        let plain = gettxout(&ctx, &json!([txid.to_string(), 0_u64, false]))
+            .unwrap_or_else(|err| panic!("plain gettxout: {err:?}"));
+        assert_eq!(plain.get("confirmations"), Some(&json!(11)));
+        assert_eq!(plain.get("bestblock"), Some(&expected_bestblock(0xaa)));
+        ctx.mempool.gateway.force_chain_generation(4);
+        let aware_spent = gettxout(&ctx, &json!([txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware gettxout: {err:?}"));
+        assert!(
+            aware_spent.is_null(),
+            "settled aware gettxout must answer null for the spent coin, got {aware_spent:?}"
+        );
+        let aware_pooled = gettxout(&ctx, &json!([pooled_txid.to_string(), 0_u64, true]))
+            .unwrap_or_else(|err| panic!("settled aware pooled gettxout: {err:?}"));
+        assert_eq!(aware_pooled.get("confirmations"), Some(&json!(0)));
+        assert_eq!(
+            aware_pooled.get("bestblock"),
+            Some(&expected_bestblock(0xaa))
+        );
     }
 }
 

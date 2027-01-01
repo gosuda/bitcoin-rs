@@ -5258,6 +5258,64 @@ mod policy_contract {
         })))
     }
 
+    // API-02, QRY-02, SYNC-05
+    #[test]
+    fn default_gettxout_waits_for_the_open_epoch_and_reads_its_committed_coin()
+    -> Result<(), crate::support::TestError> {
+        use bitcoin_rs_consensus::primitives::BlockImage;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const WATCHDOG: Duration = Duration::from_secs(5);
+        let (state, _dir) = open_regtest_state()?;
+        let genesis = Network::Regtest.genesis_block();
+        let child = regtest_fixture::mined_regtest_child_at(genesis.block_hash(), 1)?;
+        let txid = child.txs.first().ok_or("missing coinbase")?.txid();
+        let bestblock = child.block_hash().0.to_string();
+        state.apply_block(&BlockImage::from_local(genesis))?;
+        let handler = invalidation_handler(&state);
+        let block = BlockImage::from_local(child);
+        let mut epoch = state
+            .chainstate()
+            .hold_epoch(state.chain_followers())
+            .map_err(crate::support::fail)?;
+        let committed = epoch
+            .connect_window(&[&block])
+            .map_err(crate::support::fail)?;
+        assert!(committed.is_empty());
+        assert!(state.mempool_gateway().stable_generation().is_none());
+        assert!(!epoch.contended());
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let result = handler.dispatch("gettxout", &json!([txid.to_string(), 0_u64]));
+            let _ = sender.send(result);
+        });
+        let deadline = Instant::now() + WATCHDOG;
+        while !epoch.contended() && !worker.is_finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let queued_for_epoch_close = epoch.contended();
+        assert!(
+            state.mempool().try_write().is_some(),
+            "reader held the pool while waiting"
+        );
+        epoch.commit(&[&block]).map_err(crate::support::fail)?;
+        let result = receiver
+            .recv_timeout(WATCHDOG)
+            .map_err(crate::support::fail)?;
+        worker.join().map_err(|_| "gettxout worker panicked")?;
+        assert!(
+            queued_for_epoch_close,
+            "gettxout did not queue behind the epoch: {result:?}"
+        );
+        let result = result?;
+        assert_eq!(result.get("bestblock").as_str(), Some(bestblock.as_str()));
+        assert_eq!(result.get("confirmations").as_u64(), Some(1));
+        assert_eq!(result.get("coinbase").as_bool(), Some(true));
+        Ok(())
+    }
+
     #[test]
     fn invalidateblock_returns_a_mature_coinbase_spend_to_the_mempool_and_excludes_the_coinbase()
     -> Result<(), crate::support::TestError> {
