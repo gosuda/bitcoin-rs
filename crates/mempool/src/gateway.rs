@@ -585,18 +585,20 @@ struct PublishState {
     high_water: usize,
 }
 
-struct DrainScope;
+struct DrainScope {
+    prior: bool,
+}
 
 impl DrainScope {
     fn enter() -> Self {
-        IN_DRAIN.with(|active| active.set(true));
-        Self
+        let prior = IN_DRAIN.with(|active| active.replace(true));
+        Self { prior }
     }
 }
 
 impl Drop for DrainScope {
     fn drop(&mut self) {
-        IN_DRAIN.with(|active| active.set(false));
+        IN_DRAIN.with(|active| active.set(self.prior));
     }
 }
 
@@ -3161,9 +3163,9 @@ mod tests {
     }
 
     struct FullQueueReentrantObserver {
-        gateway: Mutex<Option<Arc<MempoolGateway>>>,
-        entered: Mutex<Option<mpsc::Sender<()>>>,
-        release: Mutex<Option<mpsc::Receiver<()>>>,
+        second_gateway: Option<Arc<MempoolGateway>>,
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<alloc::sync::Weak<MempoolGateway>>>,
         stream: Mutex<Vec<u64>>,
         nested: Mutex<Vec<crate::mutation::MutationResult>>,
     }
@@ -3177,28 +3179,31 @@ mod tests {
                     stream.push(result.sequence_of(index).unwrap_or(u64::MAX));
                 }
             }
-            if result.sequence_base == 1 {
-                let Some(entered) = self.entered.lock().take() else {
-                    return;
-                };
-                if entered.send(()).is_err() {
-                    return;
+            if result.sequence_base != 1 || self.entered.send(()).is_err() {
+                return;
+            }
+            let Ok(first) = self
+                .release
+                .lock()
+                .recv_timeout(core::time::Duration::from_secs(10))
+            else {
+                return;
+            };
+            let Some(first) = first.upgrade() else {
+                return;
+            };
+            if let Some(second) = &self.second_gateway {
+                for index in 0..2 {
+                    let committed = second
+                        .insert_entry(AdmissionOrigin::Rpc, entry(&backpressure_tx(98, index)))
+                        .expect("second gateway commits during the outer callback");
+                    assert_eq!(committed.sequence_base, u64::from(index) + 1);
                 }
-                let Some(release) = self.release.lock().take() else {
-                    return;
-                };
-                if release.recv().is_err() {
-                    return;
-                }
-                let gateway = self.gateway.lock().clone();
-                if let Some(gateway) = gateway {
-                    let Ok(nested) =
-                        gateway.insert_entry(AdmissionOrigin::Rpc, entry(&backpressure_tx(99, 0)))
-                    else {
-                        return;
-                    };
-                    self.nested.lock().push(nested);
-                }
+            }
+            if let Ok(nested) =
+                first.insert_entry(AdmissionOrigin::Rpc, entry(&backpressure_tx(99, 0)))
+            {
+                self.nested.lock().push(nested);
             }
         }
     }
@@ -3207,25 +3212,28 @@ mod tests {
     #[test]
     fn reentrant_mutation_completes_when_the_delivery_queue_is_full()
     -> Result<(), crate::test_error::TestError> {
+        exercise_full_queue_reentry(None)
+    }
+
+    fn exercise_full_queue_reentry(
+        second_gateway: Option<Arc<MempoolGateway>>,
+    ) -> Result<(), crate::test_error::TestError> {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let observer = Arc::new(FullQueueReentrantObserver {
-            gateway: Mutex::new(None),
-            entered: Mutex::new(Some(entered_tx)),
-            release: Mutex::new(Some(release_rx)),
+            second_gateway,
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
             stream: Mutex::new(Vec::new()),
             nested: Mutex::new(Vec::new()),
         });
-        let gateway = Arc::new(MempoolGateway::new(
-            Arc::new(RwLock::new(Mempool::new(MempoolLimits::default()))),
-            Some((dyn_observer(&observer), BodyInterest::Metadata)),
-            ValidationEngine::Native,
-            None,
-        ));
-        *observer.gateway.lock() = Some(Arc::clone(&gateway));
+        let gateway = gateway_with(Some(dyn_observer(&observer)));
+        let (drain_status_tx, drain_status_rx) = mpsc::channel();
         let first = Arc::clone(&gateway);
-        let first_handle =
-            std::thread::spawn(move || insert_contended(&first, &backpressure_tx(200, 0)));
+        let first_handle = std::thread::spawn(move || {
+            insert_contended(&first, &backpressure_tx(200, 0));
+            let _ = drain_status_tx.send(MempoolGateway::in_drain());
+        });
         entered_rx.recv_timeout(core::time::Duration::from_secs(10))?;
         let flood = u32::try_from(DELIVERY_QUEUE_CAPACITY)? - 1;
         for index in 0..flood {
@@ -3260,8 +3268,15 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        release_tx.send(())?;
-        blocked_rx.recv_timeout(core::time::Duration::from_secs(20))?;
+        release_tx
+            .send(Arc::downgrade(&gateway))
+            .map_err(|_| "outer observer exited before the queue filled")?;
+        let still_draining = drain_status_rx
+            .recv_timeout(core::time::Duration::from_secs(10))
+            .inspect_err(|_| gateway.stop_admission())?;
+        blocked_rx
+            .recv_timeout(core::time::Duration::from_secs(20))
+            .inspect_err(|_| gateway.stop_admission())?;
         let Ok(()) = room_handle.join() else {
             return Err("room producer panicked".into());
         };
@@ -3271,6 +3286,10 @@ mod tests {
         let Ok(()) = first_handle.join() else {
             return Err("first publisher panicked".into());
         };
+        assert!(
+            !still_draining,
+            "the original thread exits without drain status"
+        );
         wait_for_publication_settle(&gateway, &observer.stream)?;
         assert_eq!(
             gateway.publish_high_water(),
@@ -3295,6 +3314,50 @@ mod tests {
             expected,
             "every event arrives exactly once in sequence order"
         );
+        Ok(())
+    }
+
+    struct SecondGatewayObserver {
+        stream: Mutex<Vec<u64>>,
+        panicked: std::sync::atomic::AtomicBool,
+        panic_on_mutation: bool,
+    }
+
+    impl MempoolObserver for SecondGatewayObserver {
+        fn on_mutation(&self, envelope: &MutationEnvelope) {
+            let result = &envelope.result;
+            {
+                let mut stream = self.stream.lock();
+                for index in 0..result.len() {
+                    stream.push(result.sequence_of(index).unwrap_or(u64::MAX));
+                }
+            }
+            if self.panic_on_mutation && !self.panicked.swap(true, Ordering::SeqCst) {
+                panic!("observer exploded");
+            }
+        }
+    }
+
+    // MPS-04
+    #[test]
+    fn nested_second_gateway_drain_restores_outer_reentrant_status()
+    -> Result<(), crate::test_error::TestError> {
+        for panic_on_mutation in [false, true] {
+            let observer = Arc::new(SecondGatewayObserver {
+                stream: Mutex::new(Vec::new()),
+                panicked: AtomicBool::new(false),
+                panic_on_mutation,
+            });
+            let second = gateway_with(Some(dyn_observer(&observer)));
+            exercise_full_queue_reentry(Some(Arc::clone(&second)))?;
+            assert_eq!(observer.panicked.load(Ordering::SeqCst), panic_on_mutation);
+            wait_for_publication_settle(&second, &observer.stream)?;
+            assert_eq!(
+                *observer.stream.lock(),
+                [1, 2],
+                "the second gateway delivers both commits in order, even after a panic"
+            );
+        }
         Ok(())
     }
 
