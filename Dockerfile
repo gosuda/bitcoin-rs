@@ -1,6 +1,11 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
+
+WORKDIR /workspace
+COPY rust-toolchain.toml ./
+
+RUN cargo install cargo-chef --locked --version 0.1.79
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -14,14 +19,20 @@ RUN apt-get update \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /workspace
-COPY . .
+FROM chef AS planner
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/cargo-target,id=bitcoin-rs-cargo-target-ade39a710ef85f \
-    CARGO_TARGET_DIR=/cargo-target cargo build --locked --release -p bitcoin-rs \
-    --no-default-features --features kernel \
-    && cp /cargo-target/release/bitcoin-rs /bitcoin-rs
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+
+COPY --from=planner /workspace/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json \
+    --package bitcoin-rs --no-default-features --features kernel
+
+COPY . .
+RUN cargo build --locked --release -p bitcoin-rs \
+    --no-default-features --features kernel
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
@@ -37,7 +48,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid bitcoin-rs --no-create-home bitcoin-rs \
     && install -d -o bitcoin-rs -g bitcoin-rs /data
 
-COPY --from=builder /bitcoin-rs /usr/local/bin/bitcoin-rs
+COPY --from=builder /workspace/target/release/bitcoin-rs /usr/local/bin/bitcoin-rs
 
 # The image's engine selection lives at the config-file layer, below
 # environment and CLI in the documented precedence
