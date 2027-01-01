@@ -14,13 +14,14 @@ fn count(peer: &LivePeer, hash: &str) -> usize {
         .count()
 }
 
-fn pump(peers: &mut [LivePeer], duration: Duration) {
+fn pump(peers: &mut [LivePeer], duration: Duration) -> Result<()> {
     let end = Instant::now() + duration;
     while Instant::now() < end {
         for peer in peers.iter_mut() {
-            peer.pump(Duration::from_millis(20), &mut |_, _| {});
+            peer.pump(Duration::from_millis(20), &mut |_, _| Ok(()))?;
         }
     }
+    Ok(())
 }
 
 fn wait_count(peers: &mut [LivePeer], hash: &str, expected: usize) -> Result<()> {
@@ -28,7 +29,7 @@ fn wait_count(peers: &mut [LivePeer], hash: &str, expected: usize) -> Result<()>
     while peers.iter().map(|peer| count(peer, hash)).sum::<usize>() < expected
         && Instant::now() < end
     {
-        pump(peers, Duration::from_millis(50));
+        pump(peers, Duration::from_millis(50))?;
     }
     let actual = peers.iter().map(|peer| count(peer, hash)).sum::<usize>();
     if actual != expected {
@@ -71,7 +72,7 @@ fn scenario(kind: Kind) -> Result<()> {
         NetworkMessage::NotFound(vec![item]),
         Instant::now() + Duration::from_secs(2),
     )?;
-    pump(&mut peers, Duration::from_millis(300));
+    pump(&mut peers, Duration::from_millis(300))?;
     assert_eq!(
         peers
             .iter()
@@ -99,7 +100,7 @@ fn scenario(kind: Kind) -> Result<()> {
     let owner = usize::from(count(&peers[1], &identity.to_string()) == 1);
     drop(peers.remove(owner));
     wait_count(&mut peers, &identity.to_string(), 1)?;
-    pump(&mut peers, Duration::from_millis(300));
+    pump(&mut peers, Duration::from_millis(300))?;
     assert_eq!(
         count(&peers[0], &identity.to_string()),
         1,
@@ -139,7 +140,7 @@ fn mixed_identity_scenario(kind: Kind) -> Result<()> {
         NetworkMessage::Inv(vec![Inventory::WTx(wtxid)]),
         Instant::now() + Duration::from_secs(2),
     )?;
-    pump(&mut peers, Duration::from_secs(3));
+    pump(&mut peers, Duration::from_secs(3))?;
     assert_eq!(
         peers
             .iter()

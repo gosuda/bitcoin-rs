@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
 
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
@@ -258,28 +259,23 @@ fn deliver_invalid_branch(
         NetworkMessage::Inv(vec![Inventory::Block(rival[1].block_hash())]),
         deadline,
     )?;
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let mut served_invalid_body = false;
-    let mut serve_error = None;
-    while Instant::now() < deadline && !served_invalid_body && !peer.dropped {
-        peer.pump(Duration::from_millis(250), &mut |peer, items| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for item in items {
-                let first = matches!(item,
-                    Inventory::WitnessBlock(hash) | Inventory::CompactBlock(hash) | Inventory::Block(hash)
-                        if *hash == first_hash
-                );
-                match peer.serve_item(item, deadline) {
-                    Ok(()) if first => served_invalid_body = true,
-                    Err(error) => serve_error = Some(error),
-                    Ok(()) => {}
-                }
+    let delivery_budget = Duration::from_secs(25);
+    let deadline = Instant::now() + delivery_budget;
+    let served_invalid_body = peer.pump_until(delivery_budget, deadline, |peer, items| {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let mut outcome = ControlFlow::Continue(());
+        for item in items {
+            let first = matches!(item,
+                Inventory::WitnessBlock(hash) | Inventory::CompactBlock(hash) | Inventory::Block(hash)
+                    if *hash == first_hash
+            );
+            peer.serve_item(item, deadline)?;
+            if first {
+                outcome = ControlFlow::Break(());
             }
-        });
-        if let Some(error) = serve_error.take() {
-            return Err(error);
         }
-    }
+        Ok(outcome)
+    })?;
     assert!(
         served_invalid_body,
         "node never requested and received the invalid higher-work branch body"

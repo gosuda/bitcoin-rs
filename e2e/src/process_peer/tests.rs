@@ -125,7 +125,7 @@ fn record_write_failure_does_not_replace_the_network_error() {
     let error = peer
         .receive(Instant::now() + Duration::from_secs(1))
         .expect_err("closed reader");
-    assert!(matches!(error, super::Error::Protocol(_)));
+    assert!(matches!(error, super::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
 }
 
 #[test]

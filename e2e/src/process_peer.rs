@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -239,6 +239,13 @@ pub struct FrameBuffer {
     want: usize,
 }
 
+impl FrameBuffer {
+    pub(crate) fn is_boundary_disconnect(&self, error: &Error) -> bool {
+        self.bytes.is_empty()
+            && matches!(error, Error::Io(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset))
+    }
+}
+
 fn payload_length(header: &[u8]) -> Result<usize> {
     let length = header
         .get(16..20)
@@ -270,6 +277,9 @@ pub fn read_frame(
             Ok(0) => {
                 pending.bytes.clear();
                 pending.want = 0;
+                if base == 0 {
+                    return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+                }
                 return Err(Error::Protocol("truncated P2P frame".to_owned()));
             }
             Ok(count) => {
