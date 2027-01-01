@@ -24,6 +24,16 @@ name = Path(__file__).stem
 print(name)
 raise SystemExit({'skipped': 77, 'failed': 1, 'example_test': 77, 'interface_usdt_net': 77, 'interface_usdt_validation': 77}.get(name, 0))
 """
+CACHE_CASE = """import sys
+from pathlib import Path
+
+cachedir = Path(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--cachedir=')))
+(cachedir / 'node0').mkdir(parents=True, exist_ok=True)
+work = Path(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--tmpdir=')))
+work.mkdir()
+(work / 'started').write_text('create_cache', encoding='utf-8')
+print('create_cache')
+"""
 
 
 class QualificationTests(unittest.TestCase):
@@ -36,6 +46,7 @@ class QualificationTests(unittest.TestCase):
         (self.tests / "test_framework").mkdir(parents=True)
         for name in ("create_cache", "alpha", "beta", "skipped", "failed"):
             (self.tests / f"{name}.py").write_text(CASE, encoding="utf-8")
+        (self.tests / "create_cache.py").write_text(CACHE_CASE, encoding="utf-8")
         (self.tests / "rpc_getchaintips.py").write_text(CASE, encoding="utf-8")
         self.binary = Path(sys.executable).resolve()
         self.env = {
@@ -81,15 +92,21 @@ class QualificationTests(unittest.TestCase):
             text=True,
             check=False,
         )
-        report = self.results / "report.json"
-        self.assertTrue(report.is_file(), result.stderr)
-        self.report = json.loads(report.read_text(encoding="utf-8"))
+        self.load_latest_report(result.stderr)
         return result.returncode
 
+    def load_latest_report(self, stderr: str = "") -> dict:
+        reports = list(self.results.glob("attempt-*/report.json"))
+        self.assertTrue(reports, stderr)
+        self.report_path = max(reports, key=lambda path: path.stat().st_mtime_ns)
+        self.attempt_dir = self.report_path.parent
+        self.report = json.loads(self.report_path.read_text(encoding="utf-8"))
+        return self.report
+
     def assert_no_children(self) -> None:
-        self.assertFalse((self.results / "cache-create").exists())
-        self.assertFalse((self.results / "cache-create-logs").exists())
-        self.assertFalse((self.results / "tmp").exists())
+        self.assertFalse((self.attempt_dir / "cache-create").exists())
+        self.assertFalse((self.attempt_dir / "cache-create-logs").exists())
+        self.assertFalse((self.attempt_dir / "tmp").exists())
 
     def test_missing_or_wrong_identity_precedes_cache_and_test_children(self) -> None:
         for label, stamp in (
@@ -118,7 +135,7 @@ class QualificationTests(unittest.TestCase):
         self.assert_no_children()
 
     def wrap(self, *tests: str, jobs: int) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        result = subprocess.run(
             [
                 "bash", str(ROOT / "run.sh"),
                 "--dest", str(self.dest),
@@ -132,6 +149,8 @@ class QualificationTests(unittest.TestCase):
             timeout=20,
             check=False,
         )
+        self.load_latest_report(result.stderr)
+        return result
 
     def test_wrapper_subset_cannot_qualify_the_clean_list(self) -> None:
         for jobs in (1, 2):
@@ -141,7 +160,7 @@ class QualificationTests(unittest.TestCase):
                 node = self.dest / "bin" / "bitcoind"
                 self.assertTrue(node.is_symlink())
                 self.assertTrue(node.samefile(ROOT / "bin" / "bitcoind-wrapper"))
-                report = json.loads((self.results / "report.json").read_text(encoding="utf-8"))
+                report = self.report
                 self.assertEqual(report["totals"]["pass"], 2)
                 self.assertFalse(report["qualified"])
                 coverage = report["qualification"]
@@ -149,7 +168,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertIn("feature_help", coverage["missing"])
                 for name in ("example_test", "interface_usdt_net", "interface_usdt_validation"):
                     self.assertNotIn(name, coverage["required"])
-                self.assertEqual((self.results / "cache-create" / "started").is_file(), jobs == 2)
+                self.assertTrue((self.attempt_dir / "cache-create" / "started").is_file())
 
     def test_wrapper_full_clean_list_can_qualify_when_framework_skips_are_excluded(self) -> None:
         candidates = [
@@ -162,7 +181,7 @@ class QualificationTests(unittest.TestCase):
                 path.write_text(CASE, encoding="utf-8")
         wrapped = self.wrap(jobs=8)
         self.assertEqual(wrapped.returncode, 0, wrapped.stderr)
-        report = json.loads((self.results / "report.json").read_text(encoding="utf-8"))
+        report = self.report
         self.assertEqual(report["totals"]["skip"], 3)
         coverage = report["qualification"]
         for name in ("example_test", "interface_usdt_net", "interface_usdt_validation"):
@@ -208,27 +227,31 @@ class QualificationTests(unittest.TestCase):
         self.assertFalse(self.report["qualified"])
         self.assertFalse(self.report["qualification"]["qualified"])
 
-    def test_cache_failure_replaces_current_success_and_preserves_previous_evidence(self) -> None:
+    def test_cache_failure_writes_a_new_report_and_preserves_prior_attempt_evidence(self) -> None:
         self.assertEqual(self.invoke("alpha", "beta"), 0)
         self.assertTrue(self.report["qualified"])
-        prior = {name: (self.results / name).read_bytes() for name in
+        prior_report_path = self.report_path
+        prior_attempt = self.attempt_dir
+        prior = {name: (prior_attempt / name).read_bytes() for name in
                  ("report.json", "report.md", "tmp/alpha.stdout.log", "cache-create/started")}
         (self.tests / "create_cache.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
         self.assertEqual(self.invoke("alpha", "beta"), 3)
         self.assertFalse(self.report["qualified"])
-        self.assertEqual(self.report["tests"], [])
+        self.assertNotEqual(self.report_path, prior_report_path)
+        self.assertEqual(len(self.report["tests"]), 1)
+        self.assertEqual(self.report["tests"][0]["name"], "create_cache")
         self.assertEqual(self.report["qualification"]["missing"], ["alpha", "beta"])
         self.assertIn("create_cache.py", " ".join(self.report["errors"]))
-        self.assertIn("qualified: False", (self.results / "report.md").read_text(encoding="utf-8"))
-        self.assertFalse((self.results / "tmp").exists())
-        previous, = self.results.glob("previous-*")
+        self.assertIn("qualified: False", (self.attempt_dir / "report.md").read_text(encoding="utf-8"))
+        self.assertFalse((self.attempt_dir / "tmp").exists())
         for name, contents in prior.items():
-            self.assertEqual((previous / name).read_bytes(), contents)
+            self.assertEqual((prior_attempt / name).read_bytes(), contents)
+        (self.tests / "create_cache.py").write_text(CACHE_CASE, encoding="utf-8")
         self.assertEqual(self.invoke("beta", jobs=1), 0)
         self.assertTrue(self.report["qualified"])
-        self.assertEqual((previous / "report.json").read_bytes(), prior["report.json"])
+        self.assertEqual((prior_attempt / "report.json").read_bytes(), prior["report.json"])
 
-    def test_concurrent_wrapper_cannot_replace_an_active_attempt(self) -> None:
+    def test_concurrent_wrapper_attempt_is_independent(self) -> None:
         nested = [
             "bash", str(ROOT / "run.sh"), "--dest", str(self.dest),
             "--results-dir", str(self.results), "--jobs", "1", "beta",
@@ -241,8 +264,8 @@ class QualificationTests(unittest.TestCase):
         )
         self.assertEqual(self.invoke("overlap"), 0)
         self.assertTrue(self.report["qualified"])
-        self.assertEqual(self.report["tests"][0]["stdout_tail"], "2")
-        self.assertFalse((self.results / "tmp" / "beta").exists())
+        self.assertEqual(self.report["tests"][0]["stdout_tail"], "0")
+        self.assertFalse((self.attempt_dir / "tmp" / "beta").exists())
 
     def test_wrapper_preflight_failure_does_not_leave_a_previous_success_current(self) -> None:
         self.assertEqual(self.invoke("alpha"), 0)
@@ -250,7 +273,7 @@ class QualificationTests(unittest.TestCase):
         del self.env["BITCOIN_RS_BIN"]
         wrapped = self.wrap("alpha", jobs=1)
         self.assertEqual(wrapped.returncode, 2, wrapped.stderr)
-        report = json.loads((self.results / "report.json").read_text(encoding="utf-8"))
+        report = self.report
         self.assertFalse(report["qualified"])
         self.assertEqual(report["tests"], [])
         self.assert_no_children()
@@ -289,7 +312,7 @@ class QualificationTests(unittest.TestCase):
             self.report["totals"], {"pass": 2, "skip": 0, "fail": 0, "total": 2}
         )
         for name in ("alpha", "beta"):
-            tmp = self.results / "tmp"
+            tmp = self.attempt_dir / "tmp"
             self.assertEqual((tmp / name / "started").read_text(encoding="utf-8"), name)
             self.assertEqual(
                 (tmp / f"{name}.stdout.log").read_text(encoding="utf-8").strip(), name
