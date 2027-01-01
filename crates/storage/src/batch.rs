@@ -60,6 +60,15 @@ impl BufferedWriteBatch {
         });
     }
 
+    pub(crate) fn touches_block_body_locator(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            BatchOp::Put { cf, key, .. } | BatchOp::Delete { cf, key } => {
+                crate::pruning::is_block_body_locator_key(*cf, key)
+            }
+            BatchOp::DeleteRange { cf, .. } => *cf == crate::pruning::BLOCK_DATA_CF,
+        })
+    }
+
     #[must_use]
     pub fn into_ops(self) -> Vec<BatchOp> {
         self.ops

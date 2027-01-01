@@ -79,7 +79,7 @@ Block effects run through the same gateway:
 
 Smart estimates use exact deadlines from 1 to 1,008 blocks. The short, medium, and long horizons end at 12, 48, and 1,008 blocks and decay independently. Economical estimates require 85% success and conservative estimates require 95%. `estimate_fee_rate` uses the economical threshold and returns `None` for an unsupported target or insufficient evidence.
 
-Once commit producers have stopped, teardown saves `fee-estimator-history.dat` even on a startup abort. It does not overwrite rejected history. The file has a 64 MiB bound. `estimatesmartfee` reads the same estimator the node exposes through `Node::fee_estimate`.
+Once commit producers have stopped, a clean shutdown saves `fee-estimator-history.dat` regardless of `persist_mempool`; a startup abort leaves any existing file unchanged and creates none when none exists. It does not overwrite rejected history. The file has a 64 MiB bound. `estimatesmartfee` reads the same estimator the node exposes through `Node::fee_estimate`.
 
 ## Worked trace
 
