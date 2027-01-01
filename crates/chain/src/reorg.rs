@@ -89,7 +89,10 @@ pub(super) fn invalidate_and_republish(
     let invalidated = tree
         .invalidate_subtree(root)
         .map_err(InvalidationError::Plan)?;
-    let tip = tree.tip().ok_or(InvalidationError::NoValidTip)?;
+    let tip = tree.tip();
+    #[cfg(test)]
+    let tip = tip.filter(|_| !crate::window::invalidation_fault::armed());
+    let tip = tip.ok_or(InvalidationError::NoValidTip)?;
     handles.publish_chain_tip(Some(tip), &tree);
     Ok(invalidated)
 }

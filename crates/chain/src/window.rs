@@ -1717,12 +1717,41 @@ pub(crate) mod prepare_fault {
 }
 
 #[cfg(test)]
+pub(crate) mod invalidation_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn armed() -> bool {
+        ARMED.with(|slot| slot.replace(false))
+    }
+
+    pub(super) struct Armed(());
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|armed| armed.set(false));
+        }
+    }
+
+    pub(super) fn arm() -> Armed {
+        ARMED.with(|armed| armed.set(true));
+        Armed(())
+    }
+}
+
+#[cfg(test)]
 mod workspace_guard_tests {
     #![allow(clippy::expect_used)]
 
     use std::sync::Arc;
 
+    use crate::chain::NodeStatus;
     use crate::chain::regtest_fixture::mined_regtest_child_at;
+    use crate::quarantine::RejectionCategory;
+    use bitcoin_rs_consensus::primitives::Block;
     use bitcoin_rs_consensus::primitives::{BlockImage, Hash256, Network};
     use bitcoin_rs_storage::ColumnFamily;
     use bitcoin_rs_storage::commit::AcceptedPrefix;
@@ -1753,6 +1782,80 @@ mod workspace_guard_tests {
                 attestation: None,
             })
             .expect("genesis head");
+    }
+
+    fn node_status(chain: &Chainstate, hash: Hash256) -> Option<NodeStatus> {
+        let tree = chain.block_tree.read();
+        tree.lookup(hash)
+            .and_then(|id| tree.node(id).ok())
+            .map(|node| node.status)
+    }
+
+    fn durable_tuple(chain: &Chainstate) -> (u64, u32, Hash256) {
+        let head = chain
+            .durable_head
+            .load()
+            .expect("head read")
+            .expect("head present");
+        (head.commit_id, head.height, head.tip)
+    }
+
+    fn rejection_summary(
+        chain: &Chainstate,
+    ) -> Vec<(Hash256, Option<u32>, Option<Hash256>, RejectionCategory)> {
+        chain
+            .consensus_quarantine_reader()
+            .rejections()
+            .into_iter()
+            .map(|entry| (entry.hash, entry.height, entry.parent, entry.category))
+            .collect()
+    }
+
+    fn overspent_child(parent: bitcoin_rs_consensus::primitives::BlockHash, height: u32) -> Block {
+        let mut block = mined_regtest_child_at(parent, height).expect("mine child");
+        block.txs[0].outputs[0].value =
+            bitcoin_rs_consensus::primitives::Amount::from_sat(500_000_000_000);
+        block.header.merkle_root =
+            crate::chain::regtest_fixture::merkle_root(&block.txs).expect("merkle root");
+        crate::chain::regtest_fixture::mine_block_to_declared_target(&mut block)
+            .expect("remine overspent child");
+        block
+    }
+
+    struct PermanentFailureSetup {
+        chain: Chainstate,
+        second: Block,
+        invalid: Block,
+        trailing: Block,
+        prior_head: (u64, u32, Hash256),
+    }
+
+    fn permanent_failure_setup() -> PermanentFailureSetup {
+        let chain = handles(Network::Regtest, Arc::new(UtxoSet::new()));
+        seed_genesis(&chain).expect("genesis tip");
+        commit_genesis_head(&chain);
+        let genesis_hash = Network::Regtest.genesis_block().block_hash();
+        let first = mined_regtest_child_at(genesis_hash, 1).expect("mine first");
+        let second = mined_regtest_child_at(first.block_hash(), 2).expect("mine second");
+        for block in [&first, &second] {
+            let payload = BlockImage::from_local(block.clone());
+            chain
+                .apply_window(&[&payload])
+                .expect("valid prefix commits");
+        }
+        let prior_head = durable_tuple(&chain);
+        let invalid = overspent_child(second.block_hash(), 3);
+        let trailing = mined_regtest_child_at(invalid.block_hash(), 4).expect("mine trailing");
+        chain
+            .admit_headers(&[invalid.header, trailing.header])
+            .expect("admit invalid subtree");
+        PermanentFailureSetup {
+            chain,
+            second,
+            invalid,
+            trailing,
+            prior_head,
+        }
     }
 
     // BUD-07
@@ -1902,6 +2005,84 @@ mod workspace_guard_tests {
         assert_eq!(applied.height, 0);
         assert_eq!(applied.hash, genesis_hash);
         assert!(chain.coins.get(&child_key).expect("child coin").is_none());
+    }
+
+    // ARCH-09
+    #[test]
+    fn failed_subtree_invalidation_records_operational_failure_not_consensus_verdict() {
+        let setup = permanent_failure_setup();
+        let invalid_hash = Hash256::from(setup.invalid.block_hash());
+        let trailing_hash = Hash256::from(setup.trailing.block_hash());
+        let second_hash = Hash256::from(setup.second.block_hash());
+        let payload = BlockImage::from_local(setup.invalid.clone());
+        let error = {
+            let _fault = super::invalidation_fault::arm();
+            setup
+                .chain
+                .apply_window(&[&payload])
+                .expect_err("overspent block must fail")
+        };
+        assert_eq!(error.disposition, WindowApplyDisposition::Fatal);
+        assert!(
+            error.invalidated.is_empty(),
+            "failed publication must not report a completed invalidation"
+        );
+        assert_eq!(error.applied, 0);
+        assert_eq!(
+            rejection_summary(&setup.chain),
+            vec![(
+                invalid_hash,
+                Some(3),
+                Some(second_hash),
+                RejectionCategory::OperationalFailure,
+            )],
+            "a failed invalidation is an operational failure, not a consensus verdict",
+        );
+        assert_eq!(
+            node_status(&setup.chain, invalid_hash),
+            Some(NodeStatus::Invalid)
+        );
+        assert_eq!(
+            node_status(&setup.chain, trailing_hash),
+            Some(NodeStatus::Invalid)
+        );
+        assert_eq!(durable_tuple(&setup.chain), setup.prior_head);
+    }
+
+    // ARCH-09
+    #[test]
+    fn successful_subtree_invalidation_records_the_original_block_once() {
+        let setup = permanent_failure_setup();
+        let invalid_hash = Hash256::from(setup.invalid.block_hash());
+        let trailing_hash = Hash256::from(setup.trailing.block_hash());
+        let second_hash = Hash256::from(setup.second.block_hash());
+        let payload = BlockImage::from_local(setup.invalid.clone());
+        let error = setup
+            .chain
+            .apply_window(&[&payload])
+            .expect_err("overspent block must fail");
+        assert_eq!(error.disposition, WindowApplyDisposition::Permanent);
+        assert!(error.invalidated.contains(&invalid_hash));
+        assert!(error.invalidated.contains(&trailing_hash));
+        assert_eq!(
+            rejection_summary(&setup.chain),
+            vec![(
+                invalid_hash,
+                Some(3),
+                Some(second_hash),
+                RejectionCategory::ConsensusInvalid,
+            )],
+            "only the failing block is recorded, exactly once",
+        );
+        assert_eq!(
+            node_status(&setup.chain, invalid_hash),
+            Some(NodeStatus::Invalid)
+        );
+        assert_eq!(
+            node_status(&setup.chain, trailing_hash),
+            Some(NodeStatus::Invalid)
+        );
+        assert_eq!(durable_tuple(&setup.chain), setup.prior_head);
     }
 
     // CMT-02
