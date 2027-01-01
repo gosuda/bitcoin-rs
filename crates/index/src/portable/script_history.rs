@@ -509,6 +509,82 @@ mod tests {
         Ok(())
     }
 
+    // PRJ-05
+    #[test]
+    fn empty_script_history_attachment_rejects_a_gap_without_writes_but_accepts_base_plus_one()
+    -> TestResult {
+        use crate::IndexCapability;
+        use crate::portable::restore::attach_script_history_artifact;
+        use crate::segment::sealed_generations;
+        use bitcoin_rs_storage::StorageError;
+
+        let scratch = tempdir()?;
+        let header = ArtifactHeader {
+            family: BundleFamily::ScriptHistory,
+            artifact_version: ARTIFACT_VERSION,
+            index_format: index_format_version(),
+            network_magic: Network::Regtest.magic(),
+            base_height: 1,
+            base_hash: [7; 32],
+            records: 0,
+            payload_bytes: 0,
+        };
+        let bytes = header.encode();
+        let artifact_path = scratch.path().join("scripthistory.artifact");
+        std::fs::write(&artifact_path, bytes)?;
+        let mut target = ManifestArtifactTarget {
+            artifact_path,
+            base_height: header.base_height,
+            base_hash: header.base_hash,
+            floor: 3,
+            network: Network::Regtest,
+            index_format: header.index_format,
+            sha256: Sha256::digest(bytes).into(),
+            size_bytes: u64::try_from(bytes.len())?,
+            chain_tx_count: 2,
+        };
+        let dir = tempdir()?;
+        let store = Arc::new(RocksDbStore::open(dir.path())?);
+        let writer = RwLock::new(IndexWriter::open(Arc::clone(&store), 1)?);
+        let hashes = [[0; 32], header.base_hash];
+        let budget = SpillBudget::new(u64::MAX);
+        let attach = |target: &ManifestArtifactTarget| {
+            attach_script_history_artifact(&writer, target, &hashes, scratch.path(), &budget)
+        };
+
+        let before = store.snapshot()?;
+        let refused = attach(&target);
+        assert!(
+            matches!(
+                &refused,
+                Err(IndexBundleError::Index(IndexError::Storage(
+                    StorageError::IncompatibleData(_)
+                )))
+            ),
+            "floor 3 skips height 2 after base 1: {refused:?}"
+        );
+        for &family in ColumnFamily::ALL {
+            assert_eq!(
+                store
+                    .iter_prefix(family, &[])?
+                    .collect::<Result<Rows, _>>()?,
+                before
+                    .iter_prefix(family, &[])?
+                    .collect::<Result<Rows, _>>()?,
+                "rejected attachment changed {family:?}"
+            );
+        }
+        drop(before);
+
+        target.floor = 2;
+        assert_eq!(attach(&target)?, 0);
+        let snapshot = store.snapshot()?;
+        let sealed = sealed_generations(snapshot.as_ref(), IndexCapability::ScriptHistory)?;
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].coverage, Coverage::new(2, 1, header.base_hash));
+        Ok(())
+    }
+
     #[test]
     fn artifact_of_the_previous_version_is_refused_with_a_typed_error() -> TestResult {
         let blocks = synthetic_blocks(BLOCKS);

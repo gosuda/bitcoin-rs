@@ -447,6 +447,41 @@ pub fn append_tail_block(
     append_prepared_tail_block(batch, block, &prepared, state, None)
 }
 
+fn ordinal_capacity_error() -> IndexError {
+    IndexError::Storage(StorageError::IncompatibleData(
+        "segment exceeds u32 ordinals".to_owned(),
+    ))
+}
+
+fn check_new_ordinal_capacity(
+    block: &CommittedBlock,
+    state: &TailWriterState,
+    existing_log: Option<&[u8]>,
+    prepared: &PreparedTail,
+) -> Result<(), IndexError> {
+    let needs_directory = needs_transaction_directory(prepared);
+    if !needs_directory {
+        return Ok(());
+    }
+    let count = if existing_log.is_none() {
+        block.txs.len()
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0_usize;
+        for tx in &block.txs {
+            if !state.txid_to_ordinal.contains_key(&tx.txid) && seen.insert(tx.txid) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    };
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    if u64::from(state.next_ordinal).saturating_add(count) > u64::from(u32::MAX) {
+        return Err(ordinal_capacity_error());
+    }
+    Ok(())
+}
+
 /// Appends one block whose block-only rows were prepared from `block`.
 pub(crate) fn append_prepared_tail_block(
     batch: &mut BufferedWriteBatch,
@@ -455,6 +490,8 @@ pub(crate) fn append_prepared_tail_block(
     state: &mut TailWriterState,
     existing_log: Option<&[u8]>,
 ) -> Result<(), IndexError> {
+    let needs_directory = needs_transaction_directory(prepared);
+    check_new_ordinal_capacity(block, state, existing_log, prepared)?;
     if let Some(value) = existing_log {
         let ops =
             value
@@ -480,14 +517,16 @@ pub(crate) fn append_prepared_tail_block(
     rec.hash_anchor(&block.hash);
     let mut block_next_ordinal =
         existing_log.map_or(state.next_ordinal, |value| read_u32_le(value, 0));
-    let needs_directory = needs_transaction_directory(prepared);
     for (tx_index, tx) in block.txs.iter().enumerate() {
         let ordinal =
             if let Some(ordinal) = existing_log.and_then(|_| state.txid_to_ordinal.get(&tx.txid)) {
                 *ordinal
             } else if needs_directory {
                 let ordinal = state.next_ordinal;
-                state.next_ordinal = state.next_ordinal.saturating_add(1);
+                state.next_ordinal = state
+                    .next_ordinal
+                    .checked_add(1)
+                    .ok_or_else(ordinal_capacity_error)?;
                 ordinal
             } else {
                 state.next_ordinal
@@ -1264,18 +1303,7 @@ fn newest_sealed_for(
     snapshot: &dyn KvSnapshot,
     capability: IndexCapability,
 ) -> Result<Option<SealedGen>, IndexError> {
-    let prefix = super::sealed_gen_prefix(capability);
-    let Some((key, value)) = snapshot.last_prefix(ColumnFamily::IdxMeta, &prefix)? else {
-        return Ok(None);
-    };
-    let record = key
-        .get(prefix.len()..)
-        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-        .and_then(|id| super::decode_sealed_gen(u64::from_be_bytes(id), &value));
-    match record {
-        Some(_) => Ok(record),
-        None => Ok(sealed_generations(snapshot, capability)?.pop()),
-    }
+    Ok(sealed_generations(snapshot, capability)?.pop())
 }
 
 fn newest_tail_sealed(snapshot: &dyn KvSnapshot) -> Result<Option<SealedGen>, IndexError> {
@@ -1563,6 +1591,86 @@ mod tests {
         KvIter, KvSnapshot, KvStore, MemoryKvStore, PrefixScan, PrefixScanLimit, StorageError,
     };
 
+    // PRJ-05, PRJ-07
+    #[expect(clippy::expect_used)]
+    #[test]
+    fn tail_append_refuses_new_ordinals_past_the_last_representable_one()
+    -> Result<(), crate::portable::TestError> {
+        use super::super::tests::dense_block;
+        use super::{PreparedTail, TailWriterState, append_prepared_tail_block, log_key};
+        use crate::IndexError;
+        use bitcoin_rs_storage::{
+            BatchOp, BufferedWriteBatch, ColumnFamily as StorageColumnFamily, StorageError,
+        };
+
+        let capabilities = IndexCapabilities::HISTORICAL.with_compact_filters(true);
+
+        let mut two_tx_block = dense_block(1, [0; 32], 1);
+        let mut cloned_tx = two_tx_block.txs[0].clone();
+        cloned_tx.txid[0] = 99;
+        two_tx_block.txs.push(cloned_tx);
+
+        let mut state = TailWriterState::new();
+        state.next_ordinal = u32::MAX - 1;
+        let prepared = PreparedTail::for_capabilities(&two_tx_block, capabilities);
+        let mut batch = BufferedWriteBatch::default();
+        assert!(matches!(
+            append_prepared_tail_block(&mut batch, &two_tx_block, &prepared, &mut state, None),
+            Err(IndexError::Storage(StorageError::IncompatibleData(message)))
+                if message == "segment exceeds u32 ordinals"
+        ));
+        assert_eq!(state.next_ordinal, u32::MAX - 1);
+        assert!(state.txid_to_ordinal.is_empty());
+        assert!(batch.into_ops().is_empty());
+
+        let one_tx_block = dense_block(1, [0; 32], 1);
+        let mut state = TailWriterState::new();
+        state.next_ordinal = u32::MAX - 1;
+        let prepared = PreparedTail::for_capabilities(&one_tx_block, capabilities);
+        let mut batch = BufferedWriteBatch::default();
+        append_prepared_tail_block(&mut batch, &one_tx_block, &prepared, &mut state, None)?;
+        assert_eq!(state.next_ordinal, u32::MAX);
+        let mut captured_log = None;
+        for op in batch.into_ops() {
+            if let BatchOp::Put { cf, key, value } = op
+                && cf == StorageColumnFamily::IdxMeta
+                && key == log_key(1)
+            {
+                captured_log = Some(value.to_vec());
+            }
+        }
+        let existing_log = captured_log.expect("the undo log put is captured");
+
+        let following_block = dense_block(2, [0; 32], 1);
+        let following_prepared = PreparedTail::for_capabilities(&following_block, capabilities);
+        let mut batch = BufferedWriteBatch::default();
+        assert!(matches!(
+            append_prepared_tail_block(
+                &mut batch,
+                &following_block,
+                &following_prepared,
+                &mut state,
+                None
+            ),
+            Err(IndexError::Storage(StorageError::IncompatibleData(message)))
+                if message == "segment exceeds u32 ordinals"
+        ));
+        assert_eq!(state.next_ordinal, u32::MAX);
+        assert_eq!(state.txid_to_ordinal.len(), 1);
+        assert!(batch.into_ops().is_empty());
+
+        let mut batch = BufferedWriteBatch::default();
+        append_prepared_tail_block(
+            &mut batch,
+            &one_tx_block,
+            &prepared,
+            &mut state,
+            Some(&existing_log),
+        )?;
+        assert_eq!(state.next_ordinal, u32::MAX);
+        Ok(())
+    }
+
     // PRJ-05
     #[test]
     fn tail_load_prefers_the_last_decodable_filter_over_sealed_history()
@@ -1759,6 +1867,39 @@ mod tests {
         assert!(matches!(
             plan_prefix_cut(store.snapshot()?.as_ref(), 1, None),
             Err(crate::IndexError::CorruptTailLog { height: 0 })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn next_gen_id_rejects_malformed_older_sealed_generation_records()
+    -> Result<(), crate::portable::TestError> {
+        use super::{IndexCapability, IndexError, next_gen_id};
+        let store = MemoryKvStore::new();
+        publish_sealed(
+            &store,
+            2,
+            Coverage::new(2, 3, [20; 32]),
+            4,
+            IndexCapabilities::COMPACT_FILTERS,
+        )?;
+        let snapshot = store.snapshot()?;
+        assert_eq!(next_gen_id(snapshot.as_ref())?, 3);
+        drop(snapshot);
+
+        let mut batch = store.new_batch();
+        batch.put(
+            ColumnFamily::IdxMeta,
+            &super::super::sealed_gen_key(IndexCapability::CompactFilters, 1),
+            &[0_u8; 7],
+        );
+        store.write_durable(batch)?;
+
+        let snapshot = store.snapshot()?;
+        assert!(matches!(
+            next_gen_id(snapshot.as_ref()),
+            Err(IndexError::Storage(StorageError::IncompatibleData(message)))
+                if message.contains("malformed generation record")
         ));
         Ok(())
     }

@@ -416,6 +416,15 @@ pub fn attach_script_history_artifact(
             Ok(header) => header,
             Err(reason) => return Err(IndexBundleError::ArtifactHeader { name: NAME, reason }),
         };
+    let coverage =
+        crate::segment::Coverage::new(target.floor, target.base_height, target.base_hash);
+    if coverage.has_height_gap() {
+        return Err(IndexBundleError::Index(IndexError::Storage(
+            StorageError::IncompatibleData(
+                "script history coverage starts more than one block past the base".to_owned(),
+            ),
+        )));
+    }
     let work = scratch.join(SCRIPT_HISTORY_WORK_DIR);
     match fs::remove_dir_all(&work) {
         Ok(()) => {}
@@ -425,15 +434,11 @@ pub fn attach_script_history_artifact(
     fs::create_dir_all(&work).map_err(fail)?;
     let set = SpillSet::new(budget, work.clone());
     let stream = ScriptHistoryStream {
-        floor: target.floor,
+        coverage,
         path,
         set,
         chain_tx_count: target.chain_tx_count,
         block_hashes,
-        base: IndexWatermark {
-            height: target.base_height,
-            hash: target.base_hash,
-        },
     };
     let outcome = stream
         .decode(&mut hashed, &header, &|| false)
@@ -444,8 +449,11 @@ pub fn attach_script_history_artifact(
             }
             let (families, seal) = stream.order(decoded)?;
             let attachment = crate::writer::ScriptHistoryAttachment {
-                base: stream.base,
-                floor: stream.floor,
+                base: IndexWatermark {
+                    height: coverage.last_height,
+                    hash: coverage.last_hash,
+                },
+                floor: coverage.first_height,
                 scratch,
             };
             writer
@@ -466,12 +474,11 @@ struct DecodedScriptHistory {
 }
 
 struct ScriptHistoryStream<'a> {
-    floor: u32,
+    coverage: crate::segment::Coverage,
     path: &'a Path,
     set: SpillSet<'a>,
     chain_tx_count: u64,
     block_hashes: &'a [[u8; 32]],
-    base: IndexWatermark,
 }
 
 fn script_record_error(height: u32, reason: &'static str) -> IndexBundleError {
@@ -503,7 +510,7 @@ impl ScriptHistoryStream<'_> {
         let mut funding_records = 0_u64;
         let mut spending_records = 0_u64;
         {
-            let mut records = ScriptRecordReader::new(hashed, header, self.floor);
+            let mut records = ScriptRecordReader::new(hashed, header, self.coverage.first_height);
             let mut seen = 0_u64;
             while let Some(record) = records.next_record().map_err(|fault| match fault {
                 ReadFault::Io(error) => io_error(path, error),
@@ -802,7 +809,7 @@ impl ScriptHistoryStream<'_> {
             (ColumnFamily::SpendDir, spend_family),
         ];
         let seal = crate::segment::import::StreamedSeal {
-            coverage: crate::segment::Coverage::new(self.floor, self.base.height, self.base.hash),
+            coverage: self.coverage,
             next_ordinal,
             records: decoded
                 .funding_records

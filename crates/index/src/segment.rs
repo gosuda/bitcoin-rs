@@ -1317,6 +1317,136 @@ mod tests {
         );
     }
 
+    // PRJ-05
+    #[test]
+    fn sealed_generation_listing_refuses_short_overlong_and_key_truncated_records()
+    -> Result<(), crate::portable::TestError> {
+        use super::{
+            Coverage, SealedGen, encode_sealed_gen, sealed_gen_key, sealed_gen_prefix,
+            sealed_generations,
+        };
+        use bitcoin_rs_storage::{ColumnFamily, KvStore as _, MemoryKvStore};
+
+        let capability = crate::IndexCapability::TxLookup;
+        let coverage = Coverage::new(1, 2, [3; 32]);
+        let valid_sealed = SealedGen {
+            gen_id: 7,
+            coverage,
+            next_ordinal: 9,
+        };
+        let valid = encode_sealed_gen(&valid_sealed);
+        assert_eq!(valid.len(), 44);
+
+        let valid_store = MemoryKvStore::new();
+        let mut batch = valid_store.new_batch();
+        let accepted = [
+            valid_sealed,
+            SealedGen {
+                gen_id: 8,
+                coverage: Coverage::new(2, 1, [3; 32]),
+                next_ordinal: 9,
+            },
+            SealedGen {
+                gen_id: 9,
+                coverage: Coverage::new(u32::MAX, u32::MAX - 1, [4; 32]),
+                next_ordinal: u32::MAX,
+            },
+            SealedGen {
+                gen_id: 10,
+                coverage: Coverage::new(u32::MAX, u32::MAX, [5; 32]),
+                next_ordinal: u32::MAX,
+            },
+        ];
+        for sealed in &accepted {
+            batch.put(
+                ColumnFamily::IdxMeta,
+                &sealed_gen_key(capability, sealed.gen_id),
+                &encode_sealed_gen(sealed),
+            );
+        }
+        valid_store.write_durable(batch)?;
+        let snapshot = valid_store.snapshot()?;
+        assert_eq!(sealed_generations(snapshot.as_ref(), capability)?, accepted);
+        drop(snapshot);
+
+        let inverted = encode_sealed_gen(&SealedGen {
+            gen_id: 7,
+            coverage: Coverage::new(3, 1, [3; 32]),
+            next_ordinal: 9,
+        })
+        .to_vec();
+        let mut overlong = valid.to_vec();
+        overlong.push(0);
+        let malformed_values: Vec<Vec<u8>> = vec![
+            valid[..39].to_vec(),
+            valid[..40].to_vec(),
+            valid[..43].to_vec(),
+            overlong,
+            inverted,
+        ];
+        for malformed in malformed_values {
+            let store = MemoryKvStore::new();
+            let key = sealed_gen_key(capability, 7);
+            let mut batch = store.new_batch();
+            batch.put(ColumnFamily::IdxMeta, &key, &malformed);
+            batch.put(
+                ColumnFamily::IdxMeta,
+                &sealed_gen_key(capability, 8),
+                &valid,
+            );
+            store.write_durable(batch)?;
+            let snapshot = store.snapshot()?;
+            assert!(matches!(
+                super::tail::next_gen_id(snapshot.as_ref()),
+                Err(crate::IndexError::Storage(
+                    bitcoin_rs_storage::StorageError::IncompatibleData(_)
+                ))
+            ));
+            assert!(
+                matches!(
+                    sealed_generations(snapshot.as_ref(), capability),
+                    Err(crate::IndexError::Storage(
+                        bitcoin_rs_storage::StorageError::IncompatibleData(ref message)
+                    )) if *message == "malformed generation record"
+                ),
+                "malformed generation record of {} bytes must be refused",
+                malformed.len()
+            );
+            assert_eq!(
+                snapshot.get(ColumnFamily::IdxMeta, &key)?,
+                Some(malformed.clone())
+            );
+        }
+
+        let mut extended_suffix = 7_u64.to_be_bytes().to_vec();
+        extended_suffix.push(0);
+        let suffixes: Vec<Vec<u8>> = vec![7_u64.to_be_bytes()[..7].to_vec(), extended_suffix];
+        for suffix in suffixes {
+            let store = MemoryKvStore::new();
+            let mut key = sealed_gen_prefix(capability);
+            key.extend_from_slice(&suffix);
+            let mut batch = store.new_batch();
+            batch.put(ColumnFamily::IdxMeta, &key, &valid);
+            store.write_durable(batch)?;
+            let snapshot = store.snapshot()?;
+            assert!(
+                matches!(
+                    sealed_generations(snapshot.as_ref(), capability),
+                    Err(crate::IndexError::Storage(
+                        bitcoin_rs_storage::StorageError::IncompatibleData(ref message)
+                    )) if *message == "malformed generation record key"
+                ),
+                "generation record key with {} suffix bytes must be refused",
+                suffix.len()
+            );
+            assert_eq!(
+                snapshot.get(ColumnFamily::IdxMeta, &key)?,
+                Some(valid.to_vec())
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn dense_block(
         height: u32,
         previous_hash: [u8; 32],
@@ -2768,6 +2898,10 @@ impl Coverage {
         }
     }
 
+    pub(crate) fn has_height_gap(&self) -> bool {
+        self.first_height > self.last_height.saturating_add(1)
+    }
+
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 40] {
         let mut out = [0u8; 40];
@@ -2902,14 +3036,35 @@ pub fn encode_sealed_gen(sealed: &SealedGen) -> [u8; SEALED_RECORD_LEN] {
 }
 
 fn decode_sealed_gen(gen_id: u64, bytes: &[u8]) -> Option<SealedGen> {
-    if bytes.len() < SEALED_RECORD_LEN {
+    if bytes.len() != SEALED_RECORD_LEN {
+        return None;
+    }
+    let coverage = Coverage::from_bytes(&bytes[..40])?;
+    if coverage.has_height_gap() {
         return None;
     }
     Some(SealedGen {
         gen_id,
-        coverage: Coverage::from_bytes(&bytes[..40])?,
+        coverage,
         next_ordinal: u32::from_le_bytes(bytes[40..44].try_into().ok()?),
     })
+}
+
+fn sealed_gen_record_error(what: &str) -> crate::IndexError {
+    crate::IndexError::Storage(bitcoin_rs_storage::StorageError::IncompatibleData(format!(
+        "malformed {what}"
+    )))
+}
+
+pub(crate) fn decode_sealed_gen_record(
+    key_suffix: &[u8],
+    bytes: &[u8],
+) -> Result<SealedGen, crate::IndexError> {
+    let Ok(id_array) = <[u8; 8]>::try_from(key_suffix) else {
+        return Err(sealed_gen_record_error("generation record key"));
+    };
+    let gen_id = u64::from_be_bytes(id_array);
+    decode_sealed_gen(gen_id, bytes).ok_or_else(|| sealed_gen_record_error("generation record"))
 }
 
 /// Sealed segments of `capability`, ascending by generation id.
@@ -2922,14 +3077,9 @@ pub fn sealed_generations(
     for item in snapshot.iter_prefix(bitcoin_rs_storage::ColumnFamily::IdxMeta, &prefix)? {
         let (key, value) = item?;
         let Some(id_bytes) = key.get(prefix.len()..) else {
-            continue;
+            return Err(sealed_gen_record_error("generation record key"));
         };
-        let Ok(id_array) = <[u8; 8]>::try_from(id_bytes) else {
-            continue;
-        };
-        if let Some(sealed) = decode_sealed_gen(u64::from_be_bytes(id_array), &value) {
-            out.push(sealed);
-        }
+        out.push(decode_sealed_gen_record(id_bytes, &value)?);
     }
     out.sort_unstable_by_key(|sealed| sealed.gen_id);
     Ok(out)

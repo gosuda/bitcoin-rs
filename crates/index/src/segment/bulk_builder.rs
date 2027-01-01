@@ -51,6 +51,12 @@ pub enum BulkBuilderError {
     RowTooLarge,
 }
 
+fn ordinal_capacity_error() -> BulkBuilderError {
+    BulkBuilderError::Storage(bitcoin_rs_storage::StorageError::IncompatibleData(
+        "segment exceeds u32 ordinals".to_owned(),
+    ))
+}
+
 pub struct GenerationRows {
     pub coverage: Coverage,
     pub tx_dir: SegmentRows,
@@ -372,15 +378,24 @@ impl StreamingSegmentBuilder {
         {
             return Err(BulkBuilderError::InvalidBlockSequence);
         }
+        let needs_tx_dir = self.capabilities.contains(IndexCapability::TxLookup)
+            || self.capabilities.contains(IndexCapability::ScriptHistory);
+        if needs_tx_dir {
+            let count = u32::try_from(block.txs.len()).map_err(|_| ordinal_capacity_error())?;
+            if self.ordinal.checked_add(count).is_none() {
+                return Err(ordinal_capacity_error());
+            }
+        }
         self.closed = true;
         self.first_height.get_or_insert(block.height);
 
-        for tx in &block.txs {
-            let ordinal = self.ordinal;
-            self.ordinal = self.ordinal.saturating_add(1);
-            let needs_tx_dir = self.capabilities.contains(IndexCapability::TxLookup)
-                || self.capabilities.contains(IndexCapability::ScriptHistory);
-            if needs_tx_dir {
+        if needs_tx_dir {
+            for tx in &block.txs {
+                let ordinal = self.ordinal;
+                self.ordinal = self
+                    .ordinal
+                    .checked_add(1)
+                    .ok_or_else(ordinal_capacity_error)?;
                 let tx_key = encode_tx_dir_key(self.gen_id, &tx.txid, ordinal);
                 let tx_val = encode_tx_dir_value(block.height, tx.offset, tx.len);
                 self.tx_dir.push_row(tx_key.to_vec(), tx_val.to_vec())?;
@@ -393,10 +408,10 @@ impl StreamingSegmentBuilder {
                     len: tx.len,
                 });
                 self.tx_dir.push_row(rev_key.to_vec(), rev_val.to_vec())?;
-            }
-            if self.capabilities.contains(IndexCapability::ScriptHistory) {
-                self.push_inputs(block.height, ordinal, &tx.inputs)?;
-                self.push_outputs(ordinal, &tx.outputs)?;
+                if self.capabilities.contains(IndexCapability::ScriptHistory) {
+                    self.push_inputs(block.height, ordinal, &tx.inputs)?;
+                    self.push_outputs(ordinal, &tx.outputs)?;
+                }
             }
         }
 
@@ -1258,6 +1273,88 @@ mod tests {
 
     const POOL_BYTES: u64 = 16 * 1024;
     const POOL_SLACK_BYTES: u64 = 4096;
+
+    // PRJ-09
+    #[test]
+    fn bulk_stream_refuses_ordinals_past_the_last_representable_one() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut stream = BulkSegmentBuilder::new(
+            Arc::new(PoolBudget::new(u64::MAX)),
+            None,
+            scratch.path().to_path_buf(),
+        )
+        .stream(1);
+        stream.ordinal = u32::MAX - 1;
+
+        let tx = |marker: u8| TxFacts {
+            txid: [marker; 32],
+            offset: 0,
+            len: 100,
+            inputs: Vec::new(),
+            outputs: vec![CreatedOutput {
+                vout: 0,
+                value: 5_000,
+                script: FactsScript::copy_from_slice(b"\x51"),
+            }],
+        };
+        let two_tx_height_1 = CommittedBlock {
+            height: 1,
+            hash: [1; 32],
+            parent_hash: [0; 32],
+            header: [0; 80],
+            txs: vec![tx(1), tx(2)],
+        };
+        let one_tx_height_1 = CommittedBlock {
+            height: 1,
+            hash: [1; 32],
+            parent_hash: [0; 32],
+            header: [0; 80],
+            txs: vec![tx(3)],
+        };
+        let one_tx_height_2 = CommittedBlock {
+            height: 2,
+            hash: [2; 32],
+            parent_hash: [1; 32],
+            header: [0; 80],
+            txs: vec![tx(4)],
+        };
+
+        assert!(matches!(
+            stream.push_block(&two_tx_height_1),
+            Err(BulkBuilderError::Storage(
+                bitcoin_rs_storage::StorageError::IncompatibleData(message)
+            )) if message == "segment exceeds u32 ordinals"
+        ));
+        assert_eq!(stream.ordinal, u32::MAX - 1);
+        assert_eq!(stream.first_height, None);
+
+        stream.push_block(&one_tx_height_1).unwrap();
+        assert_eq!(stream.ordinal, u32::MAX);
+
+        assert!(matches!(
+            stream.push_block(&one_tx_height_2),
+            Err(BulkBuilderError::Storage(
+                bitcoin_rs_storage::StorageError::IncompatibleData(message)
+            )) if message == "segment exceeds u32 ordinals"
+        ));
+        assert_eq!(stream.ordinal, u32::MAX);
+
+        let filter_scratch = tempfile::tempdir().unwrap();
+        let mut filter_only = BulkSegmentBuilder::new(
+            Arc::new(PoolBudget::new(u64::MAX)),
+            None,
+            filter_scratch.path().to_path_buf(),
+        )
+        .without_tx_dir()
+        .stream(2);
+        filter_only.ordinal = u32::MAX;
+        filter_only.push_block(&two_tx_height_1).unwrap();
+        filter_only.push_block(&one_tx_height_2).unwrap();
+        assert_eq!(filter_only.ordinal, u32::MAX);
+        let store = bitcoin_rs_storage::MemoryKvStore::new();
+        let coverage = filter_only.finish(&store).unwrap();
+        assert_eq!(coverage, Coverage::new(1, 2, [2; 32]));
+    }
 
     // PRJ-09
     #[test]
