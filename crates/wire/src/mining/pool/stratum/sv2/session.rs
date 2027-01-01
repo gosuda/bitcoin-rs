@@ -398,6 +398,7 @@ struct Channel {
 enum PendingKind {
     Share,
     Block,
+    DeferredBlock,
 }
 
 struct Pending {
@@ -777,7 +778,9 @@ impl ProtocolSession {
         let mut expired = Vec::new();
         let mut hashes = Vec::new();
         self.pending.retain(|ticket, pending| {
-            if now.duration_since(pending.submitted_at) < timeout {
+            if pending.kind == PendingKind::DeferredBlock
+                || now.duration_since(pending.submitted_at) < timeout
+            {
                 return true;
             }
             expired.push(ShareTicket(*ticket));
@@ -1620,7 +1623,7 @@ impl ProtocolSession {
         let Some(pending) = self.pending.get(&ticket.0) else {
             return Ok(false);
         };
-        if matches!(pending.kind, PendingKind::Block) {
+        if pending.kind != PendingKind::Share {
             return Err(SessionError::BlockRequiresSubmission);
         }
         let (channel_id, sequence_number, difficulty) = (
@@ -1646,17 +1649,35 @@ impl ProtocolSession {
         Ok(true)
     }
 
+    fn pending_block(&mut self, submission: &BlockSubmission) -> Option<&mut Pending> {
+        self.pending
+            .get_mut(&submission.ticket.0)
+            .filter(|pending| {
+                pending.kind != PendingKind::Share
+                    && pending.channel_id == submission.channel_id
+                    && pending.sequence_number == submission.sequence_number
+                    && pending.block_hash == Some(submission.block_hash)
+            })
+    }
+
+    /// Keep the matching acknowledgement pending until completion or channel close.
+    pub fn defer_block(&mut self, submission: &BlockSubmission) {
+        if let Some(pending) = self.pending_block(submission) {
+            pending.kind = PendingKind::DeferredBlock;
+        }
+    }
+
+    /// Restore the original deadline if a deferred owner exits without replying.
+    pub fn resume_block_timeout(&mut self, submission: &BlockSubmission) {
+        if let Some(pending) = self.pending_block(submission) {
+            pending.kind = PendingKind::Block;
+        }
+    }
+
     pub fn confirm_block(&mut self, submission: &BlockSubmission) -> Result<bool, SessionError> {
-        let Some(pending) = self.pending.get(&submission.ticket.0) else {
+        let Some(pending) = self.pending_block(submission) else {
             return Ok(false);
         };
-        if !matches!(pending.kind, PendingKind::Block)
-            || pending.channel_id != submission.channel_id
-            || pending.sequence_number != submission.sequence_number
-            || pending.block_hash != Some(submission.block_hash)
-        {
-            return Ok(false);
-        }
         let (channel_id, sequence_number, difficulty) = (
             pending.channel_id,
             pending.sequence_number,
@@ -1686,21 +1707,9 @@ impl ProtocolSession {
         code: &'static str,
     ) -> Result<bool, SessionError> {
         let error_code = code_str(code)?;
-        let Some(pending) = self.pending.get(&submission.ticket.0) else {
+        let Some(pending) = self.pending_block(submission) else {
             return Ok(false);
         };
-        if !matches!(pending.kind, PendingKind::Block) {
-            return Ok(false);
-        }
-        if pending.channel_id != submission.channel_id {
-            return Ok(false);
-        }
-        if pending.sequence_number != submission.sequence_number {
-            return Ok(false);
-        }
-        if pending.block_hash != Some(submission.block_hash) {
-            return Ok(false);
-        }
         let (channel_id, sequence_number) = (pending.channel_id, pending.sequence_number);
         if !self.channels.contains_key(&channel_id) {
             self.pending.remove(&submission.ticket.0);
@@ -1729,7 +1738,7 @@ impl ProtocolSession {
         let Some(pending) = self.pending.get(&ticket.0) else {
             return Ok(false);
         };
-        if matches!(pending.kind, PendingKind::Block) {
+        if pending.kind != PendingKind::Share {
             return Err(SessionError::BlockRequiresSubmission);
         }
         let (channel_id, sequence_number) = (pending.channel_id, pending.sequence_number);

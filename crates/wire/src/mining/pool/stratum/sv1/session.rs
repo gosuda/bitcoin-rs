@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::mining::pool::core::{Completion, Credited, Lease, ShareRequest, SubmitFailure};
+use crate::mining::pool::core::{CreditVerdict, Credited, Lease, ShareRequest, SubmitFailure};
 use crate::mining::pool::{
     BlockOutcome, JobId, PoolCore, SessionId, SessionOpenError, ShareClass, ShareError,
     StaleReason, WorkerIdentity,
@@ -242,12 +242,8 @@ impl ServerConfig {
 }
 
 struct DeferredResponse {
-    id: RequestId,
-    has_id: bool,
-    hash: BlockHash,
-    class: ShareClass,
-    block: Option<BlockOutcome>,
-    completion: Arc<Completion>,
+    id: Option<RequestId>,
+    credited: Credited,
 }
 
 fn share_error_wire(error: &ShareError) -> super::WireError {
@@ -768,24 +764,20 @@ impl SessionState {
         credited: Credited,
         out: &mut Vec<u8>,
     ) -> Verdict {
+        let reply = request.has_id.then_some(&request.id);
         if credited.completion.is_complete() {
-            if credited.completion.is_rejected() {
-                return Self::submit_failure_verdict(request, &SubmitFailure::Duplicate, out);
-            }
-            let reply = request.has_id.then_some(&request.id);
-            self.emit_credited(reply, session, &credited, out);
-        } else {
-            self.deferred = Some(DeferredResponse {
-                id: request.id.clone(),
-                has_id: request.has_id,
-                hash: credited.hash,
-                class: credited.class,
-                block: credited.block,
-                completion: credited.completion,
-            });
-            self.poll_hint = true;
+            return self.finish_credit(reply, session, credited, out);
         }
-        Verdict::Accepted
+        let verdict = match credited.verdict {
+            CreditVerdict::StaleParent => Verdict::Ignored,
+            CreditVerdict::Accepted { .. } => Verdict::Accepted,
+        };
+        self.deferred = Some(DeferredResponse {
+            id: reply.cloned(),
+            credited,
+        });
+        self.poll_hint = true;
+        verdict
     }
 
     fn submit_failure_verdict(
@@ -823,38 +815,40 @@ impl SessionState {
         }
     }
 
-    fn emit_credited(
+    fn finish_credit(
         &mut self,
         id: Option<&RequestId>,
         session: SessionId,
-        credited: &Credited,
+        credited: Credited,
         out: &mut Vec<u8>,
-    ) {
+    ) -> Verdict {
+        if credited.completion.is_rejected() {
+            if let Some(id) = id {
+                emit_line(out, &encode_reject(id, &errors::DUPLICATE_SHARE_ERROR));
+            }
+            return Verdict::Rejected;
+        }
+        let CreditVerdict::Accepted { hash, class, block } = credited.verdict else {
+            if let Some(id) = id {
+                emit_line(out, &encode_reject(id, &errors::STALE_SHARE));
+            }
+            return Verdict::Rejected;
+        };
         self.vardiff.accepted();
         self.shared.emit(&ServerEvent::ShareAccepted {
             session,
-            hash: credited.hash,
-            class: credited.class,
+            hash,
+            class,
             delivered: true,
         });
-        if let Some(outcome) = credited.block {
-            self.shared.emit(&ServerEvent::BlockSubmitted {
-                hash: credited.hash,
-                outcome,
-            });
+        if let Some(outcome) = block {
+            self.shared
+                .emit(&ServerEvent::BlockSubmitted { hash, outcome });
         }
         if let Some(id) = id {
             emit_line(out, &encode_result(id, "true"));
         }
-    }
-
-    fn emit_deferred_rejected(response: &DeferredResponse, out: &mut Vec<u8>) {
-        if response.has_id {
-            emit_line(
-                out,
-                &encode_reject(&response.id, &errors::DUPLICATE_SHARE_ERROR),
-            );
-        }
+        Verdict::Accepted
     }
 
     fn poll(&mut self, out: &mut Vec<u8>) -> Flow {
@@ -863,20 +857,20 @@ impl SessionState {
         self.shared
             .pool
             .drain_outbox_until(&|| self.shared.cancel.is_triggered());
-        if let Some(response) = self.deferred.take() {
-            if !response.completion.is_complete() {
-                self.deferred = Some(response);
-            } else if response.completion.is_rejected() {
-                Self::emit_deferred_rejected(&response, out);
-            } else if let Some(lease) = &self.lease {
-                let credited = Credited {
-                    hash: response.hash,
-                    class: response.class,
-                    completion: response.completion,
-                    block: response.block,
-                };
-                let reply = response.has_id.then_some(&response.id);
-                self.emit_credited(reply, lease.session.id(), &credited, out);
+        if let Some(response) = self
+            .deferred
+            .take_if(|r| r.credited.completion.is_complete())
+            && let Some(lease) = &self.lease
+        {
+            let stale = matches!(response.credited.verdict, CreditVerdict::StaleParent);
+            let verdict = self.finish_credit(
+                response.id.as_ref(),
+                lease.session.id(),
+                response.credited,
+                out,
+            );
+            if stale && let Flow::Close(end) = self.apply(verdict) {
+                return Flow::Close(end);
             }
         }
         self.publish(out)
@@ -1055,11 +1049,21 @@ impl Drop for Server {
 mod tests {
     use super::*;
     use crate::mining::pool::stratum::sv1::{Password, StaticAccountResolver};
-    use crate::mining::pool::{ExtranonceLayout, JobBookConfig};
-    use crate::mining::{CoinbaseBudget, FakeMiningControl};
+    use crate::mining::pool::{
+        AcceptedShare, BlockReceipt, Extranonce, ExtranonceLayout, FoundBlock, JobBookConfig,
+        LedgerUnavailable, RecordOutcome, ShareLedger,
+    };
+    use crate::mining::{
+        Candidate, CandidateContext, CoinbaseBudget, CoinbaseReserve, FakeMiningControl,
+        MiningControlError, assemble_candidate,
+    };
+    use bitcoin_rs_chain::chain::compact_is_met_by;
+    use bitcoin_rs_consensus::primitives::{CompactTarget, Hash256, Network};
+    use bitcoin_rs_mempool::{Mempool, MempoolLimits};
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     const WAIT: Duration = Duration::from_secs(3);
@@ -1068,12 +1072,8 @@ mod tests {
         ServerConfig::new(DifficultyPolicy::new("1", "1", "1").expect("policy"))
     }
 
-    fn server(
-        config: ServerConfig,
-        accounts: Arc<dyn AccountResolver>,
-        observer: Observer,
-    ) -> Server {
-        let book = JobBookConfig {
+    fn book_config() -> JobBookConfig {
+        JobBookConfig {
             budget: CoinbaseBudget {
                 additional_size: 100,
                 additional_sigops: 0,
@@ -1085,7 +1085,15 @@ mod tests {
             max_jobs: 4,
             max_sessions: 32,
             max_shares_per_job: 16,
-        };
+        }
+    }
+
+    fn server(
+        config: ServerConfig,
+        accounts: Arc<dyn AccountResolver>,
+        observer: Observer,
+    ) -> Server {
+        let book = book_config();
         let mut script = vec![0, 20];
         script.extend_from_slice(&[1; 20]);
         let pool = PoolCore::solo(book, Arc::new(FakeMiningControl::default()), script)
@@ -1113,6 +1121,167 @@ mod tests {
         let mut line = String::new();
         client.read_line(&mut line).expect("read response");
         line
+    }
+
+    #[derive(Default)]
+    struct GatedLedger {
+        open: AtomicBool,
+        shares: Mutex<Vec<BlockHash>>,
+        blocks: Mutex<Vec<BlockHash>>,
+    }
+
+    impl ShareLedger for GatedLedger {
+        fn record_share(
+            &self,
+            _worker: &WorkerIdentity,
+            share: &AcceptedShare,
+        ) -> Result<RecordOutcome, LedgerUnavailable> {
+            locked(&self.shares).push(share.hash);
+            Ok(RecordOutcome::Recorded)
+        }
+
+        fn record_block(
+            &self,
+            _worker: &WorkerIdentity,
+            block: &FoundBlock,
+            _submission: &Result<BlockReceipt, MiningControlError>,
+        ) -> Result<(), LedgerUnavailable> {
+            if !self.open.load(Ordering::Acquire) {
+                return Err(LedgerUnavailable);
+            }
+            locked(&self.blocks).push(block.share.hash);
+            Ok(())
+        }
+    }
+
+    fn regtest_candidate() -> Arc<Candidate> {
+        let context = CandidateContext {
+            previous_block_hash: Hash256::from_le_bytes(&[0x33; 32]),
+            height: 100,
+            version: 0x2000_0000,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            min_time: 1_700_000_001,
+            current_time: 1_700_000_600,
+            locktime_cutoff: 1_700_000_000,
+            staged_parent_mtp: 1_700_000_000,
+            coinbase_reserve: CoinbaseReserve::EXACT,
+            network: Network::Regtest,
+            csv_active: true,
+            segwit_active: true,
+            max_weight: 4_000_000,
+            max_size: 4_000_000,
+            max_sigops: 80_000,
+        };
+        let mempool = Mempool::new(MempoolLimits::default());
+        Arc::new(assemble_candidate(&context, &mempool, &[0x51]).expect("regtest candidate"))
+    }
+
+    // POOL-05
+    #[test]
+    fn stale_share_reply_waits_for_the_durable_record() {
+        use crate::mining::{BlockValidationResult, STALE_PARENT_REASON};
+
+        let control = Arc::new(FakeMiningControl::default());
+        *control.submit.lock() = BlockValidationResult::Rejected(STALE_PARENT_REASON.into());
+        let ledger = Arc::new(GatedLedger::default());
+        let pool = Arc::new(
+            PoolCore::new(book_config(), control.clone(), ledger.clone())
+                .expect("pooled job")
+                .with_ledger_retry(1, Duration::ZERO),
+        );
+        let job = pool
+            .install(regtest_candidate(), Vec::new())
+            .expect("installed job")
+            .job;
+        let cancel = LatchWriter::new();
+        let shared = Arc::new(Shared {
+            config: config(),
+            pool: Arc::clone(&pool),
+            observer: None,
+            cancel: cancel.reader(),
+            limiter: Arc::new(ConnectionLimiter::new(16, 16).expect("limiter")),
+            max_jobs: 16,
+        });
+        let mut state = SessionState::new(shared, 0, "127.0.0.1:9".parse().expect("peer"));
+        let mut out = Vec::new();
+        let subscribe = br#"{"id":1,"method":"mining.subscribe","params":[]}"#;
+        assert!(matches!(
+            state.handle_frame(subscribe, &mut out),
+            Flow::Continue
+        ));
+        let worker = WorkerIdentity {
+            account: "42".to_owned(),
+            worker: "rig".to_owned(),
+        };
+        assert!(matches!(
+            state.on_authorize(None, "42.rig".to_owned(), Ok(worker), &mut out),
+            Verdict::Good
+        ));
+        assert!(matches!(state.poll(&mut out), Flow::Continue));
+        out.clear();
+        let prefix = state
+            .lease
+            .as_ref()
+            .expect("subscription")
+            .session
+            .extranonce_prefix();
+        let extranonce = Extranonce {
+            session: prefix,
+            rolled: &[0; 4],
+        };
+        let mut winners = (0..512).filter_map(|nonce| {
+            let header = job
+                .header(extranonce, job.ntime(), job.version(), nonce)
+                .expect("block header");
+            let hash = header.compute_hash();
+            compact_is_met_by(job.bits(), Hash256::from(hash)).then_some((nonce, hash))
+        });
+        let (first, hash) = winners.next().expect("first block nonce");
+        let (next, _) = winners.next().expect("second block nonce");
+        let submit = |id: u32, nonce: u32| {
+            format!(
+                r#"{{"id":{id},"method":"mining.submit","params":["42.rig","{:08x}","00000000","{:08x}","{nonce:08x}"]}}"#,
+                job.id().get(),
+                job.ntime()
+            )
+        };
+        assert!(matches!(
+            state.handle_frame(submit(9, first).as_bytes(), &mut out),
+            Flow::Continue
+        ));
+        assert_eq!(*locked(&ledger.shares), [hash]);
+        assert!(locked(&ledger.blocks).is_empty());
+        assert!(
+            out.is_empty(),
+            "premature reply: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(matches!(state.poll(&mut out), Flow::Continue));
+        assert!(out.is_empty());
+        assert_eq!(pool.pending_ledger_writes(), 1);
+
+        ledger.open.store(true, Ordering::Release);
+        assert!(matches!(state.poll(&mut out), Flow::Continue));
+        assert!(matches!(state.poll(&mut out), Flow::Continue));
+        assert_eq!(
+            out,
+            encode_reject(&RequestId("9".into()), &errors::STALE_SHARE).as_bytes()
+        );
+        assert_eq!(*locked(&ledger.shares), [hash]);
+        assert_eq!(*locked(&ledger.blocks), [hash]);
+        assert_eq!(pool.pending_ledger_writes(), 0);
+        assert_eq!(control.submit_calls.load(Ordering::Relaxed), 1);
+
+        out.clear();
+        *control.submit.lock() = BlockValidationResult::Accepted;
+        assert!(matches!(
+            state.handle_frame(submit(10, next).as_bytes(), &mut out),
+            Flow::Continue
+        ));
+        assert_eq!(
+            out,
+            encode_result(&RequestId("10".into()), "true").as_bytes()
+        );
     }
 
     #[test]
