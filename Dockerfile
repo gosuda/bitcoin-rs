@@ -17,8 +17,11 @@ RUN apt-get update \
 WORKDIR /workspace
 COPY . .
 
-RUN cargo build --locked --release -p bitcoin-rs \
-    --no-default-features --features kernel
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/cargo-target,id=bitcoin-rs-cargo-target-ade39a710ef85f \
+    CARGO_TARGET_DIR=/cargo-target cargo build --locked --release -p bitcoin-rs \
+    --no-default-features --features kernel \
+    && cp /cargo-target/release/bitcoin-rs /bitcoin-rs
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
@@ -34,7 +37,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid bitcoin-rs --no-create-home bitcoin-rs \
     && install -d -o bitcoin-rs -g bitcoin-rs /data
 
-COPY --from=builder /workspace/target/release/bitcoin-rs /usr/local/bin/bitcoin-rs
+COPY --from=builder /bitcoin-rs /usr/local/bin/bitcoin-rs
 
 # The image's engine selection lives at the config-file layer, below
 # environment and CLI in the documented precedence
