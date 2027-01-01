@@ -5194,8 +5194,9 @@ mod prune_then_reorg {
         Ok(())
     }
 
+    // ARCH-08, SYNC-07
     #[test]
-    fn ambiguous_durability_promotes_the_line_the_batch_already_persisted() -> TestResult {
+    fn visible_but_unsynced_prune_never_promotes_or_reclaims() -> TestResult {
         let (store, _data_dir, block_files) = memory_store_with_block_files()?;
         write_body_rows(
             &store,
@@ -5209,21 +5210,598 @@ mod prune_then_reorg {
         let retention = Arc::new(RetentionRegistry::new());
 
         store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
-        let staged = prune_at(&store, &block_files, &retention, 11)?;
+        let error = match prune_at(&store, &block_files, &retention, 11) {
+            Ok(_) => panic!("visible-but-unsynced prune must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("injected post-apply durability failure"),
+            "unexpected error: {error}"
+        );
         assert_eq!(
             load_executed_frontier(&*store)?,
             Some(ExecutedFrontier::new(11)),
         );
-        assert_eq!(
-            retention.pruned_below(),
-            11,
-            "a provably committed batch promotes the executed line"
-        );
-        assert_eq!(
-            staged.pruned_below, 11,
-            "the staged result carries the committed range"
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(
+            retention.acquire(10).is_err(),
+            "the reservation is retained fail-closed"
         );
         assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert!(row_stored(&store, &block_body_key(11, fake_hash(11)))?);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_ambiguous_prunes_resolve_only_the_confirmed_executed_height() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        write_body_rows(&store, &block_files, &[(10, b"only body")])?;
+        let retention = Arc::new(RetentionRegistry::new());
+        for height in (20..=35).rev() {
+            store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+            assert!(matches!(
+                prune_at(&store, &block_files, &retention, height),
+                Err(bitcoin_rs_storage::pruning::PruneError::Storage(
+                    StorageError::InvalidOperation("injected post-apply durability failure")
+                ))
+            ));
+            assert_eq!(Arc::strong_count(&retention), 1);
+            assert_eq!(retention.pruned_below(), 0);
+            assert!(retention.acquire(34).is_err());
+        }
+        store.arm_write_durable(WriteDurableOutcome::FailedBeforeApply);
+        assert!(prune_at(&store, &block_files, &retention, 40).is_err());
+        assert!(retention.acquire(34).is_err());
+        assert!(retention.acquire(35).is_ok());
+        let staged = prune_at(&store, &block_files, &retention, 20)?;
+        assert_eq!(staged.pruned_below, 0);
+        assert_eq!(retention.pruned_below(), 11);
+        assert!(retention.acquire(10).is_err());
+        assert!(retention.acquire(11).is_ok());
+        Ok(())
+    }
+
+    struct RotatedPruneFixture {
+        store: Arc<MemoryStore>,
+        _data_dir: tempfile::TempDir,
+        block_files: FlatFileBlockStore,
+        old_rows: Vec<StoredRow>,
+        current_rows: Vec<StoredRow>,
+    }
+
+    fn rotated_prune_fixture() -> TestResult<RotatedPruneFixture> {
+        let store = Arc::new(MemoryStore::default());
+        let data_dir = tempdir()?;
+        let old_rows = {
+            let seeding = FlatFileBlockStore::open(data_dir.path())?;
+            write_body_rows(
+                &store,
+                &seeding,
+                &[(9, b"rotated-body-9"), (10, b"rotated-body-10")],
+            )?
+        };
+        std::fs::File::create(data_dir.path().join("blocks/blk00001.dat"))?;
+        let block_files = FlatFileBlockStore::open(data_dir.path())?;
+        let current_rows = write_body_rows(
+            &store,
+            &block_files,
+            &[(11, b"current-body-11"), (12, b"current-body-12")],
+        )?;
+        assert_eq!(old_rows[0].2.file_no, 0);
+        assert_eq!(current_rows[0].2.file_no, 1);
+        store.flush()?;
+        Ok(RotatedPruneFixture {
+            store,
+            _data_dir: data_dir,
+            block_files,
+            old_rows,
+            current_rows,
+        })
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn unsynced_prune_loss_restores_rotated_locators_and_keeps_file() -> TestResult {
+        use bitcoin_rs_storage::block_body::{BlockBodyStore as _, IndexedBlockBodyStore};
+        let RotatedPruneFixture {
+            store,
+            _data_dir,
+            block_files,
+            old_rows,
+            current_rows,
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        assert!(rotated_path.exists());
+        let retention = Arc::new(RetentionRegistry::new());
+
+        store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+        let error = match prune_at(&store, &block_files, &retention, 11) {
+            Ok(_) => panic!("visible-but-unsynced prune must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("injected post-apply durability failure"),
+            "unexpected error: {error}"
+        );
+
+        assert!(!row_stored(&store, &block_body_key(9, fake_hash(9)))?);
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert!(row_stored(&store, &block_body_key(11, fake_hash(11)))?);
+        assert!(row_stored(&store, &block_body_key(12, fake_hash(12)))?);
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+        assert_eq!(load_pruneheight(&*store)?, Some(11));
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, b"node:prune_batch")?,
+            Some(1_u64.to_be_bytes().to_vec())
+        );
+        assert!(row_stored(&store, &block_file_max_height_key(0))?);
+        assert!(rotated_path.exists());
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(retention.acquire(10).is_err());
+
+        for _ in 0..3 {
+            store.arm_flush_failure();
+            assert!(matches!(
+                retention.reclaim_pruned_flat_block_files(&*store, &block_files),
+                Err(bitcoin_rs_storage::pruning::PruneError::Storage(
+                    StorageError::InvalidOperation("injected flush failure")
+                ))
+            ));
+            assert!(rotated_path.exists());
+            assert!(row_stored(&store, &block_file_max_height_key(0))?);
+            assert_eq!(retention.pruned_below(), 0);
+            assert!(retention.acquire(10).is_err());
+        }
+
+        store.lose_unsynced_writes();
+        assert_eq!(load_executed_frontier(&*store)?, None);
+        assert_eq!(load_pruneheight(&*store)?, None);
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, b"node:prune_batch")?,
+            None
+        );
+        assert!(rotated_path.exists());
+        let block_files = Arc::new(block_files);
+        let indexed = IndexedBlockBodyStore::new(Arc::clone(&store), Arc::clone(&block_files));
+        for (&(height, hash, original), payload) in old_rows.iter().chain(&current_rows).zip([
+            b"rotated-body-9".as_slice(),
+            b"rotated-body-10".as_slice(),
+            b"current-body-11".as_slice(),
+            b"current-body-12".as_slice(),
+        ]) {
+            assert_eq!(
+                store
+                    .get(BLOCK_DATA_CF, &block_body_key(height, hash))?
+                    .as_deref(),
+                Some(original.encode().as_slice())
+            );
+            assert_eq!(
+                indexed.load_block_body(height, hash)?.as_deref(),
+                Some(payload)
+            );
+        }
+
+        let restarted = Arc::new(RetentionRegistry::seeded(ExecutedFrontier::reconstruct(
+            &*store,
+        )?));
+        assert_eq!(restarted.pruned_below(), 0);
+        assert!(restarted.acquire(9).is_ok());
+
+        reclaim_pruned_flat_block_files(&*store, &block_files)?;
+        assert!(rotated_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_reclaim_keeps_rotated_history_when_flush_fails() -> TestResult {
+        use bitcoin_rs_storage::block_body::{BlockBodyStore as _, IndexedBlockBodyStore};
+        use bitcoin_rs_storage::pruning::PruneError;
+
+        let RotatedPruneFixture {
+            store,
+            _data_dir: data_dir,
+            block_files,
+            ..
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        let metadata_key = block_file_max_height_key(0);
+        let retention = Arc::new(RetentionRegistry::new());
+        store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+        assert!(matches!(
+            prune_at(&store, &block_files, &retention, 11),
+            Err(PruneError::Storage(StorageError::InvalidOperation(
+                "injected post-apply durability failure"
+            )))
+        ));
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+
+        store.arm_flush_failure();
+        assert!(matches!(
+            reclaim_pruned_flat_block_files(&*store, &block_files),
+            Err(PruneError::Storage(StorageError::InvalidOperation(
+                "injected flush failure"
+            )))
+        ));
+        assert!(rotated_path.is_file());
+        assert_eq!(
+            store
+                .get(BLOCK_DATA_CF, &metadata_key)?
+                .as_deref()
+                .and_then(decode_block_file_max_height),
+            Some(10)
+        );
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(retention.acquire(10).is_err());
+
+        drop(block_files);
+        store.lose_unsynced_writes();
+        assert_eq!(load_executed_frontier(&*store)?, None);
+        let reopened = Arc::new(FlatFileBlockStore::open(data_dir.path())?);
+        reclaim_pruned_flat_block_files(&*store, &reopened)?;
+        let indexed = IndexedBlockBodyStore::new(store, reopened);
+        assert_eq!(
+            indexed.load_block_body(10, fake_hash(10))?.as_deref(),
+            Some(b"rotated-body-10".as_slice())
+        );
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn confirmed_and_barrier_resolved_prunes_reclaim_the_rotated_file() -> TestResult {
+        let RotatedPruneFixture {
+            store,
+            _data_dir,
+            block_files,
+            old_rows: _old_rows,
+            current_rows,
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        assert!(rotated_path.exists());
+        let retention = Arc::new(RetentionRegistry::new());
+
+        store.arm_flush_failure();
+        let staged = prune_at(&store, &block_files, &retention, 11)?;
+        assert_eq!(staged.pruned_below, 11);
+        assert_eq!(staged.file_numbers, vec![0]);
+        assert!(
+            staged.reclaim_error.is_none(),
+            "a confirmed write_durable success must not pay a second flush barrier before reclaim"
+        );
+        assert!(!rotated_path.exists());
+        assert_eq!(retention.pruned_below(), 11);
+        assert!(!row_stored(&store, &block_body_key(9, fake_hash(9)))?);
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert!(row_stored(&store, &block_body_key(11, fake_hash(11)))?);
+        assert!(row_stored(&store, &block_body_key(12, fake_hash(12)))?);
+        assert_eq!(
+            block_files.load(
+                current_rows[0].2,
+                current_rows[0].0,
+                *current_rows[0].1.as_byte_array()
+            )?,
+            Some(b"current-body-11".to_vec())
+        );
+        assert_eq!(
+            block_files.load(
+                current_rows[1].2,
+                current_rows[1].0,
+                *current_rows[1].1.as_byte_array()
+            )?,
+            Some(b"current-body-12".to_vec())
+        );
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+        assert_eq!(load_pruneheight(&*store)?, Some(11));
+        assert_eq!(
+            store.get(ColumnFamily::UtxoMeta, b"node:prune_batch")?,
+            Some(1_u64.to_be_bytes().to_vec())
+        );
+        assert!(!row_stored(&store, &block_file_max_height_key(0))?);
+        assert!(row_stored(&store, &block_file_max_height_key(1))?);
+
+        assert!(
+            store.flush().is_err(),
+            "the armed flush failure must still be pending: confirmed reclaim consumed no barrier"
+        );
+        store.flush()?;
+        store.lose_unsynced_writes();
+        assert!(!rotated_path.exists());
+        assert!(!row_stored(&store, &block_body_key(9, fake_hash(9)))?);
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+
+        let RotatedPruneFixture {
+            store,
+            _data_dir,
+            block_files,
+            old_rows: _old_rows,
+            current_rows,
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        assert!(rotated_path.exists());
+        let retention = Arc::new(RetentionRegistry::new());
+
+        store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+        let error = match prune_at(&store, &block_files, &retention, 11) {
+            Ok(_) => panic!("visible-but-unsynced prune must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("injected post-apply durability failure"),
+            "unexpected error: {error}"
+        );
+        assert!(rotated_path.exists());
+
+        let independent = retention.reserve(25);
+        retention.reclaim_pruned_flat_block_files(&*store, &block_files)?;
+        assert_eq!(retention.pruned_below(), 11);
+        assert!(retention.acquire(24).is_err());
+        drop(independent);
+        assert!(retention.acquire(11).is_ok());
+        let history = HistoryAccess::new(Arc::clone(&retention), RetentionBudget::Unlimited);
+        assert!(matches!(
+            history.request_history(10),
+            Err(HistoryUnavailable::Pruned { below: 11 })
+        ));
+        assert!(!rotated_path.exists());
+        assert!(!row_stored(&store, &block_file_max_height_key(0))?);
+
+        store.flush()?;
+        store.lose_unsynced_writes();
+        assert!(!rotated_path.exists());
+        assert!(!row_stored(&store, &block_body_key(9, fake_hash(9)))?);
+        assert!(!row_stored(&store, &block_body_key(10, fake_hash(10)))?);
+        assert_eq!(
+            block_files.load(
+                current_rows[0].2,
+                current_rows[0].0,
+                *current_rows[0].1.as_byte_array()
+            )?,
+            Some(b"current-body-11".to_vec())
+        );
+        assert_eq!(
+            block_files.load(
+                current_rows[1].2,
+                current_rows[1].0,
+                *current_rows[1].1.as_byte_array()
+            )?,
+            Some(b"current-body-12".to_vec())
+        );
+        assert_eq!(
+            load_executed_frontier(&*store)?,
+            Some(ExecutedFrontier::new(11))
+        );
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn rocksdb_unsynced_prune_reclaims_only_after_a_successful_barrier() -> TestResult {
+        let db_dir = tempdir()?;
+        let db_path = db_dir.path().join("db");
+        std::fs::create_dir_all(&db_path)?;
+        let store = bitcoin_rs_storage::RocksDbStore::open(&db_path)?;
+        let data_dir = tempdir()?;
+
+        let old_rows = {
+            let seeding = FlatFileBlockStore::open(data_dir.path())?;
+            let mut rows = Vec::new();
+            let mut batch = store.new_batch();
+            for (height, payload) in [
+                (9_u32, b"rotated-body-9".as_slice()),
+                (10_u32, b"rotated-body-10".as_slice()),
+            ] {
+                let hash = fake_hash(height);
+                let position = seeding.append(height, *hash.as_byte_array(), payload)?;
+                batch.put(
+                    BLOCK_DATA_CF,
+                    &block_body_key(height, hash),
+                    &position.encode(),
+                );
+                rows.push((height, hash, position));
+            }
+            batch.put(
+                BLOCK_DATA_CF,
+                &block_file_max_height_key(0),
+                &encode_block_file_max_height(10),
+            );
+            store.write_durable(batch)?;
+            rows
+        };
+        std::fs::File::create(data_dir.path().join("blocks/blk00001.dat"))?;
+        let block_files = FlatFileBlockStore::open(data_dir.path())?;
+        let current_rows = {
+            let mut rows = Vec::new();
+            let mut batch = store.new_batch();
+            for (height, payload) in [
+                (11_u32, b"current-body-11".as_slice()),
+                (12_u32, b"current-body-12".as_slice()),
+            ] {
+                let hash = fake_hash(height);
+                let position = block_files.append(height, *hash.as_byte_array(), payload)?;
+                batch.put(
+                    BLOCK_DATA_CF,
+                    &block_body_key(height, hash),
+                    &position.encode(),
+                );
+                rows.push((height, hash, position));
+            }
+            batch.put(
+                BLOCK_DATA_CF,
+                &block_file_max_height_key(1),
+                &encode_block_file_max_height(12),
+            );
+            store.write_durable(batch)?;
+            rows
+        };
+        assert_eq!(old_rows[0].2.file_no, 0);
+        assert_eq!(current_rows[0].2.file_no, 1);
+        store.flush()?;
+
+        let rotated_path = block_files.file_path(0);
+        let retention = Arc::new(RetentionRegistry::new());
+        store.arm_persist_fault(bitcoin_rs_storage::PersistFault::FailSync);
+        let error = match prune_to_height(
+            &store,
+            &block_files,
+            &retention,
+            11 + CORE_REORG_SAFETY_MARGIN,
+            11 + CORE_REORG_SAFETY_MARGIN,
+            11,
+            |_| Ok(()),
+        ) {
+            Ok(_) => panic!("visible-but-unsynced prune must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                &error,
+                bitcoin_rs_storage::pruning::PruneError::Storage(StorageError::Io(_))
+            ),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("FailSync"),
+            "unexpected error: {error}"
+        );
+        assert!(rotated_path.exists());
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(retention.acquire(10).is_err());
+        assert_eq!(
+            store.get(BLOCK_DATA_CF, &block_body_key(9, fake_hash(9)))?,
+            None
+        );
+
+        for _ in 0..3 {
+            store.arm_persist_fault(bitcoin_rs_storage::PersistFault::FailFlush);
+            assert!(matches!(
+                retention.reclaim_pruned_flat_block_files(&store, &block_files),
+                Err(bitcoin_rs_storage::pruning::PruneError::Storage(
+                    StorageError::Io(_)
+                ))
+            ));
+            assert!(rotated_path.exists());
+            assert!(
+                store
+                    .get(BLOCK_DATA_CF, &block_file_max_height_key(0))?
+                    .is_some()
+            );
+            assert_eq!(retention.pruned_below(), 0);
+            assert!(retention.acquire(10).is_err());
+            assert_eq!(Arc::strong_count(&retention), 1);
+        }
+        retention.reclaim_pruned_flat_block_files(&store, &block_files)?;
+        assert_eq!(retention.pruned_below(), 11);
+        assert!(retention.acquire(10).is_err());
+        assert!(retention.acquire(11).is_ok());
+        assert!(!rotated_path.exists());
+        assert_eq!(
+            store.get(BLOCK_DATA_CF, &block_file_max_height_key(0))?,
+            None
+        );
+        assert_eq!(
+            store.get(BLOCK_DATA_CF, &block_body_key(10, fake_hash(10)))?,
+            None
+        );
+        assert_eq!(
+            block_files.load(
+                current_rows[0].2,
+                current_rows[0].0,
+                *current_rows[0].1.as_byte_array()
+            )?,
+            Some(b"current-body-11".to_vec())
+        );
+        assert_eq!(
+            block_files.load(
+                current_rows[1].2,
+                current_rows[1].0,
+                *current_rows[1].1.as_byte_array()
+            )?,
+            Some(b"current-body-12".to_vec())
+        );
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn uncertain_reclaim_keeps_a_file_with_a_retained_locator() -> TestResult {
+        let RotatedPruneFixture {
+            store,
+            _data_dir,
+            block_files,
+            old_rows,
+            ..
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        let retention = Arc::new(RetentionRegistry::new());
+        store.arm_write_durable(WriteDurableOutcome::AppliedThenFailed);
+        assert!(prune_at(&store, &block_files, &retention, 11).is_err());
+
+        let mut restore = store.new_batch();
+        restore.put(
+            BLOCK_DATA_CF,
+            &block_body_key(11, fake_hash(11)),
+            &old_rows[0].2.encode(),
+        );
+        store.write(restore)?;
+
+        retention.reclaim_pruned_flat_block_files(&*store, &block_files)?;
+
+        assert!(
+            rotated_path.exists(),
+            "a retained locator must keep its flat block file"
+        );
+        assert!(row_stored(&store, &block_file_max_height_key(0))?);
+        Ok(())
+    }
+
+    // ARCH-08, SYNC-07
+    #[test]
+    fn normal_reclaim_keeps_a_file_with_a_retained_locator() -> TestResult {
+        let RotatedPruneFixture {
+            store,
+            _data_dir,
+            block_files,
+            old_rows,
+            ..
+        } = rotated_prune_fixture()?;
+        let rotated_path = block_files.file_path(0);
+        let retention = Arc::new(RetentionRegistry::new());
+        let mut restore = store.new_batch();
+        restore.put(
+            BLOCK_DATA_CF,
+            &block_body_key(11, fake_hash(11)),
+            &old_rows[0].2.encode(),
+        );
+        store.write(restore)?;
+
+        prune_at(&store, &block_files, &retention, 11)?;
+
+        assert!(
+            rotated_path.exists(),
+            "a retained locator must keep its flat block file"
+        );
+        assert!(row_stored(&store, &block_file_max_height_key(0))?);
+        assert!(row_stored(&store, &block_body_key(11, fake_hash(11)))?);
         Ok(())
     }
 
@@ -5285,6 +5863,40 @@ mod prune_then_reorg {
         );
         let restarted = Arc::new(RetentionRegistry::seeded(frontier));
         assert!(restarted.acquire(10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_unapplied_prune_needs_a_barrier_even_without_files() -> TestResult {
+        let (store, _data_dir, block_files) = memory_store_with_block_files()?;
+        let retention = Arc::new(RetentionRegistry::new());
+        store.arm_executed_reads(1);
+        store.arm_write_durable(WriteDurableOutcome::FailedBeforeApply);
+        assert!(matches!(
+            prune_at(&store, &block_files, &retention, 20),
+            Err(bitcoin_rs_storage::pruning::PruneError::Storage(
+                StorageError::InvalidOperation("injected pre-apply durability failure")
+            ))
+        ));
+        assert!(retention.acquire(19).is_err());
+        assert!(
+            retention
+                .reclaim_pruned_flat_block_files(&*store, &block_files)
+                .is_err()
+        );
+        assert!(retention.acquire(19).is_err());
+        store.arm_executed_reads(usize::MAX);
+        store.arm_flush_failure();
+        assert!(matches!(
+            retention.reclaim_pruned_flat_block_files(&*store, &block_files),
+            Err(bitcoin_rs_storage::pruning::PruneError::Storage(
+                StorageError::InvalidOperation("injected flush failure")
+            ))
+        ));
+        assert!(retention.acquire(19).is_err());
+        retention.reclaim_pruned_flat_block_files(&*store, &block_files)?;
+        assert_eq!(retention.pruned_below(), 0);
+        assert!(retention.acquire(0).is_ok());
         Ok(())
     }
 
@@ -5372,7 +5984,9 @@ mod prune_then_reorg {
 
     struct MemoryStore {
         cfs: RwLock<Families>,
+        durable_cfs: RwLock<Families>,
         write_durable_outcome: Mutex<Option<WriteDurableOutcome>>,
+        flush_failure_armed: Mutex<bool>,
         executed_reads_allowed: AtomicUsize,
     }
 
@@ -5380,7 +5994,9 @@ mod prune_then_reorg {
         fn default() -> Self {
             Self {
                 cfs: RwLock::new(Default::default()),
+                durable_cfs: RwLock::new(Default::default()),
                 write_durable_outcome: Mutex::new(None),
+                flush_failure_armed: Mutex::new(false),
                 executed_reads_allowed: AtomicUsize::new(usize::MAX),
             }
         }
@@ -5394,6 +6010,20 @@ mod prune_then_reorg {
         fn arm_executed_reads(&self, allowed: usize) {
             self.executed_reads_allowed
                 .store(allowed, AtomicOrdering::Relaxed);
+        }
+
+        fn arm_flush_failure(&self) {
+            *self.flush_failure_armed.lock() = true;
+        }
+
+        fn lose_unsynced_writes(&self) {
+            let durable = self.durable_cfs.read().clone();
+            *self.cfs.write() = durable;
+        }
+
+        fn mark_durable(&self) {
+            let visible = self.cfs.read().clone();
+            *self.durable_cfs.write() = visible;
         }
     }
 
@@ -5481,7 +6111,11 @@ mod prune_then_reorg {
                 Some(WriteDurableOutcome::FailedBeforeApply) => Err(
                     StorageError::InvalidOperation("injected pre-apply durability failure"),
                 ),
-                None => self.write(batch),
+                None => {
+                    let result = self.write(batch);
+                    self.mark_durable();
+                    result
+                }
             }
         }
 
@@ -5499,10 +6133,15 @@ mod prune_then_reorg {
                 }
             }
             apply_ops(&mut guard, batch);
+            *self.durable_cfs.write() = guard.clone();
             Ok(true)
         }
 
         fn flush(&self) -> Result<(), StorageError> {
+            if std::mem::replace(&mut *self.flush_failure_armed.lock(), false) {
+                return Err(StorageError::InvalidOperation("injected flush failure"));
+            }
+            self.mark_durable();
             Ok(())
         }
 

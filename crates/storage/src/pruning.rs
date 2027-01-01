@@ -188,6 +188,7 @@ pub fn prune_to_height<S: crate::KvStore>(
         PRUNEHEIGHT_METADATA_KEY,
         &stored_pruneheight.to_be_bytes(),
     );
+    let pending = retention.pending_prune();
     let executed =
         ExecutedFrontier::reconstruct(store)?.advance(ExecutedFrontier::new(staged.pruned_below));
     batch.put(
@@ -212,13 +213,8 @@ pub fn prune_to_height<S: crate::KvStore>(
                     && persisted_height == stored_pruneheight
                     && persisted_receipt == receipt =>
             {
-                reservation.commit(persisted.get());
-                if let Err(error) =
-                    reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers)
-                {
-                    staged.reclaim_error = Some(error.to_string());
-                }
-                Ok(staged)
+                reservation.fail_closed();
+                Err(error.into())
             }
             (Ok(_), Ok(_), Ok(_)) => Err(error.into()),
             _ => {
@@ -228,7 +224,10 @@ pub fn prune_to_height<S: crate::KvStore>(
         };
     }
     reservation.commit(executed.get());
-    if let Err(error) = reclaim_staged_flat_block_files(store, block_files, &staged.file_numbers) {
+    if let Some(pending) = pending {
+        pending.confirm(executed);
+    }
+    if let Err(error) = unlink_pruned_files_after_sync(store, block_files, &staged.file_numbers) {
         staged.reclaim_error = Some(error.to_string());
     }
     Ok(staged)
@@ -275,11 +274,33 @@ pub fn reclaim_staged_flat_block_files<S: crate::KvStore>(
     block_files: &crate::FlatFileBlockStore,
     file_numbers: &[u32],
 ) -> Result<(), PruneError> {
+    let current_file_number = block_files.current_file_number();
+    if file_numbers
+        .iter()
+        .all(|&file_no| file_no == current_file_number)
+    {
+        return Ok(());
+    }
+    store.flush()?;
+    unlink_pruned_files_after_sync(store, block_files, file_numbers)
+}
+
+/// Unlink pruned flat block files after a confirmed durability barrier.
+///
+/// Precondition: the caller has just completed a successful `write_durable`
+/// or `flush` covering the prune batch. Never call this on an uncertain
+/// `Err`/readback path: visible readback proves application, not durability.
+fn unlink_pruned_files_after_sync<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+    file_numbers: &[u32],
+) -> Result<(), PruneError> {
+    let current_file_number = block_files.current_file_number();
     let mut batch = store.new_batch();
     let mut removed_metadata = false;
     let mut first_error = None;
     for &file_no in file_numbers {
-        if file_no == block_files.current_file_number() {
+        if file_no == current_file_number {
             continue;
         }
         match block_files.delete_file_if_not_current(file_no) {
@@ -359,6 +380,15 @@ pub fn reclaim_scanned_pruned_flat_block_files<S: crate::KvStore>(
     if frontier_height == 0 {
         return Ok(());
     }
+    let file_numbers = retained_pruned_file_numbers(store, frontier_height, file_numbers)?;
+    reclaim_staged_flat_block_files(store, block_files, &file_numbers)
+}
+
+fn retained_pruned_file_numbers<S: crate::KvStore>(
+    store: &S,
+    frontier_height: u32,
+    file_numbers: &[u32],
+) -> Result<Vec<u32>, PruneError> {
     debug_assert!(file_numbers.is_sorted());
     let mut retained_file_numbers = BTreeSet::new();
     if !file_numbers.is_empty() {
@@ -383,12 +413,52 @@ pub fn reclaim_scanned_pruned_flat_block_files<S: crate::KvStore>(
             }
         }
     }
-    let file_numbers: Vec<u32> = file_numbers
+    Ok(file_numbers
         .iter()
         .copied()
         .filter(|file_number| !retained_file_numbers.contains(file_number))
-        .collect();
-    reclaim_staged_flat_block_files(store, block_files, &file_numbers)
+        .collect())
+}
+
+impl RetentionRegistry {
+    /// Reconcile any uncertain prune on this store before reclaiming its files.
+    pub fn reclaim_pruned_flat_block_files<S: crate::KvStore>(
+        &self,
+        store: &S,
+        block_files: &crate::FlatFileBlockStore,
+    ) -> Result<(), PruneError> {
+        let Some(pending) = self.pending_prune() else {
+            return reclaim_pruned_flat_block_files(store, block_files);
+        };
+        let file_numbers = confirm_pruned_files(store, block_files, Some(pending))?;
+        unlink_pruned_files_after_sync(store, block_files, &file_numbers)
+    }
+
+    /// `Ok` confirms the visible prune even when no files are eligible or no
+    /// reservation remains. Its optional error concerns only post-sync cleanup.
+    pub fn confirm_unpublished_prune<S: crate::KvStore>(
+        &self,
+        store: &S,
+        block_files: &crate::FlatFileBlockStore,
+    ) -> Result<Option<PruneError>, PruneError> {
+        let file_numbers = confirm_pruned_files(store, block_files, self.pending_prune())?;
+        Ok(unlink_pruned_files_after_sync(store, block_files, &file_numbers).err())
+    }
+}
+
+fn confirm_pruned_files<S: crate::KvStore>(
+    store: &S,
+    block_files: &crate::FlatFileBlockStore,
+    pending: Option<lease::PendingPrune<'_>>,
+) -> Result<Vec<u32>, PruneError> {
+    let frontier = ExecutedFrontier::reconstruct(store)?;
+    let (_, candidates, _) = pruned_flat_block_file_candidates(store, block_files)?;
+    let file_numbers = retained_pruned_file_numbers(store, frontier.height(), &candidates)?;
+    store.flush()?;
+    if let Some(pending) = pending {
+        pending.confirm(frontier);
+    }
+    Ok(file_numbers)
 }
 
 #[derive(Copy, Clone, Debug, Default)]
