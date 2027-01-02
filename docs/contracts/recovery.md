@@ -292,6 +292,7 @@ The crash and error points produce exactly these results:
 - An affected index capability reports unavailable or rebuilding through the existing `CapabilityState` vocabulary.
 - The affected index rebuilds from retained canonical data.
 - A rejected owner-local file is left in place until explicit authorized rebuild, never silently deleted.
+- Proof: Clause-local evidence covers exact-marker admission before store open, explicit `9 -> 1` and `1 -> 1` route acceptance, refusal of retired or noncanonical markers, disjoint and empty target enforcement, immutable-source conversion through scratch copies, v4 tail/frame and v5 frame validation before compaction or copy, row-count and digest verification across the implementation's complete `ColumnFamily::ALL` set, checkpoint artifact rebinding, ordered temp/rename/sync publication, scratch removal, and report-flush boundaries. Executable conversion and recovery tests exercise those boundaries. The Lean and TLA+ models mirror the ordered family set as design models; they do not prove implementation refinement, the implementation family list, or physical durability.
 
 ### `RCV-10`: Checkpoint as engine state image
 
@@ -430,7 +431,7 @@ The crash and error points produce exactly these results:
 - Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
 - When recovery does not accept the row, or the row is missing or malformed, recovery MUST do a full scan of the coins at the head.
 - An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.
-- Proof: `crates/storage/src/utxo/stats/coin_stats.rs::coin_stats_row_is_accepted_only_for_its_own_head` checks row acceptance against the head. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` and `crates/chain/src/window.rs::reopened_coin_stats_equal_a_full_scan_at_the_durable_head` compare the live and reopened statistics with a full scan. `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. In `crates/node/crash_recovery_tests.rs`, `older_writer_missing_and_stale_coin_stats_recover_to_the_committed_scan` checks a missing row and a stale row from a preceding commit on restart above a checkpoint, and `current_writer_matching_coin_stats_restore_without_scanning` checks the matching-row path.
+- Proof: Clause-local evidence covers head-bound row acceptance, full-scan fallback for missing or stale rows, exact incremental updates against full-scan oracles, and restart recovery above a checkpoint. Executable coverage proves that a row is accepted only for its own durable head, live and reopened statistics equal full scans, exception-block deltas equal the resulting coin set, an older writer's missing or preceding-commit row falls back to a scan, and a matching row restores without scanning. Test identities remain in the tagged evidence index.
 
 ### `RCV-17`: Trusted state snapshot export
 

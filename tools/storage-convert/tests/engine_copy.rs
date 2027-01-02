@@ -21,7 +21,7 @@ use tempfile::tempdir;
 
 use super::support::error::{TestError, TestResult};
 use super::support::harness::{
-    compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
+    NamespaceReport, compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
 };
 use super::support::oracle::{
     FamilyRows, LEGACY_V4_STATUS_LEN, assert_block_reads_in_current_format,
@@ -49,11 +49,18 @@ fn sample_head(height: u32) -> DurableHead {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointImage {
+    RocksDb,
+    Memory,
+    MetadataOnly,
+}
+
 fn stage_checkpoint_generation(
     root: &Path,
     generation: u64,
     source_epoch: u32,
-    use_memory_image: bool,
+    image: CheckpointImage,
 ) -> TestResult<(DurableHead, [u8; 32])> {
     let dir_name = format!("gen-{generation:020}");
     let gen_dir = root.join(CHECKPOINT_ROOT).join(&dir_name);
@@ -67,34 +74,38 @@ fn stage_checkpoint_generation(
         head.encode().to_vec()
     };
 
-    if use_memory_image {
-        fs::create_dir_all(&engine_dir)?;
-        let mem = MemoryKvStore::new();
-        mem.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes)?;
-        mem.put(
-            ColumnFamily::Coins,
-            &[0x77; 32],
-            &[1, 0, 0, 0, 0x81, 0x11, 0, 3, 50, 5, 6],
-        )?;
-        mem.checkpoint(&engine_dir)?;
-    } else {
-        let scratch = tempdir()?;
-        let scratch_db = scratch.path().join("db");
-        write_rocksdb_namespace(
-            &scratch_db,
-            &[
-                (
-                    ColumnFamily::UtxoMeta,
-                    vec![(DURABLE_HEAD_KEY.to_vec(), head_bytes)],
-                ),
-                (
-                    ColumnFamily::Coins,
-                    vec![(vec![0x77; 32], vec![1, 0, 0, 0, 0x81, 0x11, 0, 3, 50, 5, 6])],
-                ),
-            ],
-        )?;
-        let store = bitcoin_rs_storage::RocksDbStore::open_with_cache(&scratch_db, 0)?;
-        store.checkpoint(&engine_dir)?;
+    match image {
+        CheckpointImage::Memory => {
+            fs::create_dir_all(&engine_dir)?;
+            let mem = MemoryKvStore::new();
+            mem.put(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY, &head_bytes)?;
+            mem.put(
+                ColumnFamily::Coins,
+                &[0x77; 32],
+                &[1, 0, 0, 0, 0x81, 0x11, 0, 3, 50, 5, 6],
+            )?;
+            mem.checkpoint(&engine_dir)?;
+        }
+        CheckpointImage::RocksDb => {
+            let scratch = tempdir()?;
+            let scratch_db = scratch.path().join("db");
+            write_rocksdb_namespace(
+                &scratch_db,
+                &[
+                    (
+                        ColumnFamily::UtxoMeta,
+                        vec![(DURABLE_HEAD_KEY.to_vec(), head_bytes)],
+                    ),
+                    (
+                        ColumnFamily::Coins,
+                        vec![(vec![0x77; 32], vec![1, 0, 0, 0, 0x81, 0x11, 0, 3, 50, 5, 6])],
+                    ),
+                ],
+            )?;
+            let store = bitcoin_rs_storage::RocksDbStore::open_with_cache(&scratch_db, 0)?;
+            store.checkpoint(&engine_dir)?;
+        }
+        CheckpointImage::MetadataOnly => {}
     }
 
     let headers_bytes = vec![0xAA; 80];
@@ -102,10 +113,15 @@ fn stage_checkpoint_generation(
     fs::write(gen_dir.join(HEADERS_FILE), &headers_bytes)?;
     fs::write(gen_dir.join(COINSTATS_FILE), &coinstats_bytes)?;
 
-    let cap_engine = Dir::open_ambient_dir(&engine_dir, ambient_authority())?;
-    let engine_artifact = digest_engine_dir(&cap_engine)
-        .map_err(|error| TestError::Assertion(format!("digest checkpoint engine: {error}")))?;
-    drop(cap_engine);
+    let engine_artifact = if matches!(image, CheckpointImage::MetadataOnly) {
+        None
+    } else {
+        let cap_engine = Dir::open_ambient_dir(&engine_dir, ambient_authority())?;
+        let artifact = digest_engine_dir(&cap_engine)
+            .map_err(|error| TestError::Assertion(format!("digest checkpoint engine: {error}")))?;
+        drop(cap_engine);
+        Some(artifact)
+    };
 
     let manifest = CheckpointManifestV1 {
         format: MANIFEST_FORMAT.to_owned(),
@@ -150,7 +166,7 @@ fn stage_checkpoint_generation(
             utxo_count: 1,
             muhash: "11".repeat(32),
         },
-        engine: Some(engine_artifact),
+        engine: engine_artifact,
     };
     let manifest_bytes = sonic_rs::to_vec(&manifest)?;
     let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
@@ -168,6 +184,34 @@ fn stage_checkpoint_generation(
         sonic_rs::to_vec(&current)?,
     )?;
     Ok((head, manifest_sha256))
+}
+
+fn expected_checkpoint_rows(head: &DurableHead) -> Vec<FamilyRows> {
+    ColumnFamily::ALL
+        .iter()
+        .map(|cf| {
+            let rows = match cf {
+                ColumnFamily::UtxoMeta => {
+                    vec![(DURABLE_HEAD_KEY.to_vec(), head.encode().to_vec())]
+                }
+                ColumnFamily::Coins => {
+                    vec![(vec![0x77; 32], vec![1, 0, 0, 0, 0x81, 0x11, 0, 3, 50, 5, 6])]
+                }
+                _ => Vec::new(),
+            };
+            (*cf, rows)
+        })
+        .collect()
+}
+
+fn assert_report_matches_rows(report: &NamespaceReport, rows: &[FamilyRows]) {
+    assert_eq!(rows.len(), ColumnFamily::ALL.len());
+    assert_eq!(report.families.len(), ColumnFamily::ALL.len());
+    for ((cf, family_rows), family_report) in rows.iter().zip(report.families.iter()) {
+        assert_eq!(family_report.family, cf.name());
+        assert_eq!(family_report.row_count, family_rows.len() as u64);
+        assert_eq!(family_report.digest, compute_oracle_digest(family_rows));
+    }
 }
 
 fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) -> TestResult<()> {
@@ -213,7 +257,36 @@ fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) 
         ],
     )?;
     write_rocksdb_namespace(&src.join("txindex"), &txindex_rows)?;
-    let (ckpt_head, _) = stage_checkpoint_generation(src, 1, 9, use_memory_checkpoint)?;
+    let (ckpt_head, ckpt_manifest_sha256) = stage_checkpoint_generation(
+        src,
+        1,
+        9,
+        if use_memory_checkpoint {
+            CheckpointImage::Memory
+        } else {
+            CheckpointImage::RocksDb
+        },
+    )?;
+    stage_checkpoint_generation(src, 2, 9, CheckpointImage::MetadataOnly)?;
+    let current = CurrentV1 {
+        format: CURRENT_FORMAT.to_owned(),
+        version: CURRENT_VERSION,
+        generation: 1,
+        directory: "gen-00000000000000000001".to_owned(),
+        manifest_sha256: hex_lower(&ckpt_manifest_sha256),
+    };
+    fs::write(
+        src.join(CHECKPOINT_ROOT).join(CURRENT_FILE),
+        sonic_rs::to_vec(&current)?,
+    )?;
+    let src_ckpt_gen = src.join(CHECKPOINT_ROOT).join("gen-00000000000000000001");
+    let src_meta_gen = src.join(CHECKPOINT_ROOT).join("gen-00000000000000000002");
+    let src_headers_bytes = fs::read(src_ckpt_gen.join(HEADERS_FILE))?;
+    let src_coinstats_bytes = fs::read(src_ckpt_gen.join(COINSTATS_FILE))?;
+    let src_manifest_bytes = fs::read(src_ckpt_gen.join(MANIFEST_FILE))?;
+    let src_meta_manifest_bytes = fs::read(src_meta_gen.join(MANIFEST_FILE))?;
+    let src_meta_headers_bytes = fs::read(src_meta_gen.join(HEADERS_FILE))?;
+    let src_meta_coinstats_bytes = fs::read(src_meta_gen.join(COINSTATS_FILE))?;
     let src_digest_before = recursive_dir_digest(src)?;
 
     let hop1 = parse_report(&run_converter(&[
@@ -261,26 +334,27 @@ fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) 
     assert_block_reads_in_current_format(&dst)?;
 
     let final_cs = read_rocksdb_all_rows(&dst.join("chainstate"))?;
+    let chainstate_rep = hop2
+        .namespaces
+        .iter()
+        .find(|n| n.namespace == "chainstate")
+        .expect("chainstate report");
+    assert_report_matches_rows(chainstate_rep, &final_cs);
     for (cf, expected) in &expected_chainstate {
         let (_, actual) = final_cs
             .iter()
             .find(|(c, _)| c == cf)
             .expect("chainstate CF");
         assert_eq!(actual, expected);
-        let ns_rep = hop2
-            .namespaces
-            .iter()
-            .find(|n| n.namespace == "chainstate")
-            .expect("chainstate report");
-        let fam_rep = ns_rep
-            .families
-            .iter()
-            .find(|f| f.family == cf.name())
-            .expect("family report");
-        assert_eq!(fam_rep.digest, compute_oracle_digest(expected));
     }
 
     let final_tx = read_rocksdb_all_rows(&dst.join("txindex"))?;
+    let txindex_rep = hop2
+        .namespaces
+        .iter()
+        .find(|n| n.namespace == "txindex")
+        .expect("txindex report");
+    assert_report_matches_rows(txindex_rep, &final_tx);
     let (_, actual_hdrs) = final_tx
         .iter()
         .find(|(c, _)| *c == ColumnFamily::BlockHeaders)
@@ -290,12 +364,71 @@ fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) 
     let ckpt_gen = dst.join(CHECKPOINT_ROOT).join("gen-00000000000000000001");
     let current: CurrentV1 =
         sonic_rs::from_slice(&fs::read(dst.join(CHECKPOINT_ROOT).join(CURRENT_FILE))?)?;
+    assert_eq!(current.format, CURRENT_FORMAT);
+    assert_eq!(current.version, CURRENT_VERSION);
+    assert_eq!(current.generation, 1);
+    assert_eq!(current.directory, "gen-00000000000000000001");
     let manifest_bytes = fs::read(ckpt_gen.join(MANIFEST_FILE))?;
     assert_eq!(
         current.manifest_sha256,
         hex_lower(&Sha256::digest(&manifest_bytes))
     );
     let manifest: CheckpointManifestV1 = sonic_rs::from_slice(&manifest_bytes)?;
+    let src_manifest: CheckpointManifestV1 = sonic_rs::from_slice(&src_manifest_bytes)?;
+    assert_eq!(manifest.format, src_manifest.format);
+    assert_eq!(manifest.version, src_manifest.version);
+    assert_eq!(manifest.generation, src_manifest.generation);
+    assert_eq!(manifest.network, src_manifest.network);
+    assert_eq!(manifest.network_magic, src_manifest.network_magic);
+    assert_eq!(manifest.genesis_hash, src_manifest.genesis_hash);
+    assert_eq!(
+        sonic_rs::to_vec(&manifest.utxo)?,
+        sonic_rs::to_vec(&src_manifest.utxo)?
+    );
+    assert_ne!(
+        hex_lower(&Sha256::digest(&manifest_bytes)),
+        hex_lower(&Sha256::digest(&src_manifest_bytes)),
+        "v4 head compaction must rewrite the engine artifact commitment"
+    );
+    assert_eq!(fs::read(ckpt_gen.join(HEADERS_FILE))?, src_headers_bytes);
+    assert_eq!(
+        fs::read(ckpt_gen.join(COINSTATS_FILE))?,
+        src_coinstats_bytes
+    );
+    assert_eq!(
+        sonic_rs::to_vec(&manifest.headers)?,
+        sonic_rs::to_vec(&src_manifest.headers)?
+    );
+    assert_eq!(
+        sonic_rs::to_vec(&manifest.coinstats)?,
+        sonic_rs::to_vec(&src_manifest.coinstats)?
+    );
+    assert_eq!(
+        sonic_rs::to_vec(&manifest.applied_tip)?,
+        sonic_rs::to_vec(&src_manifest.applied_tip)?
+    );
+    assert_eq!(
+        sonic_rs::to_vec(&manifest.best_header_tip)?,
+        sonic_rs::to_vec(&src_manifest.best_header_tip)?
+    );
+
+    let meta_gen = dst.join(CHECKPOINT_ROOT).join("gen-00000000000000000002");
+    assert!(!meta_gen.join("chainstate").try_exists()?);
+    assert_eq!(
+        fs::read(meta_gen.join(MANIFEST_FILE))?,
+        src_meta_manifest_bytes
+    );
+    assert_eq!(
+        fs::read(meta_gen.join(HEADERS_FILE))?,
+        src_meta_headers_bytes
+    );
+    assert_eq!(
+        fs::read(meta_gen.join(COINSTATS_FILE))?,
+        src_meta_coinstats_bytes
+    );
+    let meta_manifest: CheckpointManifestV1 = sonic_rs::from_slice(&src_meta_manifest_bytes)?;
+    assert!(meta_manifest.engine.is_none());
+
     let cap_ckpt_engine = Dir::open_ambient_dir(ckpt_gen.join("chainstate"), ambient_authority())?;
     verify_engine_artifact(
         &cap_ckpt_engine,
@@ -311,23 +444,17 @@ fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) 
                 .join(bitcoin_rs_storage::memory_kv::MEMORY_KV_FILE),
         )?;
         let mem = MemoryKvStore::from_bytes(&mem_bytes)?;
-        let ckpt_meta: Vec<_> = mem
-            .iter_prefix(ColumnFamily::UtxoMeta, &[])?
-            .collect::<Result<_, _>>()?;
-        assert_eq!(
-            ckpt_meta,
-            vec![(DURABLE_HEAD_KEY.to_vec(), ckpt_head.encode().to_vec())]
-        );
+        let ckpt_rows: Vec<FamilyRows> = ColumnFamily::ALL
+            .iter()
+            .map(|cf| {
+                let rows = mem.iter_prefix(*cf, &[])?.collect::<Result<Vec<_>, _>>()?;
+                Ok((*cf, rows))
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        assert_eq!(ckpt_rows, expected_checkpoint_rows(&ckpt_head));
     } else {
         let ckpt_rows = read_rocksdb_all_rows(&ckpt_gen.join("chainstate"))?;
-        let (_, ckpt_meta) = ckpt_rows
-            .iter()
-            .find(|(c, _)| *c == ColumnFamily::UtxoMeta)
-            .expect("checkpoint UtxoMeta");
-        assert_eq!(
-            ckpt_meta,
-            &vec![(DURABLE_HEAD_KEY.to_vec(), ckpt_head.encode().to_vec())]
-        );
+        assert_eq!(ckpt_rows, expected_checkpoint_rows(&ckpt_head));
     }
     Ok(())
 }

@@ -118,7 +118,7 @@ fresh SOCKS credentials alone do not establish anonymity. To test external backe
 
 ## Storage
 
-RocksDB is the mandatory default storage engine, always compiled into the binary. `fjall` and `redb` are removed; supported datadirs convert offline using `tools/storage-convert` (see [policies/db-migration.md](policies/db-migration.md)).
+RocksDB is the mandatory default storage engine, always compiled into the binary. `fjall` and `redb` are removed; `tools/storage-convert` supports schema `9 -> 1` conversion and same-schema `1 -> 1` engine changes, while schemas `2..=8` require a fresh replay or snapshot import (see [policies/db-migration.md](policies/db-migration.md)).
 
 ```sh
 ./target/release/bitcoin-rs --storage-backend rocksdb

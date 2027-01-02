@@ -8,8 +8,8 @@ inductive Marker where
   deriving DecidableEq
 
 def Marker.epoch : Marker → Nat
-  | .canonical n | .noncanonicalNumber n => n
-  | .absent | .malformed => 0
+  | .canonical n => n
+  | .noncanonicalNumber _ | .absent | .malformed => 0
 
 structure Plan where
   target : Nat
@@ -39,11 +39,26 @@ inductive Request where
   | node (marker : Marker) (fresh : Bool)
   | convert (marker : Marker) (targetsEmpty : Bool) (roots : Roots)
 
-structure DurableHeadV4 where
+inductive Column where
+  | txConfirmed | txMempool | blockHeaders | funding | spending | coinstats | blockTree
+  | utxoMeta | blockBodies | undoData | scriptLive | coins | poolLedger | idxMeta | txDir
+  | scriptDict | scriptPost | spendDir | scriptStats | filters
+  deriving DecidableEq
+
+def Column.index : Column → Nat
+  | .txConfirmed => 0 | .txMempool => 1 | .blockHeaders => 2 | .funding => 3
+  | .spending => 4 | .coinstats => 5 | .blockTree => 6 | .utxoMeta => 7
+  | .blockBodies => 8 | .undoData => 9 | .scriptLive => 10 | .coins => 11
+  | .poolLedger => 12 | .idxMeta => 13 | .txDir => 14 | .scriptDict => 15
+  | .scriptPost => 16 | .spendDir => 17 | .scriptStats => 18 | .filters => 19
+
+structure DurableHeadEvidence where
   payloadDigest : Nat
+  frameValid : Bool
   reservedZeroTail : Bool
 
 structure Family where
+  column : Column
   sourceRows : Nat
   targetRows : Nat
   sourceDigest : Nat
@@ -51,7 +66,7 @@ structure Family where
 
 structure Evidence where
   families : List Family
-  heads : List DurableHeadV4
+  heads : List DurableHeadEvidence
   compactedHeadDigest : Option Nat
   expectedHeadDigest : List Nat → Nat
   blockFilesCopied : Bool
@@ -70,39 +85,52 @@ def Family.Correct (f : Family) : Prop :=
   f.targetRows = f.sourceRows ∧ f.targetDigest = f.sourceDigest
 
 -- RCV-09, RCV-10
-theorem Family.matchesCopy_iff (f : Family) :
+theorem family_matchesCopy_iff (f : Family) :
     f.matchesCopy = true ↔ f.Correct := by
   simp [Family.matchesCopy, Family.Correct]
 
+def Family.completeEntries (fs : List Family) : Bool :=
+  fs.map (fun f => f.column.index) == List.range 20
+
+def Family.CompleteEntries (fs : List Family) : Prop :=
+  fs.map (fun f => f.column.index) = List.range 20
+
+-- RCV-09, RCV-10
+theorem family_completeEntries_iff (fs : List Family) :
+    Family.completeEntries fs = true ↔ Family.CompleteEntries fs := by
+  simp [Family.completeEntries, Family.CompleteEntries]
+
 def Evidence.headValid (e : Evidence) (p : Plan) : Bool :=
-  if p.compactHead then
-    e.heads.all DurableHeadV4.reservedZeroTail &&
-      e.compactedHeadDigest == some (e.expectedHeadDigest (e.heads.map DurableHeadV4.payloadDigest))
-  else true
+  e.heads.all DurableHeadEvidence.frameValid &&
+    if p.compactHead then
+      e.heads.all DurableHeadEvidence.reservedZeroTail &&
+        e.compactedHeadDigest == some (e.expectedHeadDigest (e.heads.map DurableHeadEvidence.payloadDigest))
+    else true
 
 def HeadVerified (e : Evidence) (p : Plan) : Prop :=
-  p.compactHead = true →
-    (∀ h ∈ e.heads, h.reservedZeroTail = true) ∧
-      e.compactedHeadDigest = some (e.expectedHeadDigest (e.heads.map DurableHeadV4.payloadDigest))
+  (∀ h ∈ e.heads, h.frameValid = true) ∧
+    (p.compactHead = true →
+      (∀ h ∈ e.heads, h.reservedZeroTail = true) ∧
+        e.compactedHeadDigest = some (e.expectedHeadDigest (e.heads.map DurableHeadEvidence.payloadDigest)))
 
 -- RCV-09, RCV-10
 theorem headValid_iff (e : Evidence) (p : Plan) :
     e.headValid p = true ↔ HeadVerified e p := by
-  simp only [Evidence.headValid, HeadVerified, List.all_eq_true, Bool.and_eq_true, beq_iff_eq]
+  simp only [Evidence.headValid, HeadVerified, List.all_eq_true, Bool.and_eq_true]
   split <;> grind
 
 def Evidence.verify (e : Evidence) (p : Plan) : Bool :=
   e.headValid p && e.blockFilesCopied &&
-    e.families.all Family.matchesCopy && e.routeVerified p
+    Family.completeEntries e.families && e.families.all Family.matchesCopy && e.routeVerified p
 
 def Verified (e : Evidence) (p : Plan) : Prop :=
   HeadVerified e p ∧ e.blockFilesCopied = true ∧
-    (∀ f ∈ e.families, f.Correct) ∧ e.routeVerified p = true
+    Family.CompleteEntries e.families ∧ (∀ f ∈ e.families, f.Correct) ∧ e.routeVerified p = true
 
 -- RCV-09, RCV-10
 theorem verify_iff (e : Evidence) (p : Plan) : e.verify p = true ↔ Verified e p := by
   simp only [Evidence.verify, Verified, headValid_iff, List.all_eq_true,
-    Family.matchesCopy_iff, Bool.and_eq_true]
+    family_completeEntries_iff, family_matchesCopy_iff, Bool.and_eq_true]
   grind
 
 inductive Phase where
@@ -294,8 +322,13 @@ theorem conversion_completes (m : Marker) (p : Plan) (e : Evidence)
   obtain ⟨hs, hf, ht, hrn, hd, hw⟩ := hio
   simp [run, step, admission, hr, (verify_iff e p).mpr hv, hs, hf, ht, hrn, hd, hw]
 
-private def readyEvidence (heads : List DurableHeadV4) (compacted : Option Nat) : Evidence :=
-  { families := [⟨3, 3, 11, 11⟩]
+private def allColumns : List Column :=
+  [.txConfirmed, .txMempool, .blockHeaders, .funding, .spending, .coinstats, .blockTree,
+    .utxoMeta, .blockBodies, .undoData, .scriptLive, .coins, .poolLedger, .idxMeta, .txDir,
+    .scriptDict, .scriptPost, .spendDir, .scriptStats, .filters]
+
+private def readyEvidence (heads : List DurableHeadEvidence) (compacted : Option Nat) : Evidence :=
+  { families := allColumns.map fun column => ⟨column, 3, 3, 11, 11⟩
     heads := heads
     compactedHeadDigest := compacted
     expectedHeadDigest := fun xs => xs.foldl (· + ·) 0
@@ -310,14 +343,21 @@ private def readyEvidence (heads : List DurableHeadV4) (compacted : Option Nat) 
 
 -- RCV-09, RCV-10
 theorem durable_head_compaction_guards :
-    let valid9 := readyEvidence [⟨7, true⟩, ⟨5, true⟩] (some 12)
-    let dirtyTail := readyEvidence [⟨7, false⟩, ⟨5, true⟩] (some 12)
-    let badDigest := readyEvidence [⟨7, true⟩, ⟨5, true⟩] (some 99)
+    let valid9 := readyEvidence [⟨7, true, true⟩, ⟨5, true, true⟩] (some 12)
+    let dirtyTail := readyEvidence [⟨7, true, false⟩, ⟨5, true, true⟩] (some 12)
+    let badDigest := readyEvidence [⟨7, true, true⟩, ⟨5, true, true⟩] (some 99)
+    let badFrame := readyEvidence [⟨7, false, true⟩, ⟨5, true, true⟩] (some 12)
+    let missingFamily := { valid9 with families := valid9.families.tail }
+    let duplicateFamily := { valid9 with families := valid9.families.head?.toList ++ valid9.families }
     run (.convert (.canonical 9) true .disjoint) valid9 7 = .success 1 ∧
+      run (.convert (.canonical 9) true .disjoint) missingFamily 7 = .aborted ∧
+      run (.convert (.canonical 9) true .disjoint) duplicateFamily 7 = .aborted ∧
       run (.convert (.canonical 9) true .disjoint) dirtyTail 7 = .aborted ∧
       run (.convert (.canonical 9) true .disjoint) badDigest 7 = .aborted ∧
+      run (.convert (.canonical 9) true .disjoint) badFrame 7 = .aborted ∧
       run (.convert (.canonical 1) true .disjoint) dirtyTail 7 = .success 1 ∧
+      run (.convert (.canonical 1) true .disjoint) badFrame 7 = .aborted ∧
       run (.convert (.canonical 8) true .disjoint) valid9 7 = .refused := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end Storage.Schema

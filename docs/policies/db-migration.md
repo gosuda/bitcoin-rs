@@ -1,6 +1,6 @@
 # Current datadir format policy
 
-`bitcoin-rs` supports one persistent datadir format for authoritative chainstate bytes. It does not migrate, translate, or repair incompatible state in place. A breaking schema change increments `CURRENT_SCHEMA` and retains offline conversion in `tools/storage-convert` for the immediately preceding schema epoch (`N - 1 -> N`) and same-epoch backend changes (`N -> N`). Older retired epochs require a fresh replay into a separately named datadir.
+`bitcoin-rs` supports one persistent datadir format for authoritative chainstate bytes. It does not migrate, translate, or repair incompatible state in place. A breaking schema change updates `CURRENT_SCHEMA`; each supported offline conversion is documented explicitly (currently `9 -> 1`), alongside same-epoch backend changes (`N -> N`). Older retired epochs require a fresh replay into a separately named datadir.
 
 ## CURRENT_SCHEMA scope
 
@@ -20,7 +20,7 @@
 
 | Datadir state | Startup action |
 | --- | --- |
-| No `RULE_PROFILE` file | Default `bitcoin` profile |
+| No `RULE_PROFILE` file in an existing datadir | Treat as the default `bitcoin` profile; refuse with `RuleProfileMismatch` if the configured profile is experimental |
 | Empty regtest datadir and `bip360-p2mr-v0.13.0-pqsig` | Write `CURRENT_SCHEMA`, then write `RULE_PROFILE` (`bip360-p2mr-v0.13.0-pqsig\n`) via temp file, fsync, rename, and directory fsync before any store opens |
 | Recorded profile equals configured profile | Continue startup |
 | Recorded profile differs from configured profile | Refuse open with `RuleProfileMismatch` |
@@ -76,7 +76,7 @@ The writer emits version 2 or 3 (`crates/chain/src/checkpoint/headers.rs`); the 
 | --- | --- | --- |
 | `0` | Unmarked non-empty datadirs (implicit epoch `0`, refused) | retired |
 | `2` through `8` | Pre-release historical development epochs (`fjall`/`redb`, utxo-v4 checkpoint payloads, uncompressed `BRSB` blocks, undo v1/v2, embedded-txid coin rows) | retired |
-| `9` | Key-only coin rows with 354-byte v4 `DurableHead` (243-byte zeroed reserved tail); accepted only as `9 -> 1` source in `tools/storage-convert` | previous (`N - 1`) |
+| `9` | Key-only coin rows with 354-byte v4 `DurableHead` (243-byte zeroed reserved tail); accepted only as `9 -> 1` source in `tools/storage-convert` | supported conversion source |
 | `1` | Reset pre-release schema baseline: compact 111-byte v5 `DurableHead`, AssumeUTXO fences and historical checkpoint root removed, `rocksdb`/`surrealkv`/`mdbx` engine set | current (`N`) |
 
 ## Removed settings and changed input syntax

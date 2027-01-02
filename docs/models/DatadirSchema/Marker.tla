@@ -32,9 +32,7 @@ vars == <<request, phase, receipts, published>>
 Node == request.roots \in NodeRoots
 Existing == Node /\ request.marker = 1
 Fresh == request.roots = "fresh" /\ request.marker = Absent
-Schema == CASE request.marker = Noncanonical1 -> 1
-            [] request.marker = Noncanonical9 -> 9
-            [] OTHER -> request.marker
+Schema == request.marker
 
 Route == CASE Schema = 9 -> [target |-> 1, compactHead |-> TRUE]
            [] Schema = 1 -> [target |-> 1, compactHead |-> FALSE]
@@ -49,13 +47,13 @@ Admit ==
     /\ phase = "start"
     /\ phase' = CASE Existing -> "opened"
                   [] Fresh -> "ready"
-                  [] request.roots = "disjoint" /\ Route.target = 1 ->
-                     IF Route.compactHead THEN "compactHead" ELSE "copy"
+                  [] request.roots = "disjoint" /\ Route.target = 1 -> "compactHead"
                   [] OTHER -> "refused"
     /\ UNCHANGED <<request, receipts, published>>
 
-\* Verify the zeroed 243-byte reserved tail of DurableHead v4 before writing v5
-\* across the live store and every checkpoint image.
+\* Validate every durable-head frame before copying it. On schema 9, also verify
+\* the zeroed 243-byte reserved tail of DurableHead v4 before writing v5 across
+\* the live store and every checkpoint image.
 CompactHead ==
     /\ phase = "compactHead"
     /\ \/ /\ request.fault \notin HeadFaults
@@ -143,18 +141,18 @@ Admission ==
     /\ phase \in {"copy", "verified", "synced", "reportFailed"} => CanConvert
     /\ request.marker \in ((2..8) \cup {0, 10}) => phase \in {"start", "refused"}
     /\ (Node /\ request.marker \in {9, Noncanonical1, Noncanonical9}) => phase \in {"start", "refused"}
-    /\ phase = "compactHead" => (CanConvert /\ Schema = 9)
-    /\ (phase = "copy" /\ Schema = 9) => "head" \in receipts
+    /\ phase = "compactHead" => CanConvert
+    /\ phase = "copy" => "head" \in receipts
     /\ CanConvert => RouteSound
 
 Publication ==
     /\ (published # 0) <=> (phase \in {"visible", "uncertain", "synced", "reportFailed", "success"})
     /\ "head" \in receipts =>
-        /\ CanConvert /\ Schema = 9
+        /\ CanConvert
         /\ request.fault \notin HeadFaults
     /\ "verified" \in receipts =>
         /\ CanConvert /\ request.fault \notin {"count", "digest", "route"}
-        /\ ("head" \in receipts) <=> (Schema = 9)
+        /\ "head" \in receipts
     /\ "files" \in receipts => ("verified" \in receipts /\ request.fault \notin {"scratch", "files"})
     /\ "temp" \in receipts => (request.fault # "temp" /\ (Fresh \/ "files" \in receipts))
     /\ published # 0 =>
@@ -175,7 +173,6 @@ ConditionalProgress ==
         /\ <>(phase \in Terminal)
         /\ ((Fresh /\ request.fault \notin {"temp", "rename", "directory"})
             \/ (CanConvert /\
-                (request.fault = "none" \/
-                 (Schema = 1 /\ request.fault \in HeadFaults))))
+                request.fault = "none"))
            => <>(phase = "success")
 =============================================================================

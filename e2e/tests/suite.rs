@@ -2,7 +2,6 @@ mod acceptance;
 mod block_spends;
 mod chain_queries;
 mod converter;
-mod converter_fixture;
 mod core_differential;
 mod deployment_info;
 mod http_surfaces;

@@ -1058,7 +1058,11 @@ fn rebuild_index_refuses_a_body_not_bound_to_its_header() -> TestResult {
 // IDX-05, PRJ-09
 #[test]
 fn rebuild_index_refuses_corrupt_block_records_and_preserves_existing_index() -> TestResult {
-    for kind in ["truncated", "oversize", "magic"] {
+    for (kind, expected_error) in [
+        ("truncated", "truncated inside record"),
+        ("oversize", "over the"),
+        ("magic", "bad magic"),
+    ] {
         let root = tempfile::tempdir()?;
         let datadir = prepare_datadir(root.path())?;
         let store = RocksDbStore::open(datadir.join("txindex"))?;
@@ -1094,6 +1098,11 @@ fn rebuild_index_refuses_corrupt_block_records_and_preserves_existing_index() ->
         assert!(
             !output.status.success(),
             "corrupt block record ({kind}) must abort the rebuild"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_error),
+            "corrupt block record ({kind}) must report {expected_error:?}: {stderr}"
         );
         let store = RocksDbStore::open(datadir.join("txindex"))?;
         assert_eq!(

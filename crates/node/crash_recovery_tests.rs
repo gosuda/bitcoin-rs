@@ -189,7 +189,6 @@ fn prior_genesis_stats(target: PathBuf) -> Result<(DurableHead, CoinStats, Vec<u
 
 fn check_writer_coin_stats(executable: &Path, row: WriterStatsRow) -> Result<()> {
     use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_chainstate};
-    use bitcoin_rs_storage::RocksDbStore;
     use bitcoin_rs_storage::coins::CoinCommitment;
 
     let temp = tempfile::tempdir()?;
@@ -208,20 +207,12 @@ fn check_writer_coin_stats(executable: &Path, row: WriterStatsRow) -> Result<()>
         Some(executable),
     )?;
     match row {
-        WriterStatsRow::Missing => {
-            let store = RocksDbStore::open_with_cache(data_dir.join("chainstate"), 0)?;
-            let mut batch = store.new_batch();
-            batch.delete(ColumnFamily::UtxoMeta, b"node:coin-stats");
-            store.write_durable(batch)?;
-        }
+        WriterStatsRow::Missing => mutate_coin_stats_row(&data_dir, None)?,
         WriterStatsRow::Genesis => {
             let (_, _, raw) = prior
                 .as_ref()
                 .ok_or_else(|| TestError::message("missing genesis control"))?;
-            let store = RocksDbStore::open_with_cache(data_dir.join("chainstate"), 0)?;
-            let mut batch = store.new_batch();
-            batch.put(ColumnFamily::UtxoMeta, b"node:coin-stats", raw);
-            store.write_durable(batch)?;
+            mutate_coin_stats_row(&data_dir, Some(raw))?;
         }
         WriterStatsRow::Matching => {}
     }
@@ -1206,6 +1197,45 @@ fn epoch_chain() -> Result<(usize, Vec<Block>)> {
 }
 
 type CoinRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn mutate_coin_stats_row(data_dir: &Path, replacement: Option<&[u8]>) -> Result<()> {
+    let backend = test_config(data_dir.to_path_buf()).storage.backend;
+    let chainstate_dir = data_dir.join("chainstate");
+    match backend {
+        StorageBackend::RocksDb => mutate_coin_stats_row_in(
+            bitcoin_rs_storage::RocksDbStore::open_with_cache(chainstate_dir, 0)?,
+            replacement,
+        ),
+        #[cfg(feature = "surrealkv")]
+        StorageBackend::SurrealKv => mutate_coin_stats_row_in(
+            bitcoin_rs_storage::SurrealKvStore::open_with_cache(chainstate_dir, 0)?,
+            replacement,
+        ),
+        #[cfg(not(feature = "surrealkv"))]
+        StorageBackend::SurrealKv => Err(TestError::message(
+            "surrealkv is not compiled into this test binary",
+        )),
+        #[cfg(feature = "mdbx")]
+        StorageBackend::Mdbx => mutate_coin_stats_row_in(
+            bitcoin_rs_storage::MdbxStore::open_with_cache(chainstate_dir, 0)?,
+            replacement,
+        ),
+        #[cfg(not(feature = "mdbx"))]
+        StorageBackend::Mdbx => Err(TestError::message(
+            "mdbx is not compiled into this test binary",
+        )),
+    }
+}
+
+fn mutate_coin_stats_row_in<S: KvStore>(store: S, replacement: Option<&[u8]>) -> Result<()> {
+    let mut batch = store.new_batch();
+    match replacement {
+        Some(raw) => batch.put(ColumnFamily::UtxoMeta, b"node:coin-stats", raw),
+        None => batch.delete(ColumnFamily::UtxoMeta, b"node:coin-stats"),
+    }
+    store.write_durable(batch)?;
+    Ok(())
+}
 
 fn engine_state(data_dir: &Path) -> Result<(usize, CoinRows)> {
     let backend = test_config(data_dir.to_path_buf()).storage.backend;

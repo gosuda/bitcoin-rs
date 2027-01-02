@@ -60,11 +60,29 @@ fn assert_refused_preserving_source(
     dest: &Path,
     args: &[&str],
 ) -> TestResult {
+    assert_refusal_error_preserving_source(source, before_digest, dest, args, None)
+}
+
+fn assert_refusal_error_preserving_source(
+    source: &Path,
+    before_digest: &str,
+    dest: &Path,
+    args: &[&str],
+    expected_error: Option<&str>,
+) -> TestResult {
     let output = run_converter(args)?;
     if output.status.success() {
         return Err(TestError::Assertion(format!(
             "converter unexpectedly succeeded for args {args:?}"
         )));
+    }
+    if let Some(expected_error) = expected_error {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains(expected_error) {
+            return Err(TestError::Assertion(format!(
+                "converter refusal for args {args:?} lacks {expected_error:?}: {stderr}"
+            )));
+        }
     }
     if recursive_dir_digest(source)? != before_digest {
         return Err(TestError::Assertion(format!(
@@ -525,6 +543,35 @@ fn offline_conversion_refuses_invalid_admissions_and_preserves_inputs() -> TestR
             path_str(&act_to)?,
         ],
     )?;
+
+    for (epoch, bad_frame, expected_error) in [
+        (9, vec![0_u8; 10], "corrupt epoch 9 durable head frame"),
+        (1, vec![0_u8; 10], "corrupt durable head frame"),
+    ] {
+        let frame_src = tempdir()?;
+        write_schema_marker(frame_src.path(), epoch)?;
+        write_rocksdb_namespace(
+            &frame_src.path().join("chainstate"),
+            &[(
+                ColumnFamily::UtxoMeta,
+                vec![(DURABLE_HEAD_KEY.to_vec(), bad_frame)],
+            )],
+        )?;
+        let frame_before = recursive_dir_digest(frame_src.path())?;
+        let frame_to = dst_tmp.path().join(format!("bad_frame_{epoch}_out"));
+        assert_refusal_error_preserving_source(
+            frame_src.path(),
+            &frame_before,
+            &frame_to,
+            &[
+                "--from",
+                path_str(frame_src.path())?,
+                "--to",
+                path_str(&frame_to)?,
+            ],
+            Some(expected_error),
+        )?;
+    }
 
     #[cfg(unix)]
     {
