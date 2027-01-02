@@ -23,6 +23,8 @@ tempfile.workspace = true
 
 [dev-dependencies]
 bitcoin-rs-storage = { workspace = true }
+cap-std.workspace = true
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }

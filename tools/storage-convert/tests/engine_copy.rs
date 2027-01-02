@@ -21,13 +21,14 @@ use tempfile::tempdir;
 
 use super::support::error::{TestError, TestResult};
 use super::support::harness::{
-    NamespaceReport, compute_oracle_digest, parse_report, recursive_dir_digest, run_converter,
+    ConversionReport, NamespaceReport, compute_oracle_digest, parse_report, recursive_dir_digest,
+    run_converter,
 };
 use super::support::oracle::{
     FamilyRows, LEGACY_V4_STATUS_LEN, assert_block_reads_in_current_format,
     assert_independent_files_copied_and_ignored_skipped, encode_v4_durable_head,
-    read_rocksdb_all_rows, write_ignored_files, write_independent_files, write_rocksdb_namespace,
-    write_schema_marker,
+    read_rocksdb_all_rows, read_store_all_rows, write_ignored_files, write_independent_files,
+    write_rocksdb_namespace, write_schema_marker,
 };
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -214,6 +215,119 @@ fn assert_report_matches_rows(report: &NamespaceReport, rows: &[FamilyRows]) {
     }
 }
 
+#[cfg(feature = "surrealkv")]
+fn read_surrealkv_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
+    let store = bitcoin_rs_storage::SurrealKvStore::open_with_cache(dir, 64 * 1024 * 1024)?;
+    read_store_all_rows(&store)
+}
+
+#[cfg(not(feature = "surrealkv"))]
+fn read_surrealkv_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
+    let _ = dir;
+    Err(TestError::Assertion(
+        "surrealkv rows requested without the surrealkv feature".into(),
+    ))
+}
+
+#[cfg(feature = "mdbx")]
+fn read_mdbx_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
+    let store = bitcoin_rs_storage::MdbxStore::open_with_cache(dir, 0)?;
+    read_store_all_rows(&store)
+}
+
+#[cfg(not(feature = "mdbx"))]
+fn read_mdbx_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
+    let _ = dir;
+    Err(TestError::Assertion(
+        "mdbx rows requested without the mdbx feature".into(),
+    ))
+}
+
+fn read_engine_all_rows(dir: &Path, backend: StorageBackend) -> TestResult<Vec<FamilyRows>> {
+    match backend {
+        StorageBackend::RocksDb => read_rocksdb_all_rows(dir),
+        StorageBackend::SurrealKv => read_surrealkv_all_rows(dir),
+        StorageBackend::Mdbx => read_mdbx_all_rows(dir),
+    }
+}
+
+fn read_memory_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
+    let bytes = fs::read(dir.join(bitcoin_rs_storage::memory_kv::MEMORY_KV_FILE))?;
+    let store = MemoryKvStore::from_bytes(&bytes)?;
+    read_store_all_rows(&store)
+}
+
+fn copy_engine_snapshot(source: &Path, destination: &Path) -> TestResult<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_engine_snapshot(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), target)?;
+        } else {
+            return Err(TestError::Assertion(format!(
+                "unsupported engine entry '{}'",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_present_engine_rows(dir: &Path, backend: StorageBackend) -> TestResult<Vec<FamilyRows>> {
+    if dir
+        .join(bitcoin_rs_storage::memory_kv::MEMORY_KV_FILE)
+        .is_file()
+    {
+        read_memory_all_rows(dir)
+    } else {
+        let snapshot = tempdir()?;
+        copy_engine_snapshot(dir, snapshot.path())?;
+        read_engine_all_rows(snapshot.path(), backend)
+    }
+}
+
+fn assert_hop1_reports_match_intermediate(
+    report: &ConversionReport,
+    intermediate_root: &Path,
+    intermediate: StorageBackend,
+) -> TestResult<()> {
+    for namespace_report in &report.namespaces {
+        if namespace_report.engine == "empty" {
+            assert!(namespace_report.families.is_empty());
+            continue;
+        }
+        let rows = match namespace_report.namespace.as_str() {
+            namespace @ ("chainstate" | "txindex") => {
+                read_present_engine_rows(&intermediate_root.join(namespace), intermediate)?
+            }
+            namespace => {
+                let checkpoint_prefix = format!("{CHECKPOINT_ROOT}/");
+                let generation = namespace
+                    .strip_prefix(&checkpoint_prefix)
+                    .and_then(|rest| rest.strip_suffix("/chainstate"))
+                    .ok_or_else(|| {
+                        TestError::Assertion(format!(
+                            "unexpected conversion report namespace {namespace}"
+                        ))
+                    })?;
+                read_present_engine_rows(
+                    &intermediate_root
+                        .join(CHECKPOINT_ROOT)
+                        .join(generation)
+                        .join("chainstate"),
+                    intermediate,
+                )?
+            }
+        };
+        assert_report_matches_rows(namespace_report, &rows);
+    }
+    Ok(())
+}
+
 fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) -> TestResult<()> {
     let src_temp = tempdir()?;
     let mid_temp = tempdir()?;
@@ -317,6 +431,7 @@ fn verify_round_trip(intermediate: StorageBackend, use_memory_checkpoint: bool) 
             Some(intermediate)
         );
     }
+    assert_hop1_reports_match_intermediate(&hop1, &mid, intermediate)?;
 
     let mid_digest_before = recursive_dir_digest(&mid)?;
     let hop2 = parse_report(&run_converter(&[

@@ -57,16 +57,8 @@ pub(crate) fn write_rocksdb_namespace(dir: &Path, data: &[FamilyRows]) -> TestRe
     Ok(())
 }
 
-pub(crate) fn read_rocksdb_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
-    if !dir.is_dir() {
-        return Err(TestError::Assertion(format!(
-            "namespace directory '{}' does not exist or is not a directory",
-            dir.display()
-        )));
-    }
-    let store = RocksDbStore::open_with_cache(dir, 0)?;
+pub(crate) fn read_store_all_rows(store: &dyn KvStore) -> TestResult<Vec<FamilyRows>> {
     let snapshot = store.snapshot()?;
-
     let mut result = Vec::new();
     for cf in ColumnFamily::ALL {
         let mut rows = Vec::new();
@@ -77,8 +69,20 @@ pub(crate) fn read_rocksdb_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
         result.push((*cf, rows));
     }
     drop(snapshot);
-    drop(store);
     Ok(result)
+}
+
+pub(crate) fn read_rocksdb_all_rows(dir: &Path) -> TestResult<Vec<FamilyRows>> {
+    if !dir.is_dir() {
+        return Err(TestError::Assertion(format!(
+            "namespace directory '{}' does not exist or is not a directory",
+            dir.display()
+        )));
+    }
+    let store = RocksDbStore::open_with_cache(dir, 0)?;
+    let rows = read_store_all_rows(&store)?;
+    drop(store);
+    Ok(rows)
 }
 
 pub(crate) fn write_independent_files(dir: &Path) -> TestResult<Vec<(String, Vec<u8>)>> {

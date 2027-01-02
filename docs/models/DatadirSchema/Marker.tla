@@ -16,7 +16,7 @@ Faults == HeadFaults \cup {"none", "count", "digest", "route", "scratch",
                             "files", "temp", "rename", "directory", "report"}
 Requests == [marker : Markers, roots : NodeRoots \cup ConverterRoots, fault : Faults]
 Terminal == {"refused", "opened", "aborted", "uncertain", "reportFailed", "success"}
-Phases == Terminal \cup {"start", "compactHead", "copy", "verified", "ready", "temp", "visible", "synced"}
+Phases == Terminal \cup {"start", "compactHead", "validateHead", "copy", "verified", "ready", "temp", "visible", "synced"}
 
 \* Before file sync, the converter can hold the head-compaction and copy receipts.
 \* Only a fresh node can sync the marker without a file receipt.
@@ -47,7 +47,8 @@ Admit ==
     /\ phase = "start"
     /\ phase' = CASE Existing -> "opened"
                   [] Fresh -> "ready"
-                  [] request.roots = "disjoint" /\ Route.target = 1 -> "compactHead"
+                  [] request.roots = "disjoint" /\ Route.target = 1 ->
+                     IF Route.compactHead THEN "compactHead" ELSE "validateHead"
                   [] OTHER -> "refused"
     /\ UNCHANGED <<request, receipts, published>>
 
@@ -60,6 +61,17 @@ CompactHead ==
           /\ phase' = "copy"
           /\ receipts' = receipts \cup {"head"}
        \/ /\ request.fault \in HeadFaults
+          /\ phase' = "aborted"
+          /\ UNCHANGED receipts
+    /\ UNCHANGED <<request, published>>
+
+\* Schema-1 copies validate the current v5 frame but do not compact a v4 tail.
+ValidateHead ==
+    /\ phase = "validateHead"
+    /\ \/ /\ request.fault \notin {"headDecode", "headImage"}
+          /\ phase' = "copy"
+          /\ receipts' = receipts \cup {"head"}
+       \/ /\ request.fault \in {"headDecode", "headImage"}
           /\ phase' = "aborted"
           /\ UNCHANGED receipts
     /\ UNCHANGED <<request, published>>
@@ -119,7 +131,7 @@ Report ==
     /\ phase' = IF request.fault = "report" THEN "reportFailed" ELSE "success"
     /\ UNCHANGED <<request, receipts, published>>
 
-Next == Admit \/ CompactHead \/ CheckCopy \/ Prepare \/ SyncTemp \/ Rename
+Next == Admit \/ CompactHead \/ ValidateHead \/ CheckCopy \/ Prepare \/ SyncTemp \/ Rename
         \/ SyncDirectory \/ Report
         \/ (phase \in Terminal /\ UNCHANGED vars)
 
@@ -141,7 +153,8 @@ Admission ==
     /\ phase \in {"copy", "verified", "synced", "reportFailed"} => CanConvert
     /\ request.marker \in ((2..8) \cup {0, 10}) => phase \in {"start", "refused"}
     /\ (Node /\ request.marker \in {9, Noncanonical1, Noncanonical9}) => phase \in {"start", "refused"}
-    /\ phase = "compactHead" => CanConvert
+    /\ phase = "compactHead" => (CanConvert /\ Route.compactHead)
+    /\ phase = "validateHead" => (CanConvert /\ ~Route.compactHead)
     /\ phase = "copy" => "head" \in receipts
     /\ CanConvert => RouteSound
 
@@ -149,7 +162,8 @@ Publication ==
     /\ (published # 0) <=> (phase \in {"visible", "uncertain", "synced", "reportFailed", "success"})
     /\ "head" \in receipts =>
         /\ CanConvert
-        /\ request.fault \notin HeadFaults
+        /\ request.fault \notin {"headDecode", "headImage"}
+        /\ (Route.compactHead => request.fault # "headTail")
     /\ "verified" \in receipts =>
         /\ CanConvert /\ request.fault \notin {"count", "digest", "route"}
         /\ "head" \in receipts
