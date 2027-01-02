@@ -25,7 +25,6 @@ use bitcoin_rs_storage::{
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use crate::block_recode::block_file_number;
 use crate::error::{ConvertError, ScratchCleanupError};
 use crate::fs_util::check_symlink_final_component;
 use crate::report::{FamilyResetReport, RebuildIndexReport};
@@ -40,6 +39,14 @@ const BLOCK_HEADER_LEN: usize = 80;
 const MAX_BLOCK_RECORD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOCK_RECORD_BYTES_U64: u64 = 4 * 1024 * 1024;
 const ZERO_HASH: [u8; 32] = [0u8; 32];
+
+fn block_file_number(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("blk")?.strip_suffix(".dat")?;
+    if digits.len() < 5 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
 
 /// Refuses any reservation past `cap`, so the index builder spills sorted runs instead of exceeding the operator's budget.
 struct RebuildBudget {
@@ -967,7 +974,10 @@ mod tests {
     fn disposable_archive(datadir: &Path) -> TestResult {
         use bitcoin_rs_chain::chain::regtest_fixture::mined_regtest_child_at;
 
-        fs::write(datadir.join("CURRENT_SCHEMA"), b"9\n")?;
+        fs::write(
+            datadir.join("CURRENT_SCHEMA"),
+            format!("{CURRENT_SCHEMA_VERSION}\n"),
+        )?;
         drop(RocksDbStore::open(datadir.join("txindex"))?);
         let genesis = BlockImage::from_local(Network::Regtest.genesis_block());
         let child = BlockImage::from_local(mined_regtest_child_at(genesis.block_hash(), 1)?);

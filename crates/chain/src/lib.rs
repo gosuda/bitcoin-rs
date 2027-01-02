@@ -5094,7 +5094,7 @@ mod tests {
             let temp = tempfile::tempdir()?;
             let dir = open_data_dir(temp.path())?;
 
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"1\n")?;
+            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"9\n")?;
             let result = ensure_current_schema(&dir);
             assert!(
                 matches!(
@@ -5104,34 +5104,22 @@ mod tests {
                 "wrong schema epoch must be invalid data: {result:?}"
             );
 
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"0\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
+            for wrong in [
+                b"0\n".as_slice(),
+                b"2\n",
+                b"corrupt\n",
+                b"3\n",
+                b"4\n",
+                b"5\n",
+                b"6\n",
+                b"7\n",
+                b"8\n",
+            ] {
+                std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), wrong)?;
+                assert!(ensure_current_schema(&dir).is_err());
+            }
 
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"2\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"corrupt\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"3\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"4\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"5\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"6\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"7\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"8\n")?;
-            assert!(ensure_current_schema(&dir).is_err());
-
-            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"9\n")?;
+            std::fs::write(temp.path().join(CURRENT_SCHEMA_FILE), b"1\n")?;
             assert!(ensure_current_schema(&dir).is_ok());
             Ok(())
         }

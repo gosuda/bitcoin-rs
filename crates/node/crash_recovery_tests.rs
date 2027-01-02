@@ -132,22 +132,12 @@ enum WriterStatsRow {
 
 // RCV-22
 #[test]
-#[ignore = "requires the two epoch 6 crash workers and storage converter in RCV-22"]
 fn older_writer_missing_and_stale_coin_stats_recover_to_the_committed_scan() -> Result<()> {
-    let executable = recovery_tool("BITCOIN_RS_CRASH_RECOVERY_E5A4F8D70A")?;
+    let executable = std::env::current_exe()?;
     for row in [WriterStatsRow::Missing, WriterStatsRow::Genesis] {
         check_writer_coin_stats(&executable, row)?;
     }
     Ok(())
-}
-
-fn recovery_tool(name: &str) -> Result<PathBuf> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_file())
-        .ok_or_else(|| {
-            TestError::message(format!("set {name} to the absolute path of the executable"))
-        })
 }
 
 // RCV-22
@@ -175,79 +165,65 @@ fn assert_stats_scan(stats: &CoinStats, scan: &CoinStats, head: &DurableHead) {
     assert_eq!(stats.muhash.finalize_hash(), scan.muhash.finalize_hash());
 }
 
-fn convert_history(source: &Path, target: &Path) -> Result<()> {
-    use bitcoin_rs_chain::recovery::{RecoveryError, prepare_initial_chainstate};
-    use bitcoin_rs_storage::checkpoint::{CURRENT_SCHEMA_FILE, current_schema_bytes};
+fn prior_genesis_stats(target: PathBuf) -> Result<(DurableHead, CoinStats, Vec<u8>)> {
+    use bitcoin_rs_consensus::primitives::BlockImage;
 
-    let marker = source.join(CURRENT_SCHEMA_FILE);
-    assert_eq!(std::fs::read(&marker)?, b"6\n");
-    assert!(matches!(
-        prepare_initial_chainstate(source, Network::Regtest),
-        Err(RecoveryError::ValidateSchema { source, .. })
-            if source.kind() == std::io::ErrorKind::InvalidData
-    ));
-    let result = Command::new(recovery_tool("BITCOIN_RS_STORAGE_CONVERT")?)
-        .arg("--from")
-        .arg(source)
-        .arg("--to")
-        .arg(target)
-        .stdin(Stdio::null())
-        .output()?;
-    assert!(
-        result.status.success(),
-        "offline conversion failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(std::fs::read(marker)?, b"6\n");
-    assert_eq!(
-        std::fs::read(target.join(CURRENT_SCHEMA_FILE))?,
-        current_schema_bytes()
-    );
-    Ok(())
-}
-
-fn prior_genesis_stats(source: &Path, target: PathBuf) -> Result<(DurableHead, CoinStats)> {
-    let writer = recovery_tool("BITCOIN_RS_CRASH_RECOVERY_BA1050563D")?;
-    spawn_and_kill_worker("genesis", source, Duration::from_secs(120), Some(&writer))?;
-    std::fs::remove_file(source.join("crash-test-ready"))?;
-    convert_history(source, &target)?;
     let state = NodeState::open(test_config(target), None)?;
+    let genesis = Network::Regtest.genesis_block();
+    state.apply_block(&BlockImage::from_local(genesis))?;
     let head = stats_head(&state)?;
     assert_eq!(
         (head.height, head.tip),
         (0, Network::Regtest.genesis_block_hash())
     );
-    let stats = state
-        .coins()
+    let coins = state.coins();
+    let stats = coins
         .committed_stats(&head)?
-        .ok_or_else(|| TestError::message("missing genesis statistics from the epoch 6 writer"))?;
-    Ok((head, stats))
+        .ok_or_else(|| TestError::message("missing genesis statistics"))?;
+    let raw = coins
+        .store()
+        .get(ColumnFamily::UtxoMeta, b"node:coin-stats")?
+        .ok_or_else(|| TestError::message("missing raw genesis coin-stats row"))?;
+    Ok((head, stats, raw))
 }
 
 fn check_writer_coin_stats(executable: &Path, row: WriterStatsRow) -> Result<()> {
     use bitcoin_rs_chain::recovery::{ResumeSource, prepare_initial_chainstate};
+    use bitcoin_rs_storage::RocksDbStore;
     use bitcoin_rs_storage::coins::CoinCommitment;
 
     let temp = tempfile::tempdir()?;
     let data_dir = temp.path().join("node");
     let config = test_config(data_dir.clone());
     let genesis = Network::Regtest.genesis_block();
-    let source = temp.path().join("epoch-six");
-    let (scenario, prior) = match row {
-        WriterStatsRow::Genesis => (
-            "apply",
-            Some(prior_genesis_stats(&source, temp.path().join("prior"))?),
-        ),
-        WriterStatsRow::Missing | WriterStatsRow::Matching => ("publication", None),
-    };
-    let input = if row == WriterStatsRow::Matching {
-        &data_dir
+    let prior = if row == WriterStatsRow::Genesis {
+        Some(prior_genesis_stats(temp.path().join("prior"))?)
     } else {
-        &source
+        None
     };
-    spawn_and_kill_worker(scenario, input, Duration::from_secs(120), Some(executable))?;
-    if row != WriterStatsRow::Matching {
-        convert_history(&source, &data_dir)?;
+    spawn_and_kill_worker(
+        "publication",
+        &data_dir,
+        Duration::from_secs(120),
+        Some(executable),
+    )?;
+    match row {
+        WriterStatsRow::Missing => {
+            let store = RocksDbStore::open_with_cache(data_dir.join("chainstate"), 0)?;
+            let mut batch = store.new_batch();
+            batch.delete(ColumnFamily::UtxoMeta, b"node:coin-stats");
+            store.write_durable(batch)?;
+        }
+        WriterStatsRow::Genesis => {
+            let (_, _, raw) = prior
+                .as_ref()
+                .ok_or_else(|| TestError::message("missing genesis control"))?;
+            let store = RocksDbStore::open_with_cache(data_dir.join("chainstate"), 0)?;
+            let mut batch = store.new_batch();
+            batch.put(ColumnFamily::UtxoMeta, b"node:coin-stats", raw);
+            store.write_durable(batch)?;
+        }
+        WriterStatsRow::Matching => {}
     }
 
     let base = prepare_initial_chainstate(&data_dir, Network::Regtest)?;
@@ -289,7 +265,7 @@ fn check_writer_coin_stats(executable: &Path, row: WriterStatsRow) -> Result<()>
             assert!(accepted.is_none());
         }
         WriterStatsRow::Genesis => {
-            let (genesis_head, genesis_stats) =
+            let (genesis_head, genesis_stats, _) =
                 prior.ok_or_else(|| TestError::message("missing genesis control"))?;
             assert!(head.commit_id > genesis_head.commit_id);
             assert_eq!(coins.committed_stats(&genesis_head)?, Some(genesis_stats));

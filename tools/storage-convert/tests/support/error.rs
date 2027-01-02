@@ -15,24 +15,6 @@ pub(crate) enum TestError {
     #[error("index error: {0}")]
     Index(#[from] bitcoin_rs_index::IndexError),
 
-    #[error("fjall error: {0}")]
-    Fjall(#[from] fjall::Error),
-
-    #[error("redb database error: {0}")]
-    RedbDatabase(#[from] redb::DatabaseError),
-
-    #[error("redb transaction error: {0}")]
-    RedbTransaction(#[from] redb::TransactionError),
-
-    #[error("redb table error: {0}")]
-    RedbTable(#[from] redb::TableError),
-
-    #[error("redb commit error: {0}")]
-    RedbCommit(#[from] redb::CommitError),
-
-    #[error("redb storage error: {0}")]
-    RedbStorage(#[from] redb::StorageError),
-
     #[error("json format error: {0}")]
     Json(#[from] sonic_rs::Error),
 

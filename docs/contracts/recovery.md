@@ -31,19 +31,17 @@ Owners:
 The authoritative durable root is:
 
 ```text
-R = (tip, height, CommitId, coins_version, coins, body_extent, undo_extent, refs,
-     historical_checkpoint)
+R = (tip, height, CommitId, coins_version, coins, body_extent, undo_extent, refs)
 ```
 
 - `tip` is the 32-byte block hash of the applied tip.
 - `height` is the block height as a compact big-endian integer.
 - `CommitId` is a strictly monotonic durable serial advancing on every committed connect and every committed disconnect.
 - `coins_version` equals the current `CommitId` at commit time, never derived from coin contents.
-- `coins` is the authoritative UTXO set in the engine `coins` keyspace (`ColumnFamily::Coins`). In schema epoch 9, the key alone stores the 32-byte little-endian txid. Each reader MUST validate the key as a `CoinKey` before it decodes the `UtxoRecord` value with that key. The value starts with the output count, not the txid (`crates/storage/src/coins.rs`).
+- `coins` is the authoritative UTXO set in the engine `coins` keyspace (`ColumnFamily::Coins`). The key alone stores the 32-byte little-endian txid. Each reader MUST validate the key as a `CoinKey` before it decodes the `UtxoRecord` value with that key. The value starts with the output count, not the txid (`crates/storage/src/coins.rs`).
 - `body_extent` and `undo_extent` are the committed durable high-water bounds for body and undo segment files.
 - `refs` maps `(height, block_hash, Body|Undo)` to the durable byte range in the matching segment file.
 - Undo and body references include the block hash, never `height` alone.
-- `historical_checkpoint` optionally names a complete historical checkpoint generation with its generation, `height`, and hash.
 
 `DurableHead` is the persisted form, defined in `crates/storage/src/durable_head.rs` as one versioned, CRC32C-framed row in the `UtxoMeta` family of the chainstate key-value store:
 
@@ -227,7 +225,6 @@ The crash and error points produce exactly these results:
 | Reorg stage 2: reconnect | Apply the new branch using ordinary connect; each connect advances `CommitId`. |
 | Index watermark commit failure | The failure does not block ordinary chain progress; the affected capability reconciles from canonical data. |
 | Incompatible `CURRENT_SCHEMA` | `incompatible_schema` error at open with migration guidance; existing datadirs stay untouched. |
-| Epoch 6 legacy AssumeUTXO status | Refused states leave the head untouched. After canonical recovery and attestation checks, finalized metadata retires through one guarded v4 head write (RCV-09). A crash during this write leaves either the intact finalized legacy head or the retired canonical head. With the same verified checkpoint and attestation, restart can retry retirement or open the canonical head, respectively. |
 
 - Tests must exercise actual process death and storage fault semantics in an isolated local environment.
 - A process kill is not a substitute for simulated power loss.
@@ -282,11 +279,9 @@ The crash and error points produce exactly these results:
 - The checkpoint header formats in "Checkpoint header artifact and side branches" are approved same-schema exceptions.
 - An incompatible datadir returns `incompatible_schema` at open.
 - Rejected authoritative data is not reset or upgraded in place.
-- The node accepts only schema epoch 9. It MUST refuse an epoch 8 datadir before it opens the authoritative stores. It MUST NOT try a second coin format on a decode error.
-- For [offline conversion from epoch 8 to 9](../policies/db-migration.md#epoch-8-to-9-conversion), stop the node and use an empty or absent target. The source and target MUST be disjoint. Neither can contain the other. The converter MUST leave the source unchanged.
-- In the live chainstate and each ordinary and historical checkpoint image, the converter MUST validate each 32-byte coin key against the old value's txid prefix. It MUST validate the remaining record with that key and preserve those bytes under the same key. The target row count and digest MUST match the converted source rows. A failure MUST prevent publication of the target `CURRENT_SCHEMA`.
-- Epoch 6 durable-head frame v4 keeps its length and checksum algorithm. The checksum covers the status area. The guarded retirement write recomputes the checksum in the same frame. Ordinary heads emit zeroes in the 243-byte reserved area and are admitted without translation. An unfinished or failed AssumeUTXO head, or any activation marker, MUST refuse startup.
-- As a same-schema admission exception, a finalized head can retire its status in the same frame only after the ordinary checkpoint image verifies at the durable tip, the anchor matches the applied ancestry, and the canonical script attestation satisfies the requested validation mode. The guarded write MUST preserve the canonical head identity and MUST NOT upgrade attestation.
+- The node accepts only schema epoch `1` (`1\n`). It MUST refuse any other schema marker (including previous epoch `9\n` and retired epochs `2` through `8`) before it opens the authoritative stores.
+- For [offline conversion from epoch 9 to 1](../policies/db-migration.md#offline-conversion) or same-epoch `1 -> 1` engine changes, stop the node and use an empty or absent target. The source and target MUST be disjoint. Neither can contain the other. The converter MUST leave the source unchanged.
+- During `9 -> 1` conversion, the converter MUST compact settled format-v4 (354-byte) `DurableHead` rows to format-v5 (111-byte) frames in live `chainstate` and each checkpoint image, refusing any non-zero legacy 243-byte status tail or `node:snapshot-activation` row before publishing `CURRENT_SCHEMA`. Target row counts and digests MUST match the converted source rows.
 - A fresh replay uses a separately named directory with explicit resync instructions.
 - `CURRENT_SCHEMA` covers only authoritative chainstate bytes.
 - Estimator-only, discovery-only, and index-only format evolution keep `CURRENT_SCHEMA` unchanged.
@@ -306,7 +301,7 @@ The crash and error points produce exactly these results:
 - The durable root and the ordered atomic commit protocol are the only recovery authority.
 - Checkpoints are created as a maintenance and export mechanism, published under the generation protocol (manifest, `CURRENT`, sync, rename).
 - Checkpoints do not write a standalone UTXO snapshot file; coins reside directly in the cloned `coins` column family in the engine image.
-- An offline conversion MUST recompute the engine artifact for each converted image and the digest of its rewritten manifest. Before it rebinds `CURRENT` or a historical reference in the durable head, it MUST match the source root, generation, and manifest digest. It MUST sync the converted images, manifests, and references before it publishes the target schema marker.
+- An offline conversion MUST recompute the engine artifact for each converted image and the digest of its rewritten manifest. Before it rebinds `CURRENT`, it MUST match the source root, generation, and manifest digest. It MUST sync the converted images, manifests, and references before it publishes the target schema marker.
 - No code path treats a checkpoint as chainstate authority.
 - State restoration uses the accepted checkpoint plus its certified committed suffix replayed from canonical block files and undo records.
 - `install_engine_checkpoint` compares checkpoint and live engine rows in key order. It copies only missing rows from the `UndoData`, `BlockBodies`, and `Coins` families. It validates each image coin key. It skips undo and body locator rows below the prune line and leaves the durable head unchanged.
@@ -435,10 +430,7 @@ The crash and error points produce exactly these results:
 - Recovery MUST accept the row only when its `commit_id`, height, and transaction count are equal to those of the durable head.
 - When recovery does not accept the row, or the row is missing or malformed, recovery MUST do a full scan of the coins at the head.
 - An older binary does not write the row. After it commits a new head, the row names an older commit. Thus, the next start does a full scan.
-- Proof: `crates/storage/src/utxo/stats/coin_stats.rs::coin_stats_row_is_accepted_only_for_its_own_head` checks row acceptance against the head. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` and `crates/chain/src/window.rs::reopened_coin_stats_equal_a_full_scan_at_the_durable_head` compare the live and reopened statistics with a full scan. `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. In `crates/node/crash_recovery_tests.rs`, `older_writer_missing_and_stale_coin_stats_recover_to_the_committed_scan` checks a missing row and a row from the preceding commit after offline conversion. `current_writer_matching_coin_stats_restore_without_scanning` checks the matching-row path.
-- The older-writer test is ignored by default. No CI lane runs it. For the older-writer test, build `cargo test --locked -p bitcoin-rs-node --test crash_recovery --no-run` in separate source trees at `e5a4f8d70af273d0395322118162730ac4b0fd9e` and `ba1050563d440df005567586bd025ccd472e171b`. In the first tree, copy only the current test functions `mined_regtest_child_at` and `coinbase_height_push` into `crates/node/crash_recovery_tests.rs`. The current reader requires a version 4 regtest header and the canonical height prefix even at height 1. In the second tree, before the build, add a `"genesis"` arm to `crash_recovery_subprocess_worker` in the test file. Copy the `"publication"` arm only through `state.publish_checkpoint()?;`. Keep the worker ready signal and all production code unchanged.
-- Set `BITCOIN_RS_CRASH_RECOVERY_E5A4F8D70A` and `BITCOIN_RS_CRASH_RECOVERY_BA1050563D` to the absolute paths of the respective test executables. Build `cargo build --locked -p bitcoin-rs-storage-convert` on the current revision. Set `BITCOIN_RS_STORAGE_CONVERT` to the absolute path of that binary.
-- Run `cargo test --locked -p bitcoin-rs-node --test crash_recovery -- --ignored --exact older_writer_missing_and_stale_coin_stats_recover_to_the_committed_scan`. The test uses temporary regtest directories. It checks that the current reader refuses epoch 6 before it converts each source to a separate target.
+- Proof: `crates/storage/src/utxo/stats/coin_stats.rs::coin_stats_row_is_accepted_only_for_its_own_head` checks row acceptance against the head. `crates/chain/src/window.rs::listener_and_row_equal_a_full_scan_after_every_epoch_commit` and `crates/chain/src/window.rs::reopened_coin_stats_equal_a_full_scan_at_the_durable_head` compare the live and reopened statistics with a full scan. `crates/chain/src/workspace.rs::exception_block_stats_delta_matches_a_full_scan_of_the_resulting_set` checks an exception block against a full coin scan. In `crates/node/crash_recovery_tests.rs`, `older_writer_missing_and_stale_coin_stats_recover_to_the_committed_scan` checks a missing row and a stale row from a preceding commit on restart above a checkpoint, and `current_writer_matching_coin_stats_restore_without_scanning` checks the matching-row path.
 
 ### `RCV-17`: Trusted state snapshot export
 

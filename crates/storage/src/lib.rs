@@ -118,7 +118,6 @@ impl fmt::Display for StorageBackend {
     }
 }
 
-pub mod assumeutxo;
 mod batch;
 pub mod block_body;
 mod block_file;
@@ -129,8 +128,6 @@ mod column_families;
 pub mod commit;
 pub mod durable_head;
 mod error;
-#[doc(hidden)]
-pub mod legacy_durable_head;
 pub mod memory_kv;
 pub mod pruning;
 pub mod recovery_evidence;

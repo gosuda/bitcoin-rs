@@ -3,18 +3,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub(crate) enum EngineOpenError {
-    #[error("fjall error: {0}")]
-    Fjall(#[from] fjall::Error),
-
-    #[error("redb database error: {0}")]
-    Redb(#[from] redb::DatabaseError),
-
-    #[error("redb transaction error: {0}")]
-    RedbTransaction(#[from] redb::TransactionError),
-    #[error("redb table error: {0}")]
-    RedbTable(#[from] redb::TableError),
-    #[error("redb storage error: {0}")]
-    RedbStorage(#[from] redb::StorageError),
     #[error("storage backend error: {0}")]
     Storage(#[from] bitcoin_rs_storage::StorageError),
 }
@@ -108,36 +96,8 @@ pub(crate) enum ConvertError {
         warning: std::io::Error,
     },
 
-    #[error("snapshot archive for base {base} failed verification: {reason}")]
-    SnapshotArchiveInvalid { base: String, reason: String },
-
     #[error("missing complete chainstate checkpoint; resync into a new datadir is required")]
     MissingCheckpoint,
-
-    #[error("missing block or undo data at height {height}; resync into a new datadir is required")]
-    MissingBlockData { height: u32 },
-
-    #[error(
-        "replayed chain does not match the copied durable head: {field} expected {expected}, found {found}"
-    )]
-    ReplayMismatch {
-        field: &'static str,
-        expected: String,
-        found: String,
-    },
-
-    #[error("checkpoint artifact '{file}' does not match the manifest digest")]
-    CheckpointDigestMismatch { file: &'static str },
-
-    #[error("checkpoint does not match its manifest: {field} expected {expected}, found {found}")]
-    CheckpointMismatch {
-        field: &'static str,
-        expected: String,
-        found: String,
-    },
-
-    #[error("checkpoint publication at the durable head failed: {0}")]
-    CheckpointPublish(#[source] bitcoin_rs_chain::recovery::ConvertedCheckpointError),
 
     #[error("block file '{file}' record {index} has bad magic")]
     BadBlockMagic { file: String, index: u64 },

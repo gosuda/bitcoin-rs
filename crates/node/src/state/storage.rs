@@ -18,13 +18,11 @@ use super::open::NodeOpenError;
 
 mod prune_target;
 mod prune_worker;
-mod snapshot_admission;
 pub(super) use prune_worker::AutomaticPruneTrigger;
 pub(crate) use prune_worker::PruneWorkerError;
 
 pub(super) struct NodeStorage {
     backend: StorageBackend,
-    pub(super) admitted_checkpoint: Option<Box<bitcoin_rs_chain::recovery::RestoredState>>,
     undo_store: Arc<dyn bitcoin_rs_chain::UndoStore>,
     durable_head: Arc<dyn bitcoin_rs_storage::DurableHeadStore>,
     block_body_store: Arc<dyn bitcoin_rs_storage::block_body::BlockBodyStore>,
@@ -57,7 +55,6 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
         let durable_head = Arc::new(bitcoin_rs_storage::KvDurableHeadStore::new(Arc::clone(
             &store,
         )));
-        let pending_retirement = snapshot_admission::admit(&*store, &*durable_head, self.config)?;
         let dyn_store: Arc<dyn bitcoin_rs_storage::KvStore> = store.clone();
         let coin_charge = bitcoin_rs_storage::budget::ChargeHandle::new(
             self.budget.clone(),
@@ -72,10 +69,7 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
             dyn_store,
             Arc::clone(&coins),
         ));
-        let committed = match &pending_retirement {
-            Some(pending) => pending.head.body_extent,
-            None => durable_head.load()?.and_then(|head| head.body_extent),
-        };
+        let committed = durable_head.load()?.and_then(|head| head.body_extent);
         let retention = Arc::new(bitcoin_rs_storage::RetentionRegistry::seeded(
             bitcoin_rs_storage::pruning::ExecutedFrontier::reconstruct(&*store)?,
         ));
@@ -91,15 +85,11 @@ impl crate::storage_backend::StoreConsumer for ChainstateComposer<'_> {
             }
             .guarded_by(Arc::clone(self.guard)),
         );
-        let admitted_checkpoint = pending_retirement
-            .map(|pending| pending.retire(&*store))
-            .transpose()?;
         let deferred: Arc<dyn DeferredChainstateServices> = Arc::new(ChainstateStoreServices {
             store: Arc::clone(&store),
         });
         let storage = NodeStorage {
             backend: self.backend,
-            admitted_checkpoint,
             undo_store: Arc::new(bitcoin_rs_chain::KvUndoStore::new(Arc::clone(&store))),
             durable_head,
             block_body_store: Arc::new(bitcoin_rs_storage::block_body::IndexedBlockBodyStore::new(

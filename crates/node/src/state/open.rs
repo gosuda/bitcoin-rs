@@ -307,7 +307,7 @@ impl NodeState {
                     )
                 }),
         };
-        let (mut storage, block_files) = NodeStorage::open(
+        let (storage, block_files) = NodeStorage::open(
             &config,
             cache_allocation,
             &data_dir_guard,
@@ -349,13 +349,10 @@ impl NodeState {
                     .stored_prune_height()
                     .is_some_and(|height| height > 0),
             )?;
-            match storage.admitted_checkpoint.take() {
-                Some(checkpoint) => *checkpoint,
-                None => bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
-                    &config.data_dir,
-                    config.network,
-                )?,
-            }
+            bitcoin_rs_chain::recovery::prepare_initial_state_with_engine(
+                &config.data_dir,
+                config.network,
+            )?
         };
         let bitcoin_rs_chain::recovery::RestoredState {
             engine, initial, ..

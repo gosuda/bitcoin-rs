@@ -1,6 +1,6 @@
 use bitcoin_rs_consensus::primitives::Hash256;
 
-pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
+pub fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in bytes {
         crc ^= u32::from(*byte);
@@ -72,13 +72,12 @@ impl ScriptAttestation {
     }
 }
 
-pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 4;
+pub const DURABLE_HEAD_FORMAT_VERSION: u8 = 5;
 
-const DURABLE_HEAD_MAGIC: [u8; 4] = *b"BRSD";
+pub const DURABLE_HEAD_MAGIC: [u8; 4] = *b"BRSD";
 
-pub(crate) const CANONICAL_HEAD_PAYLOAD_LEN: usize = 102;
-const DURABLE_HEAD_PAYLOAD_LEN: usize =
-    CANONICAL_HEAD_PAYLOAD_LEN + crate::assumeutxo::AssumeUtxoDiskStatus::ENCODED_LEN;
+pub const CANONICAL_HEAD_PAYLOAD_LEN: usize = 102;
+const DURABLE_HEAD_PAYLOAD_LEN: usize = CANONICAL_HEAD_PAYLOAD_LEN;
 
 const DURABLE_HEAD_FRAME_LEN: usize = DURABLE_HEAD_MAGIC.len() + 1 + 4 + DURABLE_HEAD_PAYLOAD_LEN;
 
@@ -144,17 +143,12 @@ impl DurableHead {
         if crc32c(payload) != checksum {
             return None;
         }
-        if payload[CANONICAL_HEAD_PAYLOAD_LEN..]
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return None;
-        }
-        parse_payload(&payload[..CANONICAL_HEAD_PAYLOAD_LEN])
+        parse_payload(payload)
     }
 }
 
-pub(crate) fn parse_payload(payload: &[u8]) -> Option<DurableHead> {
+#[must_use]
+pub fn parse_payload(payload: &[u8]) -> Option<DurableHead> {
     if payload.len() != CANONICAL_HEAD_PAYLOAD_LEN {
         return None;
     }

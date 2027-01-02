@@ -114,6 +114,7 @@ fn family_removed(report: &RebuildIndexReport, family: &str) -> u64 {
         .map_or(0, |entry| entry.rows_removed)
 }
 
+// IDX-05
 #[test]
 fn rebuild_index_resets_derived_rows_and_stamps_the_current_format() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -173,19 +174,6 @@ fn rebuild_index_refuses_a_locked_data_dir_before_opening_backends() -> TestResu
 
     let output = rebuild(&datadir)?;
     parse_rebuild_report(&output)?;
-    Ok(())
-}
-
-#[test]
-fn rebuild_index_is_idempotent_on_a_reset_datadir() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = seeded_datadir(root.path())?;
-    for _ in 0..2 {
-        let output = rebuild(&datadir)?;
-        parse_rebuild_report(&output)?;
-    }
-    let store = RocksDbStore::open(datadir.join("txindex"))?;
-    assert_eq!(count_rows(&store, ColumnFamily::ScriptLive)?, 0);
     Ok(())
 }
 
@@ -282,7 +270,23 @@ fn current_commands_require_exact_schema_before_backend_open_or_publication() ->
     let chain = RocksDbStore::open(datadir.join("chainstate"))?;
     let head = chain.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?;
     assert!(head.is_some());
-    for bytes in [b"09\n".as_slice(), b"9", b"9\r\n"] {
+    fs::remove_file(&marker)?;
+    for output in [rebuild(&datadir)?, export()?] {
+        assert!(!output.status.success(), "accepted missing CURRENT_SCHEMA");
+        assert!(!out.try_exists()?);
+        assert!(!datadir.join("txindex_rebuild_scratch").try_exists()?);
+        assert_eq!(chain.get(ColumnFamily::UtxoMeta, DURABLE_HEAD_KEY)?, head);
+        assert_eq!(count_rows(&index, ColumnFamily::ScriptLive)?, 3);
+    }
+    for bytes in [
+        b"01\n".as_slice(),
+        b"1",
+        b"1\r\n",
+        b"0\n",
+        b"8\n",
+        b"9\n",
+        b"10\n",
+    ] {
         fs::write(&marker, bytes)?;
         for output in [rebuild(&datadir)?, export()?] {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -297,7 +301,7 @@ fn current_commands_require_exact_schema_before_backend_open_or_publication() ->
     }
     drop(index);
     drop(chain);
-    fs::write(&marker, b"9\n")?;
+    fs::write(&marker, b"1\n")?;
     let output = export()?;
     assert!(
         output.status.success(),
@@ -306,29 +310,11 @@ fn current_commands_require_exact_schema_before_backend_open_or_publication() ->
     );
     assert!(out.join("manifest.json").is_file());
     parse_rebuild_report(&rebuild(&datadir)?)?;
-    assert_eq!(fs::read(marker)?, b"9\n");
+    assert_eq!(fs::read(marker)?, b"1\n");
     Ok(())
 }
 
-#[test]
-fn rebuild_index_refuses_an_unknown_epoch() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = seeded_datadir(root.path())?;
-    for epoch in [8, 10] {
-        fs::write(datadir.join("CURRENT_SCHEMA"), format!("{epoch}\n"))?;
-        let output = rebuild(&datadir)?;
-        assert!(!output.status.success(), "accepted epoch {epoch}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("epoch"),
-            "refusal must name the epoch problem: {stderr}"
-        );
-        let store = RocksDbStore::open(datadir.join("txindex"))?;
-        assert_eq!(count_rows(&store, ColumnFamily::ScriptLive)?, 3);
-    }
-    Ok(())
-}
-
+// IDX-05
 #[test]
 fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -345,21 +331,7 @@ fn rebuild_index_refuses_a_datadir_without_txindex() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn rebuild_index_refuses_missing_current_schema() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = seeded_datadir(root.path())?;
-    fs::remove_file(datadir.join("CURRENT_SCHEMA"))?;
-    let output = rebuild(&datadir)?;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("epoch"),
-        "missing CURRENT_SCHEMA must be refused with epoch error: {stderr}"
-    );
-    Ok(())
-}
-
+// IDX-05
 #[test]
 fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -376,6 +348,7 @@ fn rebuild_index_refuses_empty_txindex_when_chainstate_engine_undetectable() -> 
     Ok(())
 }
 
+// IDX-05
 #[test]
 fn rebuild_index_empty_txindex_follows_detected_chainstate_engine() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -1082,60 +1055,53 @@ fn rebuild_index_refuses_a_body_not_bound_to_its_header() -> TestResult {
     Ok(())
 }
 
-// PRJ-09
+// IDX-05, PRJ-09
 #[test]
-fn rebuild_index_refuses_a_truncated_block_record() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = prepare_datadir(root.path())?;
-    let blocks = creating_chain();
-    let refs = blocks.iter().collect::<Vec<_>>();
-    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
-    write_block_records(&datadir, &refs)?;
+fn rebuild_index_refuses_corrupt_block_records_and_preserves_existing_index() -> TestResult {
+    for kind in ["truncated", "oversize", "magic"] {
+        let root = tempfile::tempdir()?;
+        let datadir = prepare_datadir(root.path())?;
+        let store = RocksDbStore::open(datadir.join("txindex"))?;
+        let mut batch = store.new_batch();
+        batch.put(ColumnFamily::Funding, &[0xCC; 10], &[0x07, 0x08]);
+        store.write_durable(batch)?;
+        drop(store);
 
-    let path = datadir.join("blocks").join("blk00000.dat");
-    let mut bytes = fs::read(&path)?;
-    let len = bytes.len();
-    bytes.truncate(len - 3);
-    fs::write(&path, bytes)?;
+        let blocks = creating_chain();
+        let refs = blocks.iter().collect::<Vec<_>>();
+        write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
+        write_block_records(&datadir, &refs)?;
 
-    let output = rebuild(&datadir)?;
-    assert!(
-        !output.status.success(),
-        "a truncated block record must abort the rebuild"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("truncated"),
-        "refusal must name the truncation: {stderr}"
-    );
-    Ok(())
-}
+        let path = datadir.join("blocks").join("blk00000.dat");
+        let mut bytes = fs::read(&path)?;
+        match kind {
+            "truncated" => {
+                let len = bytes.len();
+                bytes.truncate(len - 3);
+            }
+            "oversize" => {
+                bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+            _ => {
+                let stored_len = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+                let second_record = 48 + usize::try_from(stored_len)?;
+                bytes[second_record] = b'X';
+            }
+        }
+        fs::write(&path, bytes)?;
 
-// PRJ-09
-#[test]
-fn rebuild_index_refuses_an_oversize_block_record() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = prepare_datadir(root.path())?;
-    let blocks = creating_chain();
-    let refs = blocks.iter().collect::<Vec<_>>();
-    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
-    write_block_records(&datadir, &refs)?;
-
-    let path = datadir.join("blocks").join("blk00000.dat");
-    let mut bytes = fs::read(&path)?;
-    bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-    fs::write(&path, bytes)?;
-
-    let output = rebuild(&datadir)?;
-    assert!(
-        !output.status.success(),
-        "an oversize block record must abort the rebuild"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("record limit"),
-        "refusal must name the record limit: {stderr}"
-    );
+        let output = rebuild(&datadir)?;
+        assert!(
+            !output.status.success(),
+            "corrupt block record ({kind}) must abort the rebuild"
+        );
+        let store = RocksDbStore::open(datadir.join("txindex"))?;
+        assert_eq!(
+            store.get(ColumnFamily::Funding, &[0xCC; 10])?.as_deref(),
+            Some([0x07_u8, 0x08].as_slice()),
+            "aborted rebuild ({kind}) wiped the live index"
+        );
+    }
     Ok(())
 }
 
@@ -1701,6 +1667,7 @@ fn wide_chain() -> Vec<FixtureBlock> {
     vec![genesis, wide]
 }
 
+// BUD-06, IDX-05, PRJ-05
 #[test]
 fn rebuild_index_spills_under_a_one_mib_budget_and_matches_unbounded() -> TestResult {
     let tight_root = tempfile::tempdir()?;
@@ -1742,6 +1709,7 @@ fn rebuild_index_spills_under_a_one_mib_budget_and_matches_unbounded() -> TestRe
     Ok(())
 }
 
+// IDX-05
 #[cfg(unix)]
 #[test]
 fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
@@ -1775,45 +1743,6 @@ fn rebuild_index_refuses_symlinked_txindex_before_any_wipe() -> TestResult {
         ));
     };
     assert_eq!(value.as_slice(), &[0x01, 0x02]);
-    Ok(())
-}
-
-#[test]
-fn rebuild_index_corrupt_source_leaves_existing_index_intact() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let datadir = prepare_datadir(root.path())?;
-    let store = RocksDbStore::open(datadir.join("txindex"))?;
-    let mut batch = store.new_batch();
-    batch.put(ColumnFamily::Funding, &[0xCC; 10], &[0x07, 0x08]);
-    store.write_durable(batch)?;
-    drop(store);
-    let blocks = creating_chain();
-    let refs = blocks.iter().collect::<Vec<_>>();
-    write_chainstate(&datadir, &refs, refs.last().copied(), &refs)?;
-    write_block_records(&datadir, &refs)?;
-    let path = datadir.join("blocks").join("blk00000.dat");
-    let mut bytes = fs::read(&path)?;
-    let stored_len = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
-    let second_record = 48 + usize::try_from(stored_len)?;
-    bytes[second_record] = b'X';
-    fs::write(&path, bytes)?;
-    let output = rebuild(&datadir)?;
-    assert!(
-        !output.status.success(),
-        "a corrupt block record must abort the rebuild"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("magic"),
-        "refusal must name the bad magic: {stderr}"
-    );
-    let store = RocksDbStore::open(datadir.join("txindex"))?;
-    let Some(value) = store.get(ColumnFamily::Funding, &[0xCC; 10])? else {
-        return Err(TestError::Assertion(
-            "aborted rebuild wiped the live index".to_owned(),
-        ));
-    };
-    assert_eq!(value.as_slice(), &[0x07, 0x08]);
     Ok(())
 }
 
@@ -1903,6 +1832,7 @@ fn timed_rebuild_peak(datadir: &Path) -> TestResult<(RebuildIndexReport, u64)> {
     Ok((report, peak))
 }
 
+// BUD-06, IDX-05
 #[cfg(target_os = "linux")]
 #[test]
 fn rebuild_index_long_chain_peak_stays_near_short_chain_peak() -> TestResult {

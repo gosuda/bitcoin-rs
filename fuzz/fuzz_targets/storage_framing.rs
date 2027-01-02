@@ -1,8 +1,7 @@
 #![no_main]
 
 use bitcoin_rs_consensus::primitives::Hash256;
-use bitcoin_rs_storage::assumeutxo::AssumeUtxoDiskStatus;
-use bitcoin_rs_storage::legacy_durable_head::LegacyDurableHead;
+use bitcoin_rs_storage::durable_head::{DURABLE_HEAD_FORMAT_VERSION, DURABLE_HEAD_MAGIC, crc32c};
 use bitcoin_rs_storage::{
     BodyExtent, DurableHead, FlatFileBlockStore, MemoryKvStore, decode_block_file_max_height,
     encode_block_file_max_height, read_block_record,
@@ -13,18 +12,6 @@ use libfuzzer_sys::fuzz_target;
 const BODY_LIMIT: usize = 4_096;
 const KEY_LIMIT: usize = 64;
 const VALUE_LIMIT: usize = 256;
-
-fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffff_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0_u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-        }
-    }
-    !crc
-}
 
 fn head_from(u: &mut Unstructured<'_>) -> Option<DurableHead> {
     let tip = Hash256::from_le_bytes(&u.arbitrary::<[u8; 32]>().ok()?);
@@ -52,8 +39,8 @@ fn fixed_frame(frame: &[u8]) -> Option<Vec<u8>> {
     if fixed.len() < 9 {
         return None;
     }
-    fixed[..4].copy_from_slice(b"BRSD");
-    fixed[4] = 4;
+    fixed[..4].copy_from_slice(&DURABLE_HEAD_MAGIC);
+    fixed[4] = DURABLE_HEAD_FORMAT_VERSION;
     let checksum = crc32c(&fixed[9..]);
     fixed[5..9].copy_from_slice(&checksum.to_le_bytes());
     Some(fixed)
@@ -115,7 +102,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(selector) = u.arbitrary::<u8>() else {
         return;
     };
-    match selector % 7 {
+    match selector % 5 {
         0 => {
             let Ok(rest) = u.bytes(u.len()) else {
                 return;
@@ -123,12 +110,6 @@ fuzz_target!(|data: &[u8]| {
             let _ = DurableHead::decode(rest);
         }
         1 => {
-            let Ok(rest) = u.bytes(u.len()) else {
-                return;
-            };
-            let _ = LegacyDurableHead::decode(rest);
-        }
-        2 => {
             let Some(head) = head_from(&mut u) else {
                 return;
             };
@@ -145,27 +126,7 @@ fuzz_target!(|data: &[u8]| {
             let cut = usize::from(cut) % (frame.len() + 1);
             let _ = DurableHead::decode(&frame[..cut]);
         }
-        3 => {
-            let Some(head) = head_from(&mut u) else {
-                return;
-            };
-            let legacy = LegacyDurableHead {
-                assumeutxo: AssumeUtxoDiskStatus::Uninitialized,
-                commit_id: head.commit_id,
-                height: head.height,
-                tip: head.tip,
-                chain_tx_count: head.chain_tx_count,
-                body_extent: head.body_extent,
-                undo_extent: head.undo_extent,
-            };
-            let frame = legacy.encode();
-            assert_eq!(LegacyDurableHead::decode(&frame), Some(legacy));
-            let Some(fixed) = fixed_frame(&frame) else {
-                return;
-            };
-            let _ = LegacyDurableHead::decode(&fixed);
-        }
-        4 => {
+        2 => {
             let Ok(rest) = u.bytes(u.len()) else {
                 return;
             };
@@ -173,9 +134,8 @@ fuzz_target!(|data: &[u8]| {
                 return;
             };
             let _ = DurableHead::decode(&fixed);
-            let _ = LegacyDurableHead::decode(&fixed);
         }
-        5 => {
+        3 => {
             let Some(image) = memory_kv_image(&mut u) else {
                 return;
             };

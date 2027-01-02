@@ -30,8 +30,6 @@ log = { workspace = true }
 parking_lot = { workspace = true }
 rayon = { workspace = true }
 clap = { workspace = true }
-fjall = { workspace = true }
-redb = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
@@ -43,8 +41,6 @@ tempfile = { workspace = true }
 bitcoin-rs-chain = { workspace = true, features = ["test-seam"] }
 bitcoin-rs-consensus = { workspace = true }
 sha2 = { workspace = true }
-fjall = { workspace = true }
-redb = { workspace = true }
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }
 

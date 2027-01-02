@@ -1,431 +1,181 @@
-\* RCV-09
+\* RCV-09, RCV-10
 ----------------------------- MODULE Marker -----------------------------
-(***************************************************************************)
-(* Datadir schema marker and migration lifecycle model.                    *)
-(* Models Node admission and OfflineConversion modes over a finite cell    *)
-(* abstraction (two namespaces, two families, bounded content bytes).     *)
-(* Verifies marker publication, source immutability, crash/error safety,   *)
-(* and independent observed directory sync before success.                 *)
-(***************************************************************************)
-
 EXTENDS Naturals
 
-CONSTANTS
-  \* @type: Int;
-  CellBound,
-  \* @type: Int;
-  ContentBound
+\* Reserve 0..10 for numeric schema versions, including retired epochs 2..8,
+\* previous version 9, current version 1, and future version 10.
+Absent == 11
+Malformed == 12
+Noncanonical1 == 13
+Noncanonical9 == 14
+Markers == (0..10) \cup {Absent, Malformed, Noncanonical1, Noncanonical9}
+NodeRoots == {"fresh", "used"}
+ConverterRoots == {"disjoint", "occupied", "same", "underSource", "underTarget"}
+HeadFaults == {"headDecode", "headTail", "headImage"}
+Faults == HeadFaults \cup {"none", "count", "digest", "route", "scratch",
+                            "files", "temp", "rename", "directory", "report"}
+Requests == [marker : Markers, roots : NodeRoots \cup ConverterRoots, fault : Faults]
+Terminal == {"refused", "opened", "aborted", "uncertain", "reportFailed", "success"}
+Phases == Terminal \cup {"start", "compactHead", "copy", "verified", "ready", "temp", "visible", "synced"}
 
-Cell_Chainstate_Default == 0
-Cell_Chainstate_Aux     == 1
-Cell_Txindex_Default    == 2
-Cell_Txindex_Aux        == 3
+\* Before file sync, the converter can hold the head-compaction and copy receipts.
+\* Only a fresh node can sync the marker without a file receipt.
+ReceiptSets ==
+    {{}, {"head"}, {"verified"}, {"head", "verified"}} \cup
+    {base \cup markerSync :
+        base \in {{}, {"verified", "files"}, {"head", "verified", "files"}},
+        markerSync \in {{}, {"temp"}, {"temp", "directory"}}}
 
-Cells == 0..(CellBound - 1)
-ContentValues == 0..ContentBound
+VARIABLES request, phase, receipts, published
+vars == <<request, phase, receipts, published>>
 
-MarkerAbsent    == 0
-MarkerMalformed == 1
-MarkerRetired   == 2
-MarkerCurrent   == 3
-MarkerFuture    == 4
+Node == request.roots \in NodeRoots
+Existing == Node /\ request.marker = 1
+Fresh == request.roots = "fresh" /\ request.marker = Absent
+Schema == CASE request.marker = Noncanonical1 -> 1
+            [] request.marker = Noncanonical9 -> 9
+            [] OTHER -> request.marker
 
-MarkerClassification == {MarkerAbsent, MarkerMalformed, MarkerRetired, MarkerCurrent, MarkerFuture}
+Route == CASE Schema = 9 -> [target |-> 1, compactHead |-> TRUE]
+           [] Schema = 1 -> [target |-> 1, compactHead |-> FALSE]
+           [] OTHER -> [target |-> 0, compactHead |-> FALSE]
 
-ModeNode    == 0
-ModeConvert == 1
+Init == /\ request \in Requests
+        /\ phase = "start"
+        /\ receipts = {}
+        /\ published = 0
 
-ModeDom == {ModeNode, ModeConvert}
+Admit ==
+    /\ phase = "start"
+    /\ phase' = CASE Existing -> "opened"
+                  [] Fresh -> "ready"
+                  [] request.roots = "disjoint" /\ Route.target = 1 ->
+                     IF Route.compactHead THEN "compactHead" ELSE "copy"
+                  [] OTHER -> "refused"
+    /\ UNCHANGED <<request, receipts, published>>
 
-PhaseNodeOpening          == 0
-PhaseNodeInitPreRename    == 1
-PhaseNodeInitPostRename   == 2
-PhaseNodeOpened           == 3
-PhaseNodeRefused          == 4
-PhaseNodeInitFailed       == 5
-PhaseNodeInitSyncFailed   == 6
+\* Verify the zeroed 243-byte reserved tail of DurableHead v4 before writing v5
+\* across the live store and every checkpoint image.
+CompactHead ==
+    /\ phase = "compactHead"
+    /\ \/ /\ request.fault \notin HeadFaults
+          /\ phase' = "copy"
+          /\ receipts' = receipts \cup {"head"}
+       \/ /\ request.fault \in HeadFaults
+          /\ phase' = "aborted"
+          /\ UNCHANGED receipts
+    /\ UNCHANGED <<request, published>>
 
-PhaseConvertAdmitting     == 10
-PhaseConvertCopyScratch    == 11
-PhaseConvertCopyCells     == 12
-PhaseConvertVerifyCells   == 13
-PhaseConvertCopyFiles     == 14
-PhaseConvertDeleteScratch == 15
-PhaseConvertPublishMarker == 16
-PhaseConvertPendingSync   == 17
-PhaseConvertRefused       == 18
-PhaseConvertFailedPrepub  == 19
-PhaseConvertSuccess       == 20
-PhaseConvertPubUnknown    == 21
+CheckCopy ==
+    /\ phase = "copy"
+    /\ \/ /\ request.fault \notin {"count", "digest", "route"}
+          /\ phase' = "verified"
+          /\ receipts' = receipts \cup {"verified"}
+       \/ /\ request.fault \in {"count", "digest", "route"}
+          /\ phase' = "aborted"
+          /\ UNCHANGED receipts
+    /\ UNCHANGED <<request, published>>
 
-PhaseDom == {
-  PhaseNodeOpening,
-  PhaseNodeInitPreRename,
-  PhaseNodeInitPostRename,
-  PhaseNodeOpened,
-  PhaseNodeRefused,
-  PhaseNodeInitFailed,
-  PhaseNodeInitSyncFailed,
-  PhaseConvertAdmitting,
-  PhaseConvertCopyScratch,
-  PhaseConvertCopyCells,
-  PhaseConvertVerifyCells,
-  PhaseConvertCopyFiles,
-  PhaseConvertDeleteScratch,
-  PhaseConvertPublishMarker,
-  PhaseConvertPendingSync,
-  PhaseConvertRefused,
-  PhaseConvertFailedPrepub,
-  PhaseConvertSuccess,
-  PhaseConvertPubUnknown
-}
+Prepare ==
+    /\ phase = "verified"
+    /\ \/ /\ request.fault \notin {"scratch", "files"}
+          /\ phase' = "ready"
+          /\ receipts' = receipts \cup {"files"}
+       \/ /\ request.fault \in {"scratch", "files"}
+          /\ phase' = "aborted"
+          /\ UNCHANGED receipts
+    /\ UNCHANGED <<request, published>>
 
-TerminalPhases == {
-  PhaseNodeOpened,
-  PhaseNodeRefused,
-  PhaseNodeInitFailed,
-  PhaseNodeInitSyncFailed,
-  PhaseConvertRefused,
-  PhaseConvertFailedPrepub,
-  PhaseConvertSuccess,
-  PhaseConvertPubUnknown
-}
+SyncTemp ==
+    /\ phase = "ready"
+    /\ \/ /\ request.fault # "temp"
+          /\ phase' = "temp"
+          /\ receipts' = receipts \cup {"temp"}
+       \/ /\ request.fault = "temp"
+          /\ phase' = "aborted"
+          /\ UNCHANGED receipts
+    /\ UNCHANGED <<request, published>>
 
-VARIABLES
-  \* @type: Int;
-  mode,
-  \* @type: Int;
-  initialSourceMarker,
-  \* @type: Int -> Int;
-  initialSourceContents,
-  \* @type: Bool;
-  sourceEmpty,
-  \* @type: Bool;
-  destEmpty,
-  \* @type: Bool;
-  pathsDisjoint,
-  \* @type: Int;
-  sourceMarker,
-  \* @type: Int -> Int;
-  sourceContents,
-  \* @type: Int;
-  destMarker,
-  \* @type: Int -> Int;
-  destContents,
-  \* @type: Bool;
-  scratchPresent,
-  \* @type: Bool;
-  filesDurable,
-  \* @type: Int;
-  copyCursor,
-  \* @type: Int;
-  verifyCursor,
-  \* @type: Int;
-  phase,
-  \* @type: Bool;
-  observedSync
+Rename ==
+    /\ phase = "temp"
+    /\ \/ /\ request.fault # "rename"
+          /\ phase' = "visible"
+          /\ published' = 1
+       \/ /\ request.fault = "rename"
+          /\ phase' = "aborted"
+          /\ UNCHANGED published
+    /\ UNCHANGED <<request, receipts>>
 
-\* @type: <<Int, Int, Int -> Int, Bool, Bool, Bool, Int, Int -> Int, Int, Int -> Int, Bool, Bool, Int, Int, Int, Bool>>;
-vars == << mode, initialSourceMarker, initialSourceContents, sourceEmpty, destEmpty,
-           pathsDisjoint, sourceMarker, sourceContents, destMarker, destContents,
-           scratchPresent, filesDurable, copyCursor, verifyCursor, phase, observedSync >>
+SyncDirectory ==
+    /\ phase = "visible"
+    /\ \/ /\ request.fault # "directory"
+          /\ phase' = IF Node THEN "success" ELSE "synced"
+          /\ receipts' = receipts \cup {"directory"}
+       \/ /\ request.fault = "directory"
+          /\ phase' = "uncertain"
+          /\ UNCHANGED receipts
+    /\ UNCHANGED <<request, published>>
 
-Init ==
-  /\ mode \in ModeDom
-  /\ initialSourceMarker \in MarkerClassification
-  /\ initialSourceContents \in [Cells -> ContentValues]
-  /\ sourceEmpty \in BOOLEAN
-  /\ destEmpty \in BOOLEAN
-  /\ pathsDisjoint \in BOOLEAN
-  /\ sourceMarker = initialSourceMarker
-  /\ sourceContents = initialSourceContents
-  /\ destMarker = MarkerAbsent
-  /\ destContents = [c \in Cells |-> 0]
-  /\ scratchPresent = FALSE
-  /\ filesDurable = FALSE
-  /\ copyCursor = 0
-  /\ verifyCursor = 0
-  /\ phase = IF mode = ModeNode THEN PhaseNodeOpening ELSE PhaseConvertAdmitting
-  /\ observedSync = FALSE
+Report ==
+    /\ phase = "synced"
+    /\ phase' = IF request.fault = "report" THEN "reportFailed" ELSE "success"
+    /\ UNCHANGED <<request, receipts, published>>
 
-NodeOpenDirect ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeOpening
-  /\ sourceMarker = MarkerCurrent
-  /\ phase' = PhaseNodeOpened
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
+Next == Admit \/ CompactHead \/ CheckCopy \/ Prepare \/ SyncTemp \/ Rename
+        \/ SyncDirectory \/ Report
+        \/ (phase \in Terminal /\ UNCHANGED vars)
 
-NodeInitStart ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeOpening
-  /\ sourceMarker = MarkerAbsent
-  /\ sourceEmpty = TRUE
-  /\ phase' = PhaseNodeInitPreRename
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
+TypeOK == /\ request \in Requests
+          /\ phase \in Phases
+          /\ receipts \in ReceiptSets
+          /\ published \in {0, 1}
 
-NodeInitPreRenameIoError ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeInitPreRename
-  /\ phase' = PhaseNodeInitFailed
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
+CanConvert == request.roots = "disjoint" /\ Schema \in {1, 9}
+RouteSound ==
+    /\ Route.target = 1
+    /\ Route.compactHead = (Schema = 9)
 
-NodeInitRename ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeInitPreRename
-  /\ sourceMarker' = MarkerCurrent
-  /\ phase' = PhaseNodeInitPostRename
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
+Admission ==
+    /\ phase # "start" =>
+        /\ (phase = "opened") <=> Existing
+        /\ (phase = "refused") <=> ~(Existing \/ Fresh \/ CanConvert)
+    /\ phase \in {"start", "refused", "opened"} => receipts = {}
+    /\ phase \in {"copy", "verified", "synced", "reportFailed"} => CanConvert
+    /\ request.marker \in ((2..8) \cup {0, 10}) => phase \in {"start", "refused"}
+    /\ (Node /\ request.marker \in {9, Noncanonical1, Noncanonical9}) => phase \in {"start", "refused"}
+    /\ phase = "compactHead" => (CanConvert /\ Schema = 9)
+    /\ (phase = "copy" /\ Schema = 9) => "head" \in receipts
+    /\ CanConvert => RouteSound
 
-NodeInitPostRenameSyncSuccess ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeInitPostRename
-  /\ phase' = PhaseNodeOpened
-  /\ observedSync' = TRUE
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor >>
+Publication ==
+    /\ (published # 0) <=> (phase \in {"visible", "uncertain", "synced", "reportFailed", "success"})
+    /\ "head" \in receipts =>
+        /\ CanConvert /\ Schema = 9
+        /\ request.fault \notin HeadFaults
+    /\ "verified" \in receipts =>
+        /\ CanConvert /\ request.fault \notin {"count", "digest", "route"}
+        /\ ("head" \in receipts) <=> (Schema = 9)
+    /\ "files" \in receipts => ("verified" \in receipts /\ request.fault \notin {"scratch", "files"})
+    /\ "temp" \in receipts => (request.fault # "temp" /\ (Fresh \/ "files" \in receipts))
+    /\ published # 0 =>
+        /\ "temp" \in receipts
+        /\ request.fault # "rename"
+        /\ published = 1
+    /\ ("directory" \in receipts) <=> (phase \in {"synced", "reportFailed", "success"})
+    /\ phase = "uncertain" => request.fault = "directory"
+    /\ "directory" \in receipts => request.fault # "directory"
+    /\ phase = "reportFailed" => request.fault = "report"
+    /\ phase = "success" /\ ~Node => request.fault # "report"
 
-NodeInitPostRenameSyncFailure ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeInitPostRename
-  /\ phase' = PhaseNodeInitSyncFailed
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
+Safety == Admission /\ Publication
 
-NodeRefuse ==
-  /\ mode = ModeNode
-  /\ phase = PhaseNodeOpening
-  /\ \/ sourceMarker \in {MarkerMalformed, MarkerRetired, MarkerFuture}
-     \/ (sourceMarker = MarkerAbsent /\ sourceEmpty = FALSE)
-  /\ phase' = PhaseNodeRefused
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-ConvertRefuse ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertAdmitting
-  /\ \/ pathsDisjoint = FALSE
-     \/ destEmpty = FALSE
-     \/ ~(sourceMarker \in {MarkerRetired, MarkerCurrent})
-  /\ phase' = PhaseConvertRefused
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-ConvertAdmit ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertAdmitting
-  /\ pathsDisjoint = TRUE
-  /\ destEmpty = TRUE
-  /\ sourceMarker \in {MarkerRetired, MarkerCurrent}
-  /\ scratchPresent' = TRUE
-  /\ phase' = PhaseConvertCopyScratch
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, filesDurable, copyCursor, verifyCursor, observedSync >>
-
-ConvertPrepubIoFailure ==
-  /\ mode = ModeConvert
-  /\ phase \in {PhaseConvertCopyScratch, PhaseConvertCopyCells, PhaseConvertVerifyCells,
-                PhaseConvertCopyFiles, PhaseConvertDeleteScratch, PhaseConvertPublishMarker}
-  /\ phase' = PhaseConvertFailedPrepub
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-ConvertStartCopyCells ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertCopyScratch
-  /\ phase' = PhaseConvertCopyCells
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-ConvertCopyCell ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertCopyCells
-  /\ copyCursor < CellBound
-  /\ destContents' = [destContents EXCEPT ![copyCursor] = sourceContents[copyCursor]]
-  /\ copyCursor' = copyCursor + 1
-  /\ phase' = IF copyCursor + 1 = CellBound THEN PhaseConvertVerifyCells ELSE PhaseConvertCopyCells
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  scratchPresent, filesDurable, verifyCursor, observedSync >>
-
-ConvertCorruptCopyCell ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertCopyCells
-  /\ copyCursor < CellBound
-  /\ \E v \in ContentValues :
-       /\ v # sourceContents[copyCursor]
-       /\ destContents' = [destContents EXCEPT ![copyCursor] = v]
-  /\ copyCursor' = copyCursor + 1
-  /\ phase' = IF copyCursor + 1 = CellBound THEN PhaseConvertVerifyCells ELSE PhaseConvertCopyCells
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  scratchPresent, filesDurable, verifyCursor, observedSync >>
-
-ConvertVerifyStep ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertVerifyCells
-  /\ verifyCursor < CellBound
-  /\ destContents[verifyCursor] = sourceContents[verifyCursor]
-  /\ verifyCursor' = verifyCursor + 1
-  /\ phase' = IF verifyCursor + 1 = CellBound THEN PhaseConvertCopyFiles ELSE PhaseConvertVerifyCells
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, observedSync >>
-
-ConvertVerifyMismatch ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertVerifyCells
-  /\ verifyCursor < CellBound
-  /\ destContents[verifyCursor] # sourceContents[verifyCursor]
-  /\ phase' = PhaseConvertFailedPrepub
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-ConvertCopyRequiredFiles ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertCopyFiles
-  /\ filesDurable' = TRUE
-  /\ phase' = PhaseConvertDeleteScratch
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, copyCursor, verifyCursor, observedSync >>
-
-ConvertDeleteScratch ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertDeleteScratch
-  /\ scratchPresent' = FALSE
-  /\ phase' = PhaseConvertPublishMarker
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, filesDurable, copyCursor, verifyCursor, observedSync >>
-
-ConvertRenameMarker ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertPublishMarker
-  /\ destMarker' = MarkerCurrent
-  /\ phase' = PhaseConvertPendingSync
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-ConvertFinalSyncSuccess ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertPendingSync
-  /\ phase' = PhaseConvertSuccess
-  /\ observedSync' = TRUE
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor >>
-
-ConvertFinalSyncFailure ==
-  /\ mode = ModeConvert
-  /\ phase = PhaseConvertPendingSync
-  /\ phase' = PhaseConvertPubUnknown
-  /\ UNCHANGED << mode, initialSourceMarker, initialSourceContents, sourceEmpty,
-                  destEmpty, pathsDisjoint, sourceMarker, sourceContents, destMarker,
-                  destContents, scratchPresent, filesDurable, copyCursor, verifyCursor,
-                  observedSync >>
-
-Stutter ==
-  /\ phase \in TerminalPhases
-  /\ UNCHANGED vars
-
-Next ==
-  \/ NodeOpenDirect
-  \/ NodeInitStart
-  \/ NodeInitPreRenameIoError
-  \/ NodeInitRename
-  \/ NodeInitPostRenameSyncSuccess
-  \/ NodeInitPostRenameSyncFailure
-  \/ NodeRefuse
-  \/ ConvertRefuse
-  \/ ConvertAdmit
-  \/ ConvertPrepubIoFailure
-  \/ ConvertStartCopyCells
-  \/ ConvertCopyCell
-  \/ ConvertCorruptCopyCell
-  \/ ConvertVerifyStep
-  \/ ConvertVerifyMismatch
-  \/ ConvertCopyRequiredFiles
-  \/ ConvertDeleteScratch
-  \/ ConvertRenameMarker
-  \/ ConvertFinalSyncSuccess
-  \/ ConvertFinalSyncFailure
-  \/ Stutter
-
-TypeOK ==
-  /\ mode \in ModeDom
-  /\ initialSourceMarker \in MarkerClassification
-  /\ initialSourceContents \in [Cells -> ContentValues]
-  /\ sourceEmpty \in BOOLEAN
-  /\ destEmpty \in BOOLEAN
-  /\ pathsDisjoint \in BOOLEAN
-  /\ sourceMarker \in MarkerClassification
-  /\ sourceContents \in [Cells -> ContentValues]
-  /\ destMarker \in MarkerClassification
-  /\ destContents \in [Cells -> ContentValues]
-  /\ scratchPresent \in BOOLEAN
-  /\ filesDurable \in BOOLEAN
-  /\ copyCursor \in 0..CellBound
-  /\ verifyCursor \in 0..CellBound
-  /\ phase \in PhaseDom
-  /\ observedSync \in BOOLEAN
-
-Safety ==
-  /\ sourceContents = initialSourceContents
-  /\ (mode = ModeConvert) => (sourceMarker = initialSourceMarker)
-  /\ (phase \in {PhaseNodeRefused, PhaseConvertRefused}) => (sourceMarker = initialSourceMarker)
-  /\ (phase = PhaseNodeOpened) =>
-       (/\ sourceMarker = MarkerCurrent
-        /\ (initialSourceMarker = MarkerAbsent => observedSync = TRUE))
-  /\ (phase = PhaseNodeInitSyncFailed) =>
-       (/\ sourceMarker = MarkerCurrent
-        /\ initialSourceMarker = MarkerAbsent
-        /\ sourceEmpty = TRUE)
-  /\ (mode = ModeConvert /\ (~pathsDisjoint \/ ~destEmpty \/ ~(initialSourceMarker \in {MarkerRetired, MarkerCurrent}))) =>
-       (/\ destMarker = MarkerAbsent
-        /\ copyCursor = 0
-        /\ scratchPresent = FALSE
-        /\ phase \in {PhaseConvertAdmitting, PhaseConvertRefused})
-  /\ (phase = PhaseConvertFailedPrepub) => (destMarker = MarkerAbsent)
-  /\ (destMarker = MarkerCurrent) =>
-       (/\ \A c \in Cells : destContents[c] = sourceContents[c]
-        /\ filesDurable = TRUE
-        /\ scratchPresent = FALSE
-        /\ verifyCursor = CellBound)
-  /\ (phase = PhaseConvertSuccess) =>
-       (/\ destMarker = MarkerCurrent
-        /\ filesDurable = TRUE
-        /\ scratchPresent = FALSE
-        /\ observedSync = TRUE
-        /\ \A c \in Cells : destContents[c] = sourceContents[c])
-
-ConditionalProgress == TRUE
-
+ConditionalProgress ==
+    /\ [][UNCHANGED request]_vars
+    /\ WF_vars(Next) =>
+        /\ <>(phase \in Terminal)
+        /\ ((Fresh /\ request.fault \notin {"temp", "rename", "directory"})
+            \/ (CanConvert /\
+                (request.fault = "none" \/
+                 (Schema = 1 /\ request.fault \in HeadFaults))))
+           => <>(phase = "success")
 =============================================================================

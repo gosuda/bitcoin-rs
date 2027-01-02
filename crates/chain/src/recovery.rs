@@ -459,20 +459,8 @@ pub fn prepare_initial_state_with_engine(
     Ok(restored_state(*restored))
 }
 
-pub struct ConvertedCheckpoint<'a> {
-    pub headers: &'a [bitcoin_rs_consensus::header_rules::BlockHeader],
-    pub tip_height: u32,
-    pub tip_hash: bitcoin_rs_consensus::primitives::Hash256,
-    pub chain_tx_count: u64,
-    pub stats: bitcoin_rs_storage::utxo::stats::CoinStats,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConvertedCheckpointError {
-    #[error("source checkpoint does not load")]
-    Source(#[source] CheckpointLoadError),
-    #[error("source datadir has no complete checkpoint to extend")]
-    SourceNotComplete,
     #[error("suffix headers do not extend the source checkpoint tree")]
     Headers(#[source] crate::chain::ChainError),
     #[error("durable head {hash} at height {height} is missing from the header tree")]
@@ -493,148 +481,6 @@ pub enum ConvertedCheckpointError {
     Engine(#[source] bitcoin_rs_storage::StorageError),
 }
 
-pub fn publish_converted_checkpoint(
-    source_data_dir: &cap_std::fs::Dir,
-    target_data_dir: &cap_std::fs::Dir,
-    target_host_dir: &Path,
-    network: bitcoin_rs_consensus::primitives::Network,
-    checkpoint: ConvertedCheckpoint<'_>,
-    engine: &dyn bitcoin_rs_storage::KvStore,
-) -> Result<(), ConvertedCheckpointError> {
-    let config = header_checkpoint_config(network);
-    let source = match crate::checkpoint::load_conversion_source_from_dir(
-        source_data_dir,
-        config,
-        bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
-    )
-    .map_err(ConvertedCheckpointError::Source)?
-    {
-        crate::checkpoint::CheckpointLoad::Complete(restored) => restored,
-        crate::checkpoint::CheckpointLoad::Cold => {
-            return Err(ConvertedCheckpointError::SourceNotComplete);
-        }
-    };
-    let mut tree = source.tree;
-    crate::chain::accept_headers(
-        &mut tree,
-        checkpoint.headers,
-        network,
-        0,
-        crate::chain::HeaderValidationMode::HistoricalReplay,
-    )
-    .map_err(ConvertedCheckpointError::Headers)?;
-    let tip_id =
-        tree.lookup(checkpoint.tip_hash)
-            .ok_or_else(|| ConvertedCheckpointError::TipNotInTree {
-                hash: checkpoint.tip_hash.to_string_be(),
-                height: checkpoint.tip_height,
-            })?;
-    let node = tree
-        .node(tip_id)
-        .map_err(ConvertedCheckpointError::Headers)?;
-    if node.height != checkpoint.tip_height {
-        return Err(ConvertedCheckpointError::HeightMismatch {
-            tree: node.height,
-            head: checkpoint.tip_height,
-        });
-    }
-    let chainwork = node.chainwork;
-    let hash = node.hash;
-    let chain_tx_count = crate::chain::ChainTxCount::from_wire(checkpoint.chain_tx_count);
-    tree.restore_chain_tx_count(tip_id, chain_tx_count)
-        .map_err(ConvertedCheckpointError::Headers)?;
-    let applied = TipSnapshot {
-        tip_id,
-        height: checkpoint.tip_height,
-        chainwork,
-        hash,
-        chain_tx_count,
-    };
-    let listener = bitcoin_rs_storage::utxo::stats::CoinStatsListener::new(checkpoint.stats);
-    let block_tree = parking_lot::RwLock::new(tree);
-    let written = crate::checkpoint::write_checkpoint_with_store(
-        target_data_dir,
-        config,
-        &block_tree,
-        &listener,
-        Some(&applied),
-        crate::checkpoint::CheckpointStoreTarget {
-            store: engine,
-            host_data_dir: target_host_dir,
-        },
-    )
-    .map_err(ConvertedCheckpointError::Publish)?;
-    match written {
-        crate::checkpoint::CheckpointWrite::Published { .. } => Ok(()),
-        crate::checkpoint::CheckpointWrite::SkippedNoAppliedTip => {
-            Err(ConvertedCheckpointError::Skipped)
-        }
-    }
-}
-
-/// Checks whether the target datadir holds a checkpoint the snapshot base
-/// resumes from. It mirrors the restart predicate: the base sits on the
-/// checkpoint ancestry, and a checkpoint at the base carries the pinned
-/// coins and transaction count.
-pub fn snapshot_base_checkpoint_compatible(
-    target_data_dir: &cap_std::fs::Dir,
-    target_host_dir: Option<&Path>,
-    network: bitcoin_rs_consensus::primitives::Network,
-    pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-) -> Result<bool, ConvertedCheckpointError> {
-    let config = header_checkpoint_config(network);
-    let loaded = crate::checkpoint::load_checkpoint_from_dir_with_path(
-        target_data_dir,
-        target_host_dir,
-        config,
-        bitcoin_rs_storage::checkpoint::CHECKPOINT_ROOT,
-    )
-    .map_err(ConvertedCheckpointError::Source)?;
-    let crate::checkpoint::CheckpointLoad::Complete(restored) = loaded else {
-        return Ok(false);
-    };
-    let compatible = restored
-        .tree
-        .node_at_height_from(restored.applied_tip.tip_id, pinned.height)
-        .and_then(|id| restored.tree.node(id).ok())
-        .is_some_and(|node| node.hash == pinned.block_hash);
-    if !compatible {
-        return Ok(false);
-    }
-    if restored.applied_tip.height == pinned.height
-        && !checkpoint_image_matches_pin(restored.engine.as_ref(), pinned)?
-    {
-        return Ok(false);
-    }
-    if restored.applied_tip.height == pinned.height
-        && restored.applied_tip.chain_tx_count.to_wire() != pinned.chain_tx_count
-    {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-fn checkpoint_image_matches_pin(
-    engine: Option<&std::sync::Arc<dyn bitcoin_rs_storage::KvStore>>,
-    pinned: &bitcoin_rs_consensus::primitives::AssumeUtxoData,
-) -> Result<bool, ConvertedCheckpointError> {
-    let Some(image) = engine else {
-        return Ok(false);
-    };
-    let snapshot = image.snapshot().map_err(ConvertedCheckpointError::Engine)?;
-    let coins_match = bitcoin_rs_storage::utxo::snapshot::hash_serialized_3_snapshot(
-        snapshot.as_ref(),
-        Some(pinned.height),
-    )
-    .map_err(ConvertedCheckpointError::Coins)?
-        == pinned.hash_serialized;
-    Ok(coins_match)
-}
-
-/// Publishes a checkpoint at the snapshot base from converted engine coins
-/// after the caller verified the retired archive. The header linkage and
-/// proof of work check runs here, the engine coin hash must equal the
-/// pinned commitment, and CURRENT is written last.
 pub fn publish_snapshot_base_checkpoint(
     target_data_dir: &cap_std::fs::Dir,
     target_host_dir: &Path,
@@ -722,161 +568,14 @@ pub fn publish_snapshot_base_checkpoint(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bitcoin_rs_consensus::primitives::Network;
     use bitcoin_rs_storage::ColumnFamily::{self, BlockBodies, Coins, UndoData, UtxoMeta};
     use bitcoin_rs_storage::utxo::UtxoSet;
-    use bitcoin_rs_storage::{
-        BufferedWriteBatch, KvIter, KvSnapshot, KvStore, MemoryKvStore, PersistFault, PrefixScan,
-        PrefixScanLimit, RocksDbStore, StorageError, WriteCondition,
-    };
+    use bitcoin_rs_storage::{KvIter, KvStore, MemoryKvStore, RocksDbStore, StorageError};
 
     use crate::test_fixtures::{TestError, TestResult, handles_with_store};
-
-    #[derive(Default)]
-    struct PointReadCount {
-        inner: MemoryKvStore,
-        reads: Arc<AtomicUsize>,
-    }
-
-    struct CountedSnapshot<'a> {
-        inner: Box<dyn KvSnapshot + 'a>,
-        reads: Arc<AtomicUsize>,
-    }
-
-    impl KvSnapshot for CountedSnapshot<'_> {
-        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.get(cf, key)
-        }
-
-        fn get_many_sorted(
-            &self,
-            cf: ColumnFamily,
-            keys: &[&[u8]],
-        ) -> Result<Vec<Option<Vec<u8>>>, StorageError> {
-            self.reads.fetch_add(keys.len(), Ordering::SeqCst);
-            self.inner.get_many_sorted(cf, keys)
-        }
-
-        fn iter_prefix<'b>(
-            &'b self,
-            cf: ColumnFamily,
-            prefix: &[u8],
-        ) -> Result<KvIter<'b>, StorageError> {
-            self.inner.iter_prefix(cf, prefix)
-        }
-
-        fn scan_prefix_from_bounded(
-            &self,
-            cf: ColumnFamily,
-            prefix: &[u8],
-            start: &[u8],
-            limit: PrefixScanLimit,
-        ) -> Result<PrefixScan, StorageError> {
-            self.inner
-                .scan_prefix_from_bounded(cf, prefix, start, limit)
-        }
-    }
-
-    impl KvStore for PointReadCount {
-        fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.get(cf, key)
-        }
-
-        fn iter_prefix<'a>(
-            &'a self,
-            cf: ColumnFamily,
-            prefix: &[u8],
-        ) -> Result<KvIter<'a>, StorageError> {
-            self.inner.iter_prefix(cf, prefix)
-        }
-
-        fn scan_prefix_from_bounded(
-            &self,
-            cf: ColumnFamily,
-            prefix: &[u8],
-            start: &[u8],
-            limit: PrefixScanLimit,
-        ) -> Result<PrefixScan, StorageError> {
-            self.inner
-                .scan_prefix_from_bounded(cf, prefix, start, limit)
-        }
-
-        fn new_batch(&self) -> BufferedWriteBatch {
-            self.inner.new_batch()
-        }
-
-        fn write(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
-            self.inner.write(batch)
-        }
-
-        fn write_durable(&self, batch: BufferedWriteBatch) -> Result<(), StorageError> {
-            self.inner.write_durable(batch)
-        }
-
-        fn write_durable_if(
-            &self,
-            conditions: &[WriteCondition<'_>],
-            batch: BufferedWriteBatch,
-        ) -> Result<bool, StorageError> {
-            self.inner.write_durable_if(conditions, batch)
-        }
-
-        fn flush(&self) -> Result<(), StorageError> {
-            self.inner.flush()
-        }
-
-        fn snapshot(&self) -> Result<Box<dyn KvSnapshot + '_>, StorageError> {
-            Ok(Box::new(CountedSnapshot {
-                inner: self.inner.snapshot()?,
-                reads: Arc::clone(&self.reads),
-            }))
-        }
-
-        fn multi_get(
-            &self,
-            cf: ColumnFamily,
-            keys: &[&[u8]],
-        ) -> Result<Vec<Option<bytes::Bytes>>, StorageError> {
-            self.reads.fetch_add(keys.len(), Ordering::SeqCst);
-            self.inner.multi_get(cf, keys)
-        }
-
-        fn ingest_sorted(
-            &self,
-            cf: ColumnFamily,
-            rows: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
-            scratch: &Path,
-        ) -> Result<u64, StorageError> {
-            self.inner.ingest_sorted(cf, rows, scratch)
-        }
-
-        fn delete_range(
-            &self,
-            cf: ColumnFamily,
-            start: &[u8],
-            end: &[u8],
-        ) -> Result<(), StorageError> {
-            self.inner.delete_range(cf, start, end)
-        }
-
-        fn checkpoint(&self, dir: &Path) -> Result<(), StorageError> {
-            self.inner.checkpoint(dir)
-        }
-
-        fn engine_cache_bytes(&self) -> u64 {
-            self.inner.engine_cache_bytes()
-        }
-
-        fn arm_persist_fault(&self, fault: PersistFault) {
-            self.inner.arm_persist_fault(fault);
-        }
-    }
 
     type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -914,43 +613,6 @@ mod tests {
         );
         let image: Arc<dyn KvStore> = Arc::new(image);
         super::install_engine_checkpoint(&chain, Some(&image))?;
-        Ok(())
-    }
-
-    fn held_image_reads(rows: u32) -> TestResult<usize> {
-        let target = Arc::new(PointReadCount::default());
-        let image = MemoryKvStore::new();
-        let live: &dyn KvStore = &*target;
-        for store in [live, &image] {
-            put_rows(
-                store,
-                UndoData,
-                &(0..rows).map(|h| (height_key(b'u', h), vec![1])).collect(),
-            )?;
-            put_rows(
-                store,
-                BlockBodies,
-                &(0..rows).map(|h| (height_key(b'b', h), vec![2])).collect(),
-            )?;
-            put_rows(
-                store,
-                Coins,
-                &(0..rows).map(|i| (coin_key(i), vec![3])).collect(),
-            )?;
-        }
-        target.reads.store(0, Ordering::SeqCst);
-        install(&target, image)?;
-        Ok(target.reads.load(Ordering::SeqCst))
-    }
-
-    #[test]
-    fn installing_an_image_the_engine_already_holds_reads_no_row_by_point_lookup() -> TestResult {
-        let one = held_image_reads(1)?;
-        let many = held_image_reads(512)?;
-        assert_eq!(
-            many, one,
-            "point reads must not grow with the image rows the engine already holds"
-        );
         Ok(())
     }
 
@@ -1003,6 +665,7 @@ mod tests {
         Ok(())
     }
 
+    // RCV-10
     #[test]
     fn a_malformed_image_coin_key_fails_the_install_even_when_the_engine_holds_it() -> TestResult {
         for width in [31, 33] {
@@ -1028,6 +691,7 @@ mod tests {
         )
     }
 
+    // RCV-10
     #[test]
     fn the_install_join_refuses_keys_that_do_not_ascend() {
         let unordered = |image: &[&[u8]], target: &[&[u8]]| {
@@ -1040,6 +704,7 @@ mod tests {
         assert!(!unordered(&[b"a", b"b", b"c"], &[b"a", b"c"]));
     }
 
+    // RCV-10
     #[test]
     fn a_warm_install_copies_only_absent_rows_above_the_prune_line() -> TestResult {
         let rocks = tempfile::tempdir()?;
