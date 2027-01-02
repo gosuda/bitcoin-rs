@@ -887,7 +887,7 @@ fn snapshot_import_refuses_untrusted_mismatched_and_damaged_inputs() -> Result<(
     fx.refuse_edited(
         &case("schema", "schema_mismatch"),
         &format!("\"schema\":{CURRENT_SCHEMA_VERSION}"),
-        &format!("\"schema\":{}", CURRENT_SCHEMA_VERSION - 1),
+        &format!("\"schema\":{}", CURRENT_SCHEMA_VERSION + 1),
     )?;
     let index_format = storage.u64_field("index_format")?;
     fx.refuse_edited(

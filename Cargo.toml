@@ -183,16 +183,6 @@ rust-rocksdb = { version = ">=0.54, <0.55", default-features = false, features =
     "mt_static", "snappy", "lz4", "zstd",
 ] }
 
-# Retired storage engines: retained in workspace dependencies ONLY for the
-# offline converter (tools/storage-convert, ARCH-02). The node itself keeps
-# RocksDB as the sole engine in epoch 3.
-# fjall: converter-only. bitcoin-rs-storage-convert reads retired Fjall
-# datadirs through this pin; the node never links it.
-fjall = { version = ">=3.1.4, <4", default-features = false, features = ["lz4"] }
-
-# redb: converter-only, same rule as fjall above.
-redb = { version = ">=5.0.1, <6", default-features = false, features = ["std"] }
-
 # Optional storage backends (R4): SurrealKV and libmdbx
 surrealkv      = { version = ">=1.2.0, <2", default-features = false }
 signet-libmdbx = { version = ">=0.8.3, <0.9", default-features = false }

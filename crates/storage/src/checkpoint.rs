@@ -236,7 +236,8 @@ mod tests {
     }
 
     #[test]
-    fn historical_publication_retains_head_generation_until_explicit_retirement() -> TestResult {
+    fn retained_publication_keeps_head_generation_until_explicit_retirement() -> TestResult {
+        const RETAINED_ROOT: &str = "retained-checkpoints";
         for failpoint in [
             None,
             Some(CheckpointFailpoint::CurrentRename),
@@ -246,13 +247,13 @@ mod tests {
             let data = open_root(dir.path())?;
             let accepted = publish_fixture_at(
                 &data,
-                HISTORICAL_CHECKPOINT_ROOT,
+                RETAINED_ROOT,
                 CheckpointRetention::UntilReferenced,
                 None,
             )?;
             let result = publish_fixture_at(
                 &data,
-                HISTORICAL_CHECKPOINT_ROOT,
+                RETAINED_ROOT,
                 CheckpointRetention::UntilReferenced,
                 failpoint,
             );
@@ -260,7 +261,7 @@ mod tests {
             let CheckpointOpen::Selected {
                 generation_dir,
                 reference: current,
-            } = open_checkpoint_generation_at(&data, HISTORICAL_CHECKPOINT_ROOT, accepted)?
+            } = open_checkpoint_generation_at(&data, RETAINED_ROOT, accepted)?
             else {
                 panic!("accepted generation missing");
             };
@@ -279,28 +280,19 @@ mod tests {
             drop(generation_dir);
             let replacement = publish_fixture_at(
                 &data,
-                HISTORICAL_CHECKPOINT_ROOT,
+                RETAINED_ROOT,
                 CheckpointRetention::UntilReferenced,
                 None,
             )?;
             assert!(
                 dir.path()
-                    .join(HISTORICAL_CHECKPOINT_ROOT)
+                    .join(RETAINED_ROOT)
                     .join(generation_name(accepted.generation))
                     .exists()
             );
-            retire_checkpoint_generations_at(
-                &data,
-                HISTORICAL_CHECKPOINT_ROOT,
-                replacement.generation,
-            )?;
-            assert!(
-                open_checkpoint_generation_at(&data, HISTORICAL_CHECKPOINT_ROOT, accepted).is_err()
-            );
-            assert!(
-                open_checkpoint_generation_at(&data, HISTORICAL_CHECKPOINT_ROOT, replacement)
-                    .is_ok()
-            );
+            retire_checkpoint_generations_at(&data, RETAINED_ROOT, replacement.generation)?;
+            assert!(open_checkpoint_generation_at(&data, RETAINED_ROOT, accepted).is_err());
+            assert!(open_checkpoint_generation_at(&data, RETAINED_ROOT, replacement).is_ok());
         }
         Ok(())
     }
@@ -308,25 +300,26 @@ mod tests {
     #[test]
     fn clearing_checkpoint_namespace_preserves_unknown_entries_and_other_namespaces() -> TestResult
     {
+        const RETAINED_ROOT: &str = "retained-checkpoints";
         let dir = tempdir()?;
         let data = open_root(dir.path())?;
-        clear_checkpoint_generations_at(&data, HISTORICAL_CHECKPOINT_ROOT)?;
+        clear_checkpoint_generations_at(&data, RETAINED_ROOT)?;
         publish_fixture(&data, None)?;
         for _ in 0..2 {
             publish_fixture_at(
                 &data,
-                HISTORICAL_CHECKPOINT_ROOT,
+                RETAINED_ROOT,
                 CheckpointRetention::UntilReferenced,
                 None,
             )?;
         }
-        let root = dir.path().join(HISTORICAL_CHECKPOINT_ROOT);
+        let root = dir.path().join(RETAINED_ROOT);
         fs::create_dir(root.join(".gen-00000000000000000003.tmp"))?;
         fs::write(root.join(".CURRENT-00000000000000000003.tmp"), b"partial")?;
         fs::write(root.join("operator-notes"), b"keep")?;
         fs::create_dir(root.join("operator-backup"))?;
         for _ in 0..2 {
-            clear_checkpoint_generations_at(&data, HISTORICAL_CHECKPOINT_ROOT)?;
+            clear_checkpoint_generations_at(&data, RETAINED_ROOT)?;
             assert_eq!(fs::read_dir(&root)?.count(), 2);
             assert_eq!(fs::read(root.join("operator-notes"))?, b"keep");
             assert!(root.join("operator-backup").is_dir());
@@ -602,24 +595,17 @@ mod tests {
         }
     }
 
+    // RCV-10
     #[test]
-    fn format_and_schema_helpers_round_trip() -> TestResult {
-        assert_eq!(HEADER_CODEC, "bitcoin-rs-canonical-headers");
-        assert_eq!(UTXO_CODEC, "bitcoin-rs-utxo-spendable-v1");
-        assert_eq!(COINSTATS_CODEC, "bitcoin-rs-coinstats-v1");
-        assert_eq!(CURRENT_FORMAT, "bitcoin-rs-chainstate-current");
-        assert_eq!(MANIFEST_FORMAT, "bitcoin-rs-chainstate-checkpoint");
+    fn hex_and_bounded_file_readers_reject_noncanonical_and_oversized_inputs() -> TestResult {
         assert_eq!(generation_name(7), "gen-00000000000000000007");
         let bytes = [0_u8, 1, 0xfe, 0xff];
         assert_eq!(decode_hex::<4>(&hex_encode(&bytes))?, bytes);
-        assert_eq!(hex_encode(&bytes), "0001feff");
         for invalid in ["0001FEFF", "0001fe", "0001feffff", "0001fegf"] {
             assert!(decode_hex::<4>(invalid).is_err(), "accepted {invalid}");
         }
         let dir = tempdir()?;
         let data = open_root(dir.path())?;
-        ensure_current_schema(&data)?;
-        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"9\n");
         let mut oversized = data.create("oversized")?;
         oversized.write_all(&[0_u8; 17])?;
         oversized.sync_all()?;
@@ -627,24 +613,6 @@ mod tests {
             read_file(&data, "oversized", 16),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData
         ));
-        data.remove_file(CURRENT_SCHEMA_FILE)?;
-        for epoch in [
-            b"0\n", b"1\n", b"2\n", b"3\n", b"4\n", b"5\n", b"6\n", b"7\n", b"8\n",
-        ] {
-            let mut stale_schema = data.create(CURRENT_SCHEMA_FILE)?;
-            stale_schema.write_all(epoch)?;
-            stale_schema.sync_all()?;
-            let error = match ensure_current_schema(&data) {
-                Ok(()) => {
-                    return Err(TestError::UnexpectedSuccess(
-                        "stale schema epoch must be refused",
-                    ));
-                }
-                Err(error) => error,
-            };
-            assert_schema_refusal(error, &["CURRENT_SCHEMA", "schema epoch"]);
-            assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, epoch);
-        }
         Ok(())
     }
 
@@ -659,7 +627,7 @@ mod tests {
             lock.sync_all()?;
         }
         ensure_current_schema(&data)?;
-        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"9\n");
+        assert_eq!(read_file(&data, CURRENT_SCHEMA_FILE, 16)?, b"1\n");
         {
             let mut other = data.create("other")?;
             other.write_all(b"data")?;
@@ -1073,7 +1041,6 @@ use std::io::{BufWriter, Write};
 use thiserror::Error;
 
 pub const CHECKPOINT_ROOT: &str = "chainstate-checkpoints";
-pub const HISTORICAL_CHECKPOINT_ROOT: &str = "assumeutxo-historical-checkpoints";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckpointReference {
     pub generation: u64,

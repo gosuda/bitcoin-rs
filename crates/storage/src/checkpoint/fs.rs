@@ -10,7 +10,7 @@ use cap_std::fs::{Dir, File, OpenOptions};
 pub const CURRENT_SCHEMA_FILE: &str = "CURRENT_SCHEMA";
 pub const DATA_DIR_LOCK_FILE: &str = ".lock";
 const CURRENT_SCHEMA_TEMP_FILE: &str = ".CURRENT_SCHEMA.tmp";
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 pub fn open_data_dir(path: &Path) -> io::Result<Dir> {
     Dir::open_ambient_dir(path, ambient_authority())
@@ -464,7 +464,7 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         ));
         assert!(!marker.try_exists()?);
-        for bytes in [b"09\n".as_slice(), b"9", b"9\r\n"] {
+        for bytes in [b"01\n".as_slice(), b"1", b"1\r\n", b"9\n"] {
             std::fs::write(&marker, bytes)?;
             assert!(matches!(
                 super::require_current_schema(&data),
@@ -472,16 +472,16 @@ mod tests {
             ));
             assert_eq!(std::fs::read(&marker)?, bytes);
         }
-        std::fs::write(&marker, b"9\n")?;
+        std::fs::write(&marker, b"1\n")?;
         super::require_current_schema(&data)?;
-        assert_eq!(std::fs::read(marker)?, b"9\n");
+        assert_eq!(std::fs::read(marker)?, b"1\n");
         assert_eq!(std::fs::read(pending)?, b"pending");
         Ok(())
     }
 
     // RCV-09
     #[test]
-    fn only_exact_epoch_9_opens_without_changing_existing_data() -> TestResult {
+    fn only_exact_epoch_1_opens_without_changing_existing_data() -> TestResult {
         let root = tempfile::tempdir()?;
         let data = open_data_dir(root.path())?;
         let marker = root.path().join(CURRENT_SCHEMA_FILE);
@@ -492,7 +492,15 @@ mod tests {
         std::fs::write(&coins, b"original coins")?;
         std::fs::write(&temp, b"pending")?;
 
-        for bytes in [b"8\n".as_slice(), b"10\n", b"09\n", b"9", b"9\r\n"] {
+        for bytes in [
+            b"0\n".as_slice(),
+            b"2\n",
+            b"8\n",
+            b"9\n",
+            b"01\n",
+            b"1",
+            b"1\r\n",
+        ] {
             std::fs::write(&marker, bytes)?;
             assert!(matches!(
                 ensure_current_schema(&data),
@@ -503,9 +511,9 @@ mod tests {
             assert_eq!(std::fs::read(&coins)?, b"original coins");
         }
 
-        std::fs::write(&marker, b"9\n")?;
+        std::fs::write(&marker, b"1\n")?;
         ensure_current_schema(&data)?;
-        assert_eq!(std::fs::read(&marker)?, b"9\n");
+        assert_eq!(std::fs::read(&marker)?, b"1\n");
         assert_eq!(std::fs::read(&temp)?, b"pending");
         assert_eq!(std::fs::read(&coins)?, b"original coins");
         Ok(())

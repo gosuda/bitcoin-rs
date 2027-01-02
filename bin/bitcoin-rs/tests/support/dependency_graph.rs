@@ -10,14 +10,8 @@ use std::process::Command;
 #[path = "dependency_graph_tests.rs"]
 mod tests;
 
-pub(crate) const ENGINE_CRATES: [&str; 6] = [
-    "fjall",
-    "redb",
-    "rust-rocksdb",
-    "surrealkv",
-    "signet-libmdbx",
-    "tokio",
-];
+pub(crate) const ENGINE_CRATES: [&str; 4] =
+    ["rust-rocksdb", "surrealkv", "signet-libmdbx", "tokio"];
 pub(crate) const ZMQ_CRATE: &str = "zmq";
 
 pub(crate) const STORAGE_CRATE: &str = "bitcoin-rs-storage";
@@ -280,15 +274,9 @@ impl WorkspaceGraph {
                 checked_engine_edges += 1;
                 match (name.as_str(), engine.as_str()) {
                     (STORAGE_CRATE, "rust-rocksdb" | "surrealkv" | "signet-libmdbx" | "tokio") => {}
-                    (CONVERTER_CRATE, "fjall" | "redb") => {}
                     (STORAGE_CRATE, other) => {
                         violations.push(format!(
                             "`{STORAGE_CRATE}` may only name `rust-rocksdb`, `surrealkv`, `signet-libmdbx`, or `tokio` as an engine; found `{other}`"
-                        ));
-                    }
-                    (CONVERTER_CRATE, other) => {
-                        violations.push(format!(
-                            "`{CONVERTER_CRATE}` may only name `fjall` and `redb` to read retired datadirs; found `{other}`"
                         ));
                     }
                     (other, engine) => {

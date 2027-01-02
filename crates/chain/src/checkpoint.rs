@@ -176,13 +176,7 @@ pub(crate) fn load_checkpoint_from_dir_with_path(
     root_name: &str,
 ) -> Result<CheckpointLoad, CheckpointLoadError> {
     let opened = bitcoin_rs_storage::checkpoint::open_current_checkpoint_at(data_dir, root_name)?;
-    load_opened_checkpoint(
-        opened,
-        config,
-        host_data_dir,
-        root_name,
-        UtxoPayloadPolicy::Refuse,
-    )
+    load_opened_checkpoint(opened, config, host_data_dir, root_name)
 }
 
 #[expect(dead_code)]
@@ -205,37 +199,7 @@ pub(crate) fn load_checkpoint_generation_from_dir_with_path(
     let opened = bitcoin_rs_storage::checkpoint::open_checkpoint_generation_at(
         data_dir, root_name, reference,
     )?;
-    load_opened_checkpoint(
-        opened,
-        config,
-        host_data_dir,
-        root_name,
-        UtxoPayloadPolicy::Refuse,
-    )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UtxoPayloadPolicy {
-    Refuse,
-    IgnoreForConversion,
-}
-
-/// Loads a generation as the source of an epoch-3 conversion. The converter
-/// reads coins from the source's own UTXO payload, so this entry accepts a
-/// generation that carries one. Node loads still refuse it.
-pub(crate) fn load_conversion_source_from_dir(
-    data_dir: &Dir,
-    config: headers::HeaderCheckpointConfig,
-    root_name: &str,
-) -> Result<CheckpointLoad, CheckpointLoadError> {
-    let opened = bitcoin_rs_storage::checkpoint::open_current_checkpoint_at(data_dir, root_name)?;
-    load_opened_checkpoint(
-        opened,
-        config,
-        None,
-        root_name,
-        UtxoPayloadPolicy::IgnoreForConversion,
-    )
+    load_opened_checkpoint(opened, config, host_data_dir, root_name)
 }
 
 fn load_opened_checkpoint(
@@ -243,7 +207,6 @@ fn load_opened_checkpoint(
     config: headers::HeaderCheckpointConfig,
     host_data_dir: Option<&Path>,
     root_name: &str,
-    policy: UtxoPayloadPolicy,
 ) -> Result<CheckpointLoad, CheckpointLoadError> {
     let CheckpointOpen::Selected {
         generation_dir,
@@ -284,7 +247,7 @@ fn load_opened_checkpoint(
         }
         Err(error) => return Err(classify_checkpoint_error(error)),
     };
-    if policy == UtxoPayloadPolicy::Refuse && manifest.utxo.is_some() {
+    if manifest.utxo.is_some() {
         return Err(CheckpointLoadError::UtxoPayloadRetired {
             generation: manifest.generation,
         });
